@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Download the pinned tools into .tools/, check their hashes, and write .tools/env.sh.
+"""Download the tools pinned in tools/deps.json into .tools/, check their hashes, and write .tools/env.sh.
 
 Environment:
   SYRINGE_CLANG   Clang to use (19 or newer). Otherwise one is searched for.
   SYRINGE_MIRROR  Folder with the archives, used instead of the network.
 """
 import hashlib
+import json
 import os
 import pathlib
 import re
@@ -21,23 +22,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 TOOLS = ROOT / ".tools"
 MIN_CLANG = 19
 
-BLOOD_VERSION = "0.0.23"
-BLOOD_IDENTITY = "blood 0.0.23 (#304e45c1"
-
-ARCHIVES = {
-    "blood": {
-        "file": "blood-0.0.23-linux-x86_64.tar.gz",
-        "url": "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz",
-        "sha256": "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a",
-        "into": "blood-0.0.23",
-    },
-    "wgpu-native": {
-        "file": "wgpu-linux-x86_64-release.zip",
-        "url": "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip",
-        "sha256": "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a",
-        "into": "wgpu-native-29.0.1.1",
-    },
-}
+PINS = ROOT / "tools" / "deps.json"
 
 
 def fail(message):
@@ -49,15 +34,21 @@ def sha256(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def folder(name, item):
+    return f"{name}-{item['version'].lstrip('v')}"
+
+
 def fetch(item):
     """Return the archive's path. An archive with the wrong hash is never unpacked."""
-    path = TOOLS / "dl" / item["file"]
+    file = item["url"].rsplit("/", 1)[1]
+    # The version is part of the path, because some projects give every release the same file name.
+    path = TOOLS / "dl" / item["version"] / file
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         part = path.with_name(path.name + ".part")
         mirror = os.environ.get("SYRINGE_MIRROR")
         if mirror:
-            shutil.copyfile(pathlib.Path(mirror) / item["file"], part)
+            shutil.copyfile(pathlib.Path(mirror) / item["version"] / file, part)
         else:
             print(f"downloading {item['url']}")
             with urllib.request.urlopen(item["url"], timeout=60) as r, open(part, "wb") as f:
@@ -122,7 +113,8 @@ def main():
     if sys.platform != "linux" or os.uname().machine != "x86_64":
         fail("only x86-64 Linux is supported for now")
 
-    where = {name: unpack(fetch(item), item["into"]) for name, item in ARCHIVES.items()}
+    pins = json.loads(PINS.read_text())
+    where = {name: unpack(fetch(item), folder(name, item)) for name, item in pins.items()}
     blood, wgpu = where["blood"], where["wgpu-native"]
     clang = find_clang()
 
@@ -147,9 +139,10 @@ def main():
 
     got = subprocess.run([blood / "blood", "--version"], capture_output=True, text=True,
                          env={**os.environ, **env}).stdout.strip()
-    if not got.startswith(BLOOD_IDENTITY):
+    if not got.startswith(f"blood {pins['blood']['version'].lstrip('v')} ("):
         fail(f"unexpected compiler: {got!r}")
     print(f"ready: {got}\nclang: {clang} (version {clang_version(clang)})\nnow run: . .tools/env.sh")
 
 
-main()
+if __name__ == "__main__":
+    main()

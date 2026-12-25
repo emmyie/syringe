@@ -1,0 +1,154 @@
+"""Offline tests for deps.py, with invented releases. Run: python3 tools/test_deps.py"""
+import contextlib
+import hashlib
+import io
+import json
+import pathlib
+import subprocess
+import tempfile
+import unittest
+
+import deps
+
+GOOD = b"new archive"
+OLD = "0" * 64
+
+
+def release(tag, digest=None, name="tool.zip", **more):
+    return {"tag_name": tag, "draft": False, "prerelease": False, "body": "", "assets": [
+        {"name": name, "browser_download_url": f"https://x.invalid/{tag}/{name}", "digest": digest}], **more}
+
+
+class Deps(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = pathlib.Path(temp.name)
+        subprocess.run(["git", "init", "-q", self.root], check=True)
+        saved = {k: getattr(deps, k) for k in ("ROOT", "TOOLS", "get", "tools_in_use")}
+        self.addCleanup(lambda: [setattr(deps, k, v) for k, v in saved.items()])
+        deps.ROOT, deps.TOOLS = self.root, self.root / ".tools"
+        deps.TOOLS.mkdir()
+        (deps.TOOLS / "env.sh").write_text("")
+        deps.tools_in_use = lambda: None
+        self.releases, self.offline = [], False
+        deps.get = self.fake_get
+        self.pin = self.root / "part" / "deps.json"
+        self.pin.parent.mkdir()
+        self.write()
+        self.checks("exit 0")
+
+    def fake_get(self, url):
+        if self.offline:
+            raise deps.CannotCheck("offline")
+        return json.dumps(self.releases).encode() if "api.github.com" in url else GOOD
+
+    def write(self, **more):
+        item = {"track": "github:a/b", "version": "v1.9.0", "asset": r"tool\.zip",
+                "url": "https://x.invalid/v1.9.0/tool.zip", "sha256": OLD, **more}
+        self.pin.write_text(json.dumps({"tool": item}))
+
+    def checks(self, body):
+        script = self.pin.parent / "check.sh"
+        script.write_text(f"#!/bin/sh\n{body}\n")
+        script.chmod(0o755)
+
+    def run_it(self, what, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = what(*args)
+        return code, out.getvalue()
+
+    def pinned(self):
+        return json.loads(self.pin.read_text())["tool"]
+
+    def test_newer_version_is_found_by_number_not_by_text_or_order(self):
+        self.releases = [release("v1.9.0"), release("v1.10.0"), release("v1.8.7")]
+        code, out = self.run_it(deps.check, False)
+        self.assertEqual(code, 1)
+        self.assertIn("v1.10.0 is out", out)
+
+    def test_unfinished_releases_are_ignored(self):
+        self.releases = [release("v1.9.0"), release("v2.0.0-rc1"), release("v2.0.0", prerelease=True), release("v3.0.0", draft=True)]
+        self.assertEqual(self.run_it(deps.check, False)[0], 0)
+
+    def test_offline_is_never_reported_as_current(self):
+        self.offline = True
+        self.assertEqual(self.run_it(deps.check, False)[0], 2)
+        code, out = self.run_it(deps.check, True)
+        self.assertEqual(code, 0)
+        self.assertIn("Could not be checked", json.loads(out)["systemMessage"])
+
+    def test_unknown_kinds_broken_files_and_no_pins_are_never_reported_as_current(self):
+        self.write(track="container:debian")
+        self.assertEqual(self.run_it(deps.check, False)[0], 2)
+        self.pin.write_text("{")
+        self.assertEqual(self.run_it(deps.check, False)[0], 2)
+        self.pin.unlink()
+        self.assertEqual(self.run_it(deps.check, False)[0], 2)
+
+    def test_crash_of_the_check_is_visible_in_the_hook(self):
+        saved, deps.survey = deps.survey, lambda: 1 / 0
+        self.addCleanup(setattr, deps, "survey", saved)
+        code, out = self.run_it(deps.hook)
+        self.assertEqual(code, 0)
+        self.assertIn("check itself failed", json.loads(out)["systemMessage"])
+
+    def test_replaced_release_file_is_reported(self):
+        self.releases = [release("v1.9.0", digest="sha256:" + "1" * 64)]
+        code, out = self.run_it(deps.check, False)
+        self.assertEqual(code, 2)
+        self.assertIn("replaced upstream", out)
+
+    def test_held_version_stays_in_its_line_and_says_so(self):
+        self.write(hold={"prefix": "v1.", "why": "reasons"})
+        self.releases = [release("v1.9.0"), release("v2.0.0")]
+        code, out = self.run_it(deps.check, False)
+        self.assertEqual(code, 0)
+        self.assertIn("v2.0.0 exists", out)
+
+    def test_good_update_is_pinned_with_its_real_hash(self):
+        sha = hashlib.sha256(GOOD).hexdigest()
+        self.releases = [release("v2.0.0", digest="sha256:" + sha), release("v1.9.0")]
+        self.assertEqual(self.run_it(deps.update, [])[0], 0)
+        self.assertEqual((self.pinned()["version"], self.pinned()["sha256"]), ("v2.0.0", sha))
+
+    def test_wrong_hash_is_refused(self):
+        self.releases = [release("v2.0.0", digest="sha256:" + "2" * 64), release("v1.9.0")]
+        self.assertEqual(self.run_it(deps.update, [])[0], 1)
+        self.assertEqual(self.pinned()["version"], "v1.9.0")
+
+    def test_missing_release_file_is_refused(self):
+        self.releases = [release("v2.0.0", name="other.zip"), release("v1.9.0")]
+        self.assertEqual(self.run_it(deps.update, [])[0], 1)
+        self.assertEqual(self.pinned()["version"], "v1.9.0")
+
+    def test_update_that_breaks_a_check_is_undone_and_blamed(self):
+        self.releases = [release("v2.0.0"), release("v1.9.0")]
+        self.checks("! grep -q v2.0.0 part/deps.json")
+        before = self.pin.read_text()
+        code, out = self.run_it(deps.update, [])
+        self.assertEqual((code, self.pin.read_text()), (1, before))
+        self.assertIn("the update breaks them", out)
+
+    def test_check_that_was_already_broken_is_not_blamed_on_the_update(self):
+        self.releases = [release("v2.0.0"), release("v1.9.0")]
+        self.checks("exit 1")
+        code, out = self.run_it(deps.update, [])
+        self.assertEqual((code, self.pinned()["version"]), (1, "v1.9.0"))
+        self.assertIn("fail with the old version too", out)
+
+    def test_no_check_means_no_update(self):
+        self.releases = [release("v2.0.0"), release("v1.9.0")]
+        (self.pin.parent / "check.sh").unlink()
+        self.assertEqual(self.run_it(deps.update, [])[0], 1)
+        self.assertEqual(self.pinned()["version"], "v1.9.0")
+
+    def test_refuses_while_the_tools_are_in_use(self):
+        deps.tools_in_use = lambda: "123"
+        with self.assertRaises(SystemExit):
+            deps.update([])
+
+
+if __name__ == "__main__":
+    unittest.main()
