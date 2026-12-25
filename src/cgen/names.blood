@@ -1,0 +1,128 @@
+namespace cgen
+
+/// The names in use. A name of the program that C does not allow is changed; one that is taken gets a number behind it.
+priv struct Names {
+    list: Vec<Named>
+    taken: Set<str>
+    /// The functions that already have a name, by address.
+    functions: Map<u64, u32>
+    refs: Vec<core.Ref>
+}
+
+/// Words that cannot be names: C's own, those of the text itself, and what headers define.
+const RESERVED: [str; 99] = [
+    "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float",
+    "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed", "sizeof", "static",
+    "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "asm", "typeof", "alignas", "alignof",
+    "bool", "constexpr", "false", "nullptr", "static_assert", "thread_local", "true", "typeof_unqual", "linux", "unix",
+    "i386", "NULL", "offsetof", "errno", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t",
+    "uint64_t", "intptr_t", "uintptr_t", "size_t", "ptrdiff_t", "intmax_t", "uintmax_t", "i16", "i32", "i64", "i128",
+    "u16", "u32", "u64", "u128", "ssize_t", "wchar_t", "va_list", "stdin", "stdout", "stderr", "assert", "NAN",
+    "INFINITY", "HUGE_VAL", "EOF", "BUFSIZ", "RAND_MAX", "CHAR_BIT", "INT_MAX", "INT_MIN", "UINT_MAX", "LONG_MAX",
+    "LONG_MIN", "ULONG_MAX", "SIZE_MAX", "PTRDIFF_MAX", "PTRDIFF_MIN", "I", "complex",
+]
+
+priv fn no_names() -> Names {
+    let taken: Set<str> = Set.new()
+    for r in RESERVED { let _ = taken.insert(r.clone()) }
+    Names { list: [], taken, functions: Map.new(), refs: [] }
+}
+
+/// A name made of letters, digits and _ only, that does not begin with a digit. What follows an @ is a version.
+priv fn legal(name: view str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == 0x40 && i > 0 { break }
+        let digit = c >= 0x30 && c <= 0x39
+        if digit && i == 0 { out.push("_") }
+        if digit || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c == 0x5f { out.push_byte(c) } else { out.push("_") }
+        if out.len() > 200 { break }
+    }
+    if out.is_empty() { "_" } else { out }
+}
+
+priv fn hex(v: u64) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    if v == 0 { return "0" }
+    let out = ""
+    let shift: u32 = 64
+    while shift > 0 {
+        shift -= 4
+        if v >> shift != 0 { out.push_byte(digits[(v >> shift) & 15]) }
+    }
+    out
+}
+
+/// Take a name, or the next free one that begins with it.
+priv fn take_name(mut n: Names, base: view str) -> str {
+    let name = base.to_owned()
+    let count: u64 = 2
+    while n.taken.contains(name) { name = "${base}_$count"; count += 1 }
+    let _ = n.taken.insert(name.clone())
+    name
+}
+
+priv fn add_name(mut n: Names, base: view str, kind: core.TokenKind, what: core.Entity) -> u32 {
+    let text = take_name(mut n, base)
+    n.list.push(Named { text, kind, what })
+    (n.list.len() - 1).to_u32()
+}
+
+priv fn stack_name(mut n: Names, entry: core.Addr, offset: i64, array: bool) -> u32 {
+    let far = hex(if offset < 0 { 0u64.wrapping_sub(offset.to_u64()) } else { offset.to_u64() })
+    let base = if offset >= 0 { "stack_$far" } else if array { "buffer_$far" } else { "local_$far" }
+    add_name(mut n, base, .Local, .Local { of: entry, key: (2u64 << 56) | (offset.to_u64() & 0xff_ffff_ffff_ffff) })
+}
+
+priv fn global_name(im: core.Image, mut n: Names, at: core.Addr, symbol: u32) -> u32 {
+    let base = if symbol != NONE { legal(im.symbols[symbol.to_u64()].name) } else { "DAT_${hex(at.offset)}" }
+    let index = add_name(mut n, base, .Global, .Global { at })
+    n.refs.push(core.Ref { name: n.list[index.to_u64()].text.clone(), at })
+    index
+}
+
+/// The name of data that the text contains itself, so that nobody has to be told where it is.
+priv fn table_name(mut n: Names, at: core.Addr) -> u32 { add_name(mut n, "DAT_${hex(at.offset)}", .Global, .Global { at }) }
+
+/// The name that somebody gave the function at an address, or that the file has for it. Empty if there is none.
+priv fn known_name(im: core.Image, known: core.Known, at: core.Addr) -> str {
+    if known.find(at) is .Some(k) { if k.name.len() > 0 { return k.name.clone() } }
+    let best: Option<u64> = .None
+    for i in 0..im.symbols.len() {
+        let y = im.symbols[i]
+        if y.at != at || y.kind != .Function || y.name.len() == 0 { continue }
+        let better = match best {
+            .Some(o) => (y.global && !im.symbols[o].global) || (y.global == im.symbols[o].global && y.name < im.symbols[o].name)
+            .None => true
+        }
+        if better { best = .Some(i) }
+    }
+    if best is .Some(i) { im.symbols[i].name.clone() } else { "" }
+}
+
+/// The name of the function at an address: the one it was given, its symbol, or one made from its address.
+priv fn function_name(im: core.Image, known: core.Known, mut n: Names, at: core.Addr) -> u32 {
+    if n.functions.lookup(at.offset) is .Some(i) { return i }
+    let base = known_name(im, known, at)
+    base = if base.len() == 0 { "FUN_${hex(at.offset)}" } else { legal(base) }
+    let index = add_name(mut n, base, .Function, .Function { at })
+    let _ = n.functions.insert(at.offset, index)
+    n.refs.push(core.Ref { name: n.list[index.to_u64()].text.clone(), at })
+    index
+}
+
+priv fn import_name(im: core.Image, mut n: Names, import: u32) -> u32 {
+    let i = im.imports[import.to_u64()]
+    let at = if i.stubs.len() > 0 { i.stubs[0] } else { i.slot ?? core.Addr.at(0) }
+    if n.functions.lookup(at.offset) is .Some(k) { return k }
+    let what: core.Entity = if at.offset == 0 { .None } else { .Function { at } }
+    let index = add_name(mut n, legal(i.name), .Function, what)
+    if at.offset != 0 {
+        let _ = n.functions.insert(at.offset, index)
+        // Compilers call these four by themselves, in any program. So nobody has to be told where they are.
+        let name = n.list[index.to_u64()].text.clone()
+        if !(name == "memcpy" || name == "memmove" || name == "memset" || name == "memcmp") { n.refs.push(core.Ref { name, at }) }
+    }
+    index
+}

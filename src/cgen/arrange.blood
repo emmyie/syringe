@@ -1,0 +1,211 @@
+namespace cgen
+
+// The last touches on the statements: for loops, and where variables are declared.
+
+/// Whether two expressions are the same text, and so the same value at the same moment.
+priv fn same_node(m: Maker, a: u32, b: u32) -> bool {
+    let work: Vec<(u32, u32)> = [(a, b)]
+    while work.try_pop() is .Some(w) {
+        let x = m.nodes[w.0.to_u64()]
+        let y = m.nodes[w.1.to_u64()]
+        let same = match (x.form, y.form) {
+            (.Name { index: i }, .Name { index: j }) => i == j
+            (.Number { value: i, suffix: s, .. }, .Number { value: j, suffix: u, .. }) => i == j && s == u
+            (.Prefix { op: i }, .Prefix { op: j }) => i == j
+            (.Infix { op: i }, .Infix { op: j }) => i == j
+            (.Cast { to: i, .. }, .Cast { to: j, .. }) => i == j
+            (.Index, .Index) => true
+            _ => false
+        }
+        if !same || x.args.len() != y.args.len() { return false }
+        for n in 0..x.args.len() { work.push((x.args[n], y.args[n])) }
+    }
+    true
+}
+
+/// The variables that an expression names.
+priv fn mentions(m: Maker, of_name: Map<u32, u32>, node: u32, mut out: Vec<u32>) {
+    if node == NONE { return }
+    let work: Vec<u32> = [node]
+    while work.try_pop() is .Some(w) {
+        let x = m.nodes[w.to_u64()]
+        if x.form is .Name { index } { if of_name.lookup(index) is .Some(v) { out.push(v) } }
+        for a in x.args { work.push(a) }
+    }
+}
+
+priv fn variables_by_name(m: Maker) -> Map<u32, u32> {
+    let out: Map<u32, u32> = Map.new()
+    for v in 0..m.called.len() { let _ = out.insert(m.called[v], v.to_u32()) }
+    out
+}
+
+/// The expressions of a statement itself, without those of its kids.
+priv fn nodes_of(s: Statement) -> Vec<u32> {
+    match s.kind {
+        .Set { to, value } => [to, value]
+        .Do { node } | .Return { node } => [node]
+        .If { when } | .While { when } | .DoWhile { when } | .For { when } => [when]
+        .Switch { value } => [value]
+        .Group | .Forever | .Break | .Continue | .Goto { .. } | .Label { .. } => []
+    }
+}
+
+/// while (i < n) { ...; i = i + 1; } is a for loop if nothing in it goes on with the next round earlier, and nothing but
+/// the start of i stands between. The step runs at the same moments in both.
+priv fn make_for_loops(m: Maker, mut t: Vec<Statement>) {
+    let of_name = variables_by_name(m)
+    for g in 0..t.len() {
+        if !(t[g].kind is .Group) { continue }
+        let kids = t[g].kids.clone()
+        let kept: Vec<u32> = []
+        for k in kids {
+            let .While { when } = t[k.to_u64()].kind else { kept.push(k); continue }
+            let body = t[k.to_u64()].kids[0]
+            if !(t[body.to_u64()].kind is .Group) || t[body.to_u64()].kids.len() == 0 || has_continue(t, body) { kept.push(k); continue }
+            let step = t[body.to_u64()].kids[t[body.to_u64()].kids.len() - 1]
+            let v = t[step.to_u64()].sets
+            if v == NONE || !counts(m, of_name, t, step, v) { kept.push(k); continue }
+            let tested: Vec<u32> = []
+            mentions(m, of_name, when, mut tested)
+            if !tested.contains(v) { kept.push(k); continue }
+            let init = NONE
+            if start_of(m, of_name, t, kept, v) is .Some(n) { init = kept[n]; let _ = kept.try_remove(n) }
+            let count = t[body.to_u64()].kids.len()
+            t[body.to_u64()].kids.truncate(count - 1)
+            t[k.to_u64()].kind = .For { when }
+            t[k.to_u64()].kids = [body, init, step]
+            kept.push(k)
+        }
+        t[g].kids = move kept
+    }
+}
+
+/// Which of the statements before a loop sets its counter: the last one, or one a little earlier that sets it to a plain
+/// number, if nothing between them has to do with the counter.
+priv fn start_of(m: Maker, of_name: Map<u32, u32>, t: Vec<Statement>, kept: Vec<u32>, v: u32) -> Option<u64> {
+    for back in 1..10u64 {
+        if back > kept.len() { return .None }
+        let s = t[kept[kept.len() - back].to_u64()]
+        if s.sets == v {
+            let fixed = if s.kind is .Set { value, .. } { m.nodes[value.to_u64()].form is .Number { .. } } else { false }
+            return if back == 1 || fixed { .Some(kept.len() - back) } else { .None }
+        }
+        if !(s.kind is .Set { .. } | .Do { .. }) { return .None }
+        let named: Vec<u32> = []
+        for n in nodes_of(s) { mentions(m, of_name, n, mut named) }
+        if named.contains(v) { return .None }
+    }
+    .None
+}
+
+/// Whether a statement moves a variable on by a fixed amount.
+priv fn counts(m: Maker, of_name: Map<u32, u32>, t: Vec<Statement>, step: u32, v: u32) -> bool {
+    let .Set { value, .. } = t[step.to_u64()].kind else { return false }
+    let named: Vec<u32> = []
+    mentions(m, of_name, value, mut named)
+    if named.len() != 1 || named[0] != v { return false }
+    let n = value
+    while m.nodes[n.to_u64()].form is .Cast { .. } { n = m.nodes[n.to_u64()].args[0] }
+    m.nodes[n.to_u64()].form is .Infix { op: .Add } | .Infix { op: .Subtract }
+}
+
+/// Declare a variable where it first gets a value, if that is one place that every use comes after. A group is always
+/// entered at its first statement as long as there are no labels, so whoever is behind the declaration has passed it.
+/// The answer is those that have to be declared at the start of the function.
+priv fn place_declarations(m: Maker, mut t: Vec<Statement>, root: u32, labels: bool) -> Vec<u32> {
+    let of_name = variables_by_name(m)
+    let count = m.called.len()
+    let first: Vec<u32> = Vec.filled(count, NONE)
+    let around: Vec<u32> = Vec.filled(count, NONE)
+    let parent: Vec<u32> = Vec.filled(t.len(), NONE)
+    let level: Vec<u32> = Vec.filled(t.len(), 0)
+    let own: Vec<bool> = Vec.filled(count, true)
+    let work: Vec<u32> = [root]
+    while work.try_pop() is .Some(s) {
+        let i = s.to_u64()
+        // In the order of the text: a for loop starts with what stands before it.
+        let kids: Vec<u32> = if t[i].kind is .For { .. } { [t[i].kids[1], t[i].kids[0], t[i].kids[2]] } else { t[i].kids.clone() }
+        for n in 0..kids.len() {
+            let k = kids[kids.len() - 1 - n]
+            if k == NONE { continue }
+            parent[k.to_u64()] = s
+            level[k.to_u64()] = level[i] + 1
+            work.push(k)
+        }
+        let nodes = nodes_of(t[i])
+        // The test of a for loop is read after its start.
+        let late = t[i].kind is .For { .. }
+        for n in 0..nodes.len() {
+            let named: Vec<u32> = []
+            mentions(m, of_name, nodes[n], mut named)
+            for v in named {
+                let x = v.to_u64()
+                if first[x] == NONE {
+                    first[x] = s
+                    around[x] = s
+                    if late && t[i].kids[1] != NONE { if t[t[i].kids[1].to_u64()].sets == v { first[x] = t[i].kids[1] } }
+                }
+                // The value that would start it must not use it.
+                if first[x] == s && !(n == 0 && t[i].sets == v) { own[x] = false }
+                let a = around[x]
+                let b = s
+                while a != b {
+                    if level[a.to_u64()] >= level[b.to_u64()] { a = parent[a.to_u64()] } else { b = parent[b.to_u64()] }
+                }
+                around[x] = a
+            }
+        }
+    }
+    let top: Vec<u32> = []
+    for v in 0..count {
+        if first[v] == NONE || m.h.variables[v].param.is_some() { continue }
+        let f = first[v].to_u64()
+        let p = parent[f]
+        let fits = !labels && own[v] && t[f].sets == v.to_u32() && p != NONE && (around[v] == p || around[v].to_u64() == f)
+            && (match t[p.to_u64()].kind {
+                .Group => parent[p.to_u64()] == NONE || !(t[parent[p.to_u64()].to_u64()].kind is .Switch { .. })
+                .For { .. } => t[p.to_u64()].kids[1] == first[v]
+                _ => false
+            })
+        if fits { t[f].declares = true } else { top.push(v.to_u32()) }
+    }
+    top
+}
+
+/// v = 10; return v; is return 10;. Nothing reads the variable after that. A return at the very end that gives nothing back
+/// says nothing.
+priv fn shorten_returns(mut m: Maker, mut t: Vec<Statement>, root: u32) {
+    let of_name = variables_by_name(m)
+    let Some(result) = m.externs[0].proto.result else {
+        let end = root
+        while t[end.to_u64()].kind is .Group {
+            let kids = t[end.to_u64()].kids
+            if kids.len() == 0 { return }
+            end = kids[kids.len() - 1]
+        }
+        if t[end.to_u64()].kind is .Return { .. } { t[end.to_u64()].kind = .Group; t[end.to_u64()].kids = [] }
+        return
+    }
+    for g in 0..t.len() {
+        if !(t[g].kind is .Group) { continue }
+        let items: Vec<u32> = []
+        for k in t[g].kids { flatten(t, k, mut items) }
+        if items.len() < 2 { continue }
+        let last = items[items.len() - 1].to_u64()
+        let before = items[items.len() - 2].to_u64()
+        let .Return { node } = t[last].kind else { continue }
+        if node == NONE { continue }
+        let .Name { index } = m.nodes[node.to_u64()].form else { continue }
+        let Some(v) = of_name.lookup(index) else { continue }
+        let .Set { value, .. } = t[before].kind else { continue }
+        if t[before].sets != v { continue }
+        // On the way through the variable the value is cut to its type.
+        let small = if m.nodes[value.to_u64()].form is .Number { value: n, .. } { n < 0x80 } else { false }
+        if m.types[v.to_u64()] != result && !small { continue }
+        t[before].kind = .Return { node: value }
+        t[before].sets = NONE
+        t[last].kind = .Group
+        t[last].kids = []
+    }
+}

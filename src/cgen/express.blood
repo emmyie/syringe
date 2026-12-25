@@ -1,0 +1,355 @@
+namespace cgen
+
+// The expression for each kind of operation. What each kind does is written at core.Kind, how C computes in compute.
+
+/// The value of an operation, where another one uses it: its variable, or its expression if it was folded.
+priv fn value(mut m: Maker, op: core.OpId) -> Ex fails { core.Refused } {
+    let i = op.index()
+    let v = m.h.of[i]
+    if v != NONE {
+        let w = value_bits(m.f, i)
+        // Nothing is known about what a call returns.
+        let (high, spread) = if m.f.ops[i].kind is .Call { .. } { (w, w - 1) } else { (m.k.high[i], m.k.spread[i]) }
+        return read_variable(mut m, v, w, high, spread)
+    }
+    if m.p.mode[i] != .Fold { fail refuse("fault in Syringe: a value without a place") }
+    express(mut m, op)?
+}
+
+/// A variable without a sign holds its value with zeros above the width.
+priv fn read_variable(mut m: Maker, v: u32, w: u16, high: u16, spread: u16) -> Ex {
+    let ty = m.types[v.to_u64()]
+    let node = add(mut m, .Name { index: m.called[v.to_u64()] }, [])
+    let e = of_type(node, ty)
+    match ty {
+        .Int { signed: s, .. } =>
+            if high < w { Ex { below: false, reach: high, ..e } }
+            else if s { Ex { reach: spread, ..e } } else { Ex { reach: w, ..e } }
+        .Bool | .Pointer { .. } => e
+    }
+}
+
+priv fn wanted(mut m: Maker, op: core.OpId, want: Want) -> Ex fails { core.Refused } {
+    if m.f.ops[op.index()].kind is .Const { .. } | .Wide { .. } { return constant_ex(mut m, op, want, false) }
+    let e = value(mut m, op)?
+    as_wanted(mut m, e, value_bits(m.f, op.index()), want)
+}
+
+/// The expression that computes an operation. The caller gives it a variable, or it stands where it is used.
+priv fn express(mut m: Maker, op: core.OpId) -> Ex fails { core.Refused } {
+    let i = op.index()
+    let before = m.source
+    m.source = m.f.ops[i].source.raw
+    m.printed[i] = std.num.min(m.printed[i], 60000) + 1
+    let e = expression(mut m, i)?
+    m.source = before
+    e
+}
+
+priv fn expression(mut m: Maker, i: u64) -> Ex fails { core.Refused } {
+    let kind = m.f.ops[i].kind
+    let w = m.f.ops[i].bits
+    let args = m.f.ops[i].args.clone()
+    if w == 1 && kind is .Unary { .. } | .Binary { .. } | .Select { return test_of(mut m, i, false)? }
+    match kind {
+        .Const { .. } | .Wide { .. } => constant_ex(mut m, core.OpId.of(i), .Any, false)
+        .Undefined => literal(mut m, 0, false)
+        .Global { .. } | .Frame { .. } => object_address(mut m, i)?
+        .Unary { op } => unary(mut m, op, args[0], w)?
+        .Binary { op } => binary(mut m, i, op, args[0], args[1], w)?
+        .Compare { .. } => test_of(mut m, i, false)?
+        .ZeroExtend => wanted(mut m, args[0], .Unsigned)?
+        .SignExtend => wanted(mut m, args[0], .Signed)?
+        .Extract { from } => {
+            let e = value(mut m, args[0])?
+            extracted(mut m, e, from, m.f.ops[args[0].index()].bits)
+        }
+        .Concat => {
+            let low_bits = m.f.ops[args[1].index()].bits
+            let high = value(mut m, args[0])?
+            let low = wanted(mut m, args[1], .Unsigned)?
+            let by = literal(mut m, low_bits.to_u64(), false)
+            let up = shift_left(mut m, high, by, low_bits, w)
+            ring(mut m, .Or, up, low, w, false)
+        }
+        .Select => select(mut m, args[0], args[1], args[2], w)?
+        .Load { .. } => access(mut m, i, args[0], w)?
+        .Call { index } => call(mut m, i, index)?
+        .After { loc } => {
+            let e = value(mut m, args[0])?
+            extracted(mut m, e, after_from(m.f, args[0], loc), value_bits(m.f, args[0].index()))
+        }
+        _ => fail refuse("fault in Syringe: an operation without an expression")
+    }
+}
+
+/// Bits from from on of a value of w bits.
+priv fn extracted(mut m: Maker, e: Ex, from: u16, w: u16) -> Ex {
+    // Cutting off the top needs nothing: only the low bits of an Ex are promised.
+    if from == 0 { return e }
+    let by = literal(mut m, from.to_u64(), false)
+    shift_right(mut m, e, by, from, w)
+}
+
+/// Where in the result of a call the part lies that an After reads, in bits.
+priv fn after_from(f: core.Func, call: core.OpId, loc: core.Loc) -> u16 {
+    if f.ops[call.index()].kind is .Call { index } {
+        if f.calls[index.to_u64()].signature is .Some(s) { if s.result is .Some(r) { if r.place is .Register { loc: at } {
+            if loc.offset >= at.offset { return ((loc.offset - at.offset) * 8).to_u16() }
+        } } }
+    }
+    0
+}
+
+priv fn is_fixed(f: core.Func, op: core.OpId) -> bool { f.ops[op.index()].kind is .Const { .. } | .Wide { .. } }
+
+priv fn select(mut m: Maker, c: core.OpId, a: core.OpId, b: core.OpId, w: u16) -> Ex fails { core.Refused } {
+    let t = bit(mut m, c, false)?
+    if is_fixed(m.f, a) && !is_fixed(m.f, b) {
+        let y = value(mut m, b)?
+        let x = constant_ex(mut m, a, if is_signed(y.ty) { .Any } else { .Unsigned }, false)
+        return choose(mut m, t, x, y, w)
+    }
+    let x = value(mut m, a)?
+    let y = if is_fixed(m.f, b) && !is_fixed(m.f, a) {
+        constant_ex(mut m, b, if is_signed(x.ty) { .Any } else { .Unsigned }, false)
+    } else { value(mut m, b)? }
+    choose(mut m, t, x, y, w)
+}
+
+priv fn call_word(mut m: Maker, name: view str, move args: Vec<u32>) -> u32 {
+    let index = m.words.len().to_u32()
+    m.words.push(name.to_owned())
+    let all: Vec<u32> = [add(mut m, .Word { index }, [])]
+    for a in args { all.push(a) }
+    add(mut m, .Call, move all)
+}
+
+/// A builtin for w bits that gives a small number.
+priv fn count_word(mut m: Maker, name: view str, x: Ex, w: u16) -> Ex {
+    let node = call_word(mut m, if w <= 32 { "__builtin_$name" } else { "__builtin_${name}l" }, [x.node])
+    Ex { node, ty: INT, below: false, reach: 7 }
+}
+
+/// One half of a value of more than 64 bits. x is read without a sign.
+priv fn half(mut m: Maker, x: Ex, high: bool) -> Ex {
+    if !high { return cast(mut m, x, unsigned(64)) }
+    let by = literal(mut m, 64, false)
+    let up = shift_right(mut m, x, by, 64, 128)
+    cast(mut m, up, unsigned(64))
+}
+
+priv fn unary(mut m: Maker, op: core.Unary, a: core.OpId, w: u16) -> Ex fails { core.Refused } {
+    match op {
+        .Not => { let x = value(mut m, a)?; turned(mut m, .Complement, x, w) }
+        .Negate => { let x = value(mut m, a)?; turned(mut m, .Minus, x, w) }
+        .CountOnes => {
+            let x = wanted(mut m, a, .Unsigned)?
+            if w <= 64 { return Ex { reach: bit_length(w.to_u64()), ..count_word(mut m, "popcount", x, w) } }
+            let low = half(mut m, x, false)
+            let again = wanted(mut m, a, .Unsigned)?
+            let high = half(mut m, again, true)
+            let n = count_word(mut m, "popcount", low, 64)
+            let o = count_word(mut m, "popcount", high, 64)
+            Ex { reach: 8, ..ring(mut m, .Add, n, o, 32, false) }
+        }
+        .LeadingZeros | .TrailingZeros => zeros(mut m, op == .LeadingZeros, a, w)?
+        .ReverseBytes => reversed(mut m, a, w)?
+    }
+}
+
+priv fn reversed(mut m: Maker, a: core.OpId, w: u16) -> Ex fails { core.Refused } {
+    let x = wanted(mut m, a, .Unsigned)?
+    if w <= 64 {
+        let c = container(w)
+        let e = of_type(call_word(mut m, "__builtin_bswap$c", [x.node]), unsigned(c))
+        if c == w { return e }
+        let by = literal(mut m, (c - w).to_u64(), false)
+        return shift_right(mut m, e, by, c - w, c)
+    }
+    let first = half(mut m, x, false)
+    let again = wanted(mut m, a, .Unsigned)?
+    let second = half(mut m, again, true)
+    let high = of_type(call_word(mut m, "__builtin_bswap64", [first.node]), unsigned(64))
+    let low = of_type(call_word(mut m, "__builtin_bswap64", [second.node]), unsigned(64))
+    let by = literal(mut m, 64, false)
+    let up = shift_left(mut m, high, by, 64, 128)
+    let all = ring(mut m, .Or, up, low, 128, false)
+    if w == 128 { return all }
+    let less = literal(mut m, (128 - w).to_u64(), false)
+    shift_right(mut m, all, less, 128 - w, 128)
+}
+
+/// How many zeros stand above the highest one, or below the lowest. The builtins are undefined for 0.
+priv fn zeros(mut m: Maker, leading: bool, a: core.OpId, w: u16) -> Ex fails { core.Refused } {
+    let word = if leading { "clz" } else { "ctz" }
+    let x = wanted(mut m, a, .Unsigned)?
+    let zero = literal(mut m, 0, false)
+    let some = compared(mut m, .NotEqual, x, zero)
+    let none = literal(mut m, w.to_u64(), false)
+    let y = wanted(mut m, a, .Unsigned)?
+    let wide = if w <= 32 { 32u16 } else if w <= 64 { 64 } else { 128 }
+    let extra = if leading { wide - w } else { 0 }
+    let count = if w <= 64 { count_word(mut m, word, y, w) } else {
+        let first = half(mut m, y, leading)
+        let nothing = literal(mut m, 0, false)
+        let near_some = compared(mut m, .NotEqual, first, nothing)
+        let z = wanted(mut m, a, .Unsigned)?
+        let near = half(mut m, z, leading)
+        let u = wanted(mut m, a, .Unsigned)?
+        let far = half(mut m, u, !leading)
+        let n = count_word(mut m, word, near, 64)
+        let o = count_word(mut m, word, far, 64)
+        let more = literal(mut m, 64, false)
+        let both = ring(mut m, .Add, o, more, 32, false)
+        choose(mut m, near_some, n, both, 32)
+    }
+    let right = if extra == 0 { count } else {
+        let less = literal(mut m, extra.to_u64(), false)
+        ring(mut m, .Subtract, count, less, 32, false)
+    }
+    // The count itself is in 0..=w, whatever the ranges of its parts say.
+    Ex { below: false, reach: bit_length(w.to_u64()), ..choose(mut m, some, right, none, 32) }
+}
+
+priv fn binary(mut m: Maker, i: u64, op: core.Binary, a: core.OpId, b: core.OpId, w: u16) -> Ex fails { core.Refused } {
+    let known = constant(m.f, b.raw)
+    match op {
+        .Add | .Subtract => {
+            let x = value(mut m, a)?
+            if op == .Add && known is .Some(c) {
+                if x.ty is .Pointer { to } {
+                    let size = (to.bits / 8).to_u64()
+                    if size > 0 && c > 0 && c % size == 0 && was_reached(m, a, i, c) {
+                        let n = literal(mut m, c / size, false)
+                        return of_type(add(mut m, .Infix { op: .Add }, [x.node, n.node]), x.ty)
+                    }
+                }
+            }
+            if known is .Some(c) {
+                // x + -1 is x - 1.
+                let v = signed_value(c, w)
+                if v < 0 && v >= -0x10000 {
+                    let y = literal(mut m, (-v).to_u64(), false)
+                    return ring(mut m, if op == .Add { .Subtract } else { .Add }, x, y, w, m.k.fits[i])
+                }
+            }
+            let y = wanted(mut m, b, .Any)?
+            ring(mut m, if op == .Add { .Add } else { .Subtract }, x, y, w, m.k.fits[i])
+        }
+        .Multiply => {
+            let x = value(mut m, a)?
+            let y = wanted(mut m, b, .Any)?
+            ring(mut m, .Multiply, x, y, w, false)
+        }
+        .And | .Or | .Xor => {
+            let what: Infix = if op == .And { .And } else if op == .Or { .Or } else { .Xor }
+            let x = value(mut m, a)?
+            let y = if is_fixed(m.f, b) { constant_ex(mut m, b, .Any, true) } else { value(mut m, b)? }
+            ring(mut m, what, x, y, w, false)
+        }
+        .DivideUnsigned | .RemainderUnsigned => {
+            let x = wanted(mut m, a, .Unsigned)?
+            let y = wanted(mut m, b, .Unsigned)?
+            divide(mut m, if op == .DivideUnsigned { .Divide } else { .Remainder }, x, y, w, false)
+        }
+        .DivideSigned | .RemainderSigned => {
+            let x = wanted(mut m, a, .Signed)?
+            let y = wanted(mut m, b, .Signed)?
+            divide(mut m, if op == .DivideSigned { .Divide } else { .Remainder }, x, y, w, true)
+        }
+        .ShiftRightSigned => shift_signed(mut m, a, b, w)?
+        .ShiftLeft => shift(mut m, true, a, b, w)?
+        .ShiftRight => shift(mut m, false, a, b, w)?
+        .RotateLeft | .RotateRight => rotate(mut m, op == .RotateLeft, a, b, w)?
+    }
+}
+
+/// From the width on, only copies of the sign are left: the same as shifting by one less than the width.
+priv fn shift_signed(mut m: Maker, a: core.OpId, b: core.OpId, w: u16) -> Ex fails { core.Refused } {
+    let x = wanted(mut m, a, .Signed)?
+    if is_fixed(m.f, b) {
+        let n = std.num.min(constant(m.f, b.raw) ?? std.u64.MAX, (w - 1).to_u64())
+        let by = literal(mut m, n, false)
+        return shift_right(mut m, x, by, n.to_u16(), w)
+    }
+    if amount_fits(m.f, m.k, b, w) {
+        let by = wanted(mut m, b, .Unsigned)?
+        return shift_right(mut m, x, by, 0, w)
+    }
+    let (fits, y) = below_width(mut m, b, w)?
+    let last = literal(mut m, (w - 1).to_u64(), false)
+    let by = choose(mut m, fits, y, last, w)
+    shift_right(mut m, x, by, 0, w)
+}
+
+priv fn shift(mut m: Maker, left: bool, a: core.OpId, b: core.OpId, w: u16) -> Ex fails { core.Refused } {
+    let want: Want = if left { .Any } else { .Unsigned }
+    if is_fixed(m.f, b) {
+        // Without an answer it is 2^63 or more.
+        let c = constant(m.f, b.raw) ?? std.u64.MAX
+        if c >= w.to_u64() { return literal(mut m, 0, false) }
+        let x = wanted(mut m, a, want)?
+        let by = literal(mut m, c, false)
+        return if left { shift_left(mut m, x, by, c.to_u16(), w) } else { shift_right(mut m, x, by, c.to_u16(), w) }
+    }
+    if amount_fits(m.f, m.k, b, w) {
+        let x = wanted(mut m, a, want)?
+        let by = wanted(mut m, b, .Unsigned)?
+        return if left { shift_left(mut m, x, by, w - 1, w) } else { shift_right(mut m, x, by, 0, w) }
+    }
+    let (fits, by) = below_width(mut m, b, w)?
+    let x = wanted(mut m, a, want)?
+    let e = if left { shift_left(mut m, x, by, w - 1, w) } else { shift_right(mut m, x, by, 0, w) }
+    let zero = literal(mut m, 0, false)
+    choose(mut m, fits, e, zero, w)
+}
+
+/// b < w, and b again for the part behind the question mark.
+priv fn below_width(mut m: Maker, b: core.OpId, w: u16) -> (Ex, Ex) fails { core.Refused } {
+    let x = wanted(mut m, b, .Unsigned)?
+    let most = literal(mut m, w.to_u64(), false)
+    let fits = compared(mut m, .Less, x, most)
+    let again = wanted(mut m, b, .Unsigned)?
+    (fits, again)
+}
+
+/// Two shifts that meet. If the amount is 0 both give x.
+priv fn rotate(mut m: Maker, left: bool, a: core.OpId, b: core.OpId, w: u16) -> Ex fails { core.Refused } {
+    if constant(m.f, b.raw) is .Some(c) {
+        let n = (c % w.to_u64()).to_u16()
+        let x = wanted(mut m, a, .Unsigned)?
+        if n == 0 { return x }
+        let up = if left { n } else { w - n }
+        let y = wanted(mut m, a, .Unsigned)?
+        let by = literal(mut m, up.to_u64(), false)
+        let rest = literal(mut m, (w - up).to_u64(), false)
+        let high = shift_left(mut m, x, by, up, w)
+        let low = shift_right(mut m, y, rest, w - up, w)
+        return ring(mut m, .Or, high, low, w, false)
+    }
+    let first = part_of_width(mut m, b, w, false)?
+    let second = part_of_width(mut m, b, w, true)?
+    let x = wanted(mut m, a, .Unsigned)?
+    let y = wanted(mut m, a, .Unsigned)?
+    let high = shift_left(mut m, x, if left { first } else { second }, w, w)
+    let low = shift_right(mut m, y, if left { second } else { first }, 0, w)
+    ring(mut m, .Or, high, low, w, false)
+}
+
+/// b modulo w, or what is missing from it to w. For a w that is no power of two that can be w itself, which is less than
+/// the width of the type then.
+priv fn part_of_width(mut m: Maker, b: core.OpId, w: u16, rest: bool) -> Ex fails { core.Refused } {
+    let x = wanted(mut m, b, .Unsigned)?
+    if w & (w - 1) == 0 {
+        let y = if rest { turned(mut m, .Minus, x, w) } else { x }
+        let mask = literal(mut m, (w - 1).to_u64(), false)
+        return ring(mut m, .And, y, mask, w, false)
+    }
+    let n = literal(mut m, w.to_u64(), false)
+    let part = divide(mut m, .Remainder, x, n, w, false)
+    if !rest { return part }
+    let all = literal(mut m, w.to_u64(), false)
+    let e = ring(mut m, .Subtract, all, part, w, false)
+    Ex { below: false, reach: bit_length(w.to_u64()), ..e }
+}

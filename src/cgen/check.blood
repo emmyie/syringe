@@ -1,0 +1,62 @@
+namespace cgen
+
+/// Refuse what cannot be printed exactly, before anything is done. Later steps may assume that none of it is there.
+priv fn check(im: core.Image, f: core.Func, g: Graph) fails { core.Refused } {
+    if !(f.stage is .Ssa) { fail refuse("fault in Syringe: the function is not in its last form") }
+    if im.arch.big_endian || im.arch.pointer_bits != 64 { fail refuse("not supported yet: ${im.arch.name}") }
+    let Some(own) = f.signature else { fail refuse("nothing is known about the parameters") }
+    check_carriers(im, own)?
+    if own.variadic { fail refuse("not supported yet: a function with a variable number of arguments") }
+    for b in g.order {
+        if f.blocks[b.to_u64()].handler.is_some() && f.warnings.len() == 0 { fail refuse("not supported yet: exceptions") }
+        for id in f.blocks[b.to_u64()].ops {
+            let op = f.ops[id.index()]
+            let at = place_text(f, op.source)
+            if op.bits > 128 { fail refuse("not supported yet: a value of ${op.bits} bits$at") }
+            match op.kind {
+                .Load { space } | .Store { space } => {
+                    if space != core.MEMORY { fail refuse("not supported yet: memory reached through a segment register$at") }
+                }
+                .Global { at: place } => if place.space != core.MEMORY {
+                    fail refuse("not supported yet: memory reached through a segment register$at")
+                }
+                .Get { .. } | .Put { .. } => fail refuse("fault in Syringe: a register is left$at")
+                .Entry { loc } => {
+                    let name = im.arch.register_name(loc) ?? "a register"
+                    fail refuse("it uses $name, which no caller has to set$at")
+                }
+                .Atomic { .. } | .CompareExchange { .. } => fail refuse("not supported yet: an atomic operation$at")
+                .JumpTo => fail refuse("it jumps to an address that is not known$at")
+                .Intrinsic { index } => fail refuse("not supported yet: ${f.intrinsics[index.to_u64()].name}$at")
+                .After { loc } => {
+                    let c = f.ops[op.args[0].index()].kind
+                    let .Call { index } = c else { fail refuse("not supported yet: the result of an instruction$at") }
+                    let fine = if f.calls[index.to_u64()].signature is .Some(s) {
+                        if s.result is .Some(r) {
+                            if r.place is .Register { loc: whole } {
+                                loc.offset >= whole.offset
+                                    && (loc.offset - whole.offset) * 8 + loc.bits.to_u32() <= r.bits.to_u32()
+                            } else { false }
+                        } else { false }
+                    } else { false }
+                    if !fine {
+                        let name = im.arch.register_name(loc) ?? "a register"
+                        fail refuse("it uses $name after a call that does not say what it leaves there$at")
+                    }
+                }
+                .Param { index } => {
+                    if index.to_u64() >= own.params.len() || own.params[index.to_u64()].bits != op.bits {
+                        fail refuse("fault in Syringe: a parameter that the signature does not have$at")
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// " at 0x401136", or nothing if no instruction is known.
+priv fn place_text(f: core.Func, source: core.SourceId) -> str {
+    let s = f.sources[source.index()]
+    if s.len() == 0 { "" } else { " at 0x${hex(s[0].offset)}" }
+}

@@ -1,0 +1,226 @@
+namespace cgen
+
+/// Turn a value of w bits into what a variable, argument or result of this type takes. C converts between integers by
+/// itself; only the bits above an odd width have to be cleared, and pointers need to be told.
+priv fn fit(mut m: Maker, e: Ex, w: u16, ty: Ty) -> Ex {
+    match ty {
+        .Pointer { to } => {
+            if e.ty is .Pointer { to: from } {
+                // Any pointer becomes void * and back without a word, but not if that drops volatile.
+                if from == to || ((to.bits == 0 || from.bits == 0) && (to.kept || !from.kept)) { return e }
+            } else if m.nodes[e.node.to_u64()].form is .Number { value: 0, .. } { return e }
+            as_pointer(mut m, e, to)
+        }
+        .Bool => as_unsigned(mut m, e, 1)
+        .Int { .. } => {
+            let n = number(mut m, e)
+            if natural(w) { n } else { as_unsigned(mut m, n, w) }
+        }
+    }
+}
+
+/// Check that a signature is one that C compilers make for the plain list of its parameters, in this program's
+/// convention: declared as such, every argument is found where the machine code has it.
+priv fn check_carriers(im: core.Image, s: core.Signature) fails { core.Refused } {
+    let registers: u64 = 0
+    let stack: u64 = 0
+    for c in s.params {
+        if c.bits > 64 || c.bits == 0 { fail refuse("not supported yet: an argument of ${c.bits} bits") }
+        match c.place {
+            .Register { loc } => {
+                for l in im.abi.float_args {
+                    if l.offset == loc.offset { fail refuse("not supported yet: a floating-point argument") }
+                }
+                if registers >= im.abi.integer_args.len() || im.abi.integer_args[registers].offset != loc.offset {
+                    fail refuse("not supported yet: arguments in an unusual order of registers")
+                }
+                registers += 1
+            }
+            .Stack { offset } => {
+                let next = im.abi.stack_args_at.to_u64() + stack * im.abi.stack_arg_step.to_u64()
+                if registers != im.abi.integer_args.len() || offset.to_u64() != next {
+                    fail refuse("not supported yet: arguments on the stack in an unusual order")
+                }
+                stack += 1
+            }
+        }
+    }
+    if s.result is .Some(r) {
+        if r.bits > 64 || r.bits == 0 { fail refuse("not supported yet: a result of ${r.bits} bits") }
+        let there = if r.place is .Register { loc } {
+            im.abi.integer_results.len() > 0 && loc.offset == im.abi.integer_results[0].offset
+        } else { false }
+        if !there { fail refuse("not supported yet: a result in an unusual place") }
+    }
+}
+
+priv fn carrier_type(c: core.Carrier) -> Ty { if c.bits == 1 { .Bool } else { unsigned(container(c.bits)) } }
+
+priv fn same_proto(a: Proto, b: Proto) -> bool {
+    if a.params.len() != b.params.len() || a.variadic != b.variadic || a.result.is_some() != b.result.is_some() { return false }
+    for i in 0..a.params.len() { if ty_bits(a.params[i]) != ty_bits(b.params[i]) { return false } }
+    if a.result is .Some(x) { if b.result is .Some(y) { return ty_bits(x) == ty_bits(y) } }
+    true
+}
+
+/// A call as an expression. Its value is what the signature says comes back.
+priv fn call(mut m: Maker, i: u64, index: u32) -> Ex fails { core.Refused } {
+    let to = m.f.calls[index.to_u64()].to
+    let Some(s) = m.f.calls[index.to_u64()].signature.clone() else { fail refuse("a call of which nothing is known") }
+    let args = m.f.ops[i].args.clone()
+    let skip: u64 = if to is .Value { 1 } else { 0 }
+    if args.len() < skip + s.params.len() { fail refuse("a call with too few arguments") }
+    let given: Vec<Ex> = []
+    for n in skip..args.len() {
+        let whole = natural(m.f.ops[args[n].index()].bits)
+        given.push(wanted(mut m, args[n], if whole { .Any } else { .Unsigned })?)
+    }
+    let proto = Proto { result: .None, params: [], words: [], variadic: false, stops: false }
+    let callee = NONE
+    if to is .Value {
+        proto = proto_of(m, core.OpId.of(i), s, 1)
+        let target = value(mut m, args[0])?
+        m.protos.push(clone_proto(proto))
+        let at = (m.protos.len() - 1).to_u32()
+        callee = add(mut m, .CastFunction { index: at }, [target.node])
+    } else {
+        for x in m.externs { if x.at == to { proto = clone_proto(x.proto); callee = x.name } }
+        if callee == NONE { fail refuse("fault in Syringe: a called function without a name") }
+        callee = add(mut m, .Name { index: callee }, [])
+    }
+    let nodes: Vec<u32> = [callee]
+    for n in 0..given.len() {
+        let w = m.f.ops[args[skip + n].index()].bits
+        let e = if n >= proto.params.len() { unnamed(mut m, given[n], w)? } else if proto.words.len() > 0 {
+            fit_word(mut m, given[n], w, proto.params[n], proto.words[n + 1])
+        } else { fit(mut m, given[n], w, proto.params[n]) }
+        nodes.push(e.node)
+    }
+    let node = add(mut m, .Call, move nodes)
+    match proto.result {
+        .Some(t) => of_type(node, t)
+        .None => Ex { node, ty: INT, below: false, reach: 0 }
+    }
+}
+
+/// An argument for a parameter that the library declares with these words.
+priv fn fit_word(mut m: Maker, e: Ex, w: u16, ty: Ty, word: view str) -> Ex {
+    let .Pointer { to } = ty else { return fit(mut m, e, w, ty) }
+    let form = m.nodes[e.node.to_u64()].form
+    // "..." is a char * already.
+    if form is .Text { .. } && (word == "const char *" || to == VOID) || form is .Number { value: 0, .. } { return e }
+    if to == VOID { return fit(mut m, e, w, ty) }
+    if e.ty is .Pointer { to: from } { if from == VOID { return e } }
+    let x = if is_pointer(e.ty) || ty_bits(e.ty) == 64 { e } else { cast(mut m, e, .Int { bits: 64, signed: e.below }) }
+    let index = m.words.len().to_u32()
+    m.words.push(word.to_owned())
+    of_type(add(mut m, .CastWord { index }, [x.node]), ty)
+}
+
+/// One declaration for two calls, or nothing if there is none that keeps the arguments of both where they are. What only
+/// one call has as a named parameter becomes an argument after the dots, which goes the same way: on x86-64 and on ARM64
+/// under Linux an int or a pointer lies in the same register or place on the stack, whether it has a name or not. That the
+/// number of vector registers is passed too disturbs nobody. Without any named one, the declaration says nothing: f().
+priv fn both_protos(a: Proto, b: Proto) -> Option<Proto> {
+    if a.words.len() > 0 && b.words.len() > 0 && a.words == b.words { return .Some(clone_proto(a)) }
+    let out = Proto { result: a.result, params: [], words: [], variadic: a.variadic || b.variadic, stops: a.stops && b.stops }
+    // A result that one call does not mention, or uses less of, is there all the same.
+    if b.result is .Some(y) { out.result = .Some(if a.result is .Some(x) { if ty_bits(x) >= ty_bits(y) { x } else { y } } else { y }) }
+    let n: u64 = 0
+    while n < a.params.len() && n < b.params.len() && ty_bits(a.params[n]) == ty_bits(b.params[n]) {
+        out.params.push(if is_pointer(b.params[n]) { b.params[n] } else { a.params[n] })
+        n += 1
+    }
+    if n == a.params.len() && n == b.params.len() { return .Some(out) }
+    out.variadic = true
+    // A small number after the dots becomes an int, and the callee may count on what a small parameter gets.
+    for r in [a.params[n..a.params.len()], b.params[n..b.params.len()]] { for t in r { if ty_bits(t) < 32 { return .None } } }
+    .Some(out)
+}
+
+priv fn clone_proto(s: Proto) -> Proto { Proto { result: s.result, params: s.params.clone(), words: s.words.clone(), variadic: s.variadic, stops: s.stops } }
+
+/// An argument beyond the declared ones. C passes it as it is, so its type has to have the right width.
+priv fn unnamed(mut m: Maker, e: Ex, w: u16) -> Ex fails { core.Refused } {
+    if w > 64 { fail refuse("not supported yet: an argument of $w bits") }
+    let t = std.num.max(container(w), 32)
+    if is_pointer(e.ty) || ty_bits(promoted(e.ty)) == t { return e }
+    let exact = if w < t { as_unsigned(mut m, e, w) } else { e }
+    if ty_bits(promoted(exact.ty)) == t { exact } else { cast(mut m, exact, .Int { bits: t, signed: exact.below }) }
+}
+
+/// The type of a call's result, by what it is used for.
+priv fn result_type(m: Maker, call: u64, plain: Ty) -> Ty {
+    let .Int { bits, .. } = plain else { return plain }
+    let votes: i64 = 0
+    for u in users(m.k, call.to_u32()) {
+        if !m.p.needed[u.to_u64()] { continue }
+        let v = m.h.of[u.to_u64()]
+        if v != NONE { if m.f.ops[u.to_u64()].bits == bits {
+            if is_pointer(m.types[v.to_u64()]) { return .Pointer { to: VOID } }
+            if is_signed(m.types[v.to_u64()]) { votes += 2 }
+        } }
+        if m.f.ops[u.to_u64()].bits == bits { votes += sign_votes(m.f, m.k, m.p, u) }
+    }
+    .Int { bits, signed: votes > 0 }
+}
+
+/// Give every called function its name and declaration, in the order of the calls.
+priv fn find_externs(im: core.Image, known: core.Known, mut m: Maker, mut n: Names) fails { core.Refused } {
+    for b in m.g.order.clone() {
+        for id in m.f.blocks[b.to_u64()].ops.clone() {
+            let .Call { index } = m.f.ops[id.index()].kind else { continue }
+            let c = m.f.calls[index.to_u64()]
+            let Some(s) = c.signature else { fail refuse("a call of which nothing is known") }
+            check_carriers(im, s)?
+            let to = c.to
+            let proto = proto_of(m, id, s, if to is .Value { 1 } else { 0 })
+            let l = m.library[index.to_u64()]
+            if l != NONE { if library_proto(m.known[l.to_u64()], s) is .Some(better) { proto = better } }
+            let there = false
+            for x in 0..m.externs.len() {
+                if m.externs[x].at != to { continue }
+                there = true
+                // The first one is the function itself, which is what it is.
+                if x == 0 {
+                    if !same_proto(m.externs[x].proto, proto) { fail refuse("a function calls itself in two different ways") }
+                    continue
+                }
+                let Some(both) = both_protos(m.externs[x].proto, proto) else { fail refuse("a function is called in two different ways") }
+                m.externs[x].proto = both
+            }
+            if to is .Value || there { continue }
+            let name = match to {
+                .Function { at } => function_name(im, known, mut n, at)
+                .Import { index: import } => {
+                    if import.to_u64() >= im.imports.len() { fail refuse("a call of an import that does not exist") }
+                    import_name(im, mut n, import)
+                }
+                .Value => 0u32
+            }
+            m.externs.push(Extern { at: to, name, proto })
+        }
+    }
+}
+
+/// How a called function is declared: by its signature, and by what this call gives it.
+priv fn proto_of(m: Maker, call: core.OpId, s: core.Signature, skip: u64) -> Proto {
+    let proto = Proto { result: .None, params: [], words: [], variadic: s.variadic, stops: s.stops }
+    for n in 0..s.params.len() { proto.params.push(argument_type(m, call, skip + n, carrier_type(s.params[n]))) }
+    if s.result is .Some(r) { proto.result = .Some(result_type(m, call.index(), carrier_type(r))) }
+    proto
+}
+
+priv fn argument_type(m: Maker, call: core.OpId, n: u64, plain: Ty) -> Ty {
+    let .Int { bits, .. } = plain else { return plain }
+    if n >= m.f.ops[call.index()].args.len() { return plain }
+    let a = m.f.ops[call.index()].args[n]
+    if bits == 64 && place_of(m.f.ops[a.index()].kind).is_some() { return .Pointer { to: VOID } }
+    let v = m.h.of[a.index()]
+    if v == NONE { return plain }
+    match m.types[v.to_u64()] {
+        .Pointer { .. } if bits == 64 => .Pointer { to: VOID }
+        .Int { signed: true, .. } => signed(bits)
+        _ => plain
+    }
+}

@@ -1,0 +1,219 @@
+namespace cgen
+
+// Statements and declarations as text.
+
+@derive(Copy)
+priv enum Act {
+    Show { s: u32, indent: u64 }
+    Close { indent: u64 }
+    /// plain: no branch of the whole chain has braces.
+    Else { s: u32, indent: u64, plain: bool }
+    /// } while (...);
+    Until { when: u32, indent: u64, source: u32 }
+    /// The labels of case n of switch s, before its body.
+    Case { s: u32, n: u32, indent: u64 }
+}
+
+/// Whether a statement can stand behind an if without braces.
+priv fn is_simple(t: Vec<Statement>, s: u32) -> bool {
+    let x = t[s.to_u64()]
+    match x.kind {
+        .Set { .. } => !x.declares
+        .Do { .. } | .Break | .Continue | .Goto { .. } | .Return { .. } => true
+        .Group => x.kids.len() == 1 && !(t[x.kids[0].to_u64()].kind is .Group) && is_simple(t, x.kids[0])
+        _ => false
+    }
+}
+
+priv fn body(t: Vec<Statement>, s: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    flatten(t, s, mut out)
+    out
+}
+
+priv fn push_all(mut work: Vec<Act>, items: Vec<u32>, indent: u64) {
+    for n in 0..items.len() { work.push(.Show { s: items[items.len() - 1 - n], indent }) }
+}
+
+priv fn keyword(mut p: Page, text: view str) { say(mut p, text, .Keyword) }
+
+/// "word (test)" or "word (value)"
+priv fn headed(mut p: Page, m: Maker, word: view str, node: u32) fails { core.Refused } {
+    keyword(mut p, word)
+    space(mut p)
+    mark(mut p, "(")
+    expression_text(mut p, m, node, 0)?
+    mark(mut p, ")")
+}
+
+priv fn statements_text(mut p: Page, m: Maker, t: Vec<Statement>, root: u32, labels: Map<u32, u32>) fails { core.Refused } {
+    let work: Vec<Act> = [.Show { s: root, indent: 1 }]
+    while work.try_pop() is .Some(a) {
+        match a {
+            .Close { indent } => { new_line(mut p, indent); mark(mut p, "}") }
+            .Until { when, indent, source } => {
+                p.source = source
+                new_line(mut p, indent)
+                mark(mut p, "}")
+                space(mut p)
+                headed(mut p, m, "while", when)?
+                mark(mut p, ";")
+            }
+            .Else { s, indent, plain } => else_text(mut p, t, s, indent, plain, mut work)
+            .Case { s, n, indent } => {
+                for x in t[s.to_u64()].arms[n.to_u64()] {
+                    new_line(mut p, indent)
+                    keyword(mut p, if x == NONE { "default" } else { "case" })
+                    if x != NONE { space(mut p); expression_text(mut p, m, x, 0)? }
+                    mark(mut p, ":")
+                }
+            }
+            .Show { s, indent } => statement_text(mut p, m, t, s, indent, labels, mut work)?
+        }
+    }
+}
+
+priv fn else_text(mut p: Page, t: Vec<Statement>, s: u32, indent: u64, plain: bool, mut work: Vec<Act>) {
+    let items = body(t, s)
+    if plain { new_line(mut p, indent) } else { space(mut p) }
+    keyword(mut p, "else")
+    if items.len() == 1 {
+        if t[items[0].to_u64()].kind is .If { .. } {
+            // else if: on the same line, so not through Show, which begins a new one.
+            space(mut p)
+            work.push(.Show { s: items[0], indent: indent | (if plain { SAME_LINE | PLAIN } else { SAME_LINE }) })
+            return
+        }
+    }
+    opened(mut p, t, s, indent, plain, mut work)
+}
+
+/// Whether every branch of an if and the ifs behind its else is one simple statement.
+priv fn plain_chain(t: Vec<Statement>, s: u32) -> bool {
+    let x = s
+    while true {
+        let kids = t[x.to_u64()].kids
+        if !is_simple(t, kids[0]) { return false }
+        if kids.len() < 2 { return true }
+        let items = body(t, kids[1])
+        if items.len() != 1 { return items.len() == 0 }
+        if !(t[items[0].to_u64()].kind is .If { .. }) { return is_simple(t, items[0]) }
+        x = items[0]
+    }
+    false
+}
+
+/// Not statements of the function: an empty one, and the remark that a case goes on into the next.
+const NOTHING: u32 = 0xffff_fffe
+const FALLS: u32 = 0xffff_fffd
+
+/// Added to an indent: the statement goes on in the line that there is.
+const SAME_LINE: u64 = 1 << 32
+/// And it belongs to a chain without braces.
+const PLAIN: u64 = 1 << 33
+
+priv fn statement_text(mut p: Page, m: Maker, t: Vec<Statement>, s: u32, where_: u64, labels: Map<u32, u32>, mut work: Vec<Act>)
+    fails { core.Refused } {
+    let indent = where_ & (SAME_LINE - 1)
+    if s == NOTHING || s == FALLS {
+        new_line(mut p, indent)
+        if s == NOTHING { keyword(mut p, "break") } else { say(mut p, "__attribute__((fallthrough))", .Keyword) }
+        mark(mut p, ";")
+        return
+    }
+    let x = t[s.to_u64()]
+    if x.kind is .Group { push_all(mut work, x.kids, indent); return }
+    p.source = x.source
+    if where_ < SAME_LINE { new_line(mut p, if x.kind is .Label { .. } { 0 } else { indent }) }
+    match x.kind {
+        .Group => {}
+        .Set { to, value } => { set_text(mut p, m, x, to, value)?; mark(mut p, ";") }
+        .Do { node } => { expression_text(mut p, m, node, 0)?; mark(mut p, ";") }
+        .Break => { keyword(mut p, "break"); mark(mut p, ";") }
+        .Continue => { keyword(mut p, "continue"); mark(mut p, ";") }
+        .Goto { to } => {
+            keyword(mut p, "goto")
+            space(mut p)
+            name(mut p, m, labels.lookup(to) ?? 0)
+            mark(mut p, ";")
+        }
+        // In C before 2023 a label needs a statement behind it, and a declaration is none.
+        .Label { of } => { name(mut p, m, labels.lookup(of) ?? 0); mark(mut p, ":;") }
+        .Return { node } => {
+            keyword(mut p, "return")
+            if node != NONE { space(mut p); expression_text(mut p, m, node, 0)? }
+            mark(mut p, ";")
+        }
+        .If { when } => {
+            headed(mut p, m, "if", when)?
+            let plain = if where_ < SAME_LINE { plain_chain(t, s) } else { where_ & PLAIN != 0 }
+            if x.kids.len() > 1 { if body(t, x.kids[1]).len() > 0 { work.push(.Else { s: x.kids[1], indent, plain }) } }
+            opened(mut p, t, x.kids[0], indent, plain, mut work)
+        }
+        .While { when } => { headed(mut p, m, "while", when)?; opened(mut p, t, x.kids[0], indent, is_simple(t, x.kids[0]), mut work) }
+        .For { when } => {
+            keyword(mut p, "for")
+            space(mut p)
+            mark(mut p, "(")
+            if x.kids[1] != NONE { in_head(mut p, m, t, x.kids[1])? }
+            mark(mut p, ";")
+            space(mut p)
+            expression_text(mut p, m, when, 0)?
+            mark(mut p, ";")
+            space(mut p)
+            in_head(mut p, m, t, x.kids[2])?
+            mark(mut p, ")")
+            opened(mut p, t, x.kids[0], indent, is_simple(t, x.kids[0]), mut work)
+        }
+        .Forever => {
+            keyword(mut p, "for")
+            space(mut p)
+            mark(mut p, "(;;)")
+            opened(mut p, t, x.kids[0], indent, is_simple(t, x.kids[0]), mut work)
+        }
+        .DoWhile { when } => {
+            keyword(mut p, "do")
+            space(mut p)
+            mark(mut p, "{")
+            work.push(.Until { when, indent, source: x.source })
+            push_all(mut work, body(t, x.kids[0]), indent + 1)
+        }
+        .Switch { value } => {
+            headed(mut p, m, "switch", value)?
+            space(mut p)
+            mark(mut p, "{")
+            work.push(.Close { indent })
+            for n in 0..x.kids.len() {
+                let k = x.kids.len() - 1 - n
+                let items = body(t, x.kids[k])
+                // A label needs a statement behind it.
+                if items.len() == 0 && k + 1 == x.kids.len() { work.push(.Show { s: NOTHING, indent: indent + 1 }) }
+                else if falls_through(t, items) && k + 1 < x.kids.len() && items.len() > 0 { work.push(.Show { s: FALLS, indent: indent + 1 }) }
+                push_all(mut work, items, indent + 1)
+                work.push(.Case { s, n: k.to_u32(), indent })
+            }
+        }
+    }
+}
+
+priv fn in_head(mut p: Page, m: Maker, t: Vec<Statement>, s: u32) fails { core.Refused } {
+    if t[s.to_u64()].kind is .Set { to, value } { set_text(mut p, m, t[s.to_u64()], to, value)? }
+}
+
+/// What belongs to an if, else or loop, in braces unless it is plain.
+priv fn opened(mut p: Page, t: Vec<Statement>, s: u32, indent: u64, plain: bool, mut work: Vec<Act>) {
+    if plain { push_all(mut work, body(t, s), indent + 1); return }
+    space(mut p)
+    mark(mut p, "{")
+    work.push(.Close { indent })
+    push_all(mut work, body(t, s), indent + 1)
+}
+
+/// Whether control may go on behind the last of these statements. Only used for a remark, so a guess is enough.
+priv fn falls_through(t: Vec<Statement>, items: Vec<u32>) -> bool {
+    if items.len() == 0 { return true }
+    match t[items[items.len() - 1].to_u64()].kind {
+        .Break | .Continue | .Goto { .. } | .Return { .. } => false
+        _ => true
+    }
+}

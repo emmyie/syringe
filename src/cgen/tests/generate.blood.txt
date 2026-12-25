@@ -1,0 +1,640 @@
+namespace against_machine
+
+// Random functions, the C that cgen makes of them, and what core.Machine sees when they run, for runner.c.
+// The form of the output is described in against_machine.py.
+
+const MEMORY_IMAGES: u64 = 16
+const DATA_WORDS: u64 = 512
+const FUEL: u64 = 20000
+/// How far the frame is moved for the runs after the first. What then differs depends on where the frame lies.
+/// Some of the moves are long, because every bit of an address can differ from run to run. Functions that may calculate
+/// with where their frame lies get all of them, the others the first four.
+const FRAME_MOVES: [i64; 14] = [0x2340, 0x777, 0x1c5e8, 0xa3_1234_5670, 0x7f_ffff_ffff, 0x55_5555_5555, 0x2a_aaaa_aaaa, 0x33_3333_3333,
+    0x4c_cccc_cccc, 0x0f_0f0f_0f0f, 0x70_f0f0_f0f0, 0x00_ff00_ff00, 0x01_0060_0000, 0x3f_ff20_0000]
+
+fn flush(mut out: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(out)? } catch { _ => {} }
+    out = ""
+}
+
+fn hex(v: u64) -> str { core.Bits.from_u64(v, 64).hex()[2..].clone() }
+
+fn byte_text(b: u64) -> str { if b < 16 { "0${hex(b)}" } else { hex(b) } }
+
+fn number(s: str) -> u64 {
+    let v: u64 = 0
+    for i in 0..s.len { v = v.wrapping_mul(10).wrapping_add((s.byte(i) - 0x30).to_u64()) }
+    v
+}
+
+fn segment(start: u64, size: u64, write: bool, execute: bool) -> core.Segment {
+    core.Segment { start: core.Addr.at(start), size, bytes: [], access: core.Access { read: true, write, execute } }
+}
+
+/// Memory that nothing can change is part of the program: the same in every run, and known to who writes the C.
+fn constants() -> core.Segment {
+    let bytes: Vec<u8> = []
+    for i in 0..core.RANDOM_DATA_SIZE {
+        let at = core.RANDOM_CONSTANTS + i
+        bytes.push((core.noise(0, core.MEMORY.to_u64(), at >> 3) >> (8 * (at & 7))).to_u8())
+    }
+    core.Segment { bytes, ..segment(core.RANDOM_CONSTANTS, core.RANDOM_DATA_SIZE, false, false) }
+}
+
+fn machine(f: core.Func, im: core.Image, by: i64) -> core.Machine {
+    let m = core.Machine.new(f, core.x86_64())
+    let bottom = m.entry_stack() - by.to_u64() - core.FRAME_BELOW
+    if by > 0x100_0000 { let _ = m.map(core.MEMORY, bottom, core.FRAME_BELOW + core.FRAME_ABOVE, true, .Seeded) }
+    let only: Vec<u8> = im.segments[3].bytes.clone()
+    let _ = m.map(core.MEMORY, core.RANDOM_DATA, core.RANDOM_DATA_SIZE, true, .Input)
+    let alone = image(false)
+    let kept: Vec<core.Segment> = [core.Segment { bytes: only, ..segment(core.RANDOM_CONSTANTS, core.RANDOM_DATA_SIZE, false, false) }]
+    alone.segments = kept
+    m.load_image(alone)
+    m
+}
+
+/// The program that the random functions live in. With symbols, some of its data has names and sizes.
+fn image(symbols: bool) -> core.Image {
+    let im = core.Image {
+        arch: core.x86_64(), abi: core.sysv_x86_64(), moved_by: 0, movable: false, entry: .None,
+        segments: [segment(0x40_0000, 0x2000, false, true), segment(0x50_0000, 0x1000, false, true),
+            segment(core.RANDOM_DATA, 0x1000, true, false), constants()],
+        sections: [], symbols: [], imports: [], relocations: [], listed_starts: [], notes: [],
+    }
+    for k in 0..4u64 {
+        im.imports.push(core.Import { name: "import$k", version: "", kind: .Function, slot: .None, stubs: [core.Addr.at(0x50_0200 + 16 * k)] })
+    }
+    if symbols {
+        // Small and close together: an index into one of them often leads into another, as b[i - 4] does in real programs.
+        let list = [("count", 0u64, 4u64), ("total", 8, 8), ("table", 16, 64), ("small", 80, 2), ("rest", 88, 40), ("others", 0x400, 0x200), ("sum", 0x800, 8)]
+        for (name, at, size) in list {
+            im.symbols.push(core.Symbol { name: name.clone(), at: core.Addr.at(core.RANDOM_DATA + at), size, kind: .Object, global: true })
+        }
+        im.symbols.push(core.Symbol { name: "names", at: core.Addr.at(core.RANDOM_CONSTANTS), size: 0x100, kind: .Object, global: false })
+    }
+    im
+}
+
+fn options(seed: u64) -> core.RandomOptions {
+    let k = seed % 8
+    core.RandomOptions {
+        items: 3 + seed % 10, depth: 1 + (seed / 8) % 3, intrinsics: false, undefined: k == 5, faults: k == 1 || k == 6,
+        wide: k == 2 || k == 3, odd_widths: k == 4 || k == 3, calls: k != 7, memory: k != 7,
+    }
+}
+
+fn made(id: u64) -> core.Func {
+    // C has no numbers of more than 128 bits, and a function with one of them says nothing about the others in it. One in
+    // eight of the wide ones may keep them, to see that they are refused.
+    let f = core.random_func(id, options(id))
+    for n in 1..60u64 {
+        let wide = false
+        for op in f.ops { if op.bits > 128 { wide = true } }
+        if !wide || id % 64 == 2 { break }
+        f = core.random_func(id + n * 1_000_000_007, options(id))
+    }
+    prepare(mut f)
+    edges(mut f, id)
+    if id % 4 == 0 { reach_over(mut f) }
+    if id % 3 != 0 { habits(mut f, id) }
+    if id % 5 != 0 { hide_frame(mut f) }
+    f
+}
+
+/// Take out what no function has by the time C is made of it, and what a random function has by accident: parameters on
+/// the stack although registers are free.
+fn prepare(mut f: core.Func) {
+    for i in 0..f.ops.len() {
+        // Not written yet: only the reading is left.
+        if f.ops[i].kind is .Atomic { .. } | .CompareExchange { .. } {
+            f.ops[i].kind = .Load { space: core.MEMORY }
+            f.ops[i].args.truncate(1)
+        }
+        if f.ops[i].kind is .Entry { loc } { f.ops[i].kind = .Global { at: core.Addr.at(core.RANDOM_DATA + loc.offset.to_u64()) } }
+    }
+    let abi = core.sysv_x86_64()
+    if f.signature is .Some(s) {
+        let made = s.clone()
+        let extra = fill(mut made, abi)
+        if extra.1 > 0 {
+            for i in 0..f.ops.len() {
+                if f.ops[i].kind is .Param { index } { if index.to_u64() >= extra.0 { f.ops[i].kind = .Param { index: index + extra.1.to_u32() } } }
+            }
+            f.signature = .Some(made)
+        }
+    }
+    for b in 0..f.blocks.len() {
+        let kept: Vec<core.OpId> = []
+        for id in f.blocks[b].ops.clone() {
+            if f.ops[id.index()].kind is .Call { index } {
+                let c = index.to_u64()
+                if f.calls[c].signature is .Some(s) {
+                    let made = s.clone()
+                    let extra = fill(mut made, abi)
+                    f.calls[c].signature = .Some(made)
+                    for n in 0..extra.1 {
+                        let source = f.ops[id.index()].source
+                        f.ops.push(core.Op { kind: .Const { value: 0x1234_5678 * (n + 1) }, bits: 64, args: [], block: core.BlockId.of(b), source })
+                        let new = core.OpId.of(f.ops.len() - 1)
+                        kept.push(new)
+                        let at = extra.0 + n + (if f.calls[c].to == .Value { 1 } else { 0 })
+                        put_at(mut f.ops[id.index()].args, at, new)
+                    }
+                }
+            }
+            kept.push(id)
+        }
+        f.blocks[b].ops = kept
+    }
+}
+
+/// Constants of more than 64 bits in half of the operations on such values, where they are rare by chance: near the
+/// borders of the two words, and small ones, which is what shifts have.
+fn edges(mut f: core.Func, id: u64) {
+    let rng = std.rand.seeded(id ^ 0x5eed)
+    let count = f.ops.len()
+    for b in 0..f.blocks.len() {
+        let kept: Vec<core.OpId> = []
+        for op in f.blocks[b].ops.clone() {
+            let i = op.index()
+            let fits = match f.ops[i].kind {
+                .Binary { op: what } => !(what is .DivideUnsigned | .DivideSigned | .RemainderUnsigned | .RemainderSigned)
+                .Compare { .. } => true
+                _ => false
+            }
+            // Shifts by constants are what real wide values are made of, and one operation in fifteen by chance.
+            if i < count && fits && f.ops[i].kind is .Binary { .. } && f.ops[i].bits > 64 { if rng.below(2) == 0 {
+                f.ops[i].kind = match rng.below(5) {
+                    0 | 1 => .Binary { op: .ShiftRight }
+                    2 => .Binary { op: .ShiftLeft }
+                    3 => .Binary { op: .ShiftRightSigned }
+                    _ => .Binary { op: .RotateLeft }
+                }
+            } }
+            if i < count && fits { if f.ops[f.ops[i].args[1].index()].bits > 64 { if rng.below(2) == 0 {
+                let w = f.ops[f.ops[i].args[1].index()].bits
+                let n = rng.below(130)
+                let value = match rng.below(8) {
+                    0 => core.Bits.from_i64(-1 - (n % 3).to_i64(), w)
+                    1 => core.Bits.from_u64(std.u64.MAX - n % 2, w)
+                    2 => core.Bits.from_u64((1u64 << 63) - n % 2, w)
+                    3 => core.Bits.from_words([n % 2, 1, 0, 0, 0, 0, 0, 0], w)
+                    4 => core.Bits.from_u64([63u64, 64, 65, 127, 128, 32][n % 6], w)
+                    _ => core.Bits.from_u64(n, w)
+                }
+                let kind = f.constant_kind(value)
+                let source = f.ops[i].source
+                f.ops.push(core.Op { kind, bits: w, args: [], block: core.BlockId.of(b), source })
+                let new = core.OpId.of(f.ops.len() - 1)
+                kept.push(new)
+                f.ops[i].args[1] = new
+            } } }
+            kept.push(op)
+        }
+        f.blocks[b].ops = kept
+    }
+}
+
+/// What programs do all the time and chance does hardly ever: step a value in its place through a pointer; bring a
+/// 32-bit number without a sign and one with a sign together in 64 bits; keep the result of a call until something else
+/// has been read.
+fn habits(mut f: core.Func, id: u64) {
+    let rng = std.rand.seeded(id ^ 0xab17)
+    let given: Vec<core.OpId> = []
+    for o in f.blocks[0].ops { if f.ops[o.index()].kind is .Param { .. } { given.push(o) } }
+    for b in 0..f.blocks.len() {
+        if f.blocks[b].preds.is_empty() && b > 0 { continue }
+        if given.len() > 0 && rng.below(3) == 0 { step_in_place(mut f, b, given[rng.below(given.len())], rng.below(1000)) }
+        if given.len() > 0 && rng.below(3) == 0 {
+            mixed_signs(mut f, b, given[rng.below(given.len())], given[rng.below(given.len())], rng.below(10000))
+        }
+        read_behind_call(mut f, b)
+    }
+}
+
+/// The low bits of a value, or the value with zeros above.
+fn part_of(mut f: core.Func, mut new: Vec<core.OpId>, v: core.OpId, bits: u16) -> core.OpId {
+    let have = f.ops[v.index()].bits
+    if have == bits { return v }
+    push_op(mut f, mut new, if have > bits { .Extract { from: 0 } } else { .ZeroExtend }, bits, [v])
+}
+
+fn keep(mut f: core.Func, mut new: Vec<core.OpId>, v: core.OpId, at: u64) {
+    let out = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + 0xc00 + 8 * at) }, 64, [])
+    let _ = push_op(mut f, mut new, .Store { space: core.MEMORY }, 0, [out, v])
+}
+
+fn step_in_place(mut f: core.Func, b: u64, v: core.OpId, dice: u64) {
+    let new: Vec<core.OpId> = []
+    let w: u16 = [8u16, 16, 32, 64][dice % 4]
+    let x = part_of(mut f, mut new, v, 64)
+    let mask = push_op(mut f, mut new, .Const { value: 0x1f8 }, 64, [])
+    let far = push_op(mut f, mut new, .Binary { op: .And }, 64, [x, mask])
+    let base = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + 0xa00) }, 64, [])
+    let place = push_op(mut f, mut new, .Binary { op: .Add }, 64, [base, far])
+    let old = push_op(mut f, mut new, .Load { space: core.MEMORY }, w, [place])
+    let one = push_op(mut f, mut new, .Const { value: if dice / 4 % 3 == 0 { core.low_mask(w) } else { 1 } }, w, [])
+    let what: core.Binary = match dice / 16 % 6 { 0 => .Subtract, 1 => .Xor, 2 => .ShiftLeft, 3 => .Multiply, _ => .Add }
+    let next = push_op(mut f, mut new, .Binary { op: what }, w, [old, one])
+    let _ = push_op(mut f, mut new, .Store { space: core.MEMORY }, 0, [place, next])
+    before_last(mut f, b, new)
+}
+
+fn mixed_signs(mut f: core.Func, b: u64, v: core.OpId, w: core.OpId, dice: u64) {
+    let new: Vec<core.OpId> = []
+    let small: u16 = [32u16, 32, 32, 16, 8][dice % 5]
+    let wide: u16 = if small < 32 && dice / 5 % 2 == 0 { 32 } else { 64 }
+    let x = part_of(mut f, mut new, v, small)
+    let y = part_of(mut f, mut new, w, small)
+    let one = push_op(mut f, mut new, .ZeroExtend, wide, [x])
+    let two = push_op(mut f, mut new, .SignExtend, wide, [y])
+    let (a, c) = if dice / 10 % 2 == 0 { (one, two) } else { (two, one) }
+    let kind = dice / 20 % 20
+    let compares = [core.Compare.Equal, .NotEqual, .LessSigned, .LessEqualSigned, .LessUnsigned, .LessEqualUnsigned]
+    let result = if kind < 6 { push_op(mut f, mut new, .Compare { op: compares[kind] }, 1, [a, c]) }
+        else if kind < 10 {
+            let when = push_op(mut f, mut new, .Compare { op: compares[2 + kind % 4] }, 1, [a, c])
+            push_op(mut f, mut new, .Select, wide, [when, a, c])
+        } else if kind < 14 {
+            // Not 0, and not -1 either.
+            let two_more = push_op(mut f, mut new, .Const { value: 2 }, wide, [])
+            let safe = push_op(mut f, mut new, .Binary { op: .Or }, wide, [c, two_more])
+            let one_less = push_op(mut f, mut new, .Const { value: core.low_mask(wide) ^ 1 }, wide, [])
+            let even = push_op(mut f, mut new, .Binary { op: .And }, wide, [safe, one_less])
+            let what: core.Binary = match kind { 10 => .DivideSigned, 11 => .RemainderSigned, 12 => .DivideUnsigned, _ => .RemainderUnsigned }
+            push_op(mut f, mut new, .Binary { op: what }, wide, [a, even])
+        } else {
+            let what: core.Binary = match kind { 14 => .Add, 15 => .Subtract, 16 => .Multiply, 17 => .And, 18 => .Or, _ => .Xor }
+            push_op(mut f, mut new, .Binary { op: what }, wide, [a, c])
+        }
+    let all = part_of(mut f, mut new, result, 64)
+    keep(mut f, mut new, all, b % 16)
+    before_last(mut f, b, new)
+}
+
+/// Behind each call whose result nobody wants so far: read, put the result away, put away what was read.
+fn read_behind_call(mut f: core.Func, b: u64) {
+    let uses: Vec<u32> = Vec.filled(f.ops.len(), 0)
+    for o in f.ops { for a in o.args { uses[a.index()] += 1 } }
+    for o in f.blocks[b].ops.clone() {
+        if !(f.ops[o.index()].kind is .After { .. }) || uses[o.index()] > 0 || f.ops[o.index()].bits < 8 { continue }
+        let new: Vec<core.OpId> = []
+        let place = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + 0x38) }, 64, [])
+        let seen = push_op(mut f, mut new, .Load { space: core.MEMORY }, 64, [place])
+        let whole = part_of(mut f, mut new, o, 64)
+        keep(mut f, mut new, whole, 20)
+        keep(mut f, mut new, seen, 21)
+        before_last(mut f, b, new)
+        return
+    }
+}
+
+/// New operations before the one that ends a block.
+fn before_last(mut f: core.Func, b: u64, new: Vec<core.OpId>) {
+    let ops = f.blocks[b].ops.clone()
+    let all: Vec<core.OpId> = [ops[n] for n in 0..ops.len() - 1]
+    for id in new { f.ops[id.index()].block = core.BlockId.of(b); all.push(id) }
+    all.push(ops[ops.len() - 1])
+    f.blocks[b].ops = all
+}
+
+/// Write through an index that begins in one named object and ends in another one, between a write and a read of that.
+fn reach_over(mut f: core.Func) {
+    let index: Option<core.OpId> = .None
+    for id in f.blocks[0].ops { if f.ops[id.index()].kind is .Param { .. } { if f.ops[id.index()].bits == 64 && index.is_none() { index = .Some(id) } } }
+    let Some(x) = index else { return }
+    let new: Vec<core.OpId> = []
+    let global = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + 88) }, 64, [])
+    let one = push_op(mut f, mut new, .Const { value: 1 }, 32, [])
+    let _ = push_op(mut f, mut new, .Store { space: core.MEMORY }, 0, [global, one])
+    let seven = push_op(mut f, mut new, .Const { value: 7 }, 64, [])
+    let part = push_op(mut f, mut new, .Binary { op: .And }, 64, [x, seven])
+    let two = push_op(mut f, mut new, .Const { value: 2 }, 64, [])
+    let far = push_op(mut f, mut new, .Binary { op: .ShiftLeft }, 64, [part, two])
+    let start = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + 72) }, 64, [])
+    let there = push_op(mut f, mut new, .Binary { op: .Add }, 64, [start, far])
+    let mark = push_op(mut f, mut new, .Const { value: 77 }, 32, [])
+    let _ = push_op(mut f, mut new, .Store { space: core.MEMORY }, 0, [there, mark])
+    let again = push_op(mut f, mut new, .Load { space: core.MEMORY }, 32, [global])
+    let out = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + 0x400) }, 64, [])
+    let _ = push_op(mut f, mut new, .Store { space: core.MEMORY }, 0, [out, again])
+    let ops = f.blocks[0].ops.clone()
+    let last = ops.len() - 1
+    let all: Vec<core.OpId> = []
+    for n in 0..last { all.push(ops[n]) }
+    for id in new { all.push(id) }
+    all.push(ops[last])
+    f.blocks[0].ops = all
+}
+
+fn push_op(mut f: core.Func, mut to: Vec<core.OpId>, kind: core.Kind, bits: u16, move args: Vec<core.OpId>) -> core.OpId {
+    f.ops.push(core.Op { kind, bits, args: move args, block: core.BlockId.of(0), source: core.NO_SOURCE })
+    let id = core.OpId.of(f.ops.len() - 1)
+    to.push(id)
+    id
+}
+
+fn put_at<T>(mut v: Vec<T>, at: u64, move x: T) { try { v.insert(at, x)? } catch { _ => {} } }
+
+/// Leave addresses in the frame only where they are used as such: where the frame lies is nobody's business, and an
+/// input on which it matters says nothing.
+fn hide_frame(mut f: core.Func) {
+    let near: Vec<bool> = Vec.filled(f.ops.len(), false)
+    let grown = true
+    while grown {
+        grown = false
+        for i in 0..f.ops.len() {
+            if near[i] { continue }
+            let is = match f.ops[i].kind {
+                .Frame { .. } => true
+                .Binary { op: .Add } => near[f.ops[i].args[0].index()] || near[f.ops[i].args[1].index()]
+                _ => false
+            }
+            if is { near[i] = true; grown = true }
+        }
+    }
+    let count = f.ops.len()
+    let first = f.blocks[0].ops
+    let at: u64 = 0
+    while at < first.len() { if f.ops[first[at].index()].kind is .Param { .. } { at += 1 } else { break } }
+    let source = core.NO_SOURCE
+    f.ops.push(core.Op { kind: .Global { at: core.Addr.at(core.RANDOM_DATA + 0x100) }, bits: 64, args: [], block: core.BlockId.of(0), source })
+    let other = core.OpId.of(count)
+    put_at(mut f.blocks[0].ops, at, other)
+    for i in 0..count {
+        let kind = f.ops[i].kind
+        for n in 0..f.ops[i].args.len() {
+            let a = f.ops[i].args[n].index()
+            if a >= count { continue }
+            if !near[a] { continue }
+            let fine = match kind {
+                .Load { .. } | .Store { .. } => n == 0
+                .Call { .. } => f.ops[a].kind is .Frame { .. }
+                .Binary { op: .Add } => n == 0 || !near[f.ops[i].args[0].index()]
+                _ => false
+            }
+            if !fine { f.ops[i].args[n] = other }
+        }
+    }
+}
+
+/// Put parameters into the free registers before the first one on the stack. Where, and how many.
+fn fill(mut s: core.Signature, abi: core.Abi) -> (u64, u64) {
+    let regs: u64 = 0
+    let stack = false
+    for p in s.params { if p.place is .Register { .. } { regs += 1 } else { stack = true } }
+    if !stack { return (0, 0) }
+    let count = abi.integer_args.len() - regs
+    for n in 0..count {
+        let loc = abi.integer_args[regs + n]
+        put_at(mut s.params, regs + n, core.Carrier { place: .Register { loc }, bits: 64 })
+    }
+    (regs, count)
+}
+
+/// The same function with its frame somewhere else.
+fn moved(f: core.Func, by: i64) -> core.Func {
+    let g = f.clone()
+    for i in 0..g.ops.len() { if g.ops[i].kind is .Frame { offset } { g.ops[i].kind = .Frame { offset: offset - by } } }
+    for i in 0..g.slots.len() { g.slots[i].offset -= by }
+    g
+}
+
+/// The same function with one chosen number for everything undefined. The machine takes noise, and noise never is a small
+/// number: x / (undefined | 1) with a small x is 0 every time, and still it is x if the undefined value is 0.
+fn settled(f: core.Func, value: u64) -> core.Func {
+    let g = f.clone()
+    for i in 0..g.ops.len() {
+        let bits = g.ops[i].bits
+        if g.ops[i].kind is .Undefined { if bits <= 64 { g.ops[i].kind = .Const { value: value & core.low_mask(bits) } } }
+    }
+    g
+}
+
+fn input_value(input: u64, k: u64, bits: u16) -> u64 {
+    let r = core.noise(input, k, 0x11)
+    let pick = core.noise(input, k, 1) % 16
+    let top = 1u64 << (bits.to_u64() - 1)
+    let v = if pick == 0 { 0 } else if pick == 1 { 1 } else if pick == 2 { u64.MAX } else if pick == 3 { top } else if pick == 4 { top - 1 }
+        else if pick == 5 { r % 8 } else if pick == 6 { 0u64.wrapping_sub(r % 8) } else if pick == 7 { r % 100 }
+        else if pick < 12 && bits == 64 { core.RANDOM_DATA + (r % 0x100) * 8 } else { r }
+    let low = v & core.low_mask(bits)
+    // What a caller leaves above a narrow argument is anything.
+    low | (core.noise(input, k, 3) & (core.low_mask(bits) ^ u64.MAX))
+}
+
+/// Where argument i of a call or function is: 0 to 5 for registers, from 6 on for the stack.
+fn place(s: core.Signature, i: u64) -> u64 {
+    if i >= s.params.len() { return i }
+    match s.params[i].place {
+        .Register { .. } => i
+        .Stack { offset } => 6 + (offset.to_u64() - 8) / 8
+    }
+}
+
+fn memory_hash(m: core.Machine) -> u64 {
+    let h: u64 = 0
+    for (at, v) in m.changes() {
+        if at.space != core.MEMORY || at.offset < core.RANDOM_DATA || at.offset >= core.RANDOM_DATA + core.RANDOM_DATA_SIZE { continue }
+        let word = core.noise(m_input(m), core.MEMORY.to_u64(), at.offset >> 3)
+        if (word >> (8 * (at.offset & 7))).to_u8() == v { continue }
+        let x = (((at.offset - core.RANDOM_DATA) << 8) | v.to_u64()).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        h = h.wrapping_add((x ^ (x >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+    }
+    h
+}
+
+/// What the memory is filled by, as set_input was given it.
+fn m_input(m: core.Machine) -> u64 {
+    // Kept in the machine as a register that nothing else uses.
+    m.register(core.Loc { offset: 256 + 64 * 15, bits: 64 }).low()
+}
+
+fn slot_of(f: core.Func, m: core.Machine, a: u64) -> Option<u64> {
+    for s in f.slots {
+        let start = m.entry_stack().wrapping_add(s.offset.to_u64())
+        if a >= start && a - start < s.size { return .Some(s.size - (a - start)) }
+    }
+    .None
+}
+
+/// Run once and write down what the outside sees, one line for each event.
+fn trace(mut m: core.Machine, f: core.Func, input: u64, seed: u64) -> Vec<str> {
+    let picture = input % MEMORY_IMAGES
+    m.set_input(picture)
+    m.reset(seed)
+    let arch = core.x86_64()
+    if arch.register("df") is .Some(df) { m.set_register(df, core.Bits.zero(1)) }
+    let words: Vec<u64> = Vec.filled(12, 0)
+    let result: Option<core.Carrier> = .None
+    if f.signature is .Some(s) {
+        result = s.result
+        for i in 0..s.params.len() {
+            let v = input_value(input, i, s.params[i].bits)
+            words[place(s, i)] = v
+            match s.params[i].place {
+                .Register { loc } => m.set_register(loc, core.Bits.from_u64(v, 64).resize(loc.bits))
+                .Stack { offset } => { let _ = m.write(core.Addr.at(m.entry_stack() + offset.to_u64()), core.Bits.from_u64(v, 64)) }
+            }
+        }
+    }
+    let first = "R $picture"
+    for w in words { first.push(" ${hex(w)}") }
+    let out: Vec<str> = [first]
+    let calls: u64 = 0
+    while true {
+        m.set_register(core.Loc { offset: 256 + 64 * 15, bits: 64 }, core.Bits.from_u64(picture, 64))
+        let stop = m.step_until(f, FUEL)
+        m.set_register(core.Loc { offset: 256 + 64 * 15, bits: 64 }, core.Bits.from_u64(picture, 64))
+        match stop {
+            .Call { index, target, args, .. } => {
+                calls += 1
+                let c = f.calls[index.to_u64()]
+                let at: u64 = match c.to {
+                    .Function { at } => (at.offset - 0x50_0000) / 16
+                    .Import { index } => 32 + index.to_u64()
+                    .Value => ((target ?? 0) - 0x50_0000) / 16
+                }
+                let Some(s) = c.signature else { out.push("U no signature"); return out }
+                let line = "C $at"
+                let after = ""
+                for i in 0..args.len() {
+                    let v = args[i].low()
+                    let p = place(s, i)
+                    let room: Option<u64> = if args[i].width == 64 { slot_of(f, m, v) } else { .None }
+                    if room is .Some(all) {
+                        let n = std.num.min(all, 16)
+                        line.push(" P $p $n ")
+                        for k in 0..n {
+                            let a = core.Addr.at(v + k)
+                            let b: u64 = match m.read(a, 1) { .Some(x) => x.low(), .None => 0 }
+                            line.push(if m.written(a) { byte_text(b) } else { "??" })
+                        }
+                        let give = std.num.min(all, 8)
+                        after.push(" W $p $give ${hex(core.noise(input, calls, 7 + i))}")
+                    } else { line.push(" A $p ${args[i].width} ${hex(v)}") }
+                }
+                line.push(" H ${hex(memory_hash(m))}")
+                if s.stops { line.push(" X"); out.push(line); return out }
+                // The pointers, before anything is written.
+                let slots: Vec<(u64, u64, u64)> = []
+                for i in 0..args.len() {
+                    if args[i].width != 64 { continue }
+                    if slot_of(f, m, args[i].low()) is .Some(all) { slots.push((args[i].low(), std.num.min(all, 8), core.noise(input, calls, 7 + i))) }
+                }
+                m.clobber(c.preserved)
+                let v = core.noise(input, calls, 6)
+                if s.result is .Some(r) {
+                    if r.place is .Register { loc } { m.set_register(core.Loc { offset: loc.offset, bits: 64 }, core.Bits.from_u64(v, 64)) }
+                }
+                for (a, n, v) in slots { let _ = m.write(core.Addr.at(a), core.Bits.from_u64(v, (8 * n).to_u16())) }
+                let there = (core.noise(input, calls, 4) % 0x100) * 4
+                let what = core.noise(input, calls, 5) & 0xffff_ffff
+                let _ = m.write(core.Addr.at(core.RANDOM_DATA + there), core.Bits.from_u64(what, 32))
+                line.push(" V ${hex(v)}$after M ${hex(there)} ${hex(what)}")
+                out.push(line)
+            }
+            .Returned { value } => {
+                let bits: u16 = match result { .Some(r) => r.bits, .None => 0 }
+                let v: u64 = match value { .Some(x) => x.low(), .None => 0 }
+                out.push("Z r $bits ${hex(v)} H ${hex(memory_hash(m))}")
+                return out
+            }
+            .Stopped { .. } => { out.push("Z s 0 0 H ${hex(memory_hash(m))}"); return out }
+            .Fault { .. } => { out.push("Z f 0 0 H ${hex(memory_hash(m))}"); return out }
+            .OutOfFuel => { out.push("U fuel"); return out }
+            _ => { out.push("U other"); return out }
+        }
+    }
+    out
+}
+
+/// The text with everything outside the function named after its number, so that thousands fit into one file.
+fn renamed(c: core.Code, tail: str) -> str {
+    let out = ""
+    for t in c.tokens {
+        out.push(t.text)
+        if t.kind is .Function | .Global && !t.text.starts_with("__builtin") { out.push(tail) }
+    }
+    out
+}
+
+fn one(mut out: str, id: u64, f: core.Func, im: core.Image, inputs: u64) {
+    let made: Vec<str> = []
+    let names = ""
+    for way in 0..2u64 {
+        let tail = "_$id${if way == 0 { "a" } else { "b" }}"
+        let r: Result<core.Code, core.Refused> = try { .Ok(cgen.write_with(im, f.clone(), core.Known.none(), cgen.Options { only_gotos: way == 0 })?) } catch { e => .Err(e) }
+        match r {
+            .Err(e) => { out.push("#N $id ${e.reason}\n"); return }
+            .Ok(c) => {
+                made.push(renamed(c, tail))
+                for x in c.refs { names.push("S ${x.name}$tail ${hex(x.at.offset)}\n") }
+            }
+        }
+    }
+    out.push("#T $id\n$names")
+    let first = machine(f, im, 0)
+    let moves: u64 = if id % 5 == 0 { FRAME_MOVES.len() } else { 4 }
+    let others: Vec<core.Func> = [moved(f, FRAME_MOVES[k]) for k in 0..moves]
+    let machines: Vec<core.Machine> = [machine(others[k], im, FRAME_MOVES[k]) for k in 0..others.len()]
+    let some = false
+    for o in f.ops { if o.kind is .Undefined { some = true } }
+    let numbers: Vec<core.Func> = if some { [settled(f, 0), settled(f, u64.MAX), settled(f, 1)] } else { [] }
+    let settlers: Vec<core.Machine> = [machine(g, im, 0) for g in numbers]
+    let left_out: u64 = 0
+    for n in 0..inputs {
+        let input = core.noise(id, n, 99)
+        let a = trace(mut first, f, input, 1)
+        let same = !a[a.len() - 1].starts_with("U")
+        // Something undefined can be the same by chance a few times, in one bit half of the time.
+        let times: u64 = if options(id).undefined || id % 5 == 0 { 28 } else { others.len() }
+        for k in 0..times { if same { same = a == trace(mut machines[k % others.len()], others[k % others.len()], input, 2 + k) } }
+        for k in 0..numbers.len() { if same { same = a == trace(mut settlers[k], numbers[k], input, 1) } }
+        if !same { left_out += 1; continue }
+        for l in a { out.push(l); out.push("\n") }
+    }
+    out.push("L $left_out\n")
+    for way in 0..2u64 { out.push("#C $id ${if way == 0 { "a" } else { "b" }}\n${made[way]}") }
+}
+
+fn pictures(mut out: str) {
+    out.push("#M\n")
+    for i in 0..MEMORY_IMAGES {
+        for start in [core.RANDOM_DATA, core.RANDOM_CONSTANTS] {
+            for w in 0..DATA_WORDS { out.push(hex(core.noise(if start == core.RANDOM_DATA { i } else { 0 }, core.MEMORY.to_u64(), (start >> 3) + w))); out.push(" ") }
+        }
+        out.push("\n")
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let out = ""
+    if args[0] == "text" {
+        let r: Result<core.Func, core.SyntaxError> = try { .Ok(core.parse(args[1], core.x86_64())?) } catch { e => .Err(e) }
+        let .Ok(f) = r else { out.push("#N 0 not a function: ${r.err()}\n"); flush(mut out); return }
+        for p in core.verify(f, core.x86_64()) { out.push("$p\n") }
+        pictures(mut out)
+        one(mut out, 0, f, image(args[2] == "symbols"), number(args[3]))
+        flush(mut out)
+        return
+    }
+    let first = number(args[1])
+    if args[0] == "show" {
+        let f = made(first)
+        out.push(core.show(f, core.x86_64()))
+        for p in core.verify(f, core.x86_64()) { out.push("$p\n") }
+        flush(mut out)
+        return
+    }
+    pictures(mut out)
+    for id in first..first + number(args[2]) {
+        let f = made(id)
+        let wrong = core.verify(f, core.x86_64())
+        if wrong.len() > 0 { out.push("#N $id does not verify: ${wrong[0]}\n") } else { one(mut out, id, f, image(id / 16 % 2 == 1), number(args[3])) }
+        if out.len > 1 << 20 { flush(mut out) }
+    }
+    flush(mut out)
+}

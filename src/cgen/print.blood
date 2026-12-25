@@ -1,0 +1,263 @@
+namespace cgen
+
+/// The text as it grows.
+priv struct Page {
+    tokens: Vec<core.Token>
+    source: u32
+}
+
+priv fn say(mut p: Page, text: view str, kind: core.TokenKind) {
+    p.tokens.push(core.Token { text: text.to_owned(), kind, what: .None, source: p.source })
+}
+
+priv fn mark(mut p: Page, text: view str) { say(mut p, text, .Punctuation) }
+priv fn space(mut p: Page) { say(mut p, " ", .Space) }
+
+priv fn new_line(mut p: Page, indent: u64) {
+    say(mut p, "\n", .NewLine)
+    if indent > 0 {
+        let blank = ""
+        // Deeper than this nobody can read anyway.
+        for _ in 0..std.num.min(indent, 40) { blank.push("    ") }
+        say(mut p, blank, .Space)
+    }
+}
+
+priv fn name(mut p: Page, m: Maker, index: u32) {
+    let n = m.names.list[index.to_u64()]
+    p.tokens.push(core.Token { text: n.text.clone(), kind: n.kind, what: n.what, source: p.source })
+}
+
+priv fn integer_text(bits: u16, sign: bool) -> str {
+    if bits == 128 { return if sign { "__int128" } else { "unsigned __int128" } }
+    if sign { "int${bits}_t" } else { "uint${bits}_t" }
+}
+
+priv fn elem_text(e: Elem) -> str {
+    let plain = if e.bits == 0 { "void" } else if e.loose { "${if e.signed { "i" } else { "u" }}${e.bits}" } else { integer_text(e.bits, e.signed) }
+    if e.kept { "volatile $plain" } else { plain }
+}
+
+/// The type of a thing whose name follows, with the space between: "uint32_t " or "u32 *".
+priv fn type_before(mut p: Page, t: Ty) {
+    type_alone(mut p, t)
+    if !is_pointer(t) { space(mut p) }
+}
+
+priv fn type_alone(mut p: Page, t: Ty) {
+    match t {
+        .Bool => say(mut p, "bool", .Type)
+        .Int { bits, signed: s } => say(mut p, integer_text(bits, s), .Type)
+        .Pointer { to } => { say(mut p, elem_text(to), .Type); space(mut p); mark(mut p, "*") }
+    }
+}
+
+priv fn result_text(mut p: Page, r: Option<Ty>) {
+    match r { .Some(t) => type_before(mut p, t), .None => { say(mut p, "void", .Type); space(mut p) } }
+}
+
+/// The types of a function's parameters, in brackets.
+priv fn parameters(mut p: Page, s: Proto) {
+    mark(mut p, "(")
+    for n in 0..s.params.len() {
+        if n > 0 { mark(mut p, ","); space(mut p) }
+        if s.words.len() > 0 { word_text(mut p, s.words[n + 1]) } else { type_alone(mut p, s.params[n]) }
+    }
+    if s.variadic && s.params.len() > 0 { mark(mut p, ","); space(mut p); mark(mut p, "...") }
+    else if s.params.len() == 0 && !s.variadic { say(mut p, "void", .Type) }
+    mark(mut p, ")")
+}
+
+priv fn infix_text(op: Infix) -> str {
+    match op {
+        .Multiply => "*", .Divide => "/", .Remainder => "%", .Add => "+", .Subtract => "-", .Left => "<<", .Right => ">>",
+        .Less => "<", .LessEqual => "<=", .Greater => ">", .GreaterEqual => ">=", .Equal => "==", .NotEqual => "!=",
+        .And => "&", .Xor => "^", .Or => "|", .Both => "&&", .Either => "||",
+    }
+}
+
+/// How tightly an operator holds its operands: 14 for one operand, 15 for calls and indexes, 16 for what is one word.
+priv fn tightness(op: Infix) -> u8 {
+    match op {
+        .Multiply | .Divide | .Remainder => 13
+        .Add | .Subtract => 12
+        .Left | .Right => 11
+        .Less | .LessEqual | .Greater | .GreaterEqual => 10
+        .Equal | .NotEqual => 9
+        .And => 8
+        .Xor => 7
+        .Or => 6
+        .Both => 5
+        .Either => 4
+    }
+}
+
+priv fn holds_at(form: Form) -> u8 {
+    match form {
+        .Infix { op } => tightness(op)
+        .Choose => 3
+        .Prefix { .. } | .Cast { .. } | .CastWord { .. } | .Scratch { .. } => 14
+        .Index | .Call => 15
+        .CastFunction { .. } | .Name { .. } | .Word { .. } | .Number { .. } | .Character { .. } | .Text { .. } => 16
+    }
+}
+
+priv fn is_comparison(op: Infix) -> bool { tightness(op) == 9 || tightness(op) == 10 }
+
+/// Whether readers and compilers want to see brackets although C does not need them.
+priv fn unclear(outer: Infix, inner: Form) -> bool {
+    if inner is .Prefix { op: .Not } { return is_comparison(outer) }
+    let .Infix { op } = inner else { return false }
+    match outer {
+        .Left | .Right => true
+        .And | .Or | .Xor => op != outer
+        .Either => op == .Both
+        _ => is_comparison(outer) && tightness(op) <= 11
+    }
+}
+
+/// How deep an expression goes is limited by the plan, and by the limit here for tests with many parts.
+priv fn expression_text(mut p: Page, m: Maker, node: u32, depth: u32) fails { core.Refused } {
+    if depth > 400 { fail refuse("not supported yet: a condition with this many parts") }
+    let n = m.nodes[node.to_u64()]
+    let outside = p.source
+    p.source = n.source
+    match n.form {
+        .Name { index } => name(mut p, m, index)
+        .Word { index } => say(mut p, m.words[index.to_u64()], .Function)
+        .Number { value, hex: h, suffix } => {
+            let end = match suffix { 1 => "u", 2 => "ul", 3 => "l", _ => "" }
+            say(mut p, if h { "0x${hex(value)}$end" } else { "$value$end" }, .Number)
+        }
+        .Character { value } => say(mut p, character_text(value), .Text)
+        .Text { index } => say(mut p, string_text(m.texts[index.to_u64()]), .Text)
+        .Prefix { op } => {
+            mark(mut p, match op { .Not => "!", .Complement => "~", .Minus => "-", .Address => "&", .Follow => "*" })
+            // - -x is not --x, nor is & &x the same as &&x.
+            let same = if m.nodes[n.args[0].to_u64()].form is .Prefix { op: o } { o == op } else { false }
+            let twice = same && (op == .Minus || op == .Address)
+            part(mut p, m, n.args[0], if twice { 15 } else { 14 }, false, depth)?
+        }
+        .Cast { to, .. } => {
+            mark(mut p, "(")
+            type_alone(mut p, to)
+            mark(mut p, ")")
+            part(mut p, m, n.args[0], 14, false, depth)?
+        }
+        .CastWord { index } => {
+            mark(mut p, "(")
+            word_text(mut p, m.words[index.to_u64()])
+            mark(mut p, ")")
+            part(mut p, m, n.args[0], 14, false, depth)?
+        }
+        .CastFunction { index } => {
+            let proto = m.protos[index.to_u64()]
+            mark(mut p, "((")
+            result_text(mut p, proto.result)
+            mark(mut p, "(*)")
+            parameters(mut p, proto)
+            mark(mut p, ")")
+            part(mut p, m, n.args[0], 14, false, depth)?
+            mark(mut p, ")")
+        }
+        .Infix { op } => {
+            let t = tightness(op)
+            part(mut p, m, n.args[0], t, unclear(op, m.nodes[n.args[0].to_u64()].form), depth)?
+            space(mut p)
+            mark(mut p, infix_text(op))
+            space(mut p)
+            let right = if op == .Both || op == .Either { t } else { t + 1 }
+            part(mut p, m, n.args[1], right, unclear(op, m.nodes[n.args[1].to_u64()].form), depth)?
+        }
+        .Index => {
+            part(mut p, m, n.args[0], 15, false, depth)?
+            mark(mut p, "[")
+            expression_text(mut p, m, n.args[1], depth + 1)?
+            mark(mut p, "]")
+        }
+        .Choose => {
+            part(mut p, m, n.args[0], 4, false, depth)?
+            for x in 1..3u64 {
+                space(mut p)
+                mark(mut p, if x == 1 { "?" } else { ":" })
+                space(mut p)
+                part(mut p, m, n.args[x], 4, false, depth)?
+            }
+        }
+        .Call => {
+            part(mut p, m, n.args[0], 15, false, depth)?
+            mark(mut p, "(")
+            for x in 1..n.args.len() {
+                if x > 1 { mark(mut p, ","); space(mut p) }
+                expression_text(mut p, m, n.args[x], depth + 1)?
+            }
+            mark(mut p, ")")
+        }
+        .Scratch { of } => { mark(mut p, "&("); type_alone(mut p, of); mark(mut p, "){0}") }
+    }
+    p.source = outside
+}
+
+priv fn part(mut p: Page, m: Maker, node: u32, least: u8, brackets: bool, depth: u32) fails { core.Refused } {
+    let need = brackets || holds_at(m.nodes[node.to_u64()].form) < least
+    if need { mark(mut p, "(") }
+    expression_text(mut p, m, node, depth + 1)?
+    if need { mark(mut p, ")") }
+}
+
+priv fn character_text(c: u8) -> str {
+    let s = "'"
+    if c == 0x27 || c == 0x5c { s.push("\\") }
+    s.push_byte(c)
+    s.push("'")
+    s
+}
+
+/// A string literal of these bytes. A hexadecimal escape would go on into digits behind it, so octal ones are used, always
+/// with three digits. ?? could be a trigraph.
+priv fn string_text(bytes: Vec<u8>) -> str {
+    let s = "\""
+    let last: u8 = 0
+    for c in bytes {
+        if c == 0x0a { s.push("\\n") }
+        else if c == 0x09 { s.push("\\t") }
+        else if c == 0x0d { s.push("\\r") }
+        else if c == 0x22 || c == 0x5c { s.push("\\"); s.push_byte(c) }
+        else if c < 0x20 || c >= 0x7f || (c == 0x3f && last == 0x3f) {
+            s.push("\\")
+            s.push_byte(0x30 + (c >> 6))
+            s.push_byte(0x30 + ((c >> 3) & 7))
+            s.push_byte(0x30 + (c & 7))
+        } else { s.push_byte(c) }
+        last = c
+    }
+    s.push("\"")
+    s
+}
+
+/// v = v + 1 as v++, v = v + x as v += x. C defines both as the long form with v looked at once.
+priv fn set_text(mut p: Page, m: Maker, s: Statement, to: u32, value: u32) fails { core.Refused } {
+    let v = m.nodes[value.to_u64()]
+    if v.form is .Infix { op } {
+        if tightness(op) >= 6 && !is_comparison(op) && !s.declares && same_node(m, to, v.args[0]) {
+            let one = if m.nodes[v.args[1].to_u64()].form is .Number { value: 1, suffix, .. } {
+                suffix == 0 || (s.sets != NONE && !is_signed(m.types[s.sets.to_u64()]))
+            } else { false }
+            let step = one && (op == .Add || op == .Subtract)
+            // ++ holds tighter than *: *p++ would move the pointer.
+            part(mut p, m, to, if step { 15 } else { 14 }, false, 0)?
+            if step { mark(mut p, if op == .Add { "++" } else { "--" }); return }
+            space(mut p)
+            mark(mut p, "${infix_text(op)}=")
+            space(mut p)
+            expression_text(mut p, m, v.args[1], 0)?
+            return
+        }
+    }
+    if s.declares { type_before(mut p, m.types[s.sets.to_u64()]) }
+    expression_text(mut p, m, to, 0)?
+    space(mut p)
+    mark(mut p, "=")
+    space(mut p)
+    expression_text(mut p, m, value, 0)?
+}

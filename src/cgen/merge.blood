@@ -1,0 +1,190 @@
+namespace cgen
+
+/// to = from, or to = the constant that op makes if from is NONE.
+@derive(Copy)
+priv struct Move { to: u32, from: u32, op: u32 }
+
+priv struct Variable {
+    bits: u16
+    /// The values it holds, one after the other. Empty for a helper that breaks a circle of moves.
+    members: Vec<u32>
+    /// Position in the signature.
+    param: Option<u32>
+}
+
+/// Which value lives in which variable. Phis are gone afterwards: moves stand where control goes from block to block.
+///
+/// A phi and its operands get one variable if no two of them are ever alive at the same time. That is asked of the
+/// stretches in which the text really reads and writes them, so it cannot change what the function does. What is not
+/// merged is moved on the way into the phi's block. All phis of a block take their values at the same moment, so the
+/// moves of one edge are put in an order, with a helper where they form a circle (the swap problem). A way that starts at
+/// a branch and leads to a block with other ways in gets a block of its own for them (the lost copy problem).
+priv struct Homes {
+    of: Vec<u32>
+    variables: Vec<Variable>
+    /// By block: moves at its start, and before its last operation.
+    head: Vec<Vec<Move>>
+    tail: Vec<Vec<Move>>
+}
+
+priv fn find(mut parent: Vec<u32>, x: u32) -> u32 {
+    let r = x
+    while parent[r.to_u64()] != r { r = parent[r.to_u64()] }
+    let y = x
+    while parent[y.to_u64()] != r { let next = parent[y.to_u64()]; parent[y.to_u64()] = r; y = next }
+    r
+}
+
+priv fn homes_of(mut f: core.Func, mut g: Graph, mut p: Plan, k: Facts) -> Homes fails { core.Refused } {
+    let l = line_of(f, g)
+    let live = live_stretches(f, g, k, p, l)?
+    let parent: Vec<u32> = Vec.from_fn(f.ops.len()) { i => i.to_u32() }
+    let argument: Vec<bool> = [op.kind is .Param { .. } for op in f.ops]
+    let blocks = g.order.clone()
+    blocks.sort_by_key { b => (0xffff_ffffu32 - g.depth[b.to_u64()], g.rank[b.to_u64()]) }
+    let steps: u64 = 0
+    for b in blocks {
+        for id in f.blocks[b.to_u64()].ops {
+            if !(f.ops[id.index()].kind is .Phi) || !p.needed[id.index()] { continue }
+            for a in inner_first(f, g, l, id) {
+                if !has_variable(f, p, a.to_u64()) { continue }
+                let x = find(mut parent, id.raw).to_u64()
+                let y = find(mut parent, a).to_u64()
+                if x == y || (argument[x] && argument[y]) { continue }
+                steps += live[x].len() + live[y].len()
+                if steps > 50_000_000 { fail core.Refused { reason: TOO_LARGE.clone() } }
+                if overlap(live[x], live[y]) { continue }
+                let both = std.mem.take(mut live[x])
+                both.append_copy(live[y])
+                live[y] = []
+                live[x] = joined(move both)
+                argument[x] = argument[x] || argument[y]
+                parent[y] = x.to_u32()
+            }
+        }
+    }
+    let h = Homes {
+        of: Vec.filled(f.ops.len(), NONE), variables: [],
+        head: Vec.from_fn(f.blocks.len()) { _i => [] }, tail: Vec.from_fn(f.blocks.len()) { _i => [] },
+    }
+    let of_root: Vec<u32> = Vec.filled(f.ops.len(), NONE)
+    for b in g.order {
+        for id in f.blocks[b.to_u64()].ops {
+            let i = id.index()
+            if !p.needed[i] || !has_variable(f, p, i) { continue }
+            let root = find(mut parent, id.raw).to_u64()
+            if of_root[root] == NONE {
+                of_root[root] = h.variables.len().to_u32()
+                h.variables.push(Variable { bits: value_bits(f, i), members: [], param: .None })
+            }
+            let v = of_root[root]
+            h.of[i] = v
+            h.variables[v.to_u64()].members.push(id.raw)
+            if f.ops[i].kind is .Param { index } { h.variables[v.to_u64()].param = .Some(index) }
+        }
+    }
+    place_moves(mut f, mut g, mut p, l, mut h)
+    h
+}
+
+/// The width of what an operation makes. A call makes what its signature says.
+priv fn value_bits(f: core.Func, i: u64) -> u16 {
+    if f.ops[i].kind is .Call { index } {
+        if f.calls[index.to_u64()].signature is .Some(s) { if s.result is .Some(r) { return r.bits } }
+        return 0
+    }
+    f.ops[i].bits
+}
+
+/// The operands of a phi, those that come from the deepest loop first: merging x with x + 1 matters more than with
+/// where it starts.
+priv fn inner_first(f: core.Func, g: Graph, l: Line, phi: core.OpId) -> Vec<u32> {
+    let op = f.ops[phi.index()]
+    let edges = edges_into(l, op.block.index())
+    let list: Vec<(u32, u32, u32)> = []
+    for n in 0..op.args.len() {
+        let (from, way) = edges[n]
+        if way != NONE { list.push((0xffff_ffffu32 - g.depth[from.to_u64()], n.to_u32(), op.args[n].raw)) }
+    }
+    list.sort_unstable()
+    [x.2 for x in list]
+}
+
+priv fn place_moves(mut f: core.Func, mut g: Graph, mut p: Plan, l: Line, mut h: Homes) {
+    for b in g.order.clone() {
+        let edges = edges_into(l, b.to_u64()).to_vec()
+        let open: u64 = 0
+        for e in edges { if e.1 != NONE { open += 1 } }
+        for n in 0..edges.len() {
+            let (from, way) = edges[n]
+            if way == NONE { continue }
+            let moves: Vec<Move> = []
+            for id in f.blocks[b.to_u64()].ops {
+                let op = f.ops[id.index()]
+                if !(op.kind is .Phi) || !p.needed[id.index()] { continue }
+                let a = op.args[n]
+                let to = h.of[id.index()]
+                if h.of[a.index()] != to { moves.push(Move { to, from: h.of[a.index()], op: a.raw }) }
+            }
+            if moves.len() == 0 { continue }
+            let done = in_order(move moves, mut h.variables)
+            if f.blocks[from.to_u64()].succs.len() == 1 {
+                h.tail[from.to_u64()] = move done
+            } else if open == 1 {
+                h.head[b.to_u64()] = move done
+            } else {
+                split(mut f, mut g, mut p, from, way, b, n)
+                h.head.push([])
+                h.tail.push(move done)
+                h.of.push(NONE)
+            }
+        }
+    }
+}
+
+/// Put an empty block on the way from one block to another.
+priv fn split(mut f: core.Func, mut g: Graph, mut p: Plan, from: u32, way: u32, to: u32, n: u64) {
+    let middle = f.add_block(.None)
+    f.blocks[middle.index()].preds.push(core.BlockId { raw: from })
+    f.blocks[middle.index()].succs.push(core.BlockId { raw: to })
+    f.blocks[from.to_u64()].succs[way.to_u64()] = middle
+    f.blocks[to.to_u64()].preds[n] = middle
+    let _ = f.push(middle, .Jump, 0, [], core.NO_SOURCE)
+    p.mode.push(.Own)
+    p.needed.push(true)
+    p.used.push(false)
+    g.rank.push(0)
+    g.idom.push(from)
+    g.depth.push(std.num.min(g.depth[from.to_u64()], g.depth[to.to_u64()]))
+}
+
+/// The moves happen all at once. One after the other they are the same if nothing is written that a later one
+/// still reads.
+priv fn in_order(move moves: Vec<Move>, mut variables: Vec<Variable>) -> Vec<Move> {
+    let out: Vec<Move> = []
+    let readers: Map<u32, u32> = Map.new()
+    for m in moves { if m.from != NONE { let _ = readers.insert(m.from, (readers.lookup(m.from) ?? 0) + 1) } }
+    let left = move moves
+    while left.len() > 0 {
+        let waiting: Vec<Move> = []
+        let moved = false
+        for m in left {
+            if (readers.lookup(m.to) ?? 0) > 0 { waiting.push(m); continue }
+            out.push(m)
+            moved = true
+            if m.from != NONE { let _ = readers.insert(m.from, (readers.lookup(m.from) ?? 0) - 1) }
+        }
+        if !moved {
+            // Only circles are left. Keep what the first one overwrites.
+            let keep = waiting[0].to
+            let helper = variables.len().to_u32()
+            variables.push(Variable { bits: variables[keep.to_u64()].bits, members: [], param: .None })
+            out.push(Move { to: helper, from: keep, op: NONE })
+            for m in mut waiting { if m.from == keep { m.from = helper } }
+            let _ = readers.insert(helper, readers.lookup(keep) ?? 0)
+            let _ = readers.insert(keep, 0)
+        }
+        left = move waiting
+    }
+    out
+}

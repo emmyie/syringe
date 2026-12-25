@@ -1,0 +1,364 @@
+namespace cgen
+
+@derive(Copy, Eq, Show)
+priv enum Mode {
+    /// Nothing needs it. Not printed.
+    Gone
+    /// Printed as part of the expressions that use it.
+    Fold
+    /// Has a statement of its own. If it makes a value, that is kept in a variable.
+    Own
+}
+
+/// Which operations become part of an expression.
+///
+/// Values never change, so a folded operation without effects can be printed anywhere its operands' variables are still
+/// alive: live looks at where the text really reads them. What may not move freely is
+/// * a load: the text must run it with the same memory, so no store or call may lie between its place and the
+///   statement it becomes part of, and that has to be in the same block;
+/// * a division, which can stop the program: the same;
+/// * a call: the same, and nothing that depends on memory or can fault may share the expression with it, because C does
+///   not say what comes first. Its own arguments are the exception: they are always computed before it.
+/// None of the three is printed twice, or in a part that C evaluates only sometimes (behind ?:, && and ||).
+priv struct Plan {
+    mode: Vec<Mode>
+    /// The statements that a folded operation is printed in, as the operation each belongs to.
+    sites: Vec<Vec<u32>>
+    /// How often it is printed.
+    times: Vec<u16>
+    /// Printed in a part that is evaluated only sometimes.
+    sometimes: Vec<bool>
+    /// The operation at whose place this one is evaluated: its statement, or the call it is an argument of.
+    moment: Vec<u32>
+    /// Used by loads and stores as their address only.
+    address: Vec<bool>
+    level: Vec<u16>
+    /// By statement: how many operations it holds, and whether one of them depends on memory or is a call.
+    size: Vec<u16>
+    reads: Vec<bool>
+    calls: Vec<bool>
+    /// Position of the next store or call behind this operation in its block, or NONE.
+    barrier: Vec<u32>
+    /// Position of the next operation of any kind that has an effect, reads memory or can stop the program, or NONE.
+    event: Vec<u32>
+    needed: Vec<bool>
+    /// Something needed uses its value.
+    used: Vec<bool>
+}
+
+const LARGEST: u16 = 40
+const DEEPEST: u16 = 24
+const MOST_COPIES: u16 = 8
+
+/// Operations that happen even if nobody uses a value of theirs.
+priv fn happens(kind: core.Kind) -> bool {
+    match kind {
+        .Store { .. } | .FillMemory | .CopyMemory { .. } | .Call { .. } | .Intrinsic { .. } | .DivideWide { .. } => true
+        .Atomic { .. } | .CompareExchange { .. } => true
+        _ => ends_block(kind)
+    }
+}
+
+priv fn ends_block(kind: core.Kind) -> bool {
+    match kind {
+        .Jump | .Branch | .Switch { .. } | .JumpTo | .Return | .Stop => true
+        _ => false
+    }
+}
+
+/// Can stop the program, so they are printed even if nobody uses what they make.
+priv fn can_fault(kind: core.Kind) -> bool {
+    match kind {
+        .Load { .. } | .Binary { op: .DivideSigned } | .Binary { op: .DivideUnsigned }
+        | .Binary { op: .RemainderSigned } | .Binary { op: .RemainderUnsigned } => true
+        _ => false
+    }
+}
+
+/// Always printed where they are used.
+priv fn is_constant(kind: core.Kind) -> bool {
+    match kind {
+        .Const { .. } | .Wide { .. } | .Global { .. } | .Frame { .. } => true
+        _ => false
+    }
+}
+
+priv fn natural(bits: u16) -> bool { bits == 8 || bits == 16 || bits == 32 || bits == 64 || bits == 128 }
+
+/// A signed division that needs a test beside it: in a width that C computes as int, the smallest number divided by -1 does
+/// not fault, and a division whose result nobody wants is only the test.
+priv fn needs_trap(f: core.Func, k: Facts, i: u64) -> bool {
+    if folds_away(f, i) { return true }
+    let op = f.ops[i]
+    match op.kind {
+        .Binary { op: .DivideSigned } | .Binary { op: .RemainderSigned } => {}
+        _ => return false
+    }
+    if k.bare[i] { return true }
+    if op.bits >= 32 && natural(op.bits) { return false }
+    if constant(f, op.args[1].raw) is .Some(c) { if signed_value(c, op.bits) != -1 { return false } }
+    k.spread[op.args[0].index()] >= op.bits - 1
+}
+
+/// Compilers take x / x for 1 and 0 / x for 0 even if they do not optimize, and never divide. Nor does clang if the
+/// divisor is made of nothing but constants and comes to 0.
+priv fn folds_away(f: core.Func, i: u64) -> bool {
+    if !(f.ops[i].kind is .Binary { .. }) || !can_fault(f.ops[i].kind) { return false }
+    let args = f.ops[i].args
+    if constant(f, args[1].raw) is .Some(c) { return c == 0 }
+    args[0] == args[1] || constant(f, args[0].raw) is .Some(0) || only_constants(f, args[1])
+}
+
+priv fn only_constants(f: core.Func, op: core.OpId) -> bool {
+    let work: Vec<u32> = [op.raw]
+    let count: u64 = 0
+    while work.try_pop() is .Some(i) {
+        count += 1
+        // Too large to tell. A test too many does no harm.
+        if count > 100 { return true }
+        match f.ops[i.to_u64()].kind {
+            .Const { .. } | .Wide { .. } | .Undefined => {}
+            .Unary { .. } | .Binary { .. } | .Compare { .. } | .ZeroExtend | .SignExtend | .Extract { .. } | .Concat | .Select =>
+                for a in f.ops[i.to_u64()].args { work.push(a.raw) }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Whether a shift amount is known to be less than the width.
+priv fn amount_fits(f: core.Func, k: Facts, amount: core.OpId, bits: u16) -> bool {
+    if constant(f, amount.raw) is .Some(c) { return c < bits.to_u64() }
+    let high = k.high[amount.index()].to_u32()
+    high < 16 && (1u32 << high) <= bits.to_u32()
+}
+
+/// How often the text of a user names its operand, and whether that part is evaluated only sometimes. The functions
+/// that build expressions have to agree with this; print counts and refuses if they do not.
+priv fn mention(f: core.Func, k: Facts, user: u64, n: u64) -> (u16, bool) {
+    let op = f.ops[user]
+    match op.kind {
+        .Binary { op: what } => match what {
+            .ShiftLeft | .ShiftRight => {
+                if amount_fits(f, k, op.args[1], op.bits) { (1, false) } else if n == 0 { (1, true) } else { (2, false) }
+            }
+            .ShiftRightSigned => if n == 1 && !amount_fits(f, k, op.args[1], op.bits) { (2, false) } else { (1, false) }
+            .RotateLeft | .RotateRight => (2, false)
+            .And | .Or => (1, op.bits == 1 && n == 1)
+            .DivideSigned | .RemainderSigned | .DivideUnsigned | .RemainderUnsigned => (if needs_trap(f, k, user) { 3 } else { 1 }, false)
+            _ => (1, false)
+        }
+        .Unary { op: what } => match what {
+            .LeadingZeros | .TrailingZeros => (3, true)
+            .CountOnes | .ReverseBytes => (if op.bits > 64 { 2 } else { 1 }, false)
+            .Not | .Negate => (1, false)
+        }
+        .Select => (1, n > 0)
+        .DivideWide { .. } => (4, false)
+        // In a loop.
+        .FillMemory | .CopyMemory { .. } => (2, true)
+        // A value of an odd width is stored through its address.
+        .Store { .. } => (if n == 1 && !natural(f.ops[op.args[1].index()].bits) { 2 } else { 1 }, false)
+        _ => (1, false)
+    }
+}
+
+priv fn needed_ops(f: core.Func, g: Graph) -> Vec<bool> {
+    let needed: Vec<bool> = Vec.filled(f.ops.len(), false)
+    let work: Vec<u32> = []
+    for b in g.order {
+        for id in f.blocks[b.to_u64()].ops {
+            if happens(f.ops[id.index()].kind) || can_fault(f.ops[id.index()].kind) { needed[id.index()] = true; work.push(id.raw) }
+        }
+    }
+    let i: u64 = 0
+    while i < work.len() {
+        let op = work[i].to_u64()
+        i += 1
+        for a in f.ops[op].args {
+            if !needed[a.index()] { needed[a.index()] = true; work.push(a.raw) }
+        }
+    }
+    needed
+}
+
+priv fn plan_of(f: core.Func, g: Graph, k: Facts) -> Plan {
+    let n = f.ops.len()
+    let p = Plan {
+        mode: Vec.filled(n, .Gone), sites: Vec.from_fn(n) { _i => [] }, times: Vec.filled(n, 0),
+        sometimes: Vec.filled(n, false), moment: Vec.filled(n, NONE), address: Vec.filled(n, false),
+        level: Vec.filled(n, 0), size: Vec.filled(n, 0), reads: Vec.filled(n, false), calls: Vec.filled(n, false),
+        barrier: Vec.filled(n, NONE), event: Vec.filled(n, NONE), needed: needed_ops(f, g), used: Vec.filled(n, false),
+    }
+    for i in 0..n { if p.needed[i] { for a in f.ops[i].args { p.used[a.index()] = true } } }
+    // Backwards: every user that is not a phi is decided before what it uses.
+    for r in 0..g.order.len() {
+        let b = g.order[g.order.len() - 1 - r].to_u64()
+        let barrier = NONE
+        let event = NONE
+        let count = f.blocks[b].ops.len()
+        for j in 0..count {
+            let id = f.blocks[b].ops[count - 1 - j].raw
+            let i = id.to_u64()
+            p.barrier[i] = barrier
+            p.event[i] = event
+            if p.needed[i] && (happens(f.ops[i].kind) || can_fault(f.ops[i].kind)) { event = k.place[i] }
+            match f.ops[i].kind {
+                .Store { .. } | .FillMemory | .CopyMemory { .. } | .Atomic { .. } | .CompareExchange { .. } => barrier = k.place[i]
+                .Call { .. } | .Intrinsic { .. } => barrier = k.place[i]
+                _ => {}
+            }
+            if !p.needed[i] { continue }
+            decide(f, g, k, mut p, id)
+        }
+    }
+    p
+}
+
+@derive(Copy)
+priv struct Uses {
+    times: u32 = 0
+    sometimes: bool = false
+    phi: bool = false
+    /// All as the address of a load or store.
+    address: bool = true
+    moment: u32 = 0xffff_ffff
+    statement: u32 = 0xffff_ffff
+    level: u16 = 0
+}
+
+priv fn uses_of(f: core.Func, k: Facts, p: Plan, id: u32) -> Uses {
+    let u = Uses {}
+    let last = NONE
+    for user in users(k, id) {
+        // A user of several operands stands several times, next to each other.
+        if user == last || !p.needed[user.to_u64()] { continue }
+        last = user
+        let i = user.to_u64()
+        let op = f.ops[i]
+        if op.kind is .Phi { u.phi = true; u.address = false; continue }
+        for n in 0..op.args.len() {
+            if op.args[n].raw != id { continue }
+            let (times, sometimes) = mention(f, k, i, n)
+            let folded = p.mode[i] == .Fold
+            u.times += times.to_u32() * (if folded { p.times[i].to_u32() } else { 1 })
+            u.sometimes = u.sometimes || sometimes || (folded && p.sometimes[i])
+            u.address = u.address && (match op.kind {
+                .Load { .. } | .Store { .. } => n == 0
+                _ => folded && p.address[i]
+            })
+            u.moment = if folded && !(op.kind is .Call { .. }) { p.moment[i] } else { user }
+            if !folded { u.statement = user } else if p.sites[i].len() == 1 { u.statement = p.sites[i][0] }
+            u.level = std.num.max(u.level, p.level[i] + 1)
+        }
+    }
+    u
+}
+
+priv fn own(mut p: Plan, id: u32) {
+    p.mode[id.to_u64()] = .Own
+    p.size[id.to_u64()] = 1
+}
+
+priv fn fold(f: core.Func, k: Facts, mut p: Plan, id: u32, u: Uses) {
+    let i = id.to_u64()
+    p.mode[i] = .Fold
+    p.times[i] = u.times.to_u16()
+    p.sometimes[i] = u.sometimes
+    p.address[i] = u.address
+    p.level[i] = u.level
+    let sites: Vec<u32> = []
+    let last = NONE
+    for user in users(k, id) {
+        if user == last || !p.needed[user.to_u64()] || f.ops[user.to_u64()].kind is .Phi { continue }
+        last = user
+        if p.mode[user.to_u64()] == .Own {
+            if !sites.contains(user) { sites.push(user) }
+        } else {
+            for s in p.sites[user.to_u64()] { if !sites.contains(s) { sites.push(s) } }
+        }
+    }
+    for s in sites { p.size[s.to_u64()] += 1 }
+    p.sites[i] = move sites
+    if u.times == 1 { p.moment[i] = u.moment }
+}
+
+/// Whether something that depends on memory, or a call, may move from its place to where the one use is evaluated.
+priv fn may_move(f: core.Func, k: Facts, p: Plan, id: u32, u: Uses) -> bool {
+    if u.times != 1 || u.sometimes || u.phi || u.moment == NONE { return false }
+    let m = u.moment.to_u64()
+    f.ops[m].block == f.ops[id.to_u64()].block && p.barrier[id.to_u64()] >= k.place[m] && room(p, u)
+}
+
+priv fn room(p: Plan, u: Uses) -> bool {
+    u.level < DEEPEST && (u.statement == NONE || p.size[u.statement.to_u64()] < LARGEST)
+}
+
+priv fn decide(f: core.Func, g: Graph, k: Facts, mut p: Plan, id: u32) {
+    let i = id.to_u64()
+    let op = f.ops[i]
+    match op.kind {
+        .Param { .. } | .Entry { .. } | .Undefined | .Phi => { own(mut p, id); return }
+        // Its After, if it has one, decided already.
+        .Call { .. } => { if p.mode[i] != .Fold { own(mut p, id) }; return }
+        _ => {}
+    }
+    if happens(op.kind) { own(mut p, id); return }
+    if is_constant(op.kind) { p.mode[i] = .Fold; return }
+    let u = uses_of(f, k, p, id)
+    match op.kind {
+        .After { .. } => { decide_after(f, k, mut p, id, u); return }
+        _ if can_fault(op.kind) => {
+            if natural(op.bits) && !needs_trap(f, k, i) && may_move(f, k, p, id, u) && !p.calls[u.moment.to_u64()] {
+                p.reads[u.moment.to_u64()] = true
+                fold(f, k, mut p, id, u)
+            } else { own(mut p, id) }
+            return
+        }
+        _ => {}
+    }
+    if u.phi || u.times > MOST_COPIES.to_u32() || !room(p, u) { own(mut p, id); return }
+    // Not into a loop: it would be computed again and again.
+    let nice = u.times == 1 && u.statement != NONE
+        && g.depth[f.ops[u.statement.to_u64()].block.index()] <= g.depth[op.block.index()]
+    let cheap = match op.kind {
+        .ZeroExtend | .SignExtend | .Extract { from: 0 } => true
+        .Binary { op: .Add } => u.address
+        .Binary { op: .Subtract } | .Binary { op: .ShiftLeft } | .Binary { op: .Multiply } =>
+            u.address && constant(f, op.args[1].raw).is_some()
+        _ => false
+    }
+    if nice || cheap { fold(f, k, mut p, id, u) } else { own(mut p, id) }
+}
+
+/// The value of a call. If only one After reads it, the call is printed where that one is, else it gets a variable.
+priv fn decide_after(f: core.Func, k: Facts, mut p: Plan, id: u32, u: Uses) {
+    let call = f.ops[id.to_u64()].args[0]
+    let readers: u64 = 0
+    let last = NONE
+    for r in users(k, call.raw) {
+        if r != last && p.needed[r.to_u64()] { readers += 1 }
+        last = r
+    }
+    if readers != 1 {
+        if u.phi || u.times > MOST_COPIES.to_u32() || !room(p, u) { own(mut p, id) } else { fold(f, k, mut p, id, u) }
+        return
+    }
+    let one = Uses { times: 1, address: false, moment: id, statement: id, level: 1 }
+    // Nothing that the call could change, or be too late for, may stand between it and where it goes.
+    let near = u.moment != NONE && p.event[id.to_u64()] >= k.place[u.moment.to_u64()]
+    if near && may_move(f, k, p, id, u) && !p.reads[u.moment.to_u64()] && !p.calls[u.moment.to_u64()] {
+        fold(f, k, mut p, id, u)
+        one = Uses { address: false, level: u.level + 1, ..u }
+    } else {
+        own(mut p, id)
+    }
+    p.calls[one.moment.to_u64()] = true
+    // Decided here, because the After is what stands for the use.
+    let i = call.index()
+    p.mode[i] = .Fold
+    p.times[i] = 1
+    p.level[i] = one.level
+    p.sites[i] = [one.statement]
+    p.moment[i] = one.moment
+}

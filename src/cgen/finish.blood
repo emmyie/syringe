@@ -1,0 +1,206 @@
+namespace cgen
+
+/// Give every variable a name and a key. The answer is the names of the parameters, in order.
+///
+/// A key says what a variable is and not what it is called, so it stays the same when anything gets another name.
+priv fn name_variables(mut m: Maker, mut n: Names) -> Vec<u32> {
+    let entry = m.f.entry
+    let parameters: Vec<u32> = []
+    let count = if m.f.signature is .Some(s) { s.params.len() } else { 0 }
+    m.called = Vec.filled(m.h.variables.len(), NONE)
+    for i in 0..count {
+        let index = add_name(mut n, "a${i + 1}", .Local, .Local { of: entry, key: (1u64 << 56) | i })
+        parameters.push(index)
+        for v in 0..m.h.variables.len() { if m.h.variables[v].param == .Some(i.to_u32()) { m.called[v] = index } }
+    }
+    let used: Map<u64, u64> = Map.new()
+    let counters: u64 = 0
+    let numbers: u64 = 0
+    let pointers: u64 = 0
+    for v in 0..m.h.variables.len() {
+        if m.called[v] != NONE { continue }
+        // Where the first instruction lies that makes one of its values, counted from the start of the function.
+        let first: u64 = 0xffff_ffff
+        for o in m.h.variables[v].members {
+            let s = m.f.sources[m.f.ops[o.to_u64()].source.index()]
+            if s.len() > 0 { first = std.num.min(first, s[0].offset.wrapping_sub(entry.offset) & 0xffff_ffff) }
+        }
+        let again = used.lookup(first) ?? 0
+        let _ = used.insert(first, again + 1)
+        let key = (3u64 << 56) | (first << 16) | (again & 0xffff)
+        let base = if is_counter(m, v) {
+            counters += 1
+            if counters <= 6 { ["i", "j", "k", "l", "m", "n"][counters - 1].clone() } else { "i$counters" }
+        } else if is_pointer(m.types[v]) { pointers += 1; "p$pointers" } else { numbers += 1; "v$numbers" }
+        m.called[v] = add_name(mut n, base, .Local, .Local { of: entry, key })
+    }
+    parameters
+}
+
+/// Moves on by a constant in a loop.
+priv fn is_counter(m: Maker, v: u64) -> bool {
+    if is_pointer(m.types[v]) || m.types[v] == .Bool { return false }
+    for o in m.h.variables[v].members {
+        let op = m.f.ops[o.to_u64()]
+        if !(op.kind is .Binary { op: .Add } | .Binary { op: .Subtract }) || constant(m.f, op.args[1].raw).is_none() { continue }
+        if m.h.of[op.args[0].index()] == v.to_u32() && m.f.ops[op.args[0].index()].kind is .Phi { return true }
+    }
+    false
+}
+
+priv fn semicolon(mut p: Page) { mark(mut p, ";") }
+
+/// Join everything: types, declarations, the head of the function, its variables and its statements.
+priv fn finish(m: Maker, t: Vec<Statement>, root: u32, top: Vec<u32>, parameters: Vec<u32>, labels: Map<u32, u32>) -> core.Code
+    fails { core.Refused } {
+    let p = Page { tokens: [], source: 0 }
+    head(mut p, m, parameters)
+    for o in m.objects { if o.stack { slot_text(mut p, m, o) } }
+    for v in top {
+        new_line(mut p, 1)
+        type_before(mut p, m.types[v.to_u64()])
+        name(mut p, m, m.called[v.to_u64()])
+        semicolon(mut p)
+    }
+    if p.tokens[p.tokens.len() - 1].text == ";" { new_line(mut p, 0) }
+    statements_text(mut p, m, t, root, labels)?
+    p.source = 0
+    new_line(mut p, 0)
+    mark(mut p, "}")
+    new_line(mut p, 0)
+    let all = Page { tokens: [], source: 0 }
+    declarations(mut all, m, p.tokens)
+    for x in move p.tokens { all.tokens.push(x) }
+    let warnings = m.f.warnings.clone()
+    add_warnings(m, mut warnings)
+    let signature = m.f.signature.clone() ?? core.Signature {
+        params: [], result: .None, variadic: false, stops: false, kept: [], origin: .Inferred }
+    core.Code {
+        name: m.names.list[m.externs[0].name.to_u64()].text.clone(), signature, tokens: all.tokens, refs: m.names.refs.clone(),
+        warnings, sources: m.f.sources.clone(),
+    }
+}
+
+priv fn head(mut p: Page, m: Maker, parameters: Vec<u32>) {
+    result_text(mut p, m.externs[0].proto.result)
+    name(mut p, m, m.externs[0].name)
+    mark(mut p, "(")
+    if parameters.len() == 0 { say(mut p, "void", .Type) }
+    for n in 0..parameters.len() {
+        if n > 0 { mark(mut p, ","); space(mut p) }
+        type_before(mut p, m.externs[0].proto.params[n])
+        name(mut p, m, parameters[n])
+    }
+    mark(mut p, ")")
+    space(mut p)
+    mark(mut p, "{")
+}
+
+priv fn slot_text(mut p: Page, m: Maker, o: Object) {
+    new_line(mut p, 1)
+    type_before(mut p, .Int { bits: o.elem.bits, signed: o.elem.signed })
+    name(mut p, m, o.name)
+    if o.array {
+        mark(mut p, "[")
+        say(mut p, "${o.size / (o.elem.bits / 8).to_u64()}", .Number)
+        mark(mut p, "]")
+    }
+    if o.aligned > 1 { space(mut p); say(mut p, "__attribute__((aligned(${o.aligned})))", .Keyword) }
+    if o.cleared { say(mut p, if o.array { " = {0}" } else { " = 0" }, .Punctuation) }
+    semicolon(mut p)
+}
+
+const LOOSE_BITS: [u16; 4] = [16, 32, 64, 128]
+
+/// What stands before the function: the types that may lie anywhere, and what is defined elsewhere.
+priv fn declarations(mut p: Page, m: Maker, later: Vec<core.Token>) {
+    let outside = Page { tokens: [], source: 0 }
+    for o in m.objects {
+        if o.stack { continue }
+        if o.code {
+            let there = false
+            for x in m.externs { if x.name == o.name { there = true } }
+            if there { continue }
+        }
+        if o.data.len() > 0 {
+            keyword(mut outside, "static")
+            space(mut outside)
+            if o.only_read { keyword(mut outside, "const"); space(mut outside) }
+            say(mut outside, elem_text(o.elem), .Type)
+            space(mut outside)
+            name(mut outside, m, o.name)
+            table_text(mut outside, o)
+            semicolon(mut outside)
+            new_line(mut outside, 0)
+            continue
+        }
+        keyword(mut outside, "extern")
+        space(mut outside)
+        if o.code { say(mut outside, "void", .Type) } else {
+            say(mut outside, elem_text(o.elem), .Type)
+        }
+        space(mut outside)
+        name(mut outside, m, o.name)
+        if o.code { mark(mut outside, "()") } else if o.array { mark(mut outside, "[]") }
+        semicolon(mut outside)
+        new_line(mut outside, 0)
+    }
+    for i in 1..m.externs.len() {
+        let x = m.externs[i]
+        keyword(mut outside, "extern")
+        space(mut outside)
+        if x.proto.words.len() > 0 {
+            word_text(mut outside, x.proto.words[0])
+            if !std.text.contains(x.proto.words[0], "*") { space(mut outside) }
+        } else { result_text(mut outside, x.proto.result) }
+        name(mut outside, m, x.name)
+        parameters(mut outside, x.proto)
+        if x.proto.stops { space(mut outside); say(mut outside, "__attribute__((noreturn))", .Keyword) }
+        semicolon(mut outside)
+        new_line(mut outside, 0)
+    }
+    for bits in LOOSE_BITS {
+        for s in [false, true] {
+            let short = elem_text(Elem { bits, signed: s, loose: true, kept: false })
+            let long = elem_text(Elem { bits, signed: s, loose: true, kept: true })
+            let used = false
+            for x in outside.tokens { used = used || (x.kind == .Type && (x.text == short || x.text == long)) }
+            for x in later { used = used || (x.kind == .Type && (x.text == short || x.text == long)) }
+            if !used { continue }
+            keyword(mut p, "typedef")
+            space(mut p)
+            say(mut p, integer_text(bits, s), .Type)
+            space(mut p)
+            say(mut p, short, .Type)
+            space(mut p)
+            say(mut p, "__attribute__((aligned(1), may_alias))", .Keyword)
+            semicolon(mut p)
+            new_line(mut p, 0)
+        }
+    }
+    library_types(mut p, m)
+    for x in move outside.tokens { p.tokens.push(x) }
+    if p.tokens.len() > 0 { new_line(mut p, 0) }
+}
+
+priv fn add_warnings(m: Maker, mut out: Vec<core.Warning>) {
+    for b in m.g.order {
+        for id in m.f.blocks[b.to_u64()].ops {
+            let op = m.f.ops[id.index()]
+            if !m.p.needed[id.index()] || !(op.kind is .Undefined) { continue }
+            let s = m.f.sources[op.source.index()]
+            let at = if s.len() > 0 { s[0] } else { m.f.entry }
+            out.push(core.Warning { at, text: "uses a value that the processor leaves open; it is 0 here" })
+        }
+    }
+    for o in m.objects {
+        if o.doubt {
+            let what = m.names.list[o.name.to_u64()].text
+            out.push(core.Warning { at: m.f.entry, text: "takes the constants in $what to begin there, so its index must not be negative" })
+        }
+        if o.cleared {
+            let what = m.names.list[o.name.to_u64()].text
+            out.push(core.Warning { at: m.f.entry, text: "reads $what, which nothing has written; it is 0 here" })
+        }
+    }
+}

@@ -1,0 +1,181 @@
+namespace cgen
+
+// Functions of the C library. Compilers know many of them by heart and want them declared as the standard does, word for
+// word. The types here change nothing about a call: they are taken only if they are as wide as what the signature
+// says, and every pointer gets a cast unless it is a void * on one side.
+
+/// A pointer to something that has no name here. No other type is equal to it, so its uses all get a cast.
+priv const ODD: Elem = Elem { bits: 1, signed: true, loose: true, kept: false }
+
+/// Integer types beyond those of the language, with what they are on Linux.
+priv const INTEGERS: [(str, str, u16, bool); 24] = [
+    ("size_t", "", 64, false), ("wchar_t", "__WCHAR_TYPE__", 32, true), ("wint_t", "unsigned int", 32, false),
+    ("ssize_t", "long", 64, true), ("off_t", "long", 64, true), ("time_t", "long", 64, true), ("clock_t", "long", 64, true),
+    ("pid_t", "int", 32, true), ("uid_t", "unsigned int", 32, false), ("gid_t", "unsigned int", 32, false),
+    ("mode_t", "unsigned int", 32, false), ("id_t", "unsigned int", 32, false), ("idtype_t", "unsigned int", 32, false),
+    ("useconds_t", "unsigned int", 32, false), ("socklen_t", "unsigned int", 32, false), ("in_addr_t", "unsigned int", 32, false),
+    ("speed_t", "unsigned int", 32, false), ("clockid_t", "int", 32, true), ("nl_item", "int", 32, true),
+    ("pthread_key_t", "unsigned int", 32, false), ("nfds_t", "unsigned long", 64, false), ("dev_t", "unsigned long", 64, false),
+    ("pthread_t", "unsigned long", 64, false), ("wctype_t", "unsigned long", 64, false),
+]
+
+/// Names for pointers.
+priv const HANDLES: [(str, str); 4] = [
+    ("locale_t", "typedef struct __locale_struct *locale_t;"), ("iconv_t", "typedef void *iconv_t;"),
+    ("timer_t", "typedef void *timer_t;"), ("sighandler_t", "typedef void (*sighandler_t)(int);"),
+]
+
+/// What the type is here, or nothing if a call with it is not understood: a double, a struct, a va_list.
+priv fn type_of_word(word: view str) -> Option<Ty> {
+    if word == "void *" || word == "const void *" { return .Some(.Pointer { to: VOID }) }
+    if std.text.contains(word, "*") { return .Some(.Pointer { to: ODD }) }
+    for (n, _) in HANDLES { if word == n { return .Some(.Pointer { to: ODD }) } }
+    for (n, _, bits, sign) in INTEGERS { if word == n { return .Some(.Int { bits, signed: sign }) } }
+    match word {
+        "bool" => .Some(.Bool)
+        "int" | "int32_t" => .Some(signed(32))
+        "unsigned int" | "uint32_t" => .Some(unsigned(32))
+        "uint16_t" => .Some(unsigned(16))
+        "long" | "long long" | "intptr_t" => .Some(signed(64))
+        "unsigned long" | "unsigned long long" => .Some(unsigned(64))
+        _ => .None
+    }
+}
+
+/// The declaration of a library function, if this signature can be a call of it.
+priv fn library_proto(l: core.LibraryFunction, s: core.Signature) -> Option<Proto> {
+    if s.params.len() < l.params.len() || (!l.variadic && s.params.len() != l.params.len()) { return .None }
+    let out = Proto { result: .None, params: [], words: [l.result.clone()], variadic: l.variadic, stops: s.stops || l.stops }
+    for n in 0..l.params.len() {
+        let Some(t) = type_of_word(l.params[n]) else { return .None }
+        if ty_bits(t) != carrier_bits(s.params[n]) { return .None }
+        out.params.push(t)
+        out.words.push(l.params[n].clone())
+    }
+    if l.result != "void" {
+        let Some(t) = type_of_word(l.result) else { return .None }
+        if s.result is .Some(r) { if ty_bits(t) < carrier_bits(r) { return .None } }
+        out.result = .Some(t)
+    } else if s.result.is_some() { return .None }
+    .Some(out)
+}
+
+priv fn carrier_bits(c: core.Carrier) -> u16 { if c.bits == 1 { 1 } else { container(c.bits) } }
+
+/// The library's idea of every function called here, by the number of the call.
+priv fn find_library(im: core.Image, known: core.Known, mut m: Maker) {
+    let seen: Map<str, u32> = Map.new()
+    for c in 0..m.f.calls.len() {
+        m.library.push(NONE)
+        if m.f.calls[c].signature.is_none() { continue }
+        let name = match m.f.calls[c].to {
+            .Import { index } => if index.to_u64() < im.imports.len() { im.imports[index.to_u64()].name.clone() } else { "" }
+            .Function { at } => known_name(im, known, at)
+            .Value => ""
+        }
+        if name.len() == 0 { continue }
+        if seen.lookup(name) is .Some(i) { m.library[c] = i; continue }
+        let index = NONE
+        if core.library(name) is .Some(l) {
+            m.known.push(l)
+            index = (m.known.len() - 1).to_u32()
+        }
+        let _ = seen.insert(name, index)
+        m.library[c] = index
+    }
+}
+
+/// Print text constants as such where they go to a library function that takes text. Not if it could give the address
+/// back, or keep it in a place that is looked at later: two equal texts need not have one address.
+priv fn find_texts(im: core.Image, mut m: Maker) {
+    for b in m.g.order.clone() {
+        for id in m.f.blocks[b.to_u64()].ops.clone() {
+            let .Call { index } = m.f.ops[id.index()].kind else { continue }
+            let c = index.to_u64()
+            if m.library[c] == NONE { continue }
+            let l = m.known[m.library[c].to_u64()]
+            let Some(s) = m.f.calls[c].signature else { continue }
+            if library_proto(l, s).is_none() || std.text.contains(l.result, "*") { continue }
+            let keeps = false
+            for w in l.params { if std.text.contains(w, "**") { keeps = true } }
+            if keeps || l.name == "setenv" || l.name == "putenv" || l.name == "openlog" { continue }
+            for n in 0..l.params.len() {
+                if l.params[n] != "const char *" { continue }
+                let a = m.f.ops[id.index()].args[n].index()
+                let .Global { at } = m.f.ops[a].kind else { continue }
+                let Some(bytes) = text_at(im, at) else { continue }
+                m.texts.push(bytes)
+                m.text_of[a] = (m.texts.len() - 1).to_u32()
+            }
+        }
+    }
+}
+
+/// The text at an address that nothing changes: letters, digits, signs and line ends up to a 0.
+priv fn text_at(im: core.Image, at: core.Addr) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    while out.len() < 4096 {
+        let Some(v) = im.constant(core.Addr { space: at.space, offset: at.offset.wrapping_add(out.len()) }, 1) else { return .None }
+        let c = v.to_u8()
+        if c == 0 { return .Some(out) }
+        if !(c >= 0x20 && c < 0x7f) && !(c >= 7 && c <= 13) && c != 0x1b && c < 0x80 { return .None }
+        out.push(c)
+    }
+    .None
+}
+
+/// A type as the library's table writes it, word by word.
+priv fn word_text(mut p: Page, word: view str) {
+    let bytes: [u8] = word
+    let i: u64 = 0
+    while i < bytes.len() {
+        let from = i
+        while i < bytes.len() && in_name(bytes[i]) { i += 1 }
+        if i > from {
+            let w: view str = word[from..i]
+            if w == "const" || w == "struct" { keyword(mut p, w) } else { say(mut p, w, .Type) }
+        } else {
+            if bytes[i] == 0x20 { space(mut p) } else { mark(mut p, word[i..i + 1]) }
+            i += 1
+        }
+    }
+}
+
+priv fn in_name(b: u8) -> bool { (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) || b == 0x5f }
+
+/// Say what the types in the library's declarations are, as far as the language does not. Of structs only that they are some.
+priv fn library_types(mut p: Page, m: Maker) {
+    let done: Set<str> = Set.new()
+    for x in m.externs {
+        for word in x.proto.words {
+            let bytes: [u8] = word
+            let i: u64 = 0
+            let tag = false
+            while i < bytes.len() {
+                let from = i
+                while i < bytes.len() && in_name(bytes[i]) { i += 1 }
+                if i == from { i += 1; continue }
+                let w = word[from..i].clone()
+                if w == "struct" { tag = true; continue }
+                let line = if tag { "struct $w;" } else { type_line(w) }
+                tag = false
+                if line.len() == 0 || done.contains(line) { continue }
+                word_text(mut p, line)
+                new_line(mut p, 0)
+                let _ = done.insert(line)
+            }
+        }
+    }
+}
+
+priv fn type_line(w: str) -> str {
+    for (n, line) in HANDLES { if w == n { return line.clone() } }
+    for (n, what, _, _) in INTEGERS { if w == n { return if what.len() == 0 { "" } else { "typedef $what $w;" } } }
+    match w {
+        "void" | "char" | "short" | "int" | "long" | "unsigned" | "signed" | "const" | "bool" | "float" | "double" => ""
+        "uint8_t" | "uint16_t" | "uint32_t" | "uint64_t" | "int8_t" | "int16_t" | "int32_t" | "int64_t" | "intptr_t" => ""
+        "FILE" => "typedef struct _IO_FILE FILE;"
+        "DIR" => "typedef struct __dirstream DIR;"
+        _ => "typedef struct $w $w;"
+    }
+}

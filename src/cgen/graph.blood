@@ -1,0 +1,109 @@
+/// From values to C text. The work is done in steps, each in its own file: graph and facts look, fold decides what
+/// becomes part of an expression, live and merge give values variables, types and objects say how these are declared,
+/// and express, statements and print make the text.
+namespace cgen
+
+const NONE: u32 = 0xffff_ffff
+
+/// The blocks that can be reached, with what later steps ask about them.
+priv struct Graph {
+    /// Reverse postorder: every block comes after its dominators.
+    order: Vec<u32>
+    /// Position in order, or NONE.
+    rank: Vec<u32>
+    /// The closest block that every path passes first. The first block is its own.
+    idom: Vec<u32>
+    /// How many loops a block is in.
+    depth: Vec<u32>
+}
+
+priv fn graph_of(f: core.Func) -> Graph {
+    let n = f.blocks.len()
+    let rank: Vec<u32> = Vec.filled(n, NONE)
+    let order: Vec<u32> = []
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let stack: Vec<(u32, u32)> = [(0, 0)]
+    seen[0] = true
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let (b, next) = stack[top]
+        if next.to_u64() < f.blocks[b.to_u64()].succs.len() {
+            stack[top] = (b, next + 1)
+            let s = f.blocks[b.to_u64()].succs[next.to_u64()].raw
+            if !seen[s.to_u64()] {
+                seen[s.to_u64()] = true
+                stack.push((s, 0))
+            }
+        } else {
+            order.push(b)
+            stack.truncate(top)
+        }
+    }
+    order.reverse()
+    for i in 0..order.len() { rank[order[i].to_u64()] = i.to_u32() }
+    let idom = dominators(f, order, rank)
+    let depth = loop_depths(f, order, rank, idom)
+    Graph { order, rank, idom, depth }
+}
+
+/// Cooper, Harvey and Kennedy: repeat until nothing changes.
+priv fn dominators(f: core.Func, order: Vec<u32>, rank: Vec<u32>) -> Vec<u32> {
+    let idom: Vec<u32> = Vec.filled(f.blocks.len(), NONE)
+    idom[0] = 0
+    let changed = true
+    while changed {
+        changed = false
+        for i in 1..order.len() {
+            let b = order[i].to_u64()
+            let new = NONE
+            for p in f.blocks[b].preds {
+                if idom[p.index()] == NONE { continue }
+                if new == NONE { new = p.raw; continue }
+                let x = p.raw
+                while x != new {
+                    while rank[x.to_u64()] > rank[new.to_u64()] { x = idom[x.to_u64()] }
+                    while rank[new.to_u64()] > rank[x.to_u64()] { new = idom[new.to_u64()] }
+                }
+            }
+            if idom[b] != new { idom[b] = new; changed = true }
+        }
+    }
+    idom
+}
+
+priv fn dominates(g: Graph, a: u32, b: u32) -> bool {
+    let x = b
+    while g.rank[x.to_u64()] > g.rank[a.to_u64()] { x = g.idom[x.to_u64()] }
+    x == a
+}
+
+/// Only used to choose the nicer of two right texts, so it may give up on very large functions.
+priv fn loop_depths(f: core.Func, order: Vec<u32>, rank: Vec<u32>, idom: Vec<u32>) -> Vec<u32> {
+    let depth: Vec<u32> = Vec.filled(f.blocks.len(), 0)
+    let mark: Vec<u32> = Vec.filled(f.blocks.len(), NONE)
+    let steps: u64 = 0
+    for h in order {
+        let work: Vec<u32> = []
+        for p in f.blocks[h.to_u64()].preds {
+            if rank[p.index()] == NONE { continue }
+            let x = p.raw
+            while rank[x.to_u64()] > rank[h.to_u64()] { x = idom[x.to_u64()]; steps += 1 }
+            if x == h && mark[p.index()] != h { mark[p.index()] = h; work.push(p.raw) }
+        }
+        if work.len() == 0 { continue }
+        let i: u64 = 0
+        while i < work.len() {
+            let b = work[i].to_u64()
+            i += 1
+            depth[b] += 1
+            if b == h.to_u64() { continue }
+            for p in f.blocks[b].preds {
+                if rank[p.index()] != NONE && mark[p.index()] != h { mark[p.index()] = h; work.push(p.raw) }
+            }
+        }
+        if mark[h.to_u64()] != h { depth[h.to_u64()] += 1 }
+        steps += work.len()
+        if steps > 20_000_000 { return depth }
+    }
+    depth
+}

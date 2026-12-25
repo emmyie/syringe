@@ -1,0 +1,201 @@
+// Every operator inside every other one, at every place: what is printed must read back as what was meant. The reader
+// here follows C's grammar and works on the text alone, so that it shares nothing with the printer.
+
+namespace cgen
+
+struct Reader { words: Vec<str>, at: u64 }
+
+const SIGNS: [str; 21] = ["<<=", ">>=", "++", "--", "&&", "||", "<<", ">>", "<=", ">=", "==", "!=", "->", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="]
+
+const LEVELS: [[str; 4]; 10] = [["||", "", "", ""], ["&&", "", "", ""], ["|", "", "", ""], ["^", "", "", ""], ["&", "", "", ""],
+    ["==", "!=", "", ""], ["<", "<=", ">", ">="], ["<<", ">>", "", ""], ["+", "-", "", ""], ["*", "/", "%", ""]]
+
+/// The longest sign first, as compilers do: a - -b is not a--b.
+fn words_of(text: str) -> Vec<str> {
+    let bytes: [u8] = text
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        let from = i
+        while i < bytes.len() && in_name(bytes[i]) { i += 1 }
+        if i > from { out.push(text[from..i].clone()); continue }
+        if bytes[i] == 0x20 { i += 1; continue }
+        let size: u64 = 1
+        for s in SIGNS { if size == 1 && i + s.len <= bytes.len() { if text[i..i + s.len] == s { size = s.len } } }
+        out.push(text[i..i + size].clone())
+        i += size
+    }
+    out
+}
+
+fn next(r: Reader) -> str { if r.at < r.words.len() { r.words[r.at].clone() } else { "" } }
+fn take(mut r: Reader) -> str { let w = next(r); r.at += 1; w }
+
+fn read_all(mut r: Reader) -> str {
+    let c = level(mut r, 0)
+    if next(r) != "?" { return c }
+    let _ = take(mut r)
+    let a = read_all(mut r)
+    let colon = take(mut r)
+    let b = read_all(mut r)
+    "[$c?$a$colon$b]"
+}
+
+fn level(mut r: Reader, n: u64) -> str {
+    if n == LEVELS.len() { return unary_part(mut r) }
+    let left = level(mut r, n + 1)
+    while true {
+        let w = next(r)
+        let mine = false
+        for s in LEVELS[n] { if s.len > 0 && s == w { mine = true } }
+        if !mine { break }
+        let _ = take(mut r)
+        let right = level(mut r, n + 1)
+        left = "[$left$w$right]"
+    }
+    left
+}
+
+fn unary_part(mut r: Reader) -> str {
+    let w = next(r)
+    if w == "!" || w == "~" || w == "-" || w == "&" || w == "*" || w == "++" || w == "--" {
+        let _ = take(mut r)
+        let x = unary_part(mut r)
+        return "[$w$x]"
+    }
+    if w == "(" && r.at + 1 < r.words.len() {
+        if r.words[r.at + 1] == "uint32_t" {
+            r.at += 3
+            let x = unary_part(mut r)
+            return "[cast $x]"
+        }
+    }
+    let x = take(mut r)
+    if x == "(" { x = read_all(mut r); r.at += 1 }
+    while true {
+        let s = next(r)
+        if s == "[" || s == "(" {
+            let _ = take(mut r)
+            let i = read_all(mut r)
+            let _ = take(mut r)
+            x = if s == "[" { "[$x at $i]" } else { "[$x of $i]" }
+        } else if s == "++" || s == "--" { let _ = take(mut r); x = "[$x then $s]" } else { break }
+    }
+    x
+}
+
+fn read(text: str) -> str {
+    let r = Reader { words: words_of(text), at: 0 }
+    let out = read_all(mut r)
+    if r.at != r.words.len() { "$out and more" } else { out }
+}
+
+/// A maker for a function of nothing, to hold nodes.
+fn empty_maker() -> Maker fails { core.Refused } {
+    let f = core.Func.new(core.Addr.at(0x40_1000))
+    let _ = f.add_block(.None)
+    f.ops.push(core.Op { kind: .Stop, bits: 0, args: [], block: core.BlockId.of(0), source: core.NO_SOURCE })
+    f.blocks[0].ops.push(core.OpId.of(0))
+    let g = graph_of(f)
+    let k = facts_of(f, g, [])
+    let p = plan_of(f, g, k)
+    let h = homes_of(mut f, mut g, mut p, k)?
+    Maker {
+        f, g, k, p, h, nodes: [], names: no_names(), words: [], texts: [], protos: [], externs: [], objects: [],
+        object: [], base: [], types: [], called: [], printed: [], text_of: [], known: [], library: [], source: 0,
+    }
+}
+
+struct Made { node: u32, meant: str }
+
+fn name_node(mut m: Maker, n: str) -> Made {
+    let index = add_name(mut m.names, n, .Local, .None)
+    let node = add(mut m, .Name { index }, [])
+    Made { node, meant: m.names.list[index.to_u64()].text.clone() }
+}
+
+const INFIX: [Infix; 18] = [.Multiply, .Divide, .Remainder, .Add, .Subtract, .Left, .Right, .Less, .LessEqual, .Greater, .GreaterEqual,
+    .Equal, .NotEqual, .And, .Xor, .Or, .Both, .Either]
+const PREFIX: [Prefix; 5] = [.Not, .Complement, .Minus, .Address, .Follow]
+const KINDS: u64 = 28
+
+/// Operation number k with x at place number at, and names at the other ones.
+fn some_operation(mut m: Maker, k: u64, at: u64, x: Made) -> Made {
+    let a = if at == 0 { Made { node: x.node, meant: x.meant.clone() } } else { name_node(mut m, "a") }
+    let b = if at == 1 { Made { node: x.node, meant: x.meant.clone() } } else { name_node(mut m, "b") }
+    if k < 18 {
+        let op = INFIX[k]
+        return Made { node: add(mut m, .Infix { op }, [a.node, b.node]), meant: "[${a.meant}${infix_text(op)}${b.meant}]" }
+    }
+    if k < 23 {
+        let op = PREFIX[k - 18]
+        let sign = match op { .Not => "!", .Complement => "~", .Minus => "-", .Address => "&", .Follow => "*" }
+        return Made { node: add(mut m, .Prefix { op }, [a.node]), meant: "[$sign${a.meant}]" }
+    }
+    match k {
+        23 => Made { node: add(mut m, .Cast { to: unsigned(32) }, [a.node]), meant: "[cast ${a.meant}]" }
+        24 => Made { node: add(mut m, .Index, [a.node, b.node]), meant: "[${a.meant} at ${b.meant}]" }
+        25 => Made { node: add(mut m, .Call, [a.node, b.node]), meant: "[${a.meant} of ${b.meant}]" }
+        _ => {
+            let c = if at == 2 { Made { node: x.node, meant: x.meant.clone() } } else { name_node(mut m, "c") }
+            Made { node: add(mut m, .Choose, [a.node, b.node, c.node]), meant: "[${a.meant}?${b.meant}:${c.meant}]" }
+        }
+    }
+}
+
+fn places(k: u64) -> u64 { if k < 18 || k == 24 || k == 25 { 2 } else if k < 24 { 1 } else { 3 } }
+
+fn text_of_page(p: Page) -> str {
+    let out = ""
+    for t in p.tokens { out.push(t.text) }
+    out
+}
+
+/// What reads back differently from what was meant, for every operation in every other one, three deep.
+fn misread() -> Vec<str> fails { core.Refused } {
+    let m = empty_maker()?
+    let wrong: Vec<str> = []
+    for inner in 0..KINDS - 1 {
+        for middle in 0..KINDS - 1 {
+            for at in 0..places(middle) {
+                // a && (b && c) is a && b && c: the same tests in the same order.
+                if inner == middle && inner >= 16 && inner < 18 && at == 1 { continue }
+                let start = name_node(mut m, "x")
+                let deep = some_operation(mut m, inner, 0, start)
+                let two = some_operation(mut m, middle, at, deep)
+                let outers: Vec<u64> = [3, 7, 20, 22, 23, 24]
+                for outer in outers {
+                    let all = some_operation(mut m, outer, 0, two)
+                    let p = Page { tokens: [], source: 0 }
+                    expression_text(mut p, m, all.node, 0)?
+                    let text = text_of_page(p)
+                    let back = read(text)
+                    if back != all.meant { wrong.push("$text reads as $back, not ${all.meant}") }
+                }
+                // As the target of a step.
+                let one = literal(mut m, 1, false)
+                for op in [Infix.Add, .Subtract, .Multiply] {
+                    let value = add(mut m, .Infix { op }, [two.node, one.node])
+                    let s = Statement { kind: .Set { to: two.node, value }, kids: [], source: 0, sets: NONE, declares: false, arms: [] }
+                    // Not printed as a step if it cannot be told that both are the same.
+                    if !same_node(m, two.node, two.node) { continue }
+                    let p = Page { tokens: [], source: 0 }
+                    set_text(mut p, m, s, two.node, value)?
+                    let text = text_of_page(p)
+                    let want = if op == .Multiply { "[${two.meant}" } else { "[${two.meant} then ${if op == .Add { "++" } else { "--" }}]" }
+                    let back = if op == .Multiply {
+                        if std.text.ends_with(text, " *= 1") { "[${read(text[0..text.len - 5].clone())}" } else { "no *= in $text" }
+                    } else { read(text) }
+                    if back != want { wrong.push("$text reads as $back, not $want") }
+                }
+            }
+        }
+    }
+    wrong
+}
+
+test "every operator in every other one reads back as it was meant" {
+    let r: Result<Vec<str>, core.Refused> = try { .Ok(misread()?) } catch { e => .Err(e) }
+    let first = match r { .Ok(w) => if w.len() == 0 { "" } else { "${w.len()} wrong: ${w[0]}" }, .Err(e) => e.reason.clone() }
+    assert first == ""
+}

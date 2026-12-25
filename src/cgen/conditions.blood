@@ -1,0 +1,177 @@
+namespace cgen
+
+// Conditions: values of one bit. As an expression they are 0 or 1, never anything else.
+
+/// Whether a value of one bit is 1, or 0 if negated.
+priv fn bit(mut m: Maker, op: core.OpId, negated: bool) -> Ex fails { core.Refused } {
+    let i = op.index()
+    if m.h.of[i] == NONE && m.p.mode[i] == .Fold {
+        if m.f.ops[i].kind is .Unary { .. } | .Binary { .. } | .Select | .Compare { .. } {
+            let before = m.source
+            m.source = m.f.ops[i].source.raw
+            m.printed[i] = std.num.min(m.printed[i], 60000) + 1
+            let e = test_of(mut m, i, negated)?
+            m.source = before
+            return e
+        }
+    }
+    let e = wanted(mut m, op, .Unsigned)?
+    if negated { denied(mut m, e) } else { e }
+}
+
+/// 1 for 0 and 0 for 1.
+priv fn denied(mut m: Maker, e: Ex) -> Ex {
+    if m.nodes[e.node.to_u64()].form is .Number { value, .. } { return literal(mut m, 1 - value, false) }
+    truth(add(mut m, .Prefix { op: .Not }, [e.node]))
+}
+
+priv fn test_of(mut m: Maker, i: u64, negated: bool) -> Ex fails { core.Refused } {
+    let args = m.f.ops[i].args.clone()
+    match m.f.ops[i].kind {
+        .Compare { op } => comparison(mut m, op, args[0], args[1], negated)?
+        .Unary { op: .Not } => bit(mut m, args[0], !negated)?
+        // In one bit, x and -x are the same.
+        .Unary { op: .Negate } => bit(mut m, args[0], negated)?
+        .Binary { op: .And } | .Binary { op: .Or } => {
+            // By De Morgan, a denied "and" is an "or" of the opposites. The second part has nothing that must happen:
+            // the plan keeps loads, divisions and calls out of it.
+            let both = (m.f.ops[i].kind is .Binary { op: .And }) != negated
+            let a = bit(mut m, args[0], negated)?
+            let b = bit(mut m, args[1], negated)?
+            truth(add(mut m, .Infix { op: if both { .Both } else { .Either } }, [a.node, b.node]))
+        }
+        .Binary { op: .Xor } | .Binary { op: .Add } | .Binary { op: .Subtract } => {
+            // In one bit, adding and subtracting are the same as exclusive or.
+            if constant(m.f, args[1].raw) is .Some(c) { return bit(mut m, args[0], (c == 1) != negated)? }
+            let a = bit(mut m, args[0], false)?
+            let b = bit(mut m, args[1], false)?
+            truth(add(mut m, .Infix { op: if negated { .Equal } else { .NotEqual } }, [a.node, b.node]))
+        }
+        .Select => {
+            let c = bit(mut m, args[0], false)?
+            let a = bit(mut m, args[1], negated)?
+            let b = bit(mut m, args[2], negated)?
+            choose(mut m, c, a, b, 1)
+        }
+        kind => {
+            // Operations that nobody writes for one bit.
+            let e = match kind {
+                .Unary { op } => unary(mut m, op, args[0], 1)?
+                .Binary { op } => binary(mut m, i, op, args[0], args[1], 1)?
+                _ => fail refuse("fault in Syringe: a condition without an expression")
+            }
+            let x = as_unsigned(mut m, e, 1)
+            if negated { denied(mut m, x) } else { x }
+        }
+    }
+}
+
+priv fn comparison(mut m: Maker, op: core.Compare, a: core.OpId, b: core.OpId, negated: bool) -> Ex fails { core.Refused } {
+    let w = m.f.ops[a.index()].bits
+    match op {
+        .Equal | .NotEqual => {
+            let what: Infix = if (op == .Equal) != negated { .Equal } else { .NotEqual }
+            let (x, y) = same_reading(mut m, a, b, w)?
+            compared(mut m, what, x, y)
+        }
+        .LessUnsigned | .LessEqualUnsigned | .LessSigned | .LessEqualSigned => {
+            let sign = op == .LessSigned || op == .LessEqualSigned
+            let strict = op == .LessUnsigned || op == .LessSigned
+            // Not a < b is a >= b. A constant goes to the right: 5 < x is x > 5.
+            let turn = is_fixed(m.f, a) && !is_fixed(m.f, b)
+            let what: Infix = match (strict, negated, turn) {
+                (true, false, false) => .Less
+                (true, false, true) => .Greater
+                (true, true, false) => .GreaterEqual
+                (true, true, true) => .LessEqual
+                (false, false, false) => .LessEqual
+                (false, false, true) => .GreaterEqual
+                (false, true, false) => .Greater
+                (false, true, true) => .Less
+            }
+            let l = if turn { b } else { a }
+            let r = if turn { a } else { b }
+            if !sign && same_pointers(m, l, r) {
+                let x = value(mut m, l)?
+                let y = value(mut m, r)?
+                return truth(add(mut m, .Infix { op: what }, [x.node, y.node]))
+            }
+            let x = wanted(mut m, l, if sign { .Signed } else { .Unsigned })?
+            let y = wanted(mut m, r, if sign { .Signed } else { .Unsigned })?
+            compared(mut m, what, x, y)
+        }
+        _ => {
+            let e = overflows(mut m, op, a, b, w)?
+            if negated { denied(mut m, e) } else { e }
+        }
+    }
+}
+
+/// Whether both are variables that are pointers of one type.
+priv fn same_pointers(m: Maker, a: core.OpId, b: core.OpId) -> bool {
+    let v = m.h.of[a.index()]
+    let u = m.h.of[b.index()]
+    v != NONE && u != NONE && is_pointer(m.types[v.to_u64()]) && m.types[v.to_u64()] == m.types[u.to_u64()]
+}
+
+/// Both sides read with a sign or both without, whichever takes fewer conversions.
+priv fn same_reading(mut m: Maker, a: core.OpId, b: core.OpId, w: u16) -> (Ex, Ex) fails { core.Refused } {
+    let x = value(mut m, a)?
+    if same_pointers(m, a, b) { return (x, value(mut m, b)?) }
+    if is_fixed(m.f, b) {
+        if is_pointer(x.ty) && constant(m.f, b.raw) is .Some(0) { return (x, literal(mut m, 0, false)) }
+        let n = number(mut m, x)
+        // Without a sign, unless only the other reading comes for free.
+        let want: Want = if !reads_unsigned(n, w) && reads_signed(n, w) { .Signed } else { .Unsigned }
+        let c = constant(m.f, b.raw) ?? 0
+        let y = if w == 8 && letter(c) {
+            Ex { node: add(mut m, .Character { value: c.to_u8() }, []), ty: INT, below: false, reach: 7 }
+        } else { constant_ex(mut m, b, want, false) }
+        return (as_wanted(mut m, n, w, want), y)
+    }
+    let y = value(mut m, b)?
+    let s = number(mut m, x)
+    let t = number(mut m, y)
+    let without = (if reads_unsigned(s, w) { 0u8 } else { 1 }) + (if reads_unsigned(t, w) { 0u8 } else { 1 })
+    let with = (if reads_signed(s, w) { 0u8 } else { 1 }) + (if reads_signed(t, w) { 0u8 } else { 1 })
+    let want: Want = if with < without { .Signed } else { .Unsigned }
+    let l = as_wanted(mut m, s, w, want)
+    (l, as_wanted(mut m, t, w, want))
+}
+
+/// Bytes that are more likely meant as a character.
+priv fn letter(c: u64) -> bool { c >= 0x20 && c < 0x7f }
+
+/// Whether an exact result does not fit w bits.
+priv fn overflows(mut m: Maker, op: core.Compare, a: core.OpId, b: core.OpId, w: u16) -> Ex fails { core.Refused } {
+    let what: Infix = match op {
+        .AddOverflowsUnsigned | .AddOverflowsSigned => .Add
+        .SubtractOverflowsSigned => .Subtract
+        _ => .Multiply
+    }
+    let sign = !(op == .AddOverflowsUnsigned || op == .MultiplyOverflowsUnsigned)
+    let x = wanted(mut m, a, if sign { .Signed } else { .Unsigned })?
+    let y = wanted(mut m, b, if sign { .Signed } else { .Unsigned })?
+    if natural(w) {
+        // Clang calls a function for this that only its own library has.
+        if w == 128 && what == .Multiply && sign { fail refuse("not supported yet: signed overflow of a 128-bit product") }
+        // These compute as if with numbers of any size, whatever the types of the operands are.
+        let nowhere = add(mut m, .Scratch { of: .Int { bits: w, signed: sign } }, [])
+        let name = match what { .Add => "__builtin_add_overflow", .Subtract => "__builtin_sub_overflow", _ => "__builtin_mul_overflow" }
+        return truth(call_word(mut m, name, [x.node, y.node, nowhere]))
+    }
+    let wide = if what == .Multiply { 2 * w } else { w + 1 }
+    if wide > 128 { fail refuse("not supported yet: overflow of a product of $w bits") }
+    // Computed in more bits, where it is exact. Moved up by half the range, a signed one fits if nothing is above w.
+    let sum = ring(mut m, what, x, y, wide, false)
+    let moved = if !sign { sum } else {
+        let half = if w <= 64 { literal(mut m, 1u64 << (w - 1).to_u32(), true) }
+            else { wide_literal(mut m, 1u64 << (w - 65).to_u32(), 0) }
+        ring(mut m, .Add, sum, half, wide, false)
+    }
+    let all = as_unsigned(mut m, moved, wide)
+    let by = literal(mut m, w.to_u64(), false)
+    let above = shift_right(mut m, all, by, w, wide)
+    let zero = literal(mut m, 0, false)
+    compared(mut m, .NotEqual, above, zero)
+}
