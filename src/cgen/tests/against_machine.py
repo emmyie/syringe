@@ -48,6 +48,8 @@ PRELUDE = """#include <stdint.h>
 CHUNKS = 2
 # Mistakes to put into cgen: what kind, then file, old text and new text. Each has to be noticed.
 PLANTS = {
+    "a part of an address taken for all of it": ("conditions.blood", "if w == 64 && is_pointer(x.ty)", "if is_pointer(x.ty)"),
+    "constants copied whose address counts": ("tables.blood", "if g.write && only_address(f, k, p, g, touches) {", "g.write = false\n    if false {"),
     "signed comparison without a sign": ("conditions.blood", "let sign = op == .LessSigned || op == .LessEqualSigned", "let sign = false"),
     "cast to a signed type dropped": ("maker.blood", "if natural(w) { return cast(mut m, e, signed(w)) }", "if natural(w) { return e }"),
     "cast to an unsigned type dropped": ("maker.blood", "if natural(w) { return cast(mut m, e, unsigned(w)) }", "if natural(w) { return e }"),
@@ -180,6 +182,16 @@ def told(code, line):
     return bool(found) and code[int(found[1]), found[2]].startswith("// open")
 
 
+def frame_matters(command, text, line):
+    """Whether this input depends on where the stack lies, which no program decides: asked of the machine, at 400 places."""
+    found = re.match(r"(\d+)[ab] input (\d+): ", line)
+    if not found or command[1] != "run" or int(found[1]) % 5:
+        return False
+    kept = re.findall(r"^I (\d+)$", re.search(rf"^#T {found[1]}\n(.*?)^#", text, re.M | re.S)[1], re.M)
+    said = subprocess.run([str(command[0]), "frame", found[1], kept[int(found[2]) - 1]], check=True, capture_output=True, text=True).stdout
+    return said == "matters\n"
+
+
 def batch(command, ways, totals, folder, without=frozenset()):
     folder.mkdir(parents=True, exist_ok=True)
     done = subprocess.run([str(c) for c in command], capture_output=True, text=True)
@@ -245,6 +257,9 @@ def batch(command, ways, totals, folder, without=frozenset()):
                     totals[f"faults not compared, {way}"] += int(line.split()[1])
                 elif "constant behind an argument" in line and told(code, line):
                     totals["constants go on, as the text says"] += 1
+                elif frame_matters(command, text, line):
+                    print(f"{way} {line.split(':')[0]}: depends on where the stack lies: not compared")
+                    totals["depends on where the stack lies"] += 1
                 else:
                     print(way, line)
                     failed = True

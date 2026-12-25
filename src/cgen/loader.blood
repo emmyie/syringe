@@ -1,0 +1,80 @@
+namespace cgen
+
+// Variables of the C library that the code reaches through a place where the loader writes their address: always in shared
+// libraries, and in programs built that way. Loading from such a place gives &stderr, whatever the file has there.
+
+/// A variable outside the program. Its address is not known, so in the function an address stands for it that nothing has.
+priv struct Outside { name: str, slot: core.Addr }
+
+const FIRST_STAND_IN: u64 = 0xffff_f000_0000_0000
+
+/// Put the variable's address where the code loads it. Only for variables whose type is known here, only if the program
+/// cannot change the place, and only if every use takes the variable as a whole or hands its address on. Anything else
+/// stays a load from the place, which is right too.
+priv fn outside_variables(im: core.Image, mut f: core.Func) -> Map<u64, Outside> {
+    let out: Map<u64, Outside> = Map.new()
+    let names: Map<u64, str> = Map.new()
+    for r in im.relocations {
+        let .Import { import, addend: 0 } = r.value else { continue }
+        if r.bytes != 8 || r.at.space != core.MEMORY || import.to_u64() >= im.imports.len() { continue }
+        let i = im.imports[import.to_u64()]
+        if i.kind is .Function || core.library_variable(i.name).is_none() || !is_settled(im, r.at) { continue }
+        let _ = names.insert(r.at.offset, legal(i.name))
+    }
+    if names.len() == 0 { return out }
+    let loads: Vec<(u64, u64)> = []
+    let bad: Set<u64> = Set.new()
+    for i in 0..f.ops.len() {
+        let op = f.ops[i]
+        for n in 0..op.args.len() {
+            let a = f.ops[op.args[n].index()]
+            let .Global { at } = a.kind else { continue }
+            if at.space != core.MEMORY { continue }
+            if !names.contains(at.offset) {
+                for by in 1..8u64 { let _ = bad.insert(at.offset.wrapping_sub(by)) }
+                continue
+            }
+            if op.kind is .Load { space: core.MEMORY } && op.bits == 64 { loads.push((i, at.offset)) } else { let _ = bad.insert(at.offset) }
+        }
+    }
+    let from: Map<u64, u64> = Map.new()
+    for (i, at) in loads { let _ = from.insert(i, at) }
+    for i in 0..f.ops.len() {
+        let op = f.ops[i]
+        for n in 0..op.args.len() {
+            let Some(at) = from.lookup(op.args[n].index()) else { continue }
+            let bits = ty_bits(type_of_shared(core.library_variable(names.lookup(at) ?? "") ?? ""))
+            let fine = match op.kind {
+                .Load { .. } => op.bits == bits
+                .Store { .. } => n == 1 || f.ops[op.args[1].index()].bits == bits
+                .Call { index } => !(f.calls[index.to_u64()].to is .Value) || n > 0
+                .Return | .Compare { .. } => true
+                _ => false
+            }
+            if !fine { let _ = bad.insert(at) }
+        }
+    }
+    let stands: Map<u64, u64> = Map.new()
+    for (i, at) in loads {
+        if bad.contains(at) { continue }
+        if !stands.contains(at) {
+            let _ = stands.insert(at, FIRST_STAND_IN + 4096 * stands.len())
+        }
+        let Some(place) = stands.lookup(at) else { continue }
+        if im.segment_of(core.Addr.at(place)).is_some() { continue }
+        f.ops[i].kind = .Global { at: core.Addr.at(place) }
+        f.ops[i].args = []
+        let _ = out.insert(place, Outside { name: names.lookup(at) ?? "", slot: core.Addr.at(at) })
+    }
+    out
+}
+
+/// Whether nothing but the loader ever writes there.
+priv fn is_settled(im: core.Image, at: core.Addr) -> bool {
+    let Some(n) = im.segment_of(at) else { return false }
+    let s = im.segments[n]
+    (!s.access.write || s.settled) && s.size - (at.offset - s.start.offset) >= 8
+}
+
+/// The name is the library's own, so nobody has to be told where it is.
+priv fn outside_name(mut n: Names, o: Outside) -> u32 { add_name(mut n, o.name, .Global, .Global { at: o.slot }) }

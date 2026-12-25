@@ -330,6 +330,8 @@ priv struct Group {
     /// Reached through an index or a pointer, so that it may be next to what the address says.
     loose: bool
     write: bool
+    /// Constants of which only the address counts: declared, and their values are not in the text.
+    outside: bool
     /// Goes into the text with its values.
     data: Vec<u8>
     /// If they are addresses of texts: the texts.
@@ -364,7 +366,8 @@ priv fn find_objects(im: core.Image, known: core.Known, places: core.Places, mut
     groups = join_tables(im, groups, touches)
     find_lists(m.f, m.g, m.p, mut groups, touches)?
     for g in mut groups { check_code(im, known, m.f, mut g, touches)? }
-    for g in mut groups { fill_table(im, places, m.f, m.k, mut g, touches)? }
+    for g in mut groups { fill_table(im, places, m.f, m.k, m.p, mut g, touches)? }
+    one_or_the_other(im, groups, touches)?
     for i in 0..groups.len() {
         let kept = may_be_shared(groups, i)
         let object = declare(im, known, m, groups[i], touches, kept, mut n)
@@ -585,7 +588,7 @@ priv fn group(im: core.Image, f: core.Func, touches: Vec<Touch>, mut ends: Vec<(
             || (s.symbol == NONE && !t.stack && groups[last - 1].symbol == NONE && s.start < until))
         if !same {
             groups.push(Group {
-                start: s.start, stack: t.stack, size: s.size, symbol: s.symbol, touches: [], loose: false, write: false, data: [], entries: [], why: "", list: false,
+                start: s.start, stack: t.stack, size: s.size, symbol: s.symbol, touches: [], loose: false, write: false, data: [], outside: false, entries: [], why: "", list: false,
             })
             until = s.start
         }
@@ -676,10 +679,16 @@ priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: 
     }
     let place = core.Addr { space: core.MEMORY, offset: g.start }
     let code = g.data.len() == 0 && !g.stack && size == 0 && im.executable(place)
+    // What the library's headers say about it.
+    let known_word = if g.stack || g.data.len() > 0 { "" } else if m.outside.lookup(g.start) is .Some(o) { core.library_variable(o.name) ?? "" }
+        else if g.symbol == NONE { "" } else { shared_word(im, im.symbols[g.symbol.to_u64()]) }
+    if size == 0 && !many && known_word.len > 0 { size = ty_bits(type_of_shared(known_word)).to_u64() / 8 }
     let aligned = size != 0 && g.start % size == 0 && (g.size == 0 || g.size % size == 0)
     if g.entries.len() > 0 { size = 8; even = true; aligned = true }
     // C has no way to write a number of 128 bits.
     let own = g.stack || g.data.len() > 0
+    // Nothing here ever reads or writes it.
+    let kept = kept && !g.outside
     // The most that the program itself can count on.
     let shown = if g.stack { stack_alignment(im, g.start) } else { std.num.min(lowest_bit(g.start), 16) }
     let counts = false
@@ -694,15 +703,15 @@ priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: 
     } else { Elem { kept, ..BYTE } }
     let array = !g.list && (g.data.len() > 0 || !plain || many || (g.size > size && g.size > 0) || (passed && size == 0))
     let name = if g.list { list_name(mut n, m.f.entry, g.start.to_i64()) } else if g.stack { stack_name(mut n, m.f.entry, g.start.to_i64(), array) } else {
-        if code { function_name(im, known, mut n, place) } else if g.data.len() > 0 { table_name(mut n, place) } else { global_name(im, mut n, place, g.symbol) }
+        if code { function_name(im, known, mut n, place) } else if g.data.len() > 0 { table_name(mut n, place) } else if m.outside.lookup(g.start) is .Some(o) { outside_name(mut n, o) } else { global_name(im, mut n, place, g.symbol) }
     }
-    let word = if g.symbol == NONE || kept || !plain || array { "" } else { shared_word(im, im.symbols[g.symbol.to_u64()]) }
+    let word = if kept || !plain || array { "" } else { known_word }
     if word.len > 0 && ty_bits(type_of_shared(word)) != elem.bits { word = "" }
     if word.len > 0 { elem.loose = false; if type_of_shared(word) is .Int { signed: s, .. } { elem.signed = s } }
     Object {
         word, start: g.start, stack: g.stack, size: g.size, elem, array, code, cleared: g.stack && read && !write && !passed, name,
         aligned: if own && (counts && (!plain || shown > size) || g.stack && !plain && size > 1) { shown } else { 0 },
-        list: g.list, data: g.data.clone(), entries: g.entries.clone(), only_read: !passed, why: g.why.clone(),
+        list: g.list, outside: g.outside, data: g.data.clone(), entries: g.entries.clone(), only_read: !passed, why: g.why.clone(),
     }
 }
 
