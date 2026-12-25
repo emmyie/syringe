@@ -9,21 +9,30 @@ namespace core
 //   m.set_register(loc, value)           arguments, as a caller would pass them
 //   match m.step_until(f, 100000) { .Returned { value } => ..., .Call { args, .. } => ..., ... }
 //
+// At a call stop the caller does what the callee would: m.clobber(f.calls[index].preserved), then the results into
+// their registers, then whatever it writes to memory; then step_until again.
+//
 // A Machine is made for one function. If the function changes, make a new one.
 //
-// The stack. At the first instruction the stack pointer is FRAME. In a function being run, m.register(arch.stack) at
-// a Call is what its code made it (stage Machine) or still FRAME (stage Ssa, where the code does not move it); the
-// callee would see it arch.call_pushes lower.
+// The stack. At the first instruction the stack pointer is entry_stack_pointer(arch), aligned as real code finds it.
+// In a function being run, m.register(arch.stack) at a Call is what its code made it (stage Machine) or still the
+// value at entry (stage Ssa, where the code does not move it); the callee would see it arch.call_pushes lower.
 //
-// Memory is empty apart from what is mapped: a frame of its own around FRAME, and whatever map and load_image add.
-// Anything else faults. What was never written reads as the image says, as zero, or, in the frame, as something that
-// depends on the seed; so does Kind.Undefined. A result that changes with the seed depends on what nobody has said.
+// Memory is empty apart from what is mapped: a frame of its own around the stack pointer, and whatever map and
+// load_image add. Anything else faults. What was never written reads as the image says, as zero, or, in the frame,
+// as something that depends on the seed. So do the registers that the caller has not set and Kind.Undefined. A
+// result that changes with the seed depends on what nobody has said.
 
-/// The stack pointer at the function's first instruction. The bytes around it are mapped.
-pub const FRAME: u64 = 0x7ffd_0000_0000
-/// How far the frame's memory goes below FRAME, and above it (return address and arguments on the stack).
+/// A multiple of 16 that the stack of a run lies below.
+const STACK_BASE: u64 = 0x7ffd_0000_0000
+/// How far the frame's memory goes below the stack pointer at entry, and above it (return address and arguments on
+/// the stack).
 pub const FRAME_BELOW: u64 = 0x10_0000
 pub const FRAME_ABOVE: u64 = 0x1_0000
+
+/// The stack pointer at the function's first instruction: a multiple of 16 where the call was made, less what the
+/// call pushed. Kind.Frame and arguments on the stack are counted from here.
+pub fn entry_stack_pointer(arch: Arch) -> u64 { STACK_BASE - arch.call_pushes.to_u64() }
 
 /// What a byte of mapped memory holds before anything is written to it.
 @derive(Copy, Eq, Show)
@@ -156,7 +165,13 @@ enum Running {
 pub struct Machine {
     priv big_endian: bool
     priv stack: Loc
+    /// The stack pointer at entry.
+    priv frame: u64
+    /// Where the flags lie, the registers of one bit.
+    priv flags: Vec<u32>
     priv registers: Vec<u8>
+    /// How many calls have stopped the machine since the reset.
+    priv calls: u64
     priv memory: Memory
     priv seed: u64
     priv steps: u64
@@ -184,14 +199,16 @@ pub fn Machine.new(f: Func, arch: Arch) -> Machine {
         words += words_for(std.num.min(f.ops[i].bits, WIDEST))
     }
     let slots: Vec<Vec<u64>> = if problem.len() == 0 { pred_slots(f) } else { [] }
+    let flags = [r.loc.offset for r in arch.registers if r.loc.bits == 1]
+    let frame = entry_stack_pointer(arch)
     let m = Machine {
-        big_endian: arch.big_endian, stack: arch.stack,
+        big_endian: arch.big_endian, stack: arch.stack, frame, flags, calls: 0,
         registers: Vec.filled(arch.register_bytes.to_u64(), 0u8),
         memory: Memory { regions: [], index: Map.new(), pages: [], keys: [] },
         seed: 0, steps: 0, place, values: Vec.filled(words, 0u64), block: 0, index: 0, running: .AtStart,
         slots, problem, moving: [],
     }
-    let _ = m.map(MEMORY, FRAME - FRAME_BELOW, FRAME_BELOW + FRAME_ABOVE, true, .Seeded)
+    let _ = m.map(MEMORY, frame - FRAME_BELOW, FRAME_BELOW + FRAME_ABOVE, true, .Seeded)
     m.reset(0)
     m
 }
@@ -228,19 +245,55 @@ fn pred_slots(f: Func) -> Vec<Vec<u64>> {
     out
 }
 
-/// Start over: all registers 0 but the stack pointer at FRAME, nothing written, at the first block. Mappings stay.
-/// seed decides what undefined values and unwritten memory of the Seeded fill hold.
+/// Start over: the stack pointer at its place, every other register holding something that depends on the seed (a
+/// flag 0 or 1), nothing written, at the first block. Mappings stay. seed also decides what undefined values and
+/// unwritten memory of the Seeded fill hold.
 pub fn Machine.reset(mut m: Machine, seed: u64) {
-    for i in 0..m.registers.len() { m.registers[i] = 0 }
-    let top = Bits.from_u64(FRAME, m.stack.bits)
+    m.seed = seed
+    m.calls = 0
+    m.scramble(Vec.filled(m.registers.len(), false))
+    let top = Bits.from_u64(m.frame, m.stack.bits)
     m.set_register(m.stack, top)
     m.memory.forget()
-    m.seed = seed
     m.steps = 0
     m.block = 0
     m.index = 0
     m.running = .AtStart
 }
+
+/// What a call may do to the registers: everything that is not in kept, except the stack pointer, now holds
+/// something that depends on the seed and on how many calls there have been (a flag 0 or 1). kept is
+/// Call.preserved. To be done at each call stop, before the results are set.
+pub fn Machine.clobber(mut m: Machine, kept: [Loc]) {
+    let spared = Vec.filled(m.registers.len(), false)
+    for l in kept { spare(mut spared, l) }
+    spare(mut spared, m.stack)
+    m.scramble(move spared)
+}
+
+fn spare(mut spared: Vec<bool>, l: Loc) {
+    for i in 0..(l.bits.to_u64() + 7) / 8 {
+        let at = l.offset.to_u64() + i
+        if at < spared.len() { spared[at] = true }
+    }
+}
+
+/// Fill the bytes that are not spared.
+fn Machine.scramble(mut m: Machine, move spared: Vec<bool>) {
+    let key = noise(m.seed, m.calls, 0x7265_6773)
+    let word: u64 = 0
+    for i in 0..m.registers.len() {
+        if i % 8 == 0 { word = std.rand.splitmix_mix(key.wrapping_add((i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))) }
+        if !spared[i] { m.registers[i] = (word >> (8 * (i % 8))).to_u8() }
+    }
+    for at in m.flags {
+        let i = at.to_u64()
+        if i < m.registers.len() && !spared[i] { m.registers[i] = m.registers[i] & 1 }
+    }
+}
+
+/// The stack pointer at the function's first instruction.
+pub fn Machine.entry_stack(m: Machine) -> u64 { m.frame }
 
 /// How many operations have run since the last reset.
 pub fn Machine.steps(m: Machine) -> u64 { m.steps }
@@ -427,7 +480,7 @@ fn Machine.read_param(mut m: Machine, f: Func, i: u64, k: u64) -> Option<Fault> 
     match carrier.place {
         .Register { loc } => m.keep(f, i, m.register(loc).resize(f.ops[i].bits)),
         .Stack { offset } => {
-            let at = Addr.at(FRAME + offset.to_u64())
+            let at = Addr.at(m.frame + offset.to_u64())
             match m.read(at, (f.ops[i].bits.to_u64() + 7) / 8) {
                 .Some(v) => m.keep(f, i, v.resize(f.ops[i].bits)),
                 .None => return .Some(.Load { at }),
@@ -452,7 +505,7 @@ fn Machine.step(mut m: Machine, f: Func, id: OpId) -> Option<Stop> {
         .Const { value } => m.keep_word(i, value),
         .Wide { index } => m.keep(f, i, Bits.from_words(f.wide[index.to_u64()], bits)),
         .Global { at } => m.keep_word(i, at.offset & low_mask(bits)),
-        .Frame { offset } => m.keep_word(i, FRAME.wrapping_add(offset.to_u64()) & low_mask(bits)),
+        .Frame { offset } => m.keep_word(i, m.frame.wrapping_add(offset.to_u64()) & low_mask(bits)),
         .Get { loc } | .After { loc } => m.keep(f, i, m.register(loc)),
         .Put { loc } => {
             let value = m.operand(f, f.ops[i].args[0])
@@ -479,6 +532,7 @@ fn Machine.step(mut m: Machine, f: Func, id: OpId) -> Option<Stop> {
             let target: Option<u64> = if first == 1 { .Some(m.word(f.ops[i].args[0])) } else { .None }
             let args = [m.operand(f, f.ops[i].args[k]) for k in first..f.ops[i].args.len()]
             m.index += 1
+            m.calls += 1
             return .Some(.Call { op: id, index, target, args })
         },
         .Intrinsic { index } => {
