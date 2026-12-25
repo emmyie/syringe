@@ -338,8 +338,8 @@ priv fn alike_elsewhere(text: str, symbols: bool, objects: [(u64, u64); 2]) -> (
     m1.load_image(new_im)
     for n in 0..16u64 {
         let inputs: Vec<u64> = [n % 2]
-        let a = run(mut m0, before, n % 7, inputs)
-        let b = run(mut m1, after, n % 7, inputs)
+        let a = run(mut m0, before, n, inputs)
+        let b = run(mut m1, after, n, inputs)
         if !equal_logs(a.log, b.log) { return ("differs elsewhere:\n$text\n$simplified", after) }
     }
     ("", after)
@@ -520,4 +520,118 @@ test "an index written as x + x has elements of 2" {
         let out = checked_with(address_function(text, "v7"), Rules.all(), two_objects(true, [(GLOBALS, 4), (GLOBALS + 16, 32)]), 20)
         assert naming(out.f, GLOBALS + 16) == 1
     }
+}
+
+/// A table of 16 bytes: the first round reads it through the number one element before it, the loop that counts
+/// down through the number that many further before it.
+priv fn peeled_table(table: u64, back: u64) -> str {
+    let near = table - 1
+    let far = table - back
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = const 0\n  v2:64 = const 15\n  v3:64 = const 1\n  v4:64 = global $near\n  v5:64 = global $far\n  v6:64 = and v0 v2\n  v7:1 = eq v6 v1\n  branch v7 b3 b1\nb1: preds b0\n  v8:64 = add v4 v6\n  v9:8 = load v8\n  v10:64 = zext v9\n  v11:1 = eq v6 v3\n  branch v11 b3 b2\nb2: preds b1 b2\n  v12:64 = phi v6 v17\n  v13:64 = phi v10 v16\n  v14:64 = add v12 v5\n  v15:8 = load v14\n  v18:64 = zext v15\n  v16:64 = add v13 v18\n  v17:64 = sub v12 v3\n  v19:1 = ne v17 v3\n  branch v19 b2 b3\nb3: preds b0 b1 b2\n  v20:64 = phi v1 v10 v16\n  return v20\n"
+}
+
+test "two numbers close together that the same index is added to reach one table" {
+    let table = GLOBALS + 32
+    for back in [2u64, 3] {
+        for symbols in [true, false] {
+            let im = test_image(false)
+            if symbols {
+                im.symbols.push(core.Symbol { name: "bytes", at: core.Addr.at(table), size: 16, kind: .Object, global: true })
+            }
+            let text = peeled_table(table, back)
+            let before = parsed(text.clone())
+            let after = parsed(text.clone())
+            let report = simplify_report(im, mut after, Rules.all(), true)
+            assert report.broken.len() == 0 && problems_of(after) == ""
+            // With a name the table itself, else the lower number: every read lies behind its start.
+            let start = if symbols { table } else { table - back }
+            let places: u64 = 0
+            for o in after.ops {
+                if o.kind is .Global { at } && at.offset != start { places += 1 }
+            }
+            assert places == 0
+            let m0 = core.Machine.new(before, core.x86_64())
+            let m1 = core.Machine.new(after, core.x86_64())
+            m0.load_image(test_image(false))
+            m1.load_image(test_image(false))
+            for n in 0..16u64 {
+                let a = run(mut m0, before, n, [n])
+                let b = run(mut m1, after, n, [n])
+                assert equal_logs(a.log, b.log)
+            }
+        }
+    }
+}
+
+test "a number that is also read where it points is not taken for one in front of an array" {
+    // A walk that steps before it reads, from one byte in front of a boundary: without the read at the number
+    // itself that could be the start minus one.
+    let number = GLOBALS + 27
+    let walk = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = global $number\n  v2:64 = const 1\n  v3:64 = const 0\n  jump b1\nb1: preds b0 b1\n  v4:64 = phi v1 v6\n  v5:64 = phi v3 v9\n  v6:64 = add v4 v2\n  v7:8 = load v6\n  v8:64 = zext v7\n  v9:64 = add v5 v8\n  v10:1 = lesss v9 v0\n  branch v10 b1 b2\nb2: preds b1\n  return v9\n"
+    let out = checked_with(walk, Rules.all(), placed_image(false), 20)
+    assert warned(out.f, "may stand for")
+    let read = std.text.replace(walk.clone(), "  jump b1\n", "  v11:64 = global $number\n  v12:8 = load v11\n  store v11 v12\n  jump b1\n")
+    let again = checked_with(read, Rules.all(), placed_image(false), 20)
+    assert !warned(again.f, "may stand for")
+}
+
+test "a stop value of a pointer that walks one of two arrays is said to be in doubt" {
+    let one = GLOBALS
+    let two = GLOBALS + 16
+    let stop = GLOBALS + 40
+    let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = global $one\n  v2:64 = global $two\n  v3:64 = const 0\n  v4:1 = eq v0 v3\n  v5:64 = select v4 v1 v2\n  v6:64 = global $stop\n  v7:64 = const 8\n  jump b1\nb1: preds b0 b1\n  v8:64 = phi v5 v11\n  v9:64 = phi v3 v12\n  v10:64 = load v8\n  v12:64 = add v9 v10\n  v11:64 = add v8 v7\n  v13:1 = ne v11 v6\n  branch v13 b1 b2\nb2: preds b1\n  return v12\n"
+    let im = test_image(false)
+    for start in [one, two] {
+        im.symbols.push(core.Symbol { name: "one_of_two", at: core.Addr.at(start), size: 8, kind: .Object, global: true })
+    }
+    let out = checked_with(text, Rules.all(), im, 4)
+    assert warned(out.f, "may stand for")
+}
+
+test "only a number close behind an array is the end of the walk through it" {
+    let start = GLOBALS
+    for (stop, its_own) in [(GLOBALS + 40, false), (GLOBALS + 208, true)] {
+        let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = global $start\n  v3:64 = const 0\n  v6:64 = global $stop\n  v7:64 = const 8\n  jump b1\nb1: preds b0 b1\n  v8:64 = phi v1 v11\n  v9:64 = phi v3 v12\n  v10:64 = load v8\n  v12:64 = add v9 v10\n  v11:64 = add v8 v7\n  v13:1 = ne v11 v6\n  branch v13 b1 b2\nb2: preds b1\n  return v12\n"
+        let im = test_image(false)
+        im.symbols.push(core.Symbol { name: "walked", at: core.Addr.at(start), size: 40, kind: .Object, global: true })
+        let after = parsed(text.clone())
+        let report = simplify_report(im, mut after, Rules.all(), true)
+        assert report.broken.len() == 0 && problems_of(after) == ""
+        let stays = false
+        for o in after.ops {
+            if o.kind is .Global { at } && at.offset == stop { stays = true }
+        }
+        assert stays == its_own
+    }
+}
+
+test "a step from an array is not added into its address" {
+    let array = GLOBALS + 32
+    let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = global $array\n  v2:64 = const 2\n  v3:64 = add v0 v1\n  v4:64 = sub v3 v2\n  v5:8 = load v4\n  v6:64 = zext v5\n  return v6\n"
+    let out = checked_with(text, Rules.all(), placed_image(false), 100)
+    for o in out.f.ops {
+        if o.kind is .Global { at } { assert at.offset == array }
+    }
+    // Numbers that are no places are added up as before.
+    let numbers = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = const 100\n  v2:64 = const 2\n  v3:64 = add v0 v1\n  v4:64 = sub v3 v2\n  return v4\n"
+    let added = checked_with(numbers, Rules.all(), placed_image(false), 100)
+    assert count_ops(added.f) { kind => kind is .Binary { .. } } == 1
+}
+
+test "a pointer that walks an object of one element is not an index into the one behind it" {
+    let start = GLOBALS
+    let stop = GLOBALS + 8
+    let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = global $start\n  v3:64 = const 0\n  v6:64 = global $stop\n  v7:64 = const 8\n  jump b1\nb1: preds b0 b1\n  v8:64 = phi v1 v11\n  v9:64 = phi v3 v12\n  v10:64 = load v8\n  v12:64 = add v9 v10\n  v11:64 = add v8 v7\n  v13:1 = ne v11 v6\n  branch v13 b1 b2\nb2: preds b1\n  return v12\n"
+    let im = two_objects(true, [(start, 8), (stop, 8)])
+    let out = checked_with(text, Rules.all(), im, 2)
+    assert out.f.warnings.len() == 0
+}
+
+test "a read that lies wholly in front of an object is not a read of it" {
+    // The number is the start of an object and everything read through it lies before that, where nothing is named.
+    let number = GLOBALS + 24
+    let below = "  v1:64 = global $number\n  v2:64 = const 1\n  v5:64 = and v0 v2\n  v6:64 = const 2\n  v7:64 = sub v5 v6\n  v8:64 = const 8\n  v9:64 = mul v7 v8\n  v3:64 = add v9 v1\n  v4:64 = load v3\n"
+    let text = address_function(below, "v4")
+    let out = checked_with(text, Rules.all(), two_objects(true, [(number, 8), (GLOBALS + 40, 8)]), 20)
+    assert warned(out.f, "may stand for")
 }

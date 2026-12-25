@@ -1,0 +1,343 @@
+/// Random loops that walk one of several small arrays lying next to each other, by pointers and by indexes, with the
+/// numbers that start and stop them before, in and behind the array, and the ways through the loop split and merged.
+/// Each is run as it is and, simplified, with the arrays somewhere else.
+namespace opt
+
+const ARRAYS: u64 = 3
+const ARRAY_BYTES: u64 = 16
+const APART: u64 = 0x70_0000
+
+/// One walk: the array, the size of its elements, the first element read, how far the next one is, how often the
+/// loop runs, and how many elements the pointer is off the element that is read.
+@derive(Copy)
+struct Shape {
+    array: u64
+    element: u64
+    first: i64
+    step: i64
+    times: u64
+    off: i64
+    /// The same index, 0 or 1 from the parameter, is added to the start and to the stop.
+    indexed: bool
+    /// The loop runs over a number that is added to a place, and not over a pointer; it starts at from elements.
+    by_index: bool
+    from: i64
+    /// The pointer or the index is kept in the frame.
+    in_frame: bool
+    /// Ways through the loop: 1, 2 or 4, and how they meet before the way back.
+    ways: u64
+    merge: u64
+}
+
+fn pick(seed: u64, k: u64, count: u64) -> u64 { roll(seed, k) % count }
+
+fn shape_of(seed: u64, symbols: bool) -> Shape {
+    let element = 1u64 << pick(seed, 0, 4)
+    let count = (ARRAY_BYTES / element).to_i64()
+    let indexed = pick(seed, 1, 3) == 0
+    let room = count - if indexed { 1 } else { 0 }
+    let down = pick(seed, 2, 2) == 0
+    let stride: i64 = if room >= 4 && pick(seed, 3, 4) == 0 { 2 } else { 1 }
+    let first = pick(seed, 4, room.to_u64()).to_i64()
+    let left = if down { first / stride } else { (room - 1 - first) / stride }
+    let times = 1 + pick(seed, 5, (left + 1).to_u64())
+    // Without names of objects only a pointer that stands on what it reads says which array is meant.
+    let off: i64 = if symbols { pick(seed, 6, 7).to_i64() - 3 } else { 0 }
+    let by_index = pick(seed, 11, 3) == 0
+    let signed_step = if down { 0 - stride } else { stride }
+    // An index that ends at 0, or starts at 0 or, where names tell the arrays apart, near it.
+    let from: i64 = if pick(seed, 12, 2) == 0 {
+        0 - signed_step * times.to_i64()
+    } else if symbols {
+        pick(seed, 13, 7).to_i64() - 3
+    } else {
+        0
+    }
+    Shape {
+        array: pick(seed, 7, ARRAYS), element, first, step: signed_step, times, off,
+        indexed: indexed && !by_index, by_index, from,
+        in_frame: pick(seed, 8, 4) == 0, ways: 1u64 << pick(seed, 9, 3), merge: pick(seed, 10, 3),
+    }
+}
+
+@overflow(wrap)
+fn as_bits(v: i64) -> u64 { v.to_u64() }
+
+/// The address of element n of the array, also before or behind it.
+@overflow(wrap)
+fn element_at(s: Shape, n: i64) -> u64 { GLOBALS + s.array * ARRAY_BYTES + (n * s.element.to_i64()).to_u64() }
+
+/// The blocks of one walk being written: for each the blocks that lead to it, and its lines.
+struct Blocks {
+    preds: Vec<Vec<u64>>
+    lines: Vec<str>
+    next: u64
+}
+
+fn Blocks.value(mut b: Blocks, block: u64, bits: u64, what: view str) -> str {
+    let name = "v${b.next}"
+    b.next += 1
+    b.lines[block].push("  $name:$bits = $what\n")
+    name
+}
+
+fn Blocks.block(mut b: Blocks) -> u64 {
+    b.preds.push([])
+    b.lines.push("")
+    b.lines.len() - 1
+}
+
+fn Blocks.branch(mut b: Blocks, from: u64, on: view str, yes: u64, no: u64) {
+    b.lines[from].push("  branch $on b$yes b$no\n")
+    b.preds[yes].push(from)
+    b.preds[no].push(from)
+}
+
+fn Blocks.jump(mut b: Blocks, from: u64, to: u64) {
+    b.lines[from].push("  jump b$to\n")
+    b.preds[to].push(from)
+}
+
+/// Splits the way from the block on bits of the parameter until there are so many, and returns the ends.
+fn split(mut b: Blocks, from: u64, ways: u64) -> Vec<u64> {
+    let ends: Vec<u64> = [from]
+    let bit: u64 = 1
+    while ends.len() < ways {
+        let next: Vec<u64> = []
+        let mask = b.value(0, 64, "const ${1u64 << bit}")
+        let zero = b.value(0, 64, "const 0")
+        for one in ends {
+            let part = b.value(one, 64, "and v0 $mask")
+            let on = b.value(one, 1, "ne $part $zero")
+            let yes = b.block()
+            let no = b.block()
+            b.branch(one, on, yes, no)
+            next.push(yes)
+            next.push(no)
+        }
+        ends = next
+        bit += 1
+    }
+    ends
+}
+
+/// The text of the walk as a function that returns the sum of what it reads.
+fn walk_text(s: Shape) -> str {
+    let b = Blocks { preds: [], lines: [], next: 1 }
+    let entry = b.block()
+    b.lines[entry].push("  v0:64 = param 0\n")
+    let head = b.block()
+    let out = b.block()
+    let zero = b.value(entry, 64, "const 0")
+    let stride = b.value(entry, 64, "const ${as_bits(s.step * s.element.to_i64())}")
+    let size = s.element.to_i64()
+    let last = s.step * s.times.to_i64()
+    let start = if s.by_index {
+        b.value(entry, 64, "const ${as_bits(s.from * size)}")
+    } else {
+        b.value(entry, 64, "global ${element_at(s, s.first - s.off)}")
+    }
+    let stop = if s.by_index {
+        b.value(entry, 64, "const ${as_bits((s.from + last) * size)}")
+    } else {
+        b.value(entry, 64, "global ${element_at(s, s.first - s.off + last)}")
+    }
+    let base = if s.by_index { b.value(entry, 64, "global ${element_at(s, s.first - s.off - s.from)}") } else { "" }
+    if s.indexed {
+        let one = b.value(entry, 64, "const 1")
+        let low = b.value(entry, 64, "and v0 $one")
+        let width = b.value(entry, 64, "const ${s.element}")
+        let index = b.value(entry, 64, "mul $low $width")
+        start = b.value(entry, 64, "add $start $index")
+        stop = b.value(entry, 64, "add $index $stop")
+    }
+    let slot = ""
+    if s.in_frame {
+        slot = b.value(entry, 64, "frame -16")
+        b.lines[entry].push("  store $slot $start\n")
+    }
+    b.jump(entry, head)
+    // The head: where the pointer is now, and the sum so far.
+    let p = "v${b.next}"
+    b.next += 1
+    let sum = "v${b.next}"
+    b.next += 1
+    let at = if s.in_frame { b.value(head, 64, "load $slot") } else { p.clone() }
+    let address = if s.by_index { b.value(head, 64, "add $base $at") } else { at.clone() }
+    if s.off != 0 {
+        let shift = b.value(entry, 64, "const ${as_bits(s.off * s.element.to_i64())}")
+        address = b.value(head, 64, "add $address $shift")
+    }
+    // The constants are written before the jump that ends the entry.
+    let read = b.value(head, s.element * 8, "load $address")
+    let wide = if s.element == 8 { read } else { b.value(head, 64, "zext $read") }
+    let more = b.value(head, 64, "add $sum $wide")
+    let ends = split(mut b, head, s.ways)
+    let moved: Vec<str> = []
+    // Where each way goes on to: the head itself, one block for all, or one for each pair and one behind them.
+    let meeting: Vec<u64> = []
+    if s.merge == 1 && ends.len() > 1 { meeting.push(b.block()) }
+    if s.merge == 2 && ends.len() == 4 {
+        for _ in 0..3 { meeting.push(b.block()) }
+    } else if s.merge == 2 && ends.len() == 2 {
+        meeting.push(b.block())
+    }
+    for n in 0..ends.len() {
+        let end = ends[n]
+        let q = b.value(end, 64, "add $at $stride")
+        if s.in_frame { b.lines[end].push("  store $slot $q\n") }
+        let on = b.value(end, 1, if n % 2 == 0 { "ne $q $stop" } else { "ne $stop $q" })
+        let to = if meeting.len() == 0 { head } else if meeting.len() == 1 { meeting[0] } else { meeting[n / 2] }
+        b.branch(end, on, to, out)
+        moved.push(q)
+    }
+    let back: Vec<str> = []
+    if meeting.len() == 0 {
+        back = moved
+    } else if meeting.len() == 1 {
+        back.push(merged_value(mut b, meeting[0], moved))
+        b.jump(meeting[0], head)
+    } else {
+        let first = merged_value(mut b, meeting[0], [moved[0].clone(), moved[1].clone()])
+        let second = merged_value(mut b, meeting[1], [moved[2].clone(), moved[3].clone()])
+        b.jump(meeting[0], meeting[2])
+        b.jump(meeting[1], meeting[2])
+        back.push(merged_value(mut b, meeting[2], [first, second]))
+        b.jump(meeting[2], head)
+    }
+    finished(b, s, head, out, p, sum, start, zero, more, back)
+}
+
+fn merged_value(mut b: Blocks, block: u64, values: Vec<str>) -> str {
+    if values.len() == 1 { return values[0].clone() }
+    let list = ""
+    for v in values { list.push(" $v") }
+    b.value(block, 64, "phi$list")
+}
+
+/// Puts the parts together: the phis of the head, the way out, and for every block who leads to it.
+fn finished(b: Blocks, s: Shape, head: u64, out: u64, p: str, sum: str, start: str, zero: str, more: str,
+    back: Vec<str>) -> str {
+    let pointers = start.clone()
+    let sums = zero.clone()
+    // With one value from all ways back, it stands once for each of the ways into the head.
+    let ways = b.preds[head].len() - 1
+    for n in 0..ways {
+        let from = if back.len() == 1 { 0 } else { n }
+        pointers.push(" ${back[from]}")
+        sums.push(" $more")
+    }
+    let phis = "  $sum:64 = phi $sums\n"
+    if !s.in_frame { phis = "  $p:64 = phi $pointers\n$phis" }
+    let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\n  slot -16 8\n"
+    for n in 0..b.lines.len() {
+        text.push("b$n:")
+        if b.preds[n].len() > 0 {
+            text.push(" preds")
+            for from in b.preds[n] { text.push(" b$from") }
+        }
+        text.push("\n")
+        if n == head { text.push(phis.clone()) }
+        if n == out {
+            text.push("  return $more\n")
+            continue
+        }
+        // What is added to the entry after it was closed belongs before its jump.
+        if n == 0 {
+            let jump = "  jump b$head\n"
+            text.push(std.text.replace(b.lines[n].clone(), jump.clone(), ""))
+            text.push(jump)
+            continue
+        }
+        text.push(b.lines[n].clone())
+    }
+    text
+}
+
+/// The three arrays, with their names or without.
+fn arrays_image(symbols: bool) -> core.Image {
+    let im = test_image(false)
+    if symbols {
+        for n in 0..ARRAYS {
+            let name = "array_$n"
+            let at = core.Addr.at(GLOBALS + n * ARRAY_BYTES)
+            im.symbols.push(core.Symbol { name, at, size: ARRAY_BYTES, kind: .Object, global: true })
+        }
+    }
+    im
+}
+
+/// The function and its memory with the arrays apart: every number that names a place in one of them goes with it,
+/// and where they were there is something else.
+fn placed_apart(mut f: core.Func, symbols: bool) -> core.Image {
+    let im = arrays_image(symbols)
+    let bytes: Vec<u8> = Vec.filled(ARRAYS * 0x200, 0x5au8)
+    for n in 0..ARRAYS {
+        for k in 0..ARRAY_BYTES { bytes[n * 0x200 + k] = im.segments[1].bytes[n * ARRAY_BYTES + k] }
+    }
+    for i in 0..f.ops.len() {
+        if f.ops[i].kind is .Global { at } && at.offset >= GLOBALS && at.offset - GLOBALS < ARRAYS * ARRAY_BYTES {
+            let from = at.offset - GLOBALS
+            let to = APART + from / ARRAY_BYTES * 0x200 + from % ARRAY_BYTES
+            f.ops[i].kind = .Global { at: core.Addr.at(to) }
+        }
+    }
+    for k in 0..DATA_SIZE { im.segments[1].bytes[k] = 0xaa }
+    im.segments.push(core.Segment {
+        start: core.Addr.at(APART), size: ARRAYS * 0x200, bytes: move bytes,
+        access: core.Access { read: true, write: true },
+    })
+    im
+}
+
+/// What one walk came to: 0 the same elsewhere and nothing said, 1 something was said, 2 silently different.
+struct Outcome {
+    came_to: u64
+    text: str
+}
+
+fn walked(seed: u64, symbols: bool) -> Outcome {
+    let shape = shape_of(seed, symbols)
+    let text = walk_text(shape)
+    let before = parsed(text.clone())
+    let after = parsed(text.clone())
+    let report = simplify_report(arrays_image(symbols), mut after, Rules.all(), false)
+    assert report.broken.len() == 0 && problems_of(after) == ""
+    let said = after.warnings.len() > 0
+    let simplified = shown(after)
+    let new_im = placed_apart(mut after, symbols)
+    let m0 = core.Machine.new(before, core.x86_64())
+    let m1 = core.Machine.new(after, core.x86_64())
+    m0.load_image(arrays_image(symbols))
+    m1.load_image(new_im)
+    for n in 0..8u64 {
+        let a = run(mut m0, before, n, [n])
+        let b = run(mut m1, after, n, [n])
+        if !equal_logs(a.log, b.log) {
+            let lost = "seed $seed differs elsewhere:\n$text\n$simplified"
+            return Outcome { came_to: if said { 1 } else { 2 }, text: lost }
+        }
+    }
+    Outcome { came_to: if said { 1 } else { 0 }, text: "" }
+}
+
+@timeout(ms: 600000)
+test "walks over neighbouring arrays stay right wherever the arrays lie, or say so" {
+    for symbols in [true, false] {
+        let said: u64 = 0
+        let first = ""
+        let wrong: u64 = 0
+        for seed in 0..1500u64 {
+            let o = walked(seed, symbols)
+            if o.came_to == 1 { said += 1 }
+            if o.came_to == 2 {
+                wrong += 1
+                if first == "" { first = o.text.clone() }
+            }
+        }
+        assert first == ""
+        // A warning on every one of them would say nothing. Without names of objects more stays open: a walk that
+        // counts up to zero can begin at any element.
+        assert said < if symbols { 75 } else { 375 }
+    }
+}
