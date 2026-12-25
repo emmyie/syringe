@@ -1,0 +1,353 @@
+namespace ssa
+
+// Which bits of a value the program made, and which can be left over from something that it never set. Registers hold
+// more than a function gives its caller: above a 16-bit result there is rubbish. How wide a result is depends on where
+// the rubbish starts, so every operation has to say exactly where it takes it, and where it gets rid of it.
+
+/// What is known of a value, bit by bit for the lowest 64. A bit of one is never two of zero, one and rubbish. What is in
+/// none of the three was given and can be anything.
+@derive(Copy, Eq)
+pub struct Given {
+    /// Bits that are certainly 0, and certainly 1, whatever the rubbish is.
+    zero: u64
+    one: u64
+    /// Bits that can depend on something that nobody set.
+    rubbish: u64
+    /// For the bits above the lowest 64, if there are any: whether one can be rubbish, and whether all are certainly 0.
+    high_rubbish: bool = false
+    high_zero: bool = true
+    /// Of the rubbish, what holds something given on another way that leads here, for the lowest 64 bits and for the others.
+    either_way: u64 = 0
+    high_either: bool = false
+    /// An address inside the program or the frame is in it. That only makes sense as a whole.
+    place: bool = false
+}
+
+priv fn anything(bits: u16) -> Given { Given { zero: 0, one: 0, rubbish: 0, high_zero: bits <= 64 } }
+
+priv fn only_rubbish(bits: u16) -> Given { Given { zero: 0, one: 0, rubbish: core.low_mask(bits), high_rubbish: bits > 64, high_zero: bits <= 64 } }
+
+priv fn just(value: u64, bits: u16) -> Given { Given { zero: core.low_mask(bits) & ~value, one: value & core.low_mask(bits), rubbish: 0 } }
+
+pub fn Given.is_clean(g: Given) -> bool { g.rubbish == 0 && !g.high_rubbish }
+
+/// The position above the highest bit that says something, for a value of this width.
+pub fn Given.extent(g: Given, bits: u16) -> u16 {
+    if bits > 64 && (g.high_either || (!g.high_zero && !g.high_rubbish)) { return bits }
+    bit_length(core.low_mask(bits) & ((~g.zero & ~g.rubbish) | g.either_way))
+}
+
+/// Whether there is rubbish below something that was given.
+pub fn Given.is_mixed(g: Given, bits: u16) -> bool { g.rubbish & ~g.either_way & core.low_mask(g.extent(bits)) != 0 || (g.high_rubbish && g.extent(bits) > 64) }
+
+/// How many bits a number has without the zeros in front, and how many zeros it ends with.
+priv fn bit_length(v: u64) -> u16 {
+    let n: u16 = 0
+    let step: u16 = 32
+    let rest = v
+    while step > 0 {
+        if rest >> step.to_u64() != 0 {
+            rest = rest >> step.to_u64()
+            n += step
+        }
+        step = step / 2
+    }
+    if rest != 0 { n + 1 } else { 0 }
+}
+
+priv fn zeros_below(v: u64) -> u16 { if v == 0 { 64 } else { bit_length(v & (~v).wrapping_add(1)) - 1 } }
+
+priv fn up(v: u64, by: u16) -> u64 { if by >= 64 { 0 } else { v << by.to_u64() } }
+priv fn down(v: u64, by: u16) -> u64 { if by >= 64 { 0 } else { v >> by.to_u64() } }
+
+/// Rubbish is only what is not known in spite of it.
+priv fn cleaned(g: Given) -> Given { Given { rubbish: g.rubbish & ~g.zero & ~g.one, either_way: 0, ..g } }
+
+/// Either of two values.
+priv fn either(a: Given, b: Given) -> Given {
+    Given {
+        zero: a.zero & b.zero, one: a.one & b.one, rubbish: a.rubbish | b.rubbish,
+        high_rubbish: a.high_rubbish || b.high_rubbish, high_zero: a.high_zero && b.high_zero, place: a.place || b.place,
+        either_way: a.either_way | b.either_way | (a.rubbish & ~b.rubbish & ~b.zero) | (b.rubbish & ~a.rubbish & ~a.zero),
+        high_either: a.high_either || b.high_either || (a.high_rubbish && !b.high_rubbish && !b.high_zero) || (b.high_rubbish && !a.high_rubbish && !a.high_zero),
+    }
+}
+
+/// What a call leaves above the bits that mean something.
+priv fn low_part(given: u16, bits: u16) -> Given {
+    if given >= bits { return anything(bits) }
+    Given { zero: 0, one: 0, rubbish: core.low_mask(bits) & ~core.low_mask(given), high_rubbish: bits > 64, high_zero: bits <= 64 }
+}
+
+/// a + b + carry, bit by bit: rubbish is carried on until two of the three that meet are known to be the same.
+priv fn sum(a: Given, b: Given, carry: bool, bits: u16) -> Given {
+    let out = Given { zero: 0, one: 0, rubbish: 0 }
+    // 0, 1, or 2 for a carry that is not known.
+    let c: u64 = if carry { 1 } else { 0 }
+    let bad = false
+    for n in 0..std.num.min(bits, 64).to_u64() {
+        let at = 1u64 << n
+        let x: u64 = if a.zero & at != 0 { 0 } else if a.one & at != 0 { 1 } else { 2 }
+        let y: u64 = if b.zero & at != 0 { 0 } else if b.one & at != 0 { 1 } else { 2 }
+        let rubbish = bad || (a.rubbish | b.rubbish) & at != 0
+        if x < 2 && y < 2 && c < 2 { if (x + y + c) % 2 == 1 { out.one = out.one | at } else { out.zero = out.zero | at } } else if rubbish { out.rubbish = out.rubbish | at }
+        let ones = (if x == 1 { 1u64 } else { 0 }) + (if y == 1 { 1u64 } else { 0 }) + (if c == 1 { 1u64 } else { 0 })
+        let zeros = (if x == 0 { 1u64 } else { 0 }) + (if y == 0 { 1u64 } else { 0 }) + (if c == 0 { 1u64 } else { 0 })
+        c = if ones >= 2 { 1 } else if zeros >= 2 { 0 } else { 2 }
+        bad = c == 2 && rubbish
+    }
+    out
+}
+
+priv fn inverted(a: Given) -> Given { Given { zero: a.one, one: a.zero, ..a } }
+
+priv fn multiplied(a: Given, b: Given, bits: u16) -> Given {
+    let all = core.low_mask(bits)
+    // A bit of one factor only reaches those from its own place on, further up by the zeros at the end of the other.
+    let from: u16 = 64
+    if a.rubbish != 0 { from = std.num.min(from, zeros_below(a.rubbish) + zeros_below(all & ~b.zero)) }
+    if b.rubbish != 0 { from = std.num.min(from, zeros_below(b.rubbish) + zeros_below(all & ~a.zero)) }
+    let end = bit_length(all & ~a.zero) + bit_length(all & ~b.zero)
+    let below = zeros_below(all & ~a.zero) + zeros_below(all & ~b.zero)
+    cleaned(Given { zero: all & (core.low_mask(std.num.min(below, 64)) | ~core.low_mask(end)), one: 0, rubbish: all & ~core.low_mask(from) })
+}
+
+priv fn shifted(op: core.Binary, a: Given, b: Given, by: Option<u64>, bits: u16) -> Given {
+    let all = core.low_mask(bits)
+    if by is .Some(count) {
+        let n: u16 = if op == .RotateLeft || op == .RotateRight { (count % bits.to_u64()).to_u16() } else { std.num.min(count, 64).to_u16() }
+        let left = if op == .RotateLeft { n } else { (bits - n % bits) % bits }
+        let sign = 1u64 << (bits - 1).to_u64()
+        let above = all & ~down(all, n)
+        return match op {
+            .ShiftLeft => Given { zero: all & (up(a.zero, n) | core.low_mask(n)), one: all & up(a.one, n), rubbish: all & up(a.rubbish, n) }
+            .ShiftRight => Given { zero: down(a.zero, n) | above, one: down(a.one, n), rubbish: down(a.rubbish, n) }
+            .ShiftRightSigned => Given {
+                zero: down(a.zero, n) | (if a.zero & sign != 0 { above } else { 0 }), one: down(a.one, n) | (if a.one & sign != 0 { above } else { 0 }),
+                rubbish: down(a.rubbish, n) | (if a.rubbish & sign != 0 { above } else { 0 }),
+            }
+            _ => Given {
+                zero: all & (up(a.zero, left) | down(a.zero, bits - left)), one: all & (up(a.one, left) | down(a.one, bits - left)),
+                rubbish: all & (up(a.rubbish, left) | down(a.rubbish, bits - left)),
+            }
+        }
+    }
+    let known = all & ~a.zero
+    let zero = match op {
+        .ShiftLeft => core.low_mask(zeros_below(known))
+        .ShiftRight => ~core.low_mask(bit_length(known))
+        .ShiftRightSigned => if bit_length(known) < bits { ~core.low_mask(bit_length(known)) } else { 0u64 }
+        _ => 0
+    } & all
+    let rubbish = if b.rubbish != 0 { all } else if a.rubbish == 0 { 0 } else {
+        match op {
+            .ShiftLeft => all & ~core.low_mask(zeros_below(a.rubbish))
+            .ShiftRight => core.low_mask(bit_length(a.rubbish))
+            .ShiftRightSigned => if bit_length(a.rubbish) == bits { all } else { core.low_mask(bit_length(a.rubbish)) }
+            _ => all
+        }
+    }
+    cleaned(Given { zero, one: 0, rubbish })
+}
+
+/// Of two operands of at most 64 bits.
+priv fn combined(op: core.Binary, a: Given, b: Given, by: Option<u64>, bits: u16) -> Given {
+    let all = core.low_mask(bits)
+    let clean = a.is_clean() && b.is_clean()
+    match op {
+        .Add => sum(a, b, false, bits)
+        .Subtract => sum(a, inverted(b), true, bits)
+        .Multiply => multiplied(a, b, bits)
+        .And => cleaned(Given { zero: a.zero | b.zero, one: a.one & b.one, rubbish: a.rubbish | b.rubbish })
+        .Or => cleaned(Given { zero: a.zero & b.zero, one: a.one | b.one, rubbish: a.rubbish | b.rubbish })
+        .Xor => Given { zero: (a.zero & b.zero) | (a.one & b.one), one: (a.zero & b.one) | (a.one & b.zero), rubbish: a.rubbish | b.rubbish }
+        .ShiftLeft | .ShiftRight | .ShiftRightSigned | .RotateLeft | .RotateRight => shifted(op, a, b, by, bits)
+        .DivideUnsigned | .RemainderUnsigned => {
+            // Neither is above the dividend, and a remainder is below the divisor.
+            let end = bit_length(all & ~a.zero)
+            if op == .RemainderUnsigned { end = std.num.min(end, bit_length(all & ~b.zero)) }
+            let most = core.low_mask(end)
+            Given { zero: all & ~most, one: 0, rubbish: if clean { 0 } else { most } }
+        }
+        .DivideSigned | .RemainderSigned => if clean { anything(bits) } else { only_rubbish(bits) }
+    }
+}
+
+/// The result of a comparison. Rubbish does not matter if what is known decides it already.
+priv fn compared_bits(op: core.Compare, a: Given, b: Given, bits: u16) -> Given {
+    if a.is_clean() && b.is_clean() { return anything(1) }
+    let all = core.low_mask(bits)
+    let (a_most, b_most) = (all & ~a.zero, all & ~b.zero)
+    let decided: Option<bool> = if bits > 64 { .None } else {
+        match op {
+            .Equal | .NotEqual => if (a.one & b.zero) | (a.zero & b.one) != 0 { .Some(op == .NotEqual) } else { .None }
+            .LessUnsigned => if a_most < b.one { .Some(true) } else if a.one >= b_most { .Some(false) } else { .None }
+            .LessEqualUnsigned => if a_most <= b.one { .Some(true) } else if a.one > b_most { .Some(false) } else { .None }
+            _ => .None
+        }
+    }
+    match decided { .Some(x) => just(if x { 1 } else { 0 }, 1), .None => only_rubbish(1) }
+}
+
+priv fn extracted(a: Given, from: u16, bits: u16) -> Given {
+    let all = core.low_mask(bits)
+    // Those of the lowest 64 that come from above the operand's lowest 64.
+    let above = if from >= 64 { all } else { all & ~down(u64.MAX, from) }
+    Given {
+        zero: (all & down(a.zero, from)) | (if a.high_zero { above } else { 0 }), one: all & down(a.one, from),
+        rubbish: (all & down(a.rubbish, from)) | (if a.high_rubbish { above } else { 0 }),
+        high_rubbish: bits > 64 && a.high_rubbish, high_zero: bits <= 64 || a.high_zero,
+        either_way: (all & down(a.either_way, from)) | (if a.high_either { above } else { 0 }), high_either: bits > 64 && a.high_either,
+    }
+}
+
+priv fn joined_parts(high: Given, high_bits: u16, low: Given, low_bits: u16) -> Given {
+    let all = core.low_mask(high_bits + low_bits)
+    // What of the upper part does not fit into the lowest 64 bits.
+    let cut: u16 = if low_bits >= 64 { 0 } else { 64 - low_bits }
+    let wide = high_bits + low_bits > 64
+    Given {
+        zero: all & (low.zero | up(high.zero, low_bits)), one: all & (low.one | up(high.one, low_bits)), rubbish: all & (low.rubbish | up(high.rubbish, low_bits)),
+        high_rubbish: wide && (low.high_rubbish || high.high_rubbish || down(high.rubbish, cut) != 0),
+        either_way: all & (low.either_way | up(high.either_way, low_bits)),
+        high_either: wide && (low.high_either || high.high_either || down(high.either_way, cut) != 0),
+        high_zero: !wide || (low.high_zero && high.high_zero && down(core.low_mask(high_bits) & ~high.zero, cut) == 0),
+    }
+}
+
+/// The operations that only move bits say themselves where those go that are given on some way. In what the others make
+/// from them, all rubbish counts for given on some way.
+priv fn given_by(im: core.Image, f: core.Func, plans: Vec<Plan>, known: Vec<Option<Given>>, id: core.OpId) -> Option<Given> {
+    let g = given_of(im, f, plans, known, id)?
+    if f.ops[id.index()].kind is .Phi | .Extract { .. } | .Concat | .ZeroExtend { return .Some(g) }
+    let sometimes = f.ops[id.index()].args.any { a => if known[a.index()] is .Some(x) { x.either_way != 0 || x.high_either } else { false } }
+    if sometimes { .Some(Given { either_way: g.rubbish, high_either: g.high_rubbish, ..g }) } else { .Some(g) }
+}
+
+/// What an operation makes from what is known of its operands. None as long as that is not known of all that it needs.
+priv fn given_of(im: core.Image, f: core.Func, plans: Vec<Plan>, known: Vec<Option<Given>>, id: core.OpId) -> Option<Given> {
+    let op = f.ops[id.index()]
+    let bits = op.bits
+    let all = core.low_mask(bits)
+    if op.kind == core.Kind.Phi {
+        let out: Option<Given> = .None
+        for a in op.args {
+            let Some(g) = known[a.index()] else { continue }
+            out = .Some(if out is .Some(had) { either(had, g) } else { g })
+        }
+        return out
+    }
+    let args: Vec<Given> = []
+    let clean = true
+    for a in op.args {
+        if f.ops[a.index()].bits == 0 { continue }
+        let g = known[a.index()]?
+        clean = clean && g.is_clean()
+        args.push(g)
+    }
+    let otherwise = if clean { anything(bits) } else { only_rubbish(bits) }
+    let from: u16 = if op.args.len() > 0 { f.ops[op.args[0].index()].bits } else { 0 }
+    .Some(match op.kind {
+        .Undefined => only_rubbish(bits)
+        .Entry { loc } => {
+            if loc.offset >= ON_STACK || starts_at(im.abi.integer_args, loc) || starts_at(im.abi.float_args, loc) { anything(bits) } else { only_rubbish(bits) }
+        }
+        .After { loc } => if f.ops[op.args[0].index()].kind is .Call { index } {
+            if plans[index.to_u64()].own { anything(bits) } else { low_part(result_bits(im, plans[index.to_u64()], loc), bits) }
+        } else { anything(bits) }
+        .Const { value } => {
+            let c = just(value, bits)
+            c.place = bits == im.arch.pointer_bits && !im.movable && im.segment_of(core.Addr.at(value)).is_some()
+            c
+        }
+        .Global { .. } | .Frame { .. } => Given { place: true, ..anything(bits) }
+        .Load { .. } | .Atomic { .. } | .CompareExchange { .. } => anything(bits)
+        .ZeroExtend => {
+            let a = args[0]
+            Given { zero: a.zero | (all & ~core.low_mask(from)), place: false, ..a }
+        }
+        .SignExtend => {
+            if from > 64 { return .Some(otherwise) }
+            let a = args[0]
+            let sign = 1u64 << (from - 1).to_u64()
+            let above = all & ~core.low_mask(from)
+            Given {
+                zero: a.zero | (if a.zero & sign != 0 { above } else { 0 }), one: a.one | (if a.one & sign != 0 { above } else { 0 }),
+                rubbish: a.rubbish | (if a.rubbish & sign != 0 { above } else { 0 }),
+                high_rubbish: bits > 64 && a.rubbish & sign != 0, high_zero: bits <= 64 || a.zero & sign != 0,
+            }
+        }
+        .Extract { from: first } => extracted(args[0], first, bits)
+        .Concat => joined_parts(args[0], from, args[1], f.ops[op.args[1].index()].bits)
+        .Select => {
+            let g = either(args[1], args[2])
+            // If nobody knows which, only what both agree on is given.
+            if args[0].is_clean() { g } else { Given { rubbish: all & ~g.zero & ~g.one, high_rubbish: bits > 64 && !g.high_zero, ..g } }
+        }
+        .Compare { op: compare } => compared_bits(compare, args[0], args[1], from)
+        .Unary { op: .Not } => Given { high_zero: bits <= 64, ..inverted(args[0]) }
+        .Unary { op: .Negate } if bits <= 64 => sum(just(0, bits), inverted(args[0]), true, bits)
+        .Unary { op: .CountOnes | .LeadingZeros | .TrailingZeros } => {
+            // At most the width, which is at most 512.
+            let most = all & core.low_mask(bit_length(bits.to_u64()))
+            Given { zero: all & ~most, one: 0, rubbish: if clean { 0 } else { most } }
+        }
+        .Unary { op: .ReverseBytes } if bits <= 64 => Given { zero: turned_round(args[0].zero, bits), one: turned_round(args[0].one, bits), rubbish: turned_round(args[0].rubbish, bits) }
+        .Binary { op: .And | .Or | .Xor } if bits > 64 => {
+            let g = combined(op_of(op.kind), args[0], args[1], .None, 64)
+            let both = args[0].high_zero && args[1].high_zero
+            let zero = if op_of(op.kind) == .And { args[0].high_zero || args[1].high_zero } else { both }
+            Given { high_zero: zero, high_rubbish: !zero && (args[0].high_rubbish || args[1].high_rubbish), ..g }
+        }
+        .Binary { op: binary } if bits <= 64 => {
+            let g = combined(binary, args[0], args[1], number_of(f, op.args[1]), bits)
+            if bits == im.arch.pointer_bits {
+                g.place = match binary { .Add | .And | .Or => args[0].place || args[1].place, .Subtract => args[0].place && !args[1].place, _ => false }
+            }
+            g
+        }
+        _ => otherwise
+    })
+}
+
+priv fn op_of(kind: core.Kind) -> core.Binary { if kind is .Binary { op } { op } else { .Xor } }
+
+priv fn turned_round(v: u64, bits: u16) -> u64 {
+    let out: u64 = 0
+    for n in 0..(bits / 8).to_u64() { out = (out << 8) | ((v >> (8 * n)) & 255) }
+    out
+}
+
+/// After so many changes everything that is still moving is taken for unknown, so that no loop counts up through all bits.
+priv const MOST_CHANGES: u8 = 8
+
+/// What is known of every value, to be sure of on every path and after any number of rounds.
+priv fn all_given(im: core.Image, f: core.Func, plans: Vec<Plan>) -> Vec<Given> {
+    let known: Vec<Option<Given>> = Vec.filled(f.ops.len(), .None)
+    let changes: Vec<u8> = Vec.filled(f.ops.len(), 0)
+    let users = Users.of(f)
+    let work: Vec<core.OpId> = []
+    for b in f.blocks { for id in b.ops { if f.ops[id.index()].bits > 0 { work.push(id) } } }
+    work.reverse()
+    while work.try_pop() is .Some(id) {
+        let op = id.index()
+        let Some(g) = given_by(im, f, plans, known, id) else { continue }
+        if known[op] is .Some(had) {
+            // Knowledge only gets less.
+            g = either(had, g)
+            if g == had { continue }
+            changes[op] += 1
+            if changes[op] >= MOST_CHANGES {
+                let bits = f.ops[op].bits
+                g = Given { place: g.place, ..(if g.is_clean() { anything(bits) } else { only_rubbish(bits) }) }
+                if known[op] == .Some(g) { continue }
+            }
+        }
+        known[op] = .Some(g)
+        for k in users.first[op]..users.first[op + 1] {
+            let u = users.list[k.to_u64()]
+            if f.ops[u.to_u64()].bits > 0 { work.push(core.OpId { raw: u }) }
+        }
+    }
+    [known[n] ?? anything(f.ops[n].bits) for n in 0..f.ops.len()]
+}

@@ -13,82 +13,6 @@ priv fn result_bits(im: core.Image, plan: Plan, loc: core.Loc) -> u16 {
     if first || float { loc.bits } else { 0 }
 }
 
-/// For each value how many of its low bits were given to it by the program, not left over from something else.
-priv fn defined_bits(im: core.Image, f: core.Func, plans: Vec<Plan>) -> Vec<u16> {
-    let known: Vec<u16> = [op.bits for op in f.ops]
-    let users = Users.of(f)
-    let work: Vec<core.OpId> = []
-    for b in f.blocks { for id in b.ops { if f.ops[id.index()].bits > 0 { work.push(id) } } }
-    work.reverse()
-    // Starts from everything and only goes down, by whole steps of rounded().
-    while work.try_pop() is .Some(id) {
-        let op = id.index()
-        let n = defined_after(im, f, plans, known, id)
-        if n >= known[op] { continue }
-        known[op] = n
-        for k in users.first[op]..users.first[op + 1] {
-            let u = users.list[k.to_u64()]
-            if f.ops[u.to_u64()].bits > 0 { work.push(core.OpId { raw: u }) }
-        }
-    }
-    known
-}
-
-/// The widest of the usual widths that is not wider than this.
-priv fn rounded_down(bits: u16) -> u16 {
-    if bits == 0 { return 0 }
-    if bits < 8 { return 1 }
-    let w: u16 = 8
-    while w * 2 <= bits { w = w * 2 }
-    w
-}
-
-priv fn defined_after(im: core.Image, f: core.Func, plans: Vec<Plan>, known: Vec<u16>, id: core.OpId) -> u16 {
-    let op = id.index()
-    let all = f.ops[op].bits
-    let least: u16 = 1024
-    let whole = true
-    for a in f.ops[op].args {
-        least = std.num.min(least, known[a.index()])
-        if known[a.index()] < f.ops[a.index()].bits { whole = false }
-    }
-    let n: u16 = match f.ops[op].kind {
-        .Undefined => 0
-        .Entry { loc } => {
-            if loc.offset >= ON_STACK || starts_at(im.abi.integer_args, loc) || starts_at(im.abi.float_args, loc) { return all }
-            0
-        }
-        .After { loc } => match f.ops[f.ops[op].args[0].index()].kind {
-            .Call { index } => {
-                if plans[index.to_u64()].own { return all }
-                let n = result_bits(im, plans[index.to_u64()], loc)
-                if n >= all { return all }
-                n
-            }
-            _ => return all
-        }
-        .Phi => if whole { return all } else { least }
-        .ZeroExtend | .SignExtend => if whole { return all } else { least }
-        .Concat => {
-            let low = f.ops[op].args[1].index()
-            if known[low] < f.ops[low].bits { known[low] } else if whole { return all } else { f.ops[low].bits + known[f.ops[op].args[0].index()] }
-        }
-        .Extract { from } => {
-            let had = known[f.ops[op].args[0].index()]
-            if had >= from + all { return all }
-            if had > from { had - from } else { 0 }
-        }
-        .Select | .Unary { op: .Not | .Negate } | .Binary { op: .Add | .Subtract | .Multiply | .And | .Or | .Xor } => if whole { return all } else {
-            if f.ops[op].kind == core.Kind.Select && known[f.ops[op].args[0].index()] == 1 {
-                std.num.min(known[f.ops[op].args[1].index()], known[f.ops[op].args[2].index()])
-            } else { least }
-        }
-        .Load { .. } | .Atomic { .. } | .CompareExchange { .. } => return all
-        _ => if whole { return all } else { 0 }
-    }
-    std.num.min(rounded_down(n), all)
-}
-
 /// What speaks for and against a function giving its caller something in one register.
 @derive(Copy)
 priv struct Evidence {
@@ -100,9 +24,17 @@ priv struct Evidence {
     perhaps: bool = false
     /// On some path something was computed from what nobody has set.
     murky: bool = false
-    /// The least that is defined, over the paths where anything is.
-    bits: u16 = 512
+    /// On some path the register holds rubbish above what the program put there.
+    rubbish: bool = false
+    /// The width that holds all that was given on any path, and that of the register, or 0 if nothing was given.
+    extent: u16 = 0
+    bits: u16 = 0
 }
+
+/// How wide the result is. Without rubbish it is all of the register: if the program fills it, nobody can tell whether
+/// that is meant. With rubbish it ends where the last bit is that says something. Never less, for whatever is cut off
+/// here is lost to the callers. What is given and not used costs nothing.
+priv fn Evidence.width(e: Evidence) -> u16 { if e.rubbish { std.num.min(rounded(std.num.max(e.extent, 8)), e.bits) } else { e.bits } }
 
 /// Whether a value was only made to check that the stack is unharmed: compilers keep a number in the thread's memory,
 /// save it in the frame and compare the two before the return, by subtracting or in some other way. By then the frame's
@@ -152,14 +84,15 @@ priv fn is_compared(f: core.Func, v: core.OpId) -> bool {
     false
 }
 
-priv fn evidence(f: core.Func, offered: Offered, defined: Vec<u16>, unset: Set<u32>, place: u64) -> Evidence {
+priv fn evidence(f: core.Func, offered: Offered, given: Vec<Given>, unset: Set<u32>, place: u64) -> Evidence {
     let out = Evidence {}
     for b in f.blocks {
         let id = b.ops[b.ops.len() - 1]
         if f.ops[id.index()].kind != core.Kind.Return { continue }
         let t = offer(offered, id, 1 + place)
         let v = f.ops[id.index()].args[1 + place]
-        let bits = std.num.min(defined[v.index()], f.ops[v.index()].bits)
+        let g = given[v.index()]
+        let bits = f.ops[v.index()].bits
         if only_guards(f, v) {
             out.nothing = true
             continue
@@ -169,13 +102,18 @@ priv fn evidence(f: core.Func, offered: Offered, defined: Vec<u16>, unset: Set<u
             out.nothing = true
             if unset.contains(v.raw) { continue }
         }
-        if bits < 8 {
+        let extent = if g.place { std.num.max(g.extent(bits), std.num.min(bits, 64)) } else { g.extent(bits) }
+        if !g.is_clean() && g.is_mixed(bits) { out.murky = true }
+        // A register whose low bits were set to 0 holds a number too.
+        if !g.is_clean() && extent == 0 && zeros_below(g.rubbish) < 8 {
             // Left alone, or computed from nothing: only the first says that there is no result.
             if !t.start && !t.lost { out.murky = true }
             continue
         }
         if t.only_here { out.meant = true } else if t.used || t.beside || t.result { out.perhaps = true }
-        out.bits = std.num.min(out.bits, bits)
+        out.rubbish = out.rubbish || !g.is_clean()
+        out.extent = std.num.max(out.extent, extent)
+        out.bits = std.num.max(out.bits, bits)
     }
     out
 }
@@ -187,7 +125,7 @@ priv fn evidence(f: core.Func, offered: Offered, defined: Vec<u16>, unset: Set<u
 /// also served for something else. Then nothing in the code tells a result from a leftover. It is reported as a result:
 /// the machine code does leave that value there, so a caller that ignores it loses nothing, while a caller that wants a
 /// value and gets none is wrong. For the same reason something computed from what nobody has set counts.
-priv fn gives(e: Evidence) -> bool { (e.bits < 512 && (e.meant || (e.perhaps && !e.nothing))) || (e.murky && !e.nothing) }
+priv fn gives(e: Evidence) -> bool { (e.bits > 0 && (e.meant || (e.perhaps && !e.nothing))) || (e.murky && !e.nothing) }
 
 /// The function's result, decided, with a warning if the code speaks for two answers. ends has the places that were
 /// looked at. The answer is a position in ends.reads and a width.
@@ -197,18 +135,18 @@ priv fn decide_result(im: core.Image, mut f: core.Func, plans: Vec<Plan>, offere
     let returns = f.blocks.filter { b => f.ops[b.ops[b.ops.len() - 1].index()].kind == core.Kind.Return }
     if returns.len() == 0 { return .None }
     let last = returns[0].ops[returns[0].ops.len() - 1]
-    let defined = defined_bits(im, f, plans)
-    let integer = if ends.integer is .Some(k) { evidence(f, offered, defined, unset, k) } else { Evidence {} }
-    let float = if ends.float is .Some(k) { evidence(f, offered, defined, unset, k) } else { Evidence {} }
+    let given = all_given(im, f, plans)
+    let integer = if ends.integer is .Some(k) { evidence(f, offered, given, unset, k) } else { Evidence {} }
+    let float = if ends.float is .Some(k) { evidence(f, offered, given, unset, k) } else { Evidence {} }
     if ends.second is .Some(k) {
-        let e = evidence(f, offered, defined, unset, k)
+        let e = evidence(f, offered, given, unset, k)
         if e.meant && !e.nothing && gives(integer) { warn(mut f, last, "the function may return more than one register") }
     }
     if float.meant && !float.nothing && integer.meant && !integer.nothing { warn(mut f, last, "the function may return more than one register") }
     if gives(float) && gives(integer) && !float.meant && !integer.meant { warn(mut f, last, "the function may return a floating-point number instead") }
     // Memory is copied and cleared through this register, more at a time than any number has. A function that gives back
     // such a thing would have made it for that alone. But a zero that also served as a number looks the same.
-    let copied = gives(float) && !float.meant && float.bits > im.arch.pointer_bits && float.bits < 512
+    let copied = gives(float) && !float.meant && float.width() > im.arch.pointer_bits
     if copied && !gives(integer) {
         warn(mut f, last, "the function may return the number that it leaves in the register for floating-point results")
         return .None
@@ -218,7 +156,7 @@ priv fn decide_result(im: core.Image, mut f: core.Func, plans: Vec<Plan>, offere
     let e = if chosen == ends.float { float } else { integer }
     if e.nothing { warn(mut f, last, "on some paths the function returns nothing that it has set") }
     if e.murky { warn(mut f, last, "what the function returns is made from something that nothing has set") }
-    .Some((k, if e.bits < 512 { e.bits } else { std.num.min(ends.reads[k].bits, im.arch.pointer_bits) }))
+    .Some((k, if e.bits > 0 { e.width() } else { std.num.min(ends.reads[k].bits, im.arch.pointer_bits) }))
 }
 
 /// Whether a function is the one that C's library calls: int main(int argc, char **argv, char **envp). The library hands

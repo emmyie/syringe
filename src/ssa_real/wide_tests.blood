@@ -4,6 +4,19 @@ namespace ssa_real
 //     SSA_FILES="/usr/bin/a /usr/bin/b" python3 tools/build.py test ssa_real -- -k "whole programs" --release --timeout 900 --show-output
 // One line for each function: its address, then what came of it, then what is said about it.
 
+/// Where a function returns 64 bits on one way and the 32 of a call on another, what the call left above them differs.
+/// Whether everything is the same if the result is said to have 32 bits.
+fn only_above(im: core.Image, before: core.Func, known: core.Known, after: core.Func) -> bool {
+    if !after.warnings.any({ w => w.text.starts_with("uses more of ") }) { return false }
+    let Some(s) = after.signature else { return false }
+    let Some(c) = s.result else { return false }
+    let short = before.clone()
+    let own = core.Signature { result: .Some(core.Carrier { bits: 32, ..c }), ..s.clone() }
+    try { ssa.convert(im, mut short, known, .Some(own))? } catch { core.Refused { .. } => return false }
+    let d = core.compare(before, written_out(im, short, below_all(short)), im.arch, 12, before.entry.offset)
+    d.difference == "" && d.compared > 0
+}
+
 /// Whether a callee that nobody knows seems to take something else at every call. The comparison looks for only one
 /// signature for each callee, so it cannot judge such a function.
 fn several_guesses(f: core.Func) -> bool {
@@ -141,7 +154,7 @@ fn look_at(path: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, core.Cpu } {
             for w in after.warnings { std.sys.Stdio.eprintln("  warns ${w.text}") }
             if bad.len() > 0 { "BAD ${bad[0]}" } else if c.difference != "" {
                 // Before, the run goes on behind a call that never returns, because nothing tells it so.
-                if c.difference.contains("after Event.Stopped") { "stops" } else if several_guesses(after) { "guesses ${c.difference}" } else { "DIFFERS ${c.difference}" }
+                if c.difference.contains("after Event.Stopped") { "stops" } else if only_above(im, before, known, after) { "same but for rubbish above the result" } else if several_guesses(after) { "guesses ${c.difference}" } else { "DIFFERS ${c.difference}" }
             } else if c.compared == 0 { "unseen" } else { "same" }
         } catch { core.Refused { reason } => "refused $reason" }
         if what.starts_with("BAD") || what.starts_with("DIFFERS") { wrong += 1 }
