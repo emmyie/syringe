@@ -20,6 +20,54 @@ priv fn address_at(im: core.Image, at: u64) -> Option<u64> {
     if v != 0 && im.segment_of(core.Addr.at(v)).is_some() { .Some(v) } else { .None }
 }
 
+/// Whether an index that is added in these terms steps from one word to the next.
+priv fn is_word_index(f: core.Func, terms: Vec<(u32, i64)>) -> bool {
+    for (t, by) in terms {
+        if by != 8 { return false }
+        let seen: Set<u32> = Set.new()
+        let work: Vec<u32> = [t]
+        while work.try_pop() is .Some(i) {
+            if !seen.insert(i) { continue }
+            if seen.len() > 50 { return false }
+            let o = f.ops[i.to_u64()]
+            match o.kind {
+                .Phi | .ZeroExtend | .SignExtend | .Extract { .. } => for a in o.args { work.push(a.raw) }
+                .Binary { op: .Add } => {
+                    if !(constant(f, o.args[1].raw) is .Some(1)) { return false }
+                    work.push(o.args[0].raw)
+                }
+                .Binary { op: .ShiftLeft } | .Binary { op: .Multiply } | .Binary { op: .And } => return false
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/// Whether a pointer that starts here only ever moves on by one word.
+priv fn is_word_walk(f: core.Func, k: Facts, op: u32) -> bool {
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [op]
+    while work.try_pop() is .Some(i) {
+        if !seen.insert(i) { continue }
+        if seen.len() > 50 { return false }
+        for u in users(k, i) {
+            let o = f.ops[u.to_u64()]
+            match o.kind {
+                .Phi => work.push(u)
+                .Binary { op: .Add } => {
+                    if !(constant(f, o.args[1].raw) is .Some(8)) { return false }
+                    work.push(u)
+                }
+                .Load { .. } => if o.bits != 64 { return false }
+                .Compare { .. } => {}
+                _ => return false
+            }
+        }
+    }
+    true
+}
+
 priv fn has_entries(im: core.Image, start: u64, count: u64) -> bool {
     let at = (start + 7) & 0xffff_ffff_ffff_fff8
     while at + 8 <= start + count {
@@ -33,8 +81,7 @@ priv fn text_or_empty(im: core.Image, at: u64) -> Option<u64> {
     if im.constant(core.Addr.at(at), 1) is .Some(0) { .Some(1) } else { text_size(im, at) }
 }
 
-/// How many bytes from here on are addresses of texts, or 0 between them. A table of texts goes no further than that,
-/// whatever an index into it could reach.
+/// How many bytes from here on are addresses of texts, or 0 between them.
 priv fn entry_run(im: core.Image, start: u64, end: u64) -> u64 {
     let at = start
     if start % 8 != 0 { return 0 }
@@ -80,26 +127,6 @@ priv fn entries_of(im: core.Image, places: core.Places, start: u64, count: u64) 
         out.push(.Some(text_at(im, there)?))
     }
     if any { .Some(Entries { texts: out, why }) } else { .None }
-}
-
-/// The texts are at other addresses than in the program. That is as good as long as they are read and handed on, and not
-/// if one is compared with an address from elsewhere or used as a number.
-priv fn check_entries(m: Maker) fails { core.Refused } {
-    for b in m.g.order {
-        for id in m.f.blocks[b.to_u64()].ops {
-            let op = m.f.ops[id.index()]
-            if !m.p.needed[id.index()] || !(op.kind is .Load { .. }) { continue }
-            let from: Option<u64> = .None
-            for o in origins(m.f, op.args[0]) {
-                let x = m.object[o.to_u64()]
-                if x != NONE { if m.objects[x.to_u64()].entries.len() > 0 { from = .Some(m.objects[x.to_u64()].start) } }
-            }
-            let Some(start) = from else { continue }
-            if op.bits != 64 || !only_reads(m, id.raw) {
-                fail refuse("not supported yet: constants without a name at 0x${hex(start)} with addresses in them, which are used as numbers")
-            }
-        }
-    }
 }
 
 /// Whether nothing depends on the address in a value itself, only on what lies there.

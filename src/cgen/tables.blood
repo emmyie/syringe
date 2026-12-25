@@ -227,7 +227,7 @@ priv fn text_size(im: core.Image, at: u64) -> Option<u64> {
 /// A constant that no symbol names and that no address in it needs to be filled in for.
 priv fn is_nameless(im: core.Image, at: core.Addr) -> bool {
     if at.space != core.MEMORY || im.constant(at, 1).is_none() || im.executable(at) { return false }
-    let one: Vec<Touch> = [Touch { op: 0, at: at.offset, home: at.offset, stack: false, size: 0, moving: false, even: true, write: false, extent: .Passed }]
+    let one: Vec<Touch> = [Touch { op: 0, at: at.offset, home: at.offset, stack: false, size: 0, moving: false, even: true, write: false, extent: .Passed, listed: false, step: 0 }]
     spots_of(im, one)[0].symbol == NONE
 }
 
@@ -258,6 +258,37 @@ priv fn only_address(f: core.Func, k: Facts, p: Plan, g: Group, touches: Vec<Tou
         }
     }
     true
+}
+
+/// How many bytes the elements from here on take that are step bytes apart: whole ones, as far as nothing else begins and
+/// they can be copied.
+priv fn elements_from(im: core.Image, places: core.Places, x: Touch, step: u64, end: u64) -> u64 {
+    let far = next_foreign(places, x.home, step, end)
+    let to = x.home & 0xffff_ffff_ffff_fff8
+    while to + 8 <= far {
+        if im.pointer(core.Addr.at(to)) is .Some(p) {
+            // What a table leads to is another object, if it is not one of its elements.
+            if p.offset > x.home && p.offset < far && (p.offset - x.home) % step != 0 { far = p.offset }
+        } else if im.constant(core.Addr.at(to), 8).is_none() { break }
+        to += 8
+    }
+    let all = std.num.min(to, far)
+    // Of the last element only what is read here has to be there.
+    if all < x.home + x.size { return 0 }
+    let whole = all - x.home - x.size
+    whole / step * step + x.size
+}
+
+/// The next address behind at that the program refers to and that is not in one of the elements that it also refers to:
+/// neither table[1] nor a field of it is the end of table.
+priv fn next_foreign(places: core.Places, at: u64, step: u64, end: u64) -> u64 {
+    let next = next_place(places, at, end)
+    let until = at
+    while next < end {
+        if (next - at) % step == 0 { until = next.wrapping_add(step) } else if next >= until { break }
+        next = next_place(places, next, end)
+    }
+    next
 }
 
 /// Constants are either copied into the text or declared. With both, the same place would have two addresses.
@@ -298,10 +329,17 @@ priv fn fill_table(im: core.Image, places: core.Places, f: core.Func, k: Facts, 
     }
     if g.write { fail refuse("not supported yet: $where whose address is used as a number") }
     let Some(end) = section_end(im, start) else { return }
-    let run = entry_run(im, g.start, end)
-    if run > 0 { end = g.start + run }
+    // A list of texts goes no further than its texts, if every word is met on the way.
+    let run: u64 = 0
+    let list = true
+    for t in g.touches { list = list && touches[t.to_u64()].listed }
+    if list { run = entry_run(im, g.start, end) }
+    let cut = run > 0 && g.start + run < end
+    if cut { end = g.start + run }
     let count: u64 = 0
     let why = ""
+    let step: u64 = 0
+    for t in g.touches { step = std.num.max(step, touches[t.to_u64()].step) }
     for t in g.touches {
         let x = touches[t.to_u64()]
         let from = x.at.wrapping_sub(g.start)
@@ -312,17 +350,23 @@ priv fn fill_table(im: core.Image, places: core.Places, f: core.Func, k: Facts, 
                 let all = end.wrapping_sub(g.start)
                 if all > MOST_BYTES || (run > 0 && next_place(places, x.home, end) < end) {
                     let s = stretch_from(im, places, x.home, end)
+                    if step > 8 { s.count = std.num.max(s.count, elements_from(im, places, x, step, end)) }
                     all = x.home.wrapping_sub(g.start).wrapping_add(s.count)
                     why = "an index into it may go further than the next address that the program refers to, where it ends here"
                 }
                 count = std.num.max(count, all)
+                if cut && next_place(places, x.home, end + 1) != end && why.len == 0 {
+                    why = "an index into it may go further than the texts in it"
+                }
             }
             .Passed => {
                 let s = stretch_from(im, places, x.at, end)
                 count = std.num.max(count, from.wrapping_add(s.count))
                 // A list of texts that ends with 0 says itself where it ends, and one that ends with the last text too.
                 let last = x.at + s.count
-                let closed = run > 0 && (last == end || (s.count >= 8 && im.constant(core.Addr.at(last - 8), 8) is .Some(0)))
+                // Only if the program goes on right there: {"red", 0, 5} is a structure.
+                let whole = s.count >= 8 && x.at % 8 == 0 && entry_run(im, x.at, last) == s.count
+                let closed = whole && im.constant(core.Addr.at(last - 8), 8) is .Some(0)
                 if why.len == 0 && !closed { why = s.why.clone() }
                 if why.len == 0 && leaves(f, k, x.op) { why = "its address goes to other parts of the program, which have it somewhere else" }
             }
@@ -338,7 +382,18 @@ priv fn fill_table(im: core.Image, places: core.Places, f: core.Func, k: Facts, 
     if count == 0 { return }
     if count > MOST_TABLE { fail refuse("not supported yet: $where, more than $MOST_TABLE bytes") }
     if has_entries(im, g.start, count) {
-        let Some(e) = entries_of(im, places, g.start, count) else { fail refuse("not supported yet: $where with addresses in them") }
+        let Some(e) = entries_of(im, places, g.start, count) else {
+            // Whole words, also where the first or the last use is in the middle of one.
+            let from = g.start & 0xffff_ffff_ffff_fff8
+            count = (count + (g.start - from) + 7) & 0xffff_ffff_ffff_fff8
+            if section_end(im, core.Addr.at(from)) != section_end(im, start) { fail refuse("not supported yet: $where with addresses in them") }
+            let Some(all) = table_words(im, from, count) else { fail refuse("not supported yet: $where that the loader changes") }
+            g.start = from
+            g.data = Vec.filled(count, 0)
+            g.words = all
+            g.why = why
+            return
+        }
         g.data = Vec.filled(count, 0)
         g.entries = e.texts.clone()
         g.why = if why.len == 0 { e.why.clone() } else { why }
@@ -373,7 +428,7 @@ priv fn join_tables(im: core.Image, groups: Vec<Group>, touches: Vec<Touch>) -> 
             }
         }
         if !joined { out.push(Group { start: g.start, stack: g.stack, size: g.size, symbol: g.symbol, touches: g.touches.clone(),
-            loose: g.loose, write: g.write, data: [], outside: false, entries: [], why: "", list: g.list }) }
+            loose: g.loose, write: g.write, data: [], outside: false, entries: [], words: [], why: "", list: g.list }) }
     }
     out
 }
