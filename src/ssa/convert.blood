@@ -78,6 +78,7 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
         tidy(im, mut f, tree)
         narrow(im, mut f, tree)
     }
+    frame.fixed = !variadic
     memory_to_values(im, mut f, mut frame, fetches, quiet)?
 
     check_preserved(im, mut f, ends)
@@ -107,8 +108,10 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
     let signature = match own {
         .Some(s) => s.clone()
         .None => core.Signature {
-            params: decide_params(im, f, need, frame.spilled), result, variadic: counts_vectors(im, f, need),
+            params: decide_params(im, f, need, frame), result, variadic: counts_vectors(im, f, need),
             stops: !returns(f), origin: .Inferred, kept: move kept,
+            // Whoever gets the address may use more than what is known to be there.
+            more: frame.leaves,
         }
     }
     doubt_params(im, mut f, need, signature)
@@ -143,7 +146,7 @@ priv fn variadic_signature(im: core.Image, mut f: core.Func, plans: Vec<Plan>, o
     if decide_result(im, mut f, plans, offered, ends, frame.unwritten) is .Some((k, bits)) {
         result = .Some(core.Carrier { place: .Register { loc: ends.reads[k] }, bits })
     }
-    let params = only_fixed(im, decide_params(im, f, need, frame.spilled), fixed)
+    let params = only_fixed(im, decide_params(im, f, need, frame), fixed)
     // If the lists cannot be read, the function is refused when it is its turn. Its callers can still use what is known.
     let starts = try { starts_of(im, f, fixed)? } catch { core.Refused { .. } => [] }
     if starts.len() > 0 { params = all_fixed(im, f, params, fixed, starts)? }

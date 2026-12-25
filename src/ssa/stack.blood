@@ -17,6 +17,15 @@ priv struct Frame {
     /// for calls. In order, without overlaps.
     apart: Vec<(i64, i64)>
     slots: Vec<core.Slot>
+    /// Where the highest load or store of an argument on the stack ends, or 0. The place for an argument belongs to the
+    /// function that gets it, also to write to. So whatever is touched there exists, and callers have to make room for it
+    /// even if nothing ever reads what they put there.
+    touched: i64
+    /// The address of an argument on the stack leads somewhere where it cannot be followed. Then nothing here tells how
+    /// far the arguments go.
+    leaves: bool
+    /// The arguments on the stack are fixed, so that they are variables of this function.
+    fixed: bool
     /// Argument registers that are kept on the stack, with the width that is stored.
     spilled: Vec<core.Carrier>
     /// Values that stand for memory nobody had written, and for what a call may have written over.
@@ -29,7 +38,7 @@ priv struct Frame {
 /// Work out the stack pointer everywhere. It has to be a constant distance from where it started at every call, every
 /// return and every change.
 priv fn frame_of(im: core.Image, mut f: core.Func, r: Renamer, plans: Vec<Plan>, offered: Offered, ends: Ends, own: Option<core.Signature>) -> Frame fails { core.Refused } {
-    let out = Frame { at_call: Vec.filled(f.calls.len(), 0), bottom: 0, apart: [], slots: [], spilled: [], unwritten: [], lost: [], doubtful: false }
+    let out = Frame { at_call: Vec.filled(f.calls.len(), 0), bottom: 0, apart: [], slots: [], touched: 0, leaves: false, fixed: true, spilled: [], unwritten: [], lost: [], doubtful: false }
     for m in r.moves {
         let .Frame { offset } = f.ops[m.after.index()].kind else {
             fail refusal(f, m.after, "the stack pointer moves by an amount that is not known")
@@ -57,8 +66,15 @@ priv fn frame_of(im: core.Image, mut f: core.Func, r: Renamer, plans: Vec<Plan>,
         }
     }
     drop_garbage(im, mut f, r, plans, room_made(im, f, r, plans, stack_arguments(im, f, plans, offered, out.at_call), ends, own), mut out)
+    if out.touched > end_of_arguments(im) { fail core.Refused { reason: TOO_FAR.clone() } }
     out
 }
+
+/// No compiler has to allow more than 127 arguments. A single store far up must not make a list without end.
+priv const MOST_ON_STACK: i64 = 1024
+priv const TOO_FAR: str = "arguments on the stack are used in a way that is not supported"
+
+priv fn end_of_arguments(im: core.Image) -> i64 { im.abi.stack_args_at.to_i64() + MOST_ON_STACK * im.abi.stack_arg_step.to_i64() }
 
 /// Making room by pushing any register stores a value that means nothing. Such a store can go if the register held
 /// nothing the function was given, because the memory was not in use before: it lies below the old stack pointer.
@@ -71,6 +87,7 @@ priv fn drop_garbage(im: core.Image, mut f: core.Func, r: Renamer, plans: Vec<Pl
         let stay: Vec<core.OpId> = Vec.with_capacity(old.len())
         for id in old {
             if direct(f, id) is .Some((offset, size)) {
+                frame.touched = highest_touched(im, frame.touched, offset, size)
                 let pushed = room.steps.lookup(f.ops[id.index()].source.raw)
                 let padding = room.padding.contains(offset)
                 if f.ops[id.index()].args.len() == 2 {
@@ -93,6 +110,10 @@ priv fn drop_garbage(im: core.Image, mut f: core.Func, r: Renamer, plans: Vec<Pl
         f.blocks[b].ops = move stay
     }
     frame.doubtful = room.doubtful
+}
+
+priv fn highest_touched(im: core.Image, had: i64, offset: i64, size: i64) -> i64 {
+    if offset >= im.abi.stack_args_at.to_i64() { std.num.max(had, offset + size) } else { had }
 }
 
 /// How pushes and pops make room.
@@ -292,6 +313,7 @@ priv fn touches_of(im: core.Image, f: core.Func) -> Vec<Touch> fails { core.Refu
         for id in b.ops {
             let Some((offset, size)) = direct(f, id) else { continue }
             if offset < pushed && offset + size > 0 { fail refusal(f, id, "the function uses its own return address") }
+            if offset + size > end_of_arguments(im) { fail core.Refused { reason: TOO_FAR.clone() } }
             out.push(Touch { low: offset, high: offset + size, op: id, store: f.ops[id.index()].args.len() == 2 })
         }
     }
@@ -342,6 +364,9 @@ priv fn object_around(im: core.Image, frame: Frame, low: i64, high: i64) -> Opti
     // Between the return address and the first argument there can be room that also belongs to the callee.
     let pushed = im.arch.call_pushes.to_i64()
     let first = im.abi.stack_args_at.to_i64()
+    // Two arguments can be parts of one structure, and then the address of the first leads to the second. So they are one
+    // object, up to the last place that anything here uses.
+    if low >= first && frame.fixed { return .Some((first, std.num.max(frame.touched, whole_places(im, std.num.max(high, low + 1))))) }
     let area: (i64, i64) = if high <= 0 { (std.num.min(frame.bottom, low), 0) } else if low >= pushed && high <= first && pushed < first { (pushed, first) } else { return .None }
     // An address below everything else was made for something that is added to it. It does not tell where it leads.
     if low < frame.bottom { return .Some(area) }
@@ -357,6 +382,13 @@ priv fn object_around(im: core.Image, frame: Frame, low: i64, high: i64) -> Opti
         return if area.0 < area.1 { .Some(area) } else { .Some((area.0 - im.abi.red_zone.to_i64(), area.1)) }
     }
     .Some((from, to))
+}
+
+/// The end of the place for an argument that the byte before end lies in.
+priv fn whole_places(im: core.Image, end: i64) -> i64 {
+    let first = im.abi.stack_args_at.to_i64()
+    let step = im.abi.stack_arg_step.to_i64()
+    first + (end - first + step - 1) / step * step
 }
 
 /// Pieces that cannot become variables, and those that have to wait: later[n] may not be tried before round n + 1. Each
@@ -418,14 +450,18 @@ priv fn memory_to_values(im: core.Image, mut f: core.Func, mut frame: Frame, arg
                 narrow(im, mut g, tree)
             }
         }
+        // Other addresses can have become constant by now. What was a load or store at one of them is a value.
+        for x in done { frame.touched = highest_touched(im, frame.touched, x.0, x.1 - x.0) }
         let found = reaches(im, g)
         if conflicts(im, g, frame, found, done, mut doubts)? { continue }
         frame.slots = slots_of(im, mut g, frame, found)
-        for x in frame.slots {
-            if x.offset + x.size.to_i64() > im.abi.stack_args_at.to_i64() {
-                fail core.Refused { reason: "arguments on the stack are used in a way that is not supported" }
-            }
+        for r in found {
+            if frame.leaves || r.way != Way.Open || r.low < im.abi.stack_args_at.to_i64() { continue }
+            frame.leaves = true
+            // A structure that is handed over whole lies there like several arguments.
+            warn(mut g, r.op, "the argument on the stack whose address is used here may be larger")
         }
+        store_arguments(im, mut g, mut frame)?
         for id in unwritten { frame.unwritten.push(id) }
         frame.lost = move lost
         f = move g
@@ -490,7 +526,10 @@ priv fn slots_of(im: core.Image, mut f: core.Func, frame: Frame, found: Vec<Reac
             if object_around(im, frame, r.low, r.high) is .Some(x) { all.push(x) }
         } else if r.way == Way.Direct && r.high <= 0 && f.ops[r.op.index()].args.len() == 2 && f.constant_value(f.ops[r.op.index()].args[1]).is_some() {
             plain.push(r)
-        } else if r.high > r.low { all.push((r.low, r.high)) }
+        } else if r.high > r.low {
+            let first = im.abi.stack_args_at.to_i64()
+            if r.low >= first { all.push((r.low - (r.low - first) % im.abi.stack_arg_step.to_i64(), whole_places(im, r.high))) } else { all.push((r.low, r.high)) }
+        }
     }
     all = united(move all)
     let edges: Vec<i64> = []
@@ -515,6 +554,29 @@ priv fn slots_of(im: core.Image, mut f: core.Func, frame: Frame, found: Vec<Reac
         }
     }
     [core.Slot { offset: x.0, size: (x.1 - x.0).to_u64() } for x in all]
+}
+
+/// Arguments on the stack that stay memory are variables whose address is used. They get what was handed over at the start.
+priv fn store_arguments(im: core.Image, mut f: core.Func, mut frame: Frame) -> () fails { core.Refused } {
+    let first = im.abi.stack_args_at.to_i64()
+    let step = im.abi.stack_arg_step
+    let at = Spot { block: core.BlockId { raw: 0 }, source: core.NO_SOURCE, out: [] }
+    for x in frame.slots {
+        let end = x.offset + x.size.to_i64()
+        if end <= first { continue }
+        if x.offset < first || end > end_of_arguments(im) || !frame.fixed { fail core.Refused { reason: TOO_FAR.clone() } }
+        frame.touched = std.num.max(frame.touched, end)
+        for k in 0..x.size / step.to_u64() {
+            let offset = x.offset + k.to_i64() * step.to_i64()
+            let bits = (step * 8).to_u16()
+            let v = make(mut f, mut at, .Entry { loc: core.Loc { offset: ON_STACK + offset.to_u32(), bits } }, bits, [])
+            let a = make(mut f, mut at, .Frame { offset }, im.arch.pointer_bits, [])
+            let _ = make(mut f, mut at, .Store { space: 0 }, 0, [a, v])
+        }
+    }
+    if at.out.len() == 0 { return }
+    for id in f.blocks[0].ops { at.out.push(id) }
+    f.blocks[0].ops = std.mem.take(mut at.out)
 }
 
 /// Pieces of the frame that become variables together.
