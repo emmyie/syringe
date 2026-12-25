@@ -16,6 +16,8 @@ downloads something. Each entry has:
   hold     optional {"prefix", "why"}: stay on versions that start with this prefix
   notes    optional regular expression for release files that describe changes; they go to .tools/notes/
 
+src/package.lock pins Blood's own packages. They must be of the same commit as the compiler.
+
 After an update, the check.sh files that it can affect run with --quick. One that contains the line
 "# measures time" runs alone, the others run side by side.
 """
@@ -35,6 +37,7 @@ import setup
 
 ROOT, TOOLS = setup.ROOT, setup.TOOLS
 TIMED = "# measures time"
+BLOOD = "github:anomalyco/blood"
 UNSTABLE = re.compile(r"(alpha|beta|rc|pre|dev|nightly|snapshot)[-._]?\d*", re.I)
 
 
@@ -175,9 +178,33 @@ def survey():
     return rows
 
 
+def look_at_lock(rows):
+    """Blood's own packages in src/package.lock belong to one release of the compiler: (current, outdated, unknown)."""
+    lock = ROOT / "src" / "package.lock"
+    if not lock.exists():
+        return [], [], []
+    pins = [item for _, _, item, *_ in rows if item.get("track") == BLOOD and item.get("commit")]
+    parts = lock.read_text().split("LockedDep {")[1:]
+    if len(pins) != 1 or not parts:
+        return [], [], ["src/package.lock: cannot be compared with the pin of the compiler"]
+    current, outdated, unknown = [], [], []
+    for part in parts:
+        found = {k: re.search(rf'^\s*{k}: "([^"]*)"', part, re.M) for k in ("name", "url", "commit")}
+        name, url, commit = (found[k].group(1) if found[k] else "?" for k in ("name", "url", "commit"))
+        where = f"{name} (src/package.lock)"
+        if url.removesuffix(".git") != "https://github.com/" + BLOOD.partition(":")[2]:
+            unknown.append(f"{where}: comes from {url}, which no deps.json pins")
+        elif commit != pins[0]["commit"]:
+            outdated.append(f"{where}: not the one of Blood {pins[0]['version']}")
+        else:
+            current.append(f"current   {where}")
+    return current, outdated, unknown
+
+
 def check(hook):
-    outdated, unknown, lines = [], [], []
-    for path, name, item, newest, _, remark, problem in survey():
+    rows = survey()
+    lines, outdated, unknown = look_at_lock(rows)
+    for path, name, item, newest, _, remark, problem in rows:
         where = f"{name} {item['version']} ({path.relative_to(ROOT)})"
         if problem:
             unknown.append(f"{where}: {problem}")
