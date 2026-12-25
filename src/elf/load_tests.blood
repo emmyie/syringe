@@ -224,6 +224,63 @@ test "a damaged unwind table gives fewer starts and a note" {
     assert starts(without) == [0x720u64, 0x810u64, 0x820u64]
 }
 
+/// The fixture with instructions for the entry of own (at 0x800): three bytes, as there is room for.
+fn own_entry(a: u8, b: u8, c: u8) -> core.Image {
+    let f = fixture()
+    put_all(mut f, 0x965, [a, b, c])
+    loaded(f)
+}
+
+test "an entry that begins with a used stack is a piece and no start" {
+    // def_cfa_offset 16
+    let im = own_entry(0x0e, 16, 0)
+    assert [a.offset for a in im.pieces] == [0x800u64]
+    assert starts(im) == [0x720u64, 0x810u64, 0x820u64]
+    // def_cfa_register rbp; a register saved already; a frame worked out by an expression.
+    assert own_entry(0x0d, 6, 0).pieces.len() == 1
+    assert own_entry(0x83, 2, 0).pieces.len() == 1
+    assert own_entry(0x0f, 0, 0).pieces.len() == 1
+    assert loaded(fixture()).pieces.len() == 0
+}
+
+test "a piece is no start, whatever else names it" {
+    // The entry now covers 0x820, which an indirect relocation also names.
+    let f = fixture()
+    put(mut f, 0x95c, 4, 0x820u64.wrapping_sub(0x95c))
+    put_all(mut f, 0x965, [0x0eu8, 16u8, 0u8])
+    // Without the search table, which still says 0x800.
+    put(mut f, 0x902, 1, 0xff)
+    let im = loaded(f)
+    assert [a.offset for a in im.pieces] == [0x820u64]
+    assert starts(im) == [0x720u64, 0x810u64]
+}
+
+test "an entry is a start if nothing differs before the first instruction, or it cannot be told" {
+    // Only after an instruction does the stack grow.
+    assert own_entry(0x41, 0x0e, 16).pieces.len() == 0
+    // The return address is undefined, as in _start.
+    assert own_entry(0x07, 16, 0).pieces.len() == 0
+    // Kept aside and brought back.
+    assert own_entry(0x0a, 0x0b, 0).pieces.len() == 0
+    // Unknown, cut off, or brought back without having been kept.
+    assert own_entry(0x3f, 0, 0).pieces.len() == 0
+    assert own_entry(0x0b, 0x0e, 16).pieces.len() == 0
+    assert own_entry(0x0e, 0x80, 0x80).pieces.len() == 0
+}
+
+test "names say what is split off only where the tables say nothing" {
+    let symbols: Vec<core.Symbol> = []
+    let names = ["f.cold", "g.cold.12", "h.part.0", "k.colder", "listed.cold", ".cold1"]
+    for i in 0..6u64 {
+        symbols.push(core.Symbol {
+            name: names[i].clone(), at: core.Addr.at(0x100 + i), size: 4, kind: core.SymbolKind.Function, global: false,
+        })
+    }
+    let inside: Vec<u64> = []
+    add_cold_symbols(symbols, [0x104u64], mut inside)
+    assert inside == [0x100u64, 0x101u64]
+}
+
 test "a file without a single usable table still loads" {
     let f = fixture()
     put(mut f, 64 + 56 * 2, 4, 0)

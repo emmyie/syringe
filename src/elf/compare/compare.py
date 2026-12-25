@@ -31,7 +31,7 @@ def load(dumper, path):
     if done.returncode:
         raise RuntimeError(f"elfdump ended with {done.returncode}: {done.stderr.decode(errors='replace')}")
     image = dict(bad=None, segments=[], sections=set(), symbols={}, imports=[], relocations={}, starts=set(),
-                 notes=[], entry=None, movable=False)
+                 pieces=set(), notes=[], entry=None, movable=False)
     for line in done.stdout.decode("utf-8", "replace").split("\n"):
         f = line.split("\t")
         if f[0] == "BAD":
@@ -53,6 +53,8 @@ def load(dumper, path):
             image["relocations"][int(f[1], 16)] = (int(f[2]), int(f[3], 16), value)
         elif f[0] == "F":
             image["starts"].add(int(f[1], 16))
+        elif f[0] == "P":
+            image["pieces"].add(int(f[1], 16))
         elif f[0] == "N":
             image["notes"].append(f[1])
     for at, (width, held, value) in image["relocations"].items():
@@ -112,7 +114,9 @@ def compare(image, elf):
         out.append(("import that llvm-readelf lists: missing", name))
     maps("slot", {k: i["slot"] for k, i in imports.items() if i["slot"] is not None}, elf.slots(), out)
     maps("stubs", {k: i["stubs"] for k, i in imports.items() if i["stubs"]}, elf.stubs(), out)
-    sets("function start", image["starts"], elf.starts(), out)
+    starts, pieces = elf.starts()
+    sets("function start", image["starts"], starts, out)
+    sets("piece", image["pieces"], pieces, out)
     return out
 
 

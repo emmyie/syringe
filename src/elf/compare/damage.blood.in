@@ -104,10 +104,10 @@ priv fn wrong(what: str) -> bool needs { std.sys.Stdio } {
     false
 }
 
+/// Byte by byte: a damaged file can have a value across the two segments that RELRO splits one into.
 priv fn word(im: core.Image, a: core.Addr) -> u64 {
-    let read = im.read(a, 8)
     let v: u64 = 0
-    for i in 0..read.len() { v = v | (read[i].to_u64() << (8 * i)) }
+    for i in 0..8u64 { v = v | ((im.byte(core.Addr.at(a.offset + i)) ?? 0).to_u64() << (8 * i)) }
     v
 }
 
@@ -142,6 +142,13 @@ priv fn sound(im: core.Image, file_size: u64) -> bool needs { std.sys.Stdio } {
     for i in 0..im.listed_starts.len() {
         if i > 0 && im.listed_starts[i].offset <= im.listed_starts[i - 1].offset { return wrong("starts not sorted") }
         if !im.executable(im.listed_starts[i]) { return wrong("a start outside code") }
+    }
+    let n: u64 = 0
+    for i in 0..im.pieces.len() {
+        if i > 0 && im.pieces[i].offset <= im.pieces[i - 1].offset { return wrong("pieces not sorted") }
+        if !im.executable(im.pieces[i]) { return wrong("a piece outside code") }
+        while n < im.listed_starts.len() && im.listed_starts[n].offset < im.pieces[i].offset { n = n + 1 }
+        if n < im.listed_starts.len() && im.listed_starts[n] == im.pieces[i] { return wrong("a piece is also a start") }
     }
     for imported in im.imports {
         for a in imported.stubs { if !im.executable(a) { return wrong("a stub outside code") } }
