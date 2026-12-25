@@ -1,0 +1,122 @@
+namespace flow_real
+
+// The lines of the listing and the uses, on compiled programs.
+
+fn text_of(l: proto.Line) -> str {
+    let out = ""
+    for t in l.tokens { out.push(t.text) }
+    out
+}
+
+/// Every address of every segment stands on exactly one line, in order, and any stretch of lines asked for is the
+/// same as that stretch of all of them.
+fn check_listing(im: core.Image, l: flow.Listing, seed: u64) needs { core.Cpu, std.test.Asserts } {
+    let all: Vec<proto.Line> = []
+    while all.len() < l.len() {
+        let before = all.len()
+        for line in move l.lines(im, before, 10_000) { all.push(line) }
+        std.test.assert_eq("lines come", all.len() > before, true)
+    }
+    std.test.assert_eq("as many as said", all.len(), l.len())
+    let covered: u64 = 0
+    for g in 0..im.segments.len() { covered += im.segments[g].size }
+    let next: u64 = 0
+    let sum: u64 = 0
+    for i in 0..all.len() {
+        let at = all[i].at.offset
+        let end = if i + 1 < all.len() { all[i + 1].at.offset } else { at + 1 }
+        std.test.assert_eq("in order at $at", at >= next && end > at, true)
+        next = at + 1
+        std.test.assert_eq("found by its address $at", (l.line_of(im, all[i].at) ?? std.u64.MAX) == i, true)
+    }
+    for k in 0..200u64 {
+        let from = core.noise(seed, k, 1) % all.len()
+        let count = core.noise(seed, k, 2) % 120
+        let some = l.lines(im, from, count)
+        std.test.assert_eq("how many from $from", some.len(), std.num.min(count, all.len() - from))
+        for i in 0..some.len() {
+            std.test.assert_eq("line ${from + i}", some[i].at == all[from + i].at, true)
+            std.test.assert_eq("text of ${from + i}", text_of(some[i]), text_of(all[from + i]))
+        }
+    }
+}
+
+test "the listing of a program shows all of it, and any part of it on request" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, x86.Zx,
+        x86.Cpu } {
+        let dir = std.r#test.TempDir.with_prefix("flow_real-")?.keep()
+        let seed: u64 = 0
+        for compiler in ["gcc", "clang"] {
+            for program in ["basic", "tables"] {
+                let out = "$dir/l-$program-$compiler"
+                let source = "flow_real/programs/$program.c"
+                std.test.assert_eq("compiles", compile(compiler, source, out, ["-O1"]), true)
+                let im = elf.load(std.sys.Fs.read(out)?)?
+                let found = flow.functions(im)
+                let l = flow.listing(im, found)
+                seed += 1
+                check_listing(im, l, seed)
+                // Each instruction of a function begins a line with its text.
+                let Some(main) = address_of(im, "main") else {
+                    std.test.assert_eq("main is there", false, true)
+                    continue
+                }
+                let Some(n) = l.line_of(im, main) else {
+                    std.test.assert_eq("main has a line", false, true)
+                    continue
+                }
+                let first = l.lines(im, n, 1)
+                std.test.assert_eq("at main", first[0].at == main, true)
+                std.test.assert_eq("an instruction", first[0].tokens.len() > 4, true)
+            }
+        }
+        let _ = run("rm", ["-rf", dir.clone()])
+    }
+}
+
+/// Whether some instruction of the function by uses that address so.
+fn used(u: flow.Uses, at: core.Addr, by: core.Addr, how: proto.UseKind) -> bool {
+    let all = u.to(at)
+    for i in 0..all.len() {
+        if all[i].how == how && all[i].function == .Some(by) { return true }
+    }
+    false
+}
+
+test "who calls, reads, writes and takes the address of what" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, x86.Zx,
+        x86.Cpu } {
+        let dir = std.r#test.TempDir.with_prefix("flow_real-")?.keep()
+        for compiler in ["gcc", "clang"] {
+            for movable in [true, false] {
+                let out = "$dir/u-$compiler-${if movable { 1u64 } else { 0 }}"
+                let flags: Vec<str> = ["-O0"]
+                flags.push(if movable { "-fpie" } else { "-fno-pie" })
+                flags.push(if movable { "-pie" } else { "-no-pie" })
+                std.test.assert_eq("compiles", compile(compiler, "flow_real/programs/uses.c", out, flags), true)
+                let im = elf.load(std.sys.Fs.read(out)?)?
+                let u = flow.uses(im, flow.functions(im))
+                let named: Vec<core.Addr> = []
+                for name in ["counter", "limit", "poke", "peek", "give", "helper", "main", "hooks"] {
+                    named.push(address_of(im, name) ?? core.Addr.at(0))
+                }
+                let (counter, limit, poke, peek) = (named[0], named[1], named[2], named[3])
+                let (give, helper, main, hooks) = (named[4], named[5], named[6], named[7])
+                let who = "$compiler ${if movable { "pie" } else { "fixed" }}"
+                std.test.assert_eq("$who write", used(u, counter, poke, .Write), true)
+                std.test.assert_eq("$who read", used(u, limit, peek, .Read), true)
+                std.test.assert_eq("$who address", used(u, counter, give, .Address), true)
+                std.test.assert_eq("$who call", used(u, helper, main, .Call), true)
+                let callees = u.callees(main)
+                for f in [poke, peek, give, helper] {
+                    std.test.assert_eq("$who main calls ${f.offset}", callees.contains(f), true)
+                }
+                // A pointer in the data.
+                let pointers = u.to(helper)
+                let from_data = pointers.any { x => x.how == .Address && x.at == hooks }
+                if movable { std.test.assert_eq("$who pointer in the data", from_data, true) }
+            }
+        }
+        let _ = run("rm", ["-rf", dir.clone()])
+    }
+}

@@ -1,0 +1,169 @@
+namespace flow
+
+// Sets of numbers of one width, as sorted pieces. Comparisons with a constant, signed or not and after adding a
+// constant, all give one or two pieces, so bounds checks are exact here.
+
+/// lo to hi, both included.
+@derive(Copy, Eq)
+struct Piece { lo: u64, hi: u64 }
+
+/// The pieces neither overlap nor touch, and are in order.
+struct Set { pieces: Vec<Piece> }
+
+fn Set.empty() -> Set { Set { pieces: [] } }
+
+fn Set.full(bits: u16) -> Set { Set { pieces: [Piece { lo: 0, hi: mask(bits) }] } }
+
+fn Set.one(value: u64) -> Set { Set { pieces: [Piece { lo: value, hi: value }] } }
+
+/// From lo up to hi, going round past the largest number if hi is less than lo.
+fn Set.between(lo: u64, hi: u64, bits: u16) -> Set {
+    if lo <= hi { return Set { pieces: [Piece { lo, hi }] } }
+    let top = mask(bits)
+    if hi + 1 >= lo { return Set.full(bits) }
+    Set { pieces: [Piece { lo: 0, hi }, Piece { lo, hi: top }] }
+}
+
+/// The pieces in any order, joined where they overlap or touch.
+fn Set.tidy(move pieces: Vec<Piece>) -> Set {
+    pieces.sort_unstable_by { (a: Piece, b: Piece) -> std.Ordering => a.lo.cmp(b.lo) }
+    let out: Vec<Piece> = []
+    for p in pieces {
+        let n = out.len()
+        if n > 0 && (out[n - 1].hi == std.u64.MAX || p.lo <= out[n - 1].hi + 1) {
+            if p.hi > out[n - 1].hi { out[n - 1].hi = p.hi }
+        } else {
+            out.push(p)
+        }
+    }
+    Set { pieces: out }
+}
+
+fn Set.duplicate(s: Set) -> Set { Set { pieces: s.pieces.clone() } }
+
+fn Set.union(a: Set, b: Set) -> Set {
+    let all = a.pieces.clone()
+    for p in b.pieces { all.push(p) }
+    Set.tidy(move all)
+}
+
+fn Set.intersect(a: Set, b: Set) -> Set {
+    let out: Vec<Piece> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.pieces.len() && j < b.pieces.len() {
+        let x = a.pieces[i]
+        let y = b.pieces[j]
+        let lo = std.num.max(x.lo, y.lo)
+        let hi = std.num.min(x.hi, y.hi)
+        if lo <= hi { out.push(Piece { lo, hi }) }
+        if x.hi < y.hi { i += 1 } else { j += 1 }
+    }
+    Set { pieces: out }
+}
+
+fn Set.complement(s: Set, bits: u16) -> Set {
+    let top = mask(bits)
+    let out: Vec<Piece> = []
+    let next: u64 = 0
+    let open = true
+    for p in s.pieces {
+        if p.lo > next { out.push(Piece { lo: next, hi: p.lo - 1 }) }
+        if p.hi >= top { open = false } else { next = p.hi + 1 }
+    }
+    if open { out.push(Piece { lo: next, hi: top }) }
+    Set { pieces: out }
+}
+
+/// Every number plus n, modulo the width.
+fn Set.add(s: Set, n: u64, bits: u16) -> Set {
+    let top = mask(bits)
+    let out: Vec<Piece> = []
+    for p in s.pieces {
+        let lo = p.lo.wrapping_add(n) & top
+        let hi = p.hi.wrapping_add(n) & top
+        if lo <= hi {
+            out.push(Piece { lo, hi })
+        } else {
+            out.push(Piece { lo: 0, hi })
+            out.push(Piece { lo, hi: top })
+        }
+    }
+    Set.tidy(move out)
+}
+
+/// How many numbers, at most the largest u64.
+fn Set.size(s: Set) -> u64 {
+    let n: u64 = 0
+    for p in s.pieces {
+        let len = p.hi - p.lo
+        if len >= std.u64.MAX - n { return std.u64.MAX }
+        n += len + 1
+    }
+    n
+}
+
+fn Set.largest(s: Set) -> u64 { if s.pieces.is_empty() { 0 } else { s.pieces[s.pieces.len() - 1].hi } }
+
+fn Set.smallest(s: Set) -> u64 { if s.pieces.is_empty() { 0 } else { s.pieces[0].lo } }
+
+/// The numbers in order, if there are at most limit.
+fn Set.values(s: Set, limit: u64) -> Option<Vec<u64>> {
+    if s.size() > limit { return .None }
+    let out: Vec<u64> = []
+    for p in s.pieces {
+        for k in 0..=(p.hi - p.lo) { out.push(p.lo + k) }
+    }
+    .Some(out)
+}
+
+/// The numbers v of this width for which "v op k" holds, or "k op v" if swapped. Nothing for an operation that is
+/// not worked out here.
+priv fn satisfying(op: core.Compare, k: u64, swapped: bool, bits: u16) -> Option<Set> {
+    let top = mask(bits)
+    let low = 1u64 << (bits.to_u64() - 1)
+    let high = top >> 1
+    .Some(match op {
+        .Equal => Set.one(k)
+        .NotEqual => Set.one(k).complement(bits)
+        .LessUnsigned => {
+            if swapped {
+                if k == top { Set.empty() } else { Set.between(k + 1, top, bits) }
+            } else {
+                if k == 0 { Set.empty() } else { Set.between(0, k - 1, bits) }
+            }
+        }
+        .LessEqualUnsigned => if swapped { Set.between(k, top, bits) } else { Set.between(0, k, bits) },
+        .LessSigned => {
+            if swapped {
+                if k == high { Set.empty() } else { Set.between((k + 1) & top, high, bits) }
+            } else {
+                if k == low { Set.empty() } else { Set.between(low, k.wrapping_sub(1) & top, bits) }
+            }
+        }
+        .LessEqualSigned => if swapped { Set.between(k, high, bits) } else { Set.between(low, k, bits) },
+        .SubtractOverflowsSigned => subtract_overflows(k, swapped, bits)
+        _ => return .None
+    })
+}
+
+/// Where v - k (or k - v) does not fit as a signed number.
+priv fn subtract_overflows(k: u64, swapped: bool, bits: u16) -> Set {
+    let top = mask(bits)
+    let low = 1u64 << (bits.to_u64() - 1)
+    let high = top >> 1
+    let negative = k >= low
+    if !swapped {
+        if k == 0 { return Set.empty() }
+        // v - k is too small for v < low + k, and too large for v > high + k with k below zero.
+        if !negative { return Set.between(low, (low + k - 1) & top, bits) }
+        return Set.between(high.wrapping_add(k).wrapping_add(1) & top, high, bits)
+    }
+    // k - v is too large for v < k - high, and too small for v > k - low.
+    if !negative {
+        if k == 0 { return Set.one(low) }
+        return Set.between(low, k.wrapping_sub(high).wrapping_sub(1) & top, bits)
+    }
+    if k == top { return Set.empty() }
+    Set.between(k.wrapping_sub(low).wrapping_add(1) & top, high, bits)
+}

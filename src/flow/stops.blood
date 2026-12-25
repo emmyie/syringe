@@ -1,0 +1,179 @@
+namespace flow
+
+// Which functions never return to their caller. A function returns if some path from its start reaches a return
+// past calls that all return: the least set closed under that rule, so that functions which only call each other
+// never return. Wherever something is not known, the answer is "returns": that only makes more code be followed.
+
+/// A function that reaches more instructions than this is taken to return.
+priv const MOST_OF_ONE: u64 = 200_000
+/// Instructions looked at in one search. Only code made to be slow to follow gets near it.
+priv const MOST_STEPS: u64 = 32_000_000
+
+@derive(Copy, Eq, Hash)
+struct Visit { root: u32, at: u64 }
+
+/// Where to go on once a function turns out to return. at is nothing where that makes the waiting function return.
+@derive(Copy)
+struct Waiting { root: u32, at: Option<u64> }
+
+struct Search {
+    roots: Vec<u64>
+    root_of: Map<u64, u32>
+    returns: Vec<bool>
+    waiting: Vec<Vec<Waiting>>
+    work: Vec<Visit>
+    seen: std.Set<Visit>
+    /// How many instructions each function reaches.
+    reached: Vec<u64>
+    steps: u64 = 0
+}
+
+fn Search.new() -> Search {
+    Search { roots: [], root_of: Map.new(), returns: [], waiting: [], work: [], seen: std.Set.new(), reached: [] }
+}
+
+fn Search.root(mut s: Search, at: u64) -> u32 {
+    if s.root_of.get_view(at) is .Some(r) { return r.to_owned() }
+    let r = s.roots.len().to_u32()
+    s.roots.push(at)
+    s.root_of.insert(at, r)
+    s.returns.push(false)
+    s.reached.push(0)
+    s.waiting.push([])
+    s.work.push(Visit { root: r, at })
+    r
+}
+
+fn Search.returned(mut s: Search, root: u32) {
+    let stack: Vec<u32> = [root]
+    while stack.try_pop() is .Some(r) {
+        let i = r.to_u64()
+        if s.returns[i] { continue }
+        s.returns[i] = true
+        let woken = std.mem.take(mut s.waiting[i])
+        for w in woken {
+            if w.at is .Some(a) { s.work.push(Visit { root: w.root, at: a }) } else { stack.push(w.root) }
+        }
+    }
+}
+
+/// Go on at then (nothing: return) once the function at callee has returned.
+fn Search.depend(mut s: Search, p: Program, callee: u64, root: u32, then: Option<u64>) {
+    let decided = p.decided(callee)
+    let other: u32 = if decided is .Some(_) { 0 } else { s.root(callee) }
+    let done = decided ?? s.returns[other.to_u64()]
+    if done {
+        if then is .Some(a) { s.work.push(Visit { root, at: a }) } else { s.returned(root) }
+    } else if decided is .None {
+        s.waiting[other.to_u64()].push(Waiting { root, at: then })
+    }
+}
+
+/// Another function's start, from the point of view of the one at root.
+fn Search.elsewhere(s: Search, p: Program, root: u32, a: u64) -> bool {
+    s.roots[root.to_u64()] != a && p.is_start(a)
+}
+
+fn Search.step(mut s: Search, p: Program, im: core.Image, v: Visit) needs { core.Cpu } {
+    let Some(insn) = fetch(im, v.at) else { s.returned(v.root); return }
+    let next = v.at.wrapping_add(insn.length.to_u64())
+    match insn.flow {
+        .Next | .System => {
+            if s.elsewhere(p, v.root, next) {
+                s.depend(p, next, v.root, .None)
+            } else {
+                s.work.push(Visit { root: v.root, at: next })
+            }
+        }
+        .Branch => {
+            s.work.push(Visit { root: v.root, at: next })
+            s.jump(p, im, v.root, insn)
+        }
+        .Jump => { s.jump(p, im, v.root, insn) }
+        .Call => {
+            match callee_of(p, im, insn) {
+                .Import { index } => if !p.never_import(index) { s.work.push(Visit { root: v.root, at: next }) },
+                .Function { at } => { s.depend(p, at.offset, v.root, .Some(next)) }
+                .Value => { s.work.push(Visit { root: v.root, at: next }) }
+            }
+        }
+        .Return => { s.returned(v.root) }
+        .Stop => {}
+    }
+}
+
+fn Search.jump(mut s: Search, p: Program, im: core.Image, root: u32, insn: core.Insn) {
+    match callee_of(p, im, insn) {
+        .Import { index } => if !p.never_import(index) { s.returned(root) },
+        .Function { at } => {
+            if s.elsewhere(p, root, at.offset) {
+                s.depend(p, at.offset, root, .None)
+            } else {
+                s.work.push(Visit { root, at: at.offset })
+            }
+        }
+        // Where it goes is not known.
+        .Value => { s.returned(root) }
+    }
+}
+
+/// Whether an import never returns.
+fn Program.never_import(p: Program, index: u32) -> bool {
+    let n = index.to_u64()
+    n < p.stopping.len() && p.stopping[n]
+}
+
+/// Whether the function at a returns, if that was said or has been worked out.
+fn Program.decided(p: Program, a: u64) -> Option<bool> {
+    if p.said.get_view(a) is .Some(r) { return .Some(r.to_owned()) }
+    if p.returns.get_view(a) is .Some(r) { return .Some(r.to_owned()) }
+    .None
+}
+
+/// Whether the function at this address returns. Everything that had to be looked at is remembered: the answers are
+/// those of the least set closed under the rule, so they do not depend on what was asked before.
+fn Program.does_return(mut p: Program, im: core.Image, at: u64) -> bool needs { core.Cpu } {
+    if p.decided(at) is .Some(r) { return r }
+    let s = Search.new()
+    let first = s.root(at)
+    while s.work.try_pop() is .Some(v) {
+        let r = v.root.to_u64()
+        if s.returns[r] || !s.seen.insert(v) { continue }
+        s.steps += 1
+        // Given up: nothing of this search is remembered.
+        if s.steps > MOST_STEPS { return true }
+        s.reached[r] += 1
+        if s.reached[r] > MOST_OF_ONE {
+            s.returned(v.root)
+            continue
+        }
+        s.step(p, im, v)
+    }
+    for r in 0..s.roots.len() { p.returns.insert(s.roots[r], s.returns[r]) }
+    s.returns[first.to_u64()]
+}
+
+/// Whether a call of this never comes back.
+fn Program.never(mut p: Program, im: core.Image, callee: core.Callee) -> bool needs { core.Cpu } {
+    match callee {
+        .Import { index } => p.never_import(index)
+        .Function { at } => at.space == core.MEMORY && !p.does_return(im, at.offset)
+        .Value => false
+    }
+}
+
+/// Which of the functions at starts never return, in address order.
+pub fn stops(im: core.Image, starts: Vec<core.Addr>, known: core.Known) -> Vec<core.Addr> needs { core.Cpu } {
+    let p = prepare(im, known)
+    let out: Vec<core.Addr> = []
+    for a in starts {
+        if a.space != core.MEMORY { continue }
+        // An import's stub is as its import.
+        let never = if p.stub(a.offset) is .Some(index) { p.never_import(index) }
+            else { !p.does_return(im, a.offset) }
+        if never { out.push(a) }
+    }
+    out.sort_unstable()
+    out.dedup()
+    out
+}

@@ -1,0 +1,172 @@
+namespace flow
+
+// What registers hold at the start of each block, where it is the same on every way there: the stack pointer and
+// copies of it as a distance from its place at the function's first instruction, and registers set to a fixed number,
+// which is how an address computed before a loop is still known inside it.
+
+/// Lists of (register offset, value), for whole registers only.
+struct Level {
+    regs: Vec<(u32, i64)>
+    fixed: Vec<(u32, u64)>
+}
+
+fn Level.find(k: Level, offset: u32) -> Option<i64> {
+    for e in k.regs { if e.0 == offset { return .Some(e.1) } }
+    .None
+}
+
+fn Level.forget(mut k: Level, loc: core.Loc, bytes: u32) {
+    k.regs.retain { e => !(e.0 < loc.offset + loc.bytes() && loc.offset < e.0 + bytes) }
+    k.fixed.retain { e => !(e.0 < loc.offset + loc.bytes() && loc.offset < e.0 + bytes) }
+}
+
+fn Level.number(k: Level, offset: u32) -> Option<u64> {
+    for e in k.fixed { if e.0 == offset { return .Some(e.1) } }
+    .None
+}
+
+fn Level.duplicate(k: Level) -> Level { Level { regs: k.regs.clone(), fixed: k.fixed.clone() } }
+
+/// Run the operations of a block. values receives the distance of each value that has one. Returns true if the block
+/// writes into the return address.
+priv fn through(im: core.Image, f: core.Func, block: u64, mut k: Level, mut values: Map<u32, i64>) -> bool {
+    let width = (im.arch.pointer_bits / 8).to_u32()
+    let numbers: Map<u32, u64> = Map.new()
+    let overwrites = false
+    for id in f.blocks[block].ops {
+        let o = f.ops[id.index()]
+        match o.kind {
+            .Get { loc } => {
+                if loc.bits == im.arch.pointer_bits {
+                    if k.find(loc.offset) is .Some(v) { values.insert(id.raw, v) }
+                    if k.number(loc.offset) is .Some(v) { numbers.insert(id.raw, v) }
+                }
+            }
+            .Put { loc } => {
+                k.forget(loc, width)
+                if loc.bits == im.arch.pointer_bits && values.get_view(o.args[0].raw) is .Some(v) {
+                    k.regs.push((loc.offset, v.to_owned()))
+                }
+                if loc.bits == im.arch.pointer_bits && numbers.get_view(o.args[0].raw) is .Some(v) {
+                    k.fixed.push((loc.offset, v.to_owned()))
+                }
+            }
+            .Const { value } => { numbers.insert(id.raw, value) }
+            .ZeroExtend => {
+                if numbers.get_view(o.args[0].raw) is .Some(v) { numbers.insert(id.raw, v.to_owned()) }
+            }
+            .Global { at } => { numbers.insert(id.raw, at.offset) }
+            .Frame { offset } => { values.insert(id.raw, offset) }
+            .Binary { op } => {
+                if op == .Add || op == .Subtract {
+                    let (x, y) = (o.args[0], o.args[1])
+                    let (from, by) = match (f.ops[x.index()].kind, f.ops[y.index()].kind) {
+                        (_, .Const { value }) => (x, value)
+                        (.Const { value }, _) if op == .Add => (y, value)
+                        _ => continue
+                    }
+                    if values.get_view(from.raw) is .Some(v) {
+                        let by = by.to_i64()
+                        let v = v.to_owned()
+                        values.insert(id.raw, if op == .Add { v.wrapping_add(by) } else { v.wrapping_sub(by) })
+                    }
+                }
+            }
+            .Store { .. } | .Atomic { .. } | .CompareExchange { .. } | .FillMemory | .CopyMemory { .. } => {
+                if values.get_view(o.args[0].raw) is .Some(v) && reaches_return(im, f, id, v.to_owned(), numbers) {
+                    overwrites = true
+                }
+            }
+            .Call { index } => {
+                let preserved: Vec<core.Loc> = f.calls[index.to_u64()].preserved.clone()
+                preserved.push(im.arch.stack)
+                k.regs.retain { e => preserved.any { l => l.offset == e.0 && l.bytes() >= width } }
+                k.fixed.retain { e => preserved.any { l => l.offset == e.0 && l.bytes() >= width } }
+            }
+            .Intrinsic { index } => {
+                for loc in f.intrinsics[index.to_u64()].writes { k.forget(loc, width) }
+            }
+            _ => {}
+        }
+    }
+    overwrites
+}
+
+/// Whether the operation, which writes from the distance v from the stack pointer at entry, may write into the return
+/// address. That lies from there upward.
+priv fn reaches_return(im: core.Image, f: core.Func, id: core.OpId, v: i64, numbers: Map<u32, u64>) -> bool {
+    let pushes = im.arch.call_pushes.to_i64()
+    if pushes == 0 { return false }
+    let o = f.ops[id.index()]
+    let each: u16 = match o.kind {
+        .CopyMemory { bits } => bits,
+        _ => f.ops[o.args[1].index()].bits
+    }
+    let size = ((each.to_u32() + 7) / 8).to_i64()
+    if !(o.kind is .FillMemory || o.kind is .CopyMemory { .. }) { return v < pushes && v > 0 - size }
+    // (to, value or from, count, backwards)
+    let Some(n) = numbers.get_view(o.args[2].raw) else { return true }
+    let n = n.to_owned()
+    if n == 0 { return false }
+    if n > 0x1000_0000 { return true }
+    let length = n.to_i64() * size
+    let backwards: Option<u64> = match numbers.get_view(o.args[3].raw) {
+        .Some(b) => .Some(b.to_owned()),
+        .None => .None
+    }
+    // Not knowing the direction, both count.
+    let forward = backwards != .Some(1u64) && v < pushes && v.saturating_add(length) > 0
+    let back = backwards != .Some(0u64) && v > 0 - size && v.saturating_sub(length - size) < pushes
+    forward || back
+}
+
+/// What is known at the start of each block; nothing for a block that cannot be reached.
+struct Heights { at: Vec<Option<Level>> }
+
+priv fn heights(im: core.Image, f: core.Func) -> Heights {
+    let n = f.blocks.len()
+    let at: Vec<Option<Level>> = [.None for _ in 0..n]
+    let work: Vec<u64> = []
+    let queued: Vec<bool> = [false for _ in 0..n]
+    if n > 0 {
+        at[0] = .Some(Level { regs: [(im.arch.stack.offset, 0i64)], fixed: [] })
+        work.push(0)
+        queued[0] = true
+    }
+    // Each block's knowledge only shrinks after it was first set, so this ends.
+    while work.try_pop() is .Some(b) {
+        queued[b] = false
+        let out = match at[b] { .Some(k) => k.duplicate(), .None => continue }
+        let values: Map<u32, i64> = Map.new()
+        let _ = through(im, f, b, mut out, mut values)
+        for s in f.blocks[b].succs {
+            let i = s.index()
+            let changed = match at[i] {
+                .None => { at[i] = .Some(out.duplicate()); true }
+                .Some(old) => {
+                    let both: Vec<(u32, i64)> = [e for e in old.regs if out.find(e.0) == .Some(e.1)]
+                    let same: Vec<(u32, u64)> = [e for e in old.fixed if out.number(e.0) == .Some(e.1)]
+                    if both.len() == old.regs.len() && same.len() == old.fixed.len() {
+                        false
+                    } else {
+                        at[i] = .Some(Level { regs: both, fixed: same })
+                        true
+                    }
+                }
+            }
+            if changed && !queued[i] {
+                work.push(i)
+                queued[i] = true
+            }
+        }
+    }
+    Heights { at }
+}
+
+/// The distance of the stack pointer at the end of a block, and whether the block writes into the return address.
+fn Heights.end(h: Heights, im: core.Image, f: core.Func, block: u64) -> (Option<i64>, bool) {
+    let mut_state = match h.at[block] { .Some(k) => k.duplicate(), .None => return (.None, false) }
+    let values: Map<u32, i64> = Map.new()
+    let overwrites = through(im, f, block, mut mut_state, mut values)
+    (mut_state.find(im.arch.stack.offset), overwrites)
+}

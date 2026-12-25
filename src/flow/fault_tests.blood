@@ -1,0 +1,229 @@
+namespace flow
+
+// Cases that once gave a wrong answer, or would have.
+
+test "what a call leaves in a register stays new however many calls came before" {
+    let im = toy_image([RET], [])
+    let layout = Layout.new(im.arch)
+    let m = Run.new()
+    let first = m.get(layout, reg(0))
+    let p = prepare(im, core.Known.none())
+    for calls in 1..600u64 {
+        m.call(layout, [], im.arch.stack)
+        let later = m.get(layout, reg(0))
+        std.test.assert_eq("a different value after $calls calls", first == later, false)
+        let seen: Option<bool> = pointer_like(p, im, m.values, later, 0)
+        std.test.assert_eq("one that a call produced, after $calls", seen == .Some(true), true)
+    }
+}
+
+test "the upper part of a number wider than 64 bits can be anything" {
+    let v = Values.new()
+    let wide = v.unknown(128)
+    let part = v.make(.Extract { from: 32 }, 64, wide, NONE, NONE)
+    let parts: Map<u32, Set> = Map.new()
+    let whole = built(v, wide, parts)
+    parts.insert(wide, move whole)
+    std.test.assert_eq("all numbers", built(v, part, parts).largest(), std.u64.MAX)
+}
+
+/// Whether storing bits bits at offset from the stack pointer writes into a return address of 8 bytes.
+priv fn overwrites(offset: i64, bits: u16) -> bool {
+    let im = toy_image([RET], [])
+    im.arch = core.x86_64()
+    let f = core.Func.new(core.Addr.at(CODE))
+    let b = f.add_block(.Some(core.Addr.at(CODE)))
+    let at = f.push(b, .Frame { offset }, 64, [], core.NO_SOURCE)
+    let value = f.push(b, .Undefined, bits, [], core.NO_SOURCE)
+    let _ = f.push(b, .Store { space: core.MEMORY }, 0, [at, value], core.NO_SOURCE)
+    let _ = f.push(b, .Return, 0, [], core.NO_SOURCE)
+    let h = heights(im, f)
+    h.end(im, f, 0).1
+}
+
+test "a store that begins below the return address and reaches into it writes over it" {
+    std.test.assert_eq("at it", overwrites(0, 64), true)
+    std.test.assert_eq("its last byte", overwrites(7, 8), true)
+    std.test.assert_eq("from below", overwrites(-4, 64), true)
+    std.test.assert_eq("one byte of it from below", overwrites(-15, 128), true)
+    std.test.assert_eq("up to it", overwrites(-8, 64), false)
+    std.test.assert_eq("above it", overwrites(8, 64), false)
+}
+
+/// A function that goes where r0 says, or returns. Its other way out, a label of its own, ends in a return.
+priv fn goes_by_pointer() -> Asm {
+    let a = Asm.new()
+    a.jump(JZ, [1u8], .None, 0)
+    a.op(JMPR, [0u8])
+    a.label(0)
+    a.byte(RET)
+    a
+}
+
+test "a jump through a pointer is no tail call if the data holds places inside the function" {
+    provide { Toy } {
+        let a = goes_by_pointer()
+        let code = a.finish()
+        let inside = a.address(0)
+        // Nothing points inside: a tail call.
+        let plain = build(toy_image(code.clone(), words([inside + 0x1000])), core.Addr.at(CODE), core.Known.none())?
+        std.test.assert_eq("a call", plain.calls.len(), 1u64)
+        std.test.assert_eq("no warning", plain.warnings.len(), 0u64)
+        // A program that cannot move keeps such a pointer as a word of its data.
+        let fixed = build(toy_image(code.clone(), words([inside])), core.Addr.at(CODE), core.Known.none())?
+        std.test.assert_eq("fixed: no call", fixed.calls.len(), 0u64)
+        std.test.assert_eq("fixed: a warning", fixed.warnings.len(), 1u64)
+        // One that can move says so with a relocation.
+        let im = toy_image(code, words([inside]))
+        im.movable = true
+        im.relocations.push(core.Relocation {
+            at: core.Addr.at(DATA), bytes: 8, value: .Inside { to: core.Addr.at(inside) }
+        })
+        let movable = build(im, core.Addr.at(CODE), core.Known.none())?
+        std.test.assert_eq("movable: no call", movable.calls.len(), 0u64)
+        std.test.assert_eq("movable: a warning", movable.warnings.len(), 1u64)
+    }
+}
+
+/// An import with its slot at DATA and a stub, and a function that reaches it in every way.
+priv fn calls_an_import() -> core.Image {
+    let a = Asm.new()
+    a.with_number(CALLM, [], DATA)
+    a.jump(CALL, [], .None, 0)
+    a.jump(JZ, [1u8], .None, 1)
+    a.with_number(JMPM, [], DATA)
+    a.label(1)
+    a.jump(JMP, [], .None, 0)
+    a.label(0)
+    a.with_number(JMPM, [], DATA)
+    let code = a.finish()
+    // CALL holds an address and no distance.
+    let stub = a.address(0)
+    for k in 0..4u64 { code[6 + k] = (stub >> (8 * k)).to_u8() }
+    let im = toy_image(code, words([0u64]))
+    im.imports.push(core.Import {
+        name: "puts", version: "", kind: .Function, slot: .Some(core.Addr.at(DATA)), stubs: [core.Addr.at(stub)]
+    })
+    im.relocations.push(core.Relocation {
+        at: core.Addr.at(DATA), bytes: 8, value: .Import { import: 0, addend: 0 }
+    })
+    im
+}
+
+test "calls and jumps through a slot and to a stub reach the import, whatever the lifter says of them" {
+    provide { Toy } {
+        let im = calls_an_import()
+        let f = build(im, core.Addr.at(CODE), core.Known.none())?
+        std.test.assert_eq("verifies", core.verify(f, im.arch).len(), 0u64)
+        std.test.assert_eq("two calls and two jumps", f.calls.len(), 4u64)
+        for i in 0..f.calls.len() {
+            std.test.assert_eq("call $i", f.calls[i].to == (core.Callee.Import { index: 0 }), true)
+        }
+        for i in 0..f.ops.len() {
+            if f.ops[i].kind is .Call { .. } {
+                std.test.assert_eq("no address left as an operand", f.ops[i].args.len(), 0u64)
+            }
+        }
+    }
+}
+
+/// Whether filling count values of 64 bits from offset on may write into a return address of 8 bytes. Nothing for a
+/// count or a direction that is not known.
+priv fn fill_reaches(offset: i64, count: Option<u64>, backwards: Option<u64>) -> bool {
+    let im = toy_image([RET], [])
+    im.arch = core.x86_64()
+    let f = core.Func.new(core.Addr.at(CODE))
+    let b = f.add_block(.Some(core.Addr.at(CODE)))
+    let at = f.push(b, .Frame { offset }, 64, [], core.NO_SOURCE)
+    let value = f.push(b, .Const { value: 0 }, 64, [], core.NO_SOURCE)
+    let n = if count is .Some(c) { f.push(b, .Const { value: c }, 64, [], core.NO_SOURCE) }
+        else { f.push(b, .Undefined, 64, [], core.NO_SOURCE) }
+    let back = if backwards is .Some(d) { f.push(b, .Const { value: d }, 1, [], core.NO_SOURCE) }
+        else { f.push(b, .Undefined, 1, [], core.NO_SOURCE) }
+    let _ = f.push(b, .FillMemory, 0, [at, value, n, back], core.NO_SOURCE)
+    let _ = f.push(b, .Return, 0, [], core.NO_SOURCE)
+    let h = heights(im, f)
+    h.end(im, f, 0).1
+}
+
+test "a block fill writes over the return address if it can reach it" {
+    std.test.assert_eq("up to it", fill_reaches(-32, .Some(4), .Some(0)), false)
+    std.test.assert_eq("into it", fill_reaches(-32, .Some(5), .Some(0)), true)
+    std.test.assert_eq("nothing", fill_reaches(0, .Some(0), .Some(0)), false)
+    std.test.assert_eq("any number", fill_reaches(-4096, .None, .Some(0)), true)
+    std.test.assert_eq("either way, staying below", fill_reaches(-32, .Some(4), .None), false)
+    std.test.assert_eq("backwards, away from it", fill_reaches(-8, .Some(100), .Some(1)), false)
+    std.test.assert_eq("backwards, starting in it", fill_reaches(0, .Some(2), .Some(1)), true)
+    std.test.assert_eq("either way, from above it", fill_reaches(16, .Some(4), .None), true)
+}
+
+test "a table index that a block fill may have overwritten is not trusted" {
+    provide { Toy } {
+        for filled in [false, true] {
+            let a = Asm.new()
+            a.op(SUBSP, [32u8])
+            a.op(STF, [0u8, 8u8])
+            a.op(LDF, [1u8, 8u8])
+            a.jump(JA, [1u8], .Some(2), 1000)
+            if filled { a.op(FILL, [2u8, 3u8, 4u8]) }
+            a.op(LDF, [2u8, 8u8])
+            a.with_number(LDX, [3u8, 2u8], TABLE)
+            a.op(ADDSP, [32u8])
+            a.op(JMPR, [3u8])
+            for p in 0..3u64 {
+                a.label(p)
+                a.op(ADDSP, [32u8])
+                a.byte(RET)
+            }
+            a.label(1000)
+            a.op(ADDSP, [32u8])
+            a.byte(RET)
+            let code = a.finish()
+            let data = words([a.address(0), a.address(1), a.address(2)])
+            let f = build(toy_image(code, data), core.Addr.at(CODE), core.Known.none())?
+            std.test.assert_eq("switches, filled: $filled", f.switches.len(), if filled { 0u64 } else { 1 })
+        }
+    }
+}
+
+test "what one is told later counts, and a copy of the program does not hear it" {
+    provide { Toy } {
+        let a = Asm.new()
+        // One function calls a second, which calls a third.
+        a.jump(CALL, [], .None, 0)
+        a.byte(RET)
+        a.label(0)
+        a.jump(CALL, [], .None, 1)
+        a.byte(RET)
+        a.label(1)
+        a.byte(RET)
+        let code = a.finish()
+        // CALL holds an address and no distance.
+        let other = a.address(1)
+        for k in 0..4u64 {
+            code[1 + k] = (a.address(0) >> (8 * k)).to_u8()
+            code[7 + k] = (other >> (8 * k)).to_u8()
+        }
+        let im = toy_image(code, [])
+        // The second is known to be a function, so that the first does not simply run into it.
+        im.listed_starts = [core.Addr.at(a.address(0)), core.Addr.at(other)]
+        let p = prepare(im, core.Known.none())
+        let before = build_in(mut p, im, core.Addr.at(CODE))?
+        let early = p.duplicate()
+        p.tell(core.Known {
+            functions: [core.KnownFunction {
+                at: core.Addr.at(other), name: "gone",
+                signature: .Some(core.Signature {
+                    params: [], result: .None, variadic: false, stops: true, kept: [], origin: .User
+                })
+            }]
+        })
+        let after = build_in(mut p, im, core.Addr.at(CODE))?
+        let copy = build_in(mut early, im, core.Addr.at(CODE))?
+        std.test.assert_eq("the call came back", ends_in_stop(before), false)
+        std.test.assert_eq("and now does not", ends_in_stop(after), true)
+        std.test.assert_eq("the copy was not told", ends_in_stop(copy), false)
+    }
+}
+
+priv fn ends_in_stop(f: core.Func) -> bool { f.ops.any { o => o.kind == .Stop } }

@@ -1,0 +1,259 @@
+namespace flow
+
+// Run lifted operations on expressions instead of numbers, along a chain of blocks. What is not known at the start
+// of the chain is left open, so what comes out holds for every way of getting there.
+
+/// The widest register of every byte of the register file: its offset and size in bytes.
+struct Layout { base: Vec<u32>, size: Vec<u32>, flag: Vec<bool> }
+
+fn Layout.new(arch: core.Arch) -> Layout {
+    let n = arch.register_bytes.to_u64()
+    let base: Vec<u32> = [i.to_u32() for i in 0..n]
+    let size: Vec<u32> = [1u32 for _ in 0..n]
+    let flag: Vec<bool> = [false for _ in 0..n]
+    for r in arch.registers {
+        let bytes = r.loc.bytes()
+        for k in 0..bytes.to_u64() {
+            let at = r.loc.offset.to_u64() + k
+            if at < n && bytes > size[at] {
+                base[at] = r.loc.offset
+                size[at] = bytes
+            }
+        }
+        if r.loc.bits == 1 && r.loc.offset.to_u64() < n { flag[r.loc.offset.to_u64()] = true }
+    }
+    Layout { base, size, flag }
+}
+
+/// Which value a byte of the register file holds, and which byte of it.
+@derive(Copy)
+struct Held { node: u32, index: u32 }
+
+/// Memory whose content is known by name: what was stored there, or what was read the first time.
+@derive(Copy)
+struct Cell { address: u32, bytes: u32, value: u32 }
+
+/// More cells than this are forgotten, oldest first: the value read there is then a new unknown.
+priv const MOST_CELLS: u64 = 256
+
+/// The names of unknown register contents have this bit set, which keeps them apart from the serial numbers. Below it
+/// stand the number of times the register was lost in a call, from bit 32 on, and the register.
+priv const REGISTER_NAMES: u64 = 1u64 << 63
+
+struct Run {
+    values: Values
+    regs: Map<u32, Held>
+    cells: Vec<Cell>
+    /// The value each operation made.
+    of_op: Map<u32, u32>
+    /// The first operation that made each value.
+    origin: Map<u32, u32>
+    /// How often the registers that calls do not keep have been lost.
+    epoch: u64 = 0
+}
+
+fn Run.new() -> Run {
+    Run { values: Values.new(), regs: Map.new(), cells: [], of_op: Map.new(), origin: Map.new() }
+}
+
+fn Run.byte(mut m: Run, layout: Layout, at: u32) -> Held {
+    if m.regs.get_view(at) is .Some(h) { return Held { node: h.node, index: h.index } }
+    let n = at.to_u64()
+    let (base, size, flag) = if n < layout.base.len() {
+        (layout.base[n], layout.size[n], layout.flag[n])
+    } else {
+        (at, 1u32, false)
+    }
+    let bits: u16 = if flag && size == 1 { 1 } else { (size * 8).to_u16() }
+    let node = m.values.named(REGISTER_NAMES | (m.epoch << 32) | base.to_u64(), bits)
+    for k in 0..size {
+        if !m.regs.contains(base + k) { m.regs.insert(base + k, Held { node, index: k }) }
+    }
+    let held = Held { node, index: at - base }
+    m.regs.insert(at, held)
+    held
+}
+
+/// The value of a register or part of one.
+fn Run.get(mut m: Run, layout: Layout, loc: core.Loc) -> u32 {
+    let n = loc.bytes()
+    let out: u32 = NONE
+    let done: u32 = 0
+    while done < n {
+        let first = m.byte(layout, loc.offset + done)
+        let run: u32 = 1
+        while done + run < n {
+            let next = m.byte(layout, loc.offset + done + run)
+            if next.node != first.node || next.index != first.index + run { break }
+            run += 1
+        }
+        let whole = m.values.width(first.node)
+        let part = if whole == 1 || (first.index == 0 && run * 8 == whole.to_u32()) {
+            first.node
+        } else {
+            m.values.make(.Extract { from: (first.index * 8).to_u16() }, (run * 8).to_u16(), first.node, NONE, NONE)
+        }
+        let part = if m.values.width(part) == 1 && (loc.bits != 1 || run > 1) {
+            m.values.make(.ZeroExtend, (run * 8).to_u16(), part, NONE, NONE)
+        } else {
+            part
+        }
+        out = if out == NONE {
+            part
+        } else {
+            let bits = m.values.width(out) + m.values.width(part)
+            m.values.make(.Concat, bits, part, out, NONE)
+        }
+        done += run
+    }
+    if loc.bits == 1 && m.values.width(out) != 1 { out = m.values.make(.Extract { from: 0 }, 1, out, NONE, NONE) }
+    out
+}
+
+fn Run.put(mut m: Run, loc: core.Loc, node: u32) {
+    for k in 0..loc.bytes() { m.regs.insert(loc.offset + k, Held { node, index: k }) }
+}
+
+/// Two addresses as a common base and a distance from it. A base of NONE stands for the start of memory.
+fn Run.split(m: Run, address: u32) -> (u32, u64) {
+    if m.values.number(address) is .Some(n) { return (NONE, n) }
+    let t = m.values.term(address)
+    if t.kind == (TermKind.Binary { op: .Add }) && m.values.number(t.b) is .Some(n) { return (t.a, n) }
+    (address, 0)
+}
+
+fn Run.is_frame(m: Run, node: u32) -> bool { node != NONE && m.values.term(node).kind == .Frame }
+
+/// Whether writing bytes b at second might change bytes a at first.
+fn Run.may_overlap(m: Run, first: u32, a: u32, second: u32, b: u32) -> bool {
+    let (x, i) = m.split(first)
+    let (y, j) = m.split(second)
+    if x == y {
+        return j.wrapping_sub(i) < a.to_u64() || i.wrapping_sub(j) < b.to_u64()
+    }
+    // The stack of the running function is apart from everything at a fixed address.
+    !((m.is_frame(x) && y == NONE) || (m.is_frame(y) && x == NONE))
+}
+
+fn Run.remember(mut m: Run, cell: Cell) {
+    if m.cells.len() >= MOST_CELLS { m.cells.drop_front(1) }
+    m.cells.push(cell)
+}
+
+fn Run.load(mut m: Run, p: Program, im: core.Image, address: u32, bits: u16) -> u32 {
+    let bytes = (bits.to_u32() + 7) / 8
+    if m.values.number(address) is .Some(a) {
+        if bits == im.arch.pointer_bits && p.slot(a) is .Some(index) {
+            return m.values.make(.Import { index }, bits, NONE, NONE, NONE)
+        }
+        if bits % 8 == 0 && p.constant(im, a, bytes.to_u64()) is .Some(v) { return m.values.constant(v, bits) }
+    }
+    for i in 0..m.cells.len() {
+        let c = m.cells[i]
+        if c.address != address { continue }
+        if c.bytes == bytes && m.values.width(c.value) == bits { return c.value }
+        if c.bytes >= bytes && !im.arch.big_endian && m.values.width(c.value).to_u32() == c.bytes * 8 {
+            return m.values.make(.Extract { from: 0 }, bits, c.value, NONE, NONE)
+        }
+    }
+    let node = m.values.fresh_memory(address, bits)
+    m.remember(Cell { address, bytes, value: node })
+    node
+}
+
+fn Run.store(mut m: Run, address: u32, value: u32) {
+    let bytes = (m.values.width(value).to_u32() + 7) / 8
+    let kept: Vec<Cell> = []
+    for i in 0..m.cells.len() {
+        let c = m.cells[i]
+        if !m.may_overlap(c.address, c.bytes, address, bytes) { kept.push(c) }
+    }
+    m.cells = kept
+    m.remember(Cell { address, bytes, value })
+}
+
+/// After a call, only the registers it keeps hold what they held.
+fn Run.call(mut m: Run, layout: Layout, preserved: Vec<core.Loc>, stack: core.Loc) {
+    let kept: Vec<(u32, Held)> = []
+    for loc in preserved {
+        for k in 0..loc.bytes() { kept.push((loc.offset + k, m.byte(layout, loc.offset + k))) }
+    }
+    for k in 0..stack.bytes() { kept.push((stack.offset + k, m.byte(layout, stack.offset + k))) }
+    m.regs.clear()
+    m.epoch += 1
+    for e in kept { m.regs.insert(e.0, e.1) }
+    m.cells.clear()
+}
+
+fn Run.of(mut m: Run, f: core.Func, op: core.OpId) -> u32 {
+    if m.of_op.get_view(op.raw) is .Some(n) { return n.to_owned() }
+    // A value from a block that is not on the chain.
+    let node = m.values.unknown(f.ops[op.index()].bits)
+    m.of_op.insert(op.raw, node)
+    node
+}
+
+fn Run.arg(mut m: Run, f: core.Func, op: core.OpId, i: u64) -> u32 {
+    m.of(f, f.ops[op.index()].args[i])
+}
+
+/// Do what one operation does. Operations that end a block do nothing here.
+fn Run.step(mut m: Run, p: Program, im: core.Image, layout: Layout, f: core.Func, id: core.OpId) {
+    let kind = f.ops[id.index()].kind
+    let bits = f.ops[id.index()].bits
+    let args = f.ops[id.index()].args.len()
+    let a = if args > 0 { m.arg(f, id, 0) } else { NONE }
+    let b = if args > 1 { m.arg(f, id, 1) } else { NONE }
+    let node: u32 = match kind {
+        .Const { value } => m.values.constant(value, bits)
+        .Global { at } =>
+            if at.space == core.MEMORY { m.values.constant(at.offset, bits) } else { m.values.unknown(bits) },
+        .Frame { offset } => {
+            let frame = m.values.frame(bits)
+            let by = m.values.constant(offset_bits(offset), bits)
+            m.values.binary(.Add, bits, frame, by)
+        }
+        .Get { loc } => m.get(layout, loc)
+        .Put { loc } => { m.put(loc, a); NONE }
+        .Unary { op } => m.values.make(.Unary { op }, bits, a, NONE, NONE)
+        .Binary { op } => m.values.binary(op, bits, a, b)
+        .DivideWide { op } => m.values.make(.Divide { op }, bits, a, b, NONE)
+        .Compare { op } => m.values.make(.Compare { op }, bits, a, b, NONE)
+        .ZeroExtend => m.values.make(.ZeroExtend, bits, a, NONE, NONE)
+        .SignExtend => m.values.make(.SignExtend, bits, a, NONE, NONE)
+        .Extract { from } => m.values.make(.Extract { from }, bits, a, NONE, NONE)
+        .Concat => m.values.make(.Concat, bits, a, b, NONE)
+        .Select => {
+            let c = m.arg(f, id, 2)
+            m.values.make(.Select, bits, a, b, c)
+        }
+        .Load { space } => if space == core.MEMORY { m.load(p, im, a, bits) } else { m.values.unknown(bits) },
+        .Store { space } => { if space == core.MEMORY { m.store(a, b) }; NONE }
+        // What a block move or an indivisible step leaves in memory is not tracked: everything known of it is dropped.
+        .FillMemory | .CopyMemory { .. } => { m.cells.clear(); NONE }
+        .Atomic { .. } | .CompareExchange { .. } => { m.cells.clear(); m.values.unknown(bits) }
+        .Call { index } => {
+            m.call(layout, f.calls[index.to_u64()].preserved, im.arch.stack)
+            NONE
+        }
+        .Intrinsic { index } => {
+            let i = index.to_u64()
+            for loc in f.intrinsics[i].writes {
+                let value = m.values.unknown(loc.bits)
+                m.put(loc, value)
+            }
+            if f.intrinsics[i].writes_memory { m.cells.clear() }
+            if bits > 0 { m.values.unknown(bits) } else { NONE }
+        }
+        .Wide { .. } | .Param { .. } | .Entry { .. } | .After { .. } | .Undefined | .Phi => m.values.unknown(bits)
+        .Dead | .Jump | .Branch | .Switch { .. } | .JumpTo | .Return | .Stop => NONE
+    }
+    if node != NONE {
+        m.of_op.insert(id.raw, node)
+        if !m.origin.contains(node) { m.origin.insert(node, id.raw) }
+    }
+}
+
+/// The bits of a signed number.
+@overflow(wrap)
+priv fn offset_bits(v: i64) -> u64 { v.to_u64() }

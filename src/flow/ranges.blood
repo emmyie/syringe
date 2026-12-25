@@ -1,0 +1,265 @@
+namespace flow
+
+// Which numbers an expression can have: from what it is made of, and from the conditions of the branches that led
+// here. Every set is all the numbers that might occur, never fewer.
+
+/// How deep a condition of conditions is looked into.
+priv const CONDITION_DEPTH: u64 = 24
+
+/// A condition that is known to have held, or not, and the block that would have run otherwise.
+@derive(Copy)
+struct Constraint { node: u32, truth: bool, otherwise: u32 }
+
+/// The numbers for which a condition can be true, and those for which it can be false.
+struct Sides { yes: Set, no: Set }
+
+fn Sides.open(bits: u16) -> Sides { Sides { yes: Set.full(bits), no: Set.full(bits) } }
+
+fn Sides.swapped(s: Sides) -> Sides { Sides { yes: s.no.duplicate(), no: s.yes.duplicate() } }
+
+/// A value as a base plus a constant.
+priv fn linear(v: Values, node: u32) -> (u32, u64) {
+    let t = v.term(node)
+    if t.kind == (TermKind.Binary { op: .Add }) && v.number(t.b) is .Some(n) { return (t.a, n) }
+    (node, 0)
+}
+
+/// What a set of values of base says about var: the same, if base is var or var extended to more bits.
+priv fn about(v: Values, base: u32, var: u32, move set: Set) -> Option<Set> {
+    if base == var { return .Some(move set) }
+    let t = v.term(base)
+    if t.a != var { return .None }
+    let narrow = v.width(var)
+    if narrow == 0 || narrow > 64 { return .None }
+    match t.kind {
+        // The same numbers.
+        .ZeroExtend => .Some(set.intersect(Set.full(narrow))),
+        .SignExtend => {
+            let top = mask(narrow)
+            let half = 1u64 << (narrow.to_u64() - 1)
+            let low = set.intersect(Set.between(0, half - 1, t.bits))
+            let high_from = mask(t.bits) - half + 1
+            let high = set.intersect(Set.between(high_from, mask(t.bits), t.bits))
+            let out = low.pieces.clone()
+            for p in high.pieces { out.push(Piece { lo: p.lo & top, hi: p.hi & top }) }
+            .Some(Set.tidy(move out))
+        }
+        _ => .None
+    }
+}
+
+/// The values of var for which "value is in set" holds, where value is a base plus a constant.
+priv fn shifted(v: Values, value: u32, var: u32, set: Set) -> Option<Set> {
+    let (base, c) = linear(v, value)
+    let bits = v.width(value)
+    about(v, base, var, set.add(0u64.wrapping_sub(c) & mask(bits), bits))
+}
+
+priv fn exact(move set: Set, bits: u16) -> Sides {
+    let no = set.complement(bits)
+    Sides { yes: move set, no }
+}
+
+priv fn sides_of_compare(v: Values, op: core.Compare, t: Term, var: u32, depth: u64) -> Sides {
+    let bits = v.width(var)
+    let width = v.width(t.a)
+    if width == 0 || width > 64 { return Sides.open(bits) }
+    let na = v.number(t.a)
+    let nb = v.number(t.b)
+    if (na is .Some(_)) == (nb is .Some(_)) { return sides_of_pair(v, op, t, var, depth) }
+    let value = if na is .None { t.a } else { t.b }
+    let k = (if na is .None { nb } else { na }) ?? 0
+    let swapped = na is .Some(_)
+    let equality = op == .Equal || op == .NotEqual
+    // A condition compared with 0 or 1.
+    if width == 1 && equality {
+        let s = sides(v, value, var, depth + 1)
+        return if (op == .Equal) == (k == 1) { s } else { s.swapped() }
+    }
+    let inner = v.term(value)
+    if inner.kind == .ZeroExtend && v.width(inner.a) == 1 && equality && k <= 1 {
+        let s = sides(v, inner.a, var, depth + 1)
+        return if (op == .Equal) == (k == 1) { s } else { s.swapped() }
+    }
+    let Some(set) = satisfying(op, k, swapped, width) else { return Sides.open(bits) }
+    match shifted(v, value, var, set) {
+        .Some(s) => exact(move s, bits),
+        .None => Sides.open(bits)
+    }
+}
+
+/// Two conditions compared with each other, as the signed comparisons of a processor's flags are.
+priv fn sides_of_pair(v: Values, op: core.Compare, t: Term, var: u32, depth: u64) -> Sides {
+    let bits = v.width(var)
+    if v.width(t.a) != 1 || (op != .Equal && op != .NotEqual) { return Sides.open(bits) }
+    let a = sides(v, t.a, var, depth + 1)
+    let b = sides(v, t.b, var, depth + 1)
+    let differ = a.yes.intersect(b.no).union(a.no.intersect(b.yes))
+    let agree = a.yes.intersect(b.yes).union(a.no.intersect(b.no))
+    if op == .Equal { Sides { yes: agree, no: differ } } else { Sides { yes: differ, no: agree } }
+}
+
+/// The values of var (of its width) with which the condition can be true, and can be false.
+priv fn sides(v: Values, node: u32, var: u32, depth: u64) -> Sides {
+    let bits = v.width(var)
+    if depth > CONDITION_DEPTH || v.width(node) != 1 { return Sides.open(bits) }
+    if v.number(node) is .Some(n) {
+        return if n == 1 {
+            Sides { yes: Set.full(bits), no: Set.empty() }
+        } else {
+            Sides { yes: Set.empty(), no: Set.full(bits) }
+        }
+    }
+    let t = v.term(node)
+    match t.kind {
+        .Unary { op } => {
+            if op != .Not { return Sides.open(bits) }
+            sides(v, t.a, var, depth + 1).swapped()
+        }
+        .Binary { op } => {
+            if op != .And && op != .Or && op != .Xor { return Sides.open(bits) }
+            let a = sides(v, t.a, var, depth + 1)
+            let b = sides(v, t.b, var, depth + 1)
+            if op == .And {
+                Sides { yes: a.yes.intersect(b.yes), no: a.no.union(b.no) }
+            } else if op == .Or {
+                Sides { yes: a.yes.union(b.yes), no: a.no.intersect(b.no) }
+            } else {
+                Sides {
+                    yes: a.yes.intersect(b.no).union(a.no.intersect(b.yes))
+                    no: a.yes.intersect(b.yes).union(a.no.intersect(b.no))
+                }
+            }
+        }
+        .Compare { op } => sides_of_compare(v, op, t, var, depth)
+        // The sign bit.
+        .Extract { from } => {
+            let width = v.width(t.a)
+            if width < 2 || width > 64 || from + 1 != width { return Sides.open(bits) }
+            let negative = Set.between(1u64 << (width.to_u64() - 1), mask(width), width)
+            match shifted(v, t.a, var, negative) {
+                .Some(s) => exact(move s, bits),
+                .None => Sides.open(bits)
+            }
+        }
+        _ => Sides.open(bits)
+    }
+}
+
+/// The values the conditions leave for var.
+priv fn allowed(v: Values, constraints: Vec<Constraint>, var: u32) -> Set {
+    let out = Set.full(v.width(var))
+    for c in constraints {
+        let s = sides(v, c.node, var, 0)
+        out = out.intersect(if c.truth { s.yes } else { s.no })
+    }
+    out
+}
+
+priv fn part_of(v: Values, node: u32, parts: Map<u32, Set>) -> Set {
+    if node == NONE { return Set.empty() }
+    if parts.get_view(node) is .Some(s) { return s.duplicate() }
+    Set.full(std.num.min(v.width(node), 64))
+}
+
+/// What the expression itself allows, given what its parts can be. parts has the sets of the nodes before it.
+priv fn built(v: Values, node: u32, parts: Map<u32, Set>) -> Set {
+    let t = v.term(node)
+    let bits = t.bits
+    if v.number(node) is .Some(n) { return Set.one(n) }
+    if bits > 64 { return Set.full(64) }
+    let of = part_of(v, t.a, parts)
+    match t.kind {
+        .ZeroExtend => of
+        .SignExtend => {
+            let narrow = v.width(t.a)
+            if narrow == 0 || narrow > 64 { return Set.full(bits) }
+            let half = 1u64 << (narrow.to_u64() - 1)
+            let grow = mask(bits) - mask(narrow)
+            let out = of.intersect(Set.between(0, half - 1, narrow)).pieces.clone()
+            let high = of.intersect(Set.between(half, mask(narrow), narrow))
+            for p in high.pieces { out.push(Piece { lo: p.lo + grow, hi: p.hi + grow }) }
+            Set.tidy(move out)
+        }
+        // of holds the low 64 bits of a wider value at most, and says nothing of those above.
+        .Extract { from } => if v.width(t.a) > 64 { Set.full(bits) } else { cut(of, from, bits) },
+        .Binary { op } => built_binary(v, t, op, of, part_of(v, t.b, parts))
+        .Divide { op } => {
+            if op == .RemainderUnsigned && v.number(t.b) is .Some(n) && n > 0 {
+                Set.between(0, n - 1, bits)
+            } else {
+                Set.full(bits)
+            }
+        }
+        .Compare { .. } => Set.between(0, 1, bits)
+        .Select => part_of(v, t.b, parts).union(part_of(v, t.c, parts))
+        _ => Set.full(bits)
+    }
+}
+
+/// The bits from bit from on, width of them, of each number of the set.
+priv fn cut(of: Set, from: u16, width: u16) -> Set {
+    if from >= 64 { return Set.full(width) }
+    let top = mask(width)
+    let out: Vec<Piece> = []
+    for p in of.pieces {
+        let lo = p.lo >> from.to_u64()
+        let hi = p.hi >> from.to_u64()
+        if hi - lo >= top { return Set.full(width) }
+        if (lo & top) <= (hi & top) {
+            out.push(Piece { lo: lo & top, hi: hi & top })
+        } else {
+            out.push(Piece { lo: 0, hi: hi & top })
+            out.push(Piece { lo: lo & top, hi: top })
+        }
+    }
+    Set.tidy(move out)
+}
+
+priv fn built_binary(v: Values, t: Term, op: core.Binary, a: Set, b: Set) -> Set {
+    let bits = t.bits
+    let top = mask(bits)
+    let n = v.number(t.b)
+    match op {
+        .Add => {
+            if n is .Some(k) { return a.add(k, bits) }
+            if a.largest() <= top - b.largest() {
+                Set.between(a.smallest() + b.smallest(), a.largest() + b.largest(), bits)
+            } else {
+                Set.full(bits)
+            }
+        }
+        .Subtract => if n is .Some(k) { a.add(0u64.wrapping_sub(k) & top, bits) } else { Set.full(bits) },
+        .And => Set.between(0, std.num.min(a.largest(), b.largest()), bits)
+        .Or | .Xor => {
+            let fill = a.largest() | b.largest()
+            for shift in [1u64, 2, 4, 8, 16, 32] { fill = fill | (fill >> shift) }
+            Set.between(0, fill & top, bits)
+        }
+        .ShiftRight => {
+            let Some(k) = n else { return Set.full(bits) }
+            if k >= bits.to_u64() { return Set.one(0) }
+            Set.tidy([Piece { lo: p.lo >> k, hi: p.hi >> k } for p in a.pieces])
+        }
+        .ShiftLeft => {
+            let Some(k) = n else { return Set.full(bits) }
+            if k >= bits.to_u64() || a.largest() > (top >> k) { return Set.full(bits) }
+            Set.between(a.smallest() << k, a.largest() << k, bits)
+        }
+        .Multiply => {
+            let Some(k) = n else { return Set.full(bits) }
+            if k == 0 { return Set.one(0) }
+            if a.largest() > top / k { return Set.full(bits) }
+            Set.between(a.smallest() * k, a.largest() * k, bits)
+        }
+        .RemainderUnsigned => {
+            let Some(k) = n else { return Set.full(bits) }
+            if k == 0 { Set.full(bits) } else { Set.between(0, k - 1, bits) }
+        }
+        .DivideUnsigned => {
+            let Some(k) = n else { return Set.full(bits) }
+            if k == 0 { Set.full(bits) } else { Set.between(a.smallest() / k, a.largest() / k, bits) }
+        }
+        _ => Set.full(bits)
+    }
+}

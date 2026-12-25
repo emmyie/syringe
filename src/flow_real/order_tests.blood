@@ -1,0 +1,45 @@
+namespace flow_real
+
+// One Program serves many builds: what a function comes out as must not depend on what was built before it.
+
+fn shown(p: flow.Program, im: core.Image, at: core.Addr) -> str needs { core.Cpu } {
+    let own = p.duplicate()
+    match try flow.build_in(mut own, im, at) {
+        .Ok(f) => core.show(f, im.arch),
+        .Err(e) => e.reason.clone()
+    }
+}
+
+test "a function comes out the same whatever was built before it with the same program" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemFs, std.Unsafe, x86.Zx, x86.Cpu } {
+        let dir = std.r#test.TempDir.with_prefix("flow_real-")?.keep()
+        for program in ["basic", "switches"] {
+            let out = "$dir/o-$program"
+            let source = "flow_real/programs/$program.c"
+            std.test.assert_eq("compiles", compile("gcc", source, out, ["-O2"]), true)
+            let im = elf.load(std.sys.Fs.read(out)?)?
+            let found = flow.functions(im)
+            let fresh = flow.prepare(im, core.Known.none())
+            let forward = fresh.duplicate()
+            let backward = fresh.duplicate()
+            let one: Vec<str> = []
+            for k in 0..found.len() {
+                match try flow.build_in(mut forward, im, found[k].at) {
+                    .Ok(f) => one.push(core.show(f, im.arch)),
+                    .Err(e) => one.push(e.reason.clone())
+                }
+            }
+            let k = found.len()
+            while k > 0 {
+                k -= 1
+                let two: str = match try flow.build_in(mut backward, im, found[k].at) {
+                    .Ok(f) => core.show(f, im.arch),
+                    .Err(e) => e.reason.clone()
+                }
+                std.test.assert_eq("after those below it: ${found[k].name}", two, one[k])
+                std.test.assert_eq("on its own: ${found[k].name}", shown(fresh, im, found[k].at), one[k])
+            }
+        }
+        let _ = run("rm", ["-rf", dir.clone()])
+    }
+}

@@ -1,0 +1,134 @@
+namespace flow
+
+// Who refers to what, over the whole program: from the operands of instructions and from the pointers the file
+// says are in its data.
+
+@derive(Copy, Eq, Show)
+pub struct Use {
+    /// The instruction, or the place in the data that holds the address.
+    at: core.Addr
+    /// The function the instruction is in; nothing for data.
+    function: Option<core.Addr>
+    /// What is referred to.
+    to: core.Addr
+    how: proto.UseKind
+}
+
+@derive(Copy, Eq, Show)
+pub struct CallEdge { from: core.Addr, to: core.Addr }
+
+pub struct Uses {
+    /// Sorted by what is referred to, then by where.
+    all: Vec<Use>
+    /// The call graph, one edge for each pair, sorted by caller. Jumps to other functions are calls.
+    calls: Vec<CallEdge>
+}
+
+/// Where the use of to starts in all, or would.
+priv fn first_use(all: Vec<Use>, to: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = all.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if all[mid].to.offset < to { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Everything that refers to an address.
+pub fn Uses.to(u: Uses, at: core.Addr) -> Vec<Use> {
+    let out: Vec<Use> = []
+    let i = first_use(u.all, at.offset)
+    while i < u.all.len() && u.all[i].to.offset == at.offset {
+        if u.all[i].to == at { out.push(u.all[i]) }
+        i += 1
+    }
+    out
+}
+
+/// The functions that a function calls.
+pub fn Uses.callees(u: Uses, function: core.Addr) -> Vec<core.Addr> {
+    let lo: u64 = 0
+    let hi = u.calls.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if u.calls[mid].from.offset < function.offset { lo = mid + 1 } else { hi = mid }
+    }
+    let out: Vec<core.Addr> = []
+    while lo < u.calls.len() && u.calls[lo].from == function {
+        out.push(u.calls[lo].to)
+        lo += 1
+    }
+    out
+}
+
+/// What one instruction refers to.
+priv fn uses_of(p: Program, im: core.Image, start: u64, insn: core.Insn, mut all: Vec<Use>) {
+    let at = insn.at
+    let function: Option<core.Addr> = .Some(core.Addr.at(start))
+    if insn.target is .Some(t) {
+        // Jumps inside a function are its own business.
+        if insn.flow == .Call {
+            all.push(Use { at, function, to: t, how: .Call })
+        } else if elsewhere(p, start, t.offset) {
+            all.push(Use { at, function, to: t, how: .Jump })
+        }
+    }
+    for o in insn.operands {
+        let Some(named) = named_address(im, insn, o) else { continue }
+        // What a call or a jump takes from memory is where it goes.
+        let how: proto.UseKind = if named.1 != .Read { named.1 }
+            else if insn.flow == .Call { .Call }
+            else if insn.flow == .Jump { .Jump }
+            else { .Read }
+        all.push(Use { at, function, to: core.Addr.at(named.0), how })
+    }
+}
+
+/// Every use in the program. found are its functions, as `functions` gives them.
+pub fn uses(im: core.Image, found: Vec<Found>) -> Uses needs { core.Cpu } {
+    let p = prepare(im, core.Known.none())
+    for f in found { p.add_start(f.at.offset) }
+    let all: Vec<Use> = []
+    let calls: Vec<CallEdge> = []
+    for f in found {
+        let start = f.at.offset
+        let first = all.len()
+        let walked = walk(mut p, im, start)
+        for insn in move walked.insns { uses_of(p, im, start, insn, mut all) }
+        for i in first..all.len() {
+            if !(all[i].how == .Call || all[i].how == .Jump) { continue }
+            let to = callee_address(p, im, all[i].to.offset)
+            if to is .Some(t) { calls.push(CallEdge { from: f.at, to: core.Addr.at(t) }) }
+        }
+    }
+    for r in im.relocations {
+        if r.value is .Inside { to } { all.push(Use { at: r.at, function: .None, to, how: .Address }) }
+    }
+    all.sort_unstable_by { (a: Use, b: Use) -> std.Ordering => use_order(a, b) }
+    all.dedup_by { a, b => a == b }
+    calls.sort_unstable_by { (a: CallEdge, b: CallEdge) -> std.Ordering =>
+        if a.from != b.from { a.from.offset.cmp(b.from.offset) } else { a.to.offset.cmp(b.to.offset) }
+    }
+    calls.dedup_by { a, b => a == b }
+    Uses { all, calls }
+}
+
+priv fn use_order(a: Use, b: Use) -> std.Ordering {
+    if a.to.offset != b.to.offset { return a.to.offset.cmp(b.to.offset) }
+    if a.at.offset != b.at.offset { return a.at.offset.cmp(b.at.offset) }
+    let x: u64 = match a.how { .Call => 0, .Jump => 1, .Read => 2, .Write => 3, .Address => 4 }
+    let y: u64 = match b.how { .Call => 0, .Jump => 1, .Read => 2, .Write => 3, .Address => 4 }
+    x.cmp(y)
+}
+
+/// The function that a call to an address, or through the slot at an address, ends up in.
+priv fn callee_address(p: Program, im: core.Image, a: u64) -> Option<u64> {
+    if p.slot(a) is .Some(index) {
+        let n = index.to_u64()
+        if n >= im.imports.len() || im.imports[n].stubs.is_empty() { return .None }
+        let stub = im.imports[n].stubs[0].offset
+        return .Some(stub)
+    }
+    if p.is_start(a) || p.stub(a) is .Some(_) { .Some(a) } else { .None }
+}

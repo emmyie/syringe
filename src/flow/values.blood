@@ -1,0 +1,299 @@
+namespace flow
+
+// Values as expressions over things that are not known. Two expressions that are built the same way are the same
+// node, so "the same value" is a comparison of numbers. The parts of a node stand before it in the list, which
+// lets every walk over an expression be a loop.
+
+/// No part.
+priv const NONE: u32 = 0xffff_ffffu32
+
+/// How deep the simplification of one new node may look. Expressions are as deep as the code makes them.
+priv const SIMPLIFY_DEPTH: u64 = 8
+
+@derive(Copy, Eq)
+enum TermKind {
+    Const { value: u64 }
+    /// The stack pointer at the function's first instruction.
+    Frame
+    /// Something that nobody knows. serial tells two of them apart.
+    Unknown { serial: u64 }
+    /// The address of an import, as the loader writes it.
+    Import { index: u32 }
+    /// (address) What memory holds there, where that can change.
+    Memory { serial: u64 }
+    Unary { op: core.Unary }
+    Binary { op: core.Binary }
+    Divide { op: core.WideDivision }
+    Compare { op: core.Compare }
+    ZeroExtend
+    SignExtend
+    Extract { from: u16 }
+    /// (high, low)
+    Concat
+    /// (condition, a, b)
+    Select
+}
+
+@derive(Copy)
+struct Term { kind: TermKind, bits: u16, a: u32, b: u32, c: u32 }
+
+@derive(Copy, Eq, Hash)
+struct TermKey { code: u32, bits: u16, a: u32, b: u32, c: u32, value: u64 }
+
+struct Values {
+    terms: Vec<Term>
+    seen: Map<TermKey, u32>
+    serial: u64 = 0
+}
+
+fn Values.new() -> Values { Values { terms: [], seen: Map.new() } }
+
+priv fn mask(bits: u16) -> u64 { if bits >= 64 { std.u64.MAX } else { (1u64 << bits.to_u64()) - 1 } }
+
+priv fn term_key(t: Term) -> TermKey {
+    let code: u32 = 0
+    let value: u64 = 0
+    match t.kind {
+        .Const { value: v } => { code = 1; value = v }
+        .Frame => { code = 2 }
+        .Unknown { serial } => { code = 3; value = serial }
+        .Import { index } => { code = 4; value = index.to_u64() }
+        .Memory { serial } => { code = 5; value = serial }
+        .Unary { op } => { code = 6; value = unary_code(op) }
+        .Binary { op } => { code = 7; value = binary_code(op) }
+        .Divide { op } => { code = 8; value = divide_code(op) }
+        .Compare { op } => { code = 9; value = compare_code(op) }
+        .ZeroExtend => { code = 10 }
+        .SignExtend => { code = 11 }
+        .Extract { from } => { code = 12; value = from.to_u64() }
+        .Concat => { code = 13 }
+        .Select => { code = 14 }
+    }
+    TermKey { code, bits: t.bits, a: t.a, b: t.b, c: t.c, value }
+}
+
+priv fn unary_code(op: core.Unary) -> u64 {
+    match op { .Not => 0, .Negate => 1, .CountOnes => 2, .LeadingZeros => 3, .TrailingZeros => 4, .ReverseBytes => 5 }
+}
+
+priv fn binary_code(op: core.Binary) -> u64 {
+    match op {
+        .Add => 0, .Subtract => 1, .Multiply => 2, .DivideUnsigned => 3, .DivideSigned => 4, .RemainderUnsigned => 5,
+        .RemainderSigned => 6, .And => 7, .Or => 8, .Xor => 9, .ShiftLeft => 10, .ShiftRight => 11,
+        .ShiftRightSigned => 12, .RotateLeft => 13, .RotateRight => 14,
+    }
+}
+
+priv fn divide_code(op: core.WideDivision) -> u64 {
+    match op { .QuotientUnsigned => 0, .QuotientSigned => 1, .RemainderUnsigned => 2, .RemainderSigned => 3 }
+}
+
+priv fn compare_code(op: core.Compare) -> u64 {
+    match op {
+        .Equal => 0, .NotEqual => 1, .LessUnsigned => 2, .LessEqualUnsigned => 3, .LessSigned => 4,
+        .LessEqualSigned => 5, .AddOverflowsUnsigned => 6, .AddOverflowsSigned => 7, .SubtractOverflowsSigned => 8,
+        .MultiplyOverflowsUnsigned => 9, .MultiplyOverflowsSigned => 10,
+    }
+}
+
+fn Values.cons(mut v: Values, t: Term) -> u32 {
+    let key = term_key(t)
+    if v.seen.get_view(key) is .Some(id) { return id.to_owned() }
+    let id = v.terms.len().to_u32()
+    v.terms.push(t)
+    v.seen.insert(key, id)
+    id
+}
+
+fn Values.constant(mut v: Values, value: u64, bits: u16) -> u32 {
+    v.cons(Term { kind: .Const { value: value & mask(bits) }, bits, a: NONE, b: NONE, c: NONE })
+}
+
+/// A value of which nothing is known, different from every other.
+fn Values.unknown(mut v: Values, bits: u16) -> u32 {
+    v.serial += 1
+    v.cons(Term { kind: .Unknown { serial: v.serial }, bits, a: NONE, b: NONE, c: NONE })
+}
+
+/// An unknown value with a name: asking again for the same name gives the same node. Names are from 2^32 on.
+fn Values.named(mut v: Values, name: u64, bits: u16) -> u32 {
+    v.cons(Term { kind: .Unknown { serial: name }, bits, a: NONE, b: NONE, c: NONE })
+}
+
+fn Values.fresh_memory(mut v: Values, address: u32, bits: u16) -> u32 {
+    v.serial += 1
+    v.cons(Term { kind: .Memory { serial: v.serial }, bits, a: address, b: NONE, c: NONE })
+}
+
+fn Values.frame(mut v: Values, bits: u16) -> u32 { v.cons(Term { kind: .Frame, bits, a: NONE, b: NONE, c: NONE }) }
+
+fn Values.number(v: Values, id: u32) -> Option<u64> {
+    if id == NONE { return .None }
+    match v.terms[id.to_u64()].kind { .Const { value } => .Some(value), _ => .None }
+}
+
+fn Values.term(v: Values, id: u32) -> Term { v.terms[id.to_u64()] }
+
+fn Values.width(v: Values, id: u32) -> u16 { if id == NONE { 0 } else { v.terms[id.to_u64()].bits } }
+
+/// A new node, or an older one that always has the same value.
+fn Values.make(mut v: Values, kind: TermKind, bits: u16, a: u32, b: u32, c: u32) -> u32 {
+    v.simplify(Term { kind, bits, a, b, c }, 0)
+}
+
+fn Values.binary(mut v: Values, op: core.Binary, bits: u16, a: u32, b: u32) -> u32 {
+    v.make(.Binary { op }, bits, a, b, NONE)
+}
+
+fn Values.simplify(mut v: Values, t: Term, depth: u64) -> u32 {
+    let na = v.number(t.a)
+    let nb = v.number(t.b)
+    let nc = v.number(t.c)
+    let ready = (t.a == NONE || na is .Some(_)) && (t.b == NONE || nb is .Some(_)) && (t.c == NONE || nc is .Some(_))
+    if ready && t.a != NONE {
+        if fold(t, v.width(t.a), na ?? 0, v.width(t.b), nb ?? 0, v.width(t.c), nc ?? 0) is .Some(value) {
+            return v.constant(value, t.bits)
+        }
+    }
+    match t.kind {
+        .Binary { op } => v.simplify_binary(t, op, depth)
+        .ZeroExtend | .SignExtend => {
+            if v.width(t.a) == t.bits { return t.a }
+            let inner = v.term(t.a)
+            if inner.kind == t.kind { return v.cons(Term { a: inner.a, ..t }) }
+            v.cons(t)
+        }
+        .Extract { from } => v.simplify_extract(t, from, depth)
+        .Concat => v.simplify_concat(t, depth)
+        .Select => {
+            if na is .Some(n) { return if n != 0 { t.b } else { t.c } }
+            if t.b == t.c { return t.b }
+            v.cons(t)
+        }
+        _ => v.cons(t)
+    }
+}
+
+fn Values.simplify_binary(mut v: Values, t: Term, op: core.Binary, depth: u64) -> u32 {
+    let na = v.number(t.a)
+    let nb = v.number(t.b)
+    let commutes = op == .Add || op == .And || op == .Or || op == .Xor || op == .Multiply
+    if commutes && na is .Some(_) && nb is .None { return v.cons_binary(op, t.bits, t.b, t.a, depth) }
+    if t.a == t.b {
+        if op == .Xor || op == .Subtract { return v.constant(0, t.bits) }
+        if op == .And || op == .Or { return t.a }
+    }
+    let Some(n) = nb else { return v.cons(t) }
+    match op {
+        // Subtracting a number is adding its opposite, so that there is one way to write an offset.
+        .Subtract => {
+            let opposite = v.constant(0u64.wrapping_sub(n), t.bits)
+            v.cons_binary(.Add, t.bits, t.a, opposite, depth)
+        }
+        .Add => {
+            if n == 0 { return t.a }
+            let inner = v.term(t.a)
+            if inner.kind == (TermKind.Binary { op: .Add }) && v.number(inner.b) is .Some(m) {
+                let sum = v.constant(m.wrapping_add(n), t.bits)
+                return v.cons_binary(.Add, t.bits, inner.a, sum, depth)
+            }
+            v.cons(t)
+        }
+        .And => {
+            if n == mask(t.bits) { t.a } else if n == 0 { t.b } else { v.cons(t) }
+        }
+        .Or | .Xor | .ShiftLeft | .ShiftRight => if n == 0 { t.a } else { v.cons(t) },
+        _ => v.cons(t)
+    }
+}
+
+fn Values.cons_binary(mut v: Values, op: core.Binary, bits: u16, a: u32, b: u32, depth: u64) -> u32 {
+    let t = Term { kind: .Binary { op }, bits, a, b, c: NONE }
+    if depth >= SIMPLIFY_DEPTH { return v.cons(t) }
+    v.simplify(t, depth + 1)
+}
+
+fn Values.extract(mut v: Values, a: u32, from: u16, bits: u16, depth: u64) -> u32 {
+    let t = Term { kind: .Extract { from }, bits, a, b: NONE, c: NONE }
+    if depth >= SIMPLIFY_DEPTH { return v.cons(t) }
+    v.simplify(t, depth + 1)
+}
+
+fn Values.simplify_extract(mut v: Values, t: Term, from: u16, depth: u64) -> u32 {
+    let inner = v.term(t.a)
+    if from == 0 && t.bits == inner.bits { return t.a }
+    let end = from.to_u64() + t.bits.to_u64()
+    match inner.kind {
+        .Const { value } => {
+            if inner.bits <= 64 && from < 64 { v.constant(value >> from.to_u64(), t.bits) } else { v.cons(t) }
+        }
+        .Extract { from: first } => v.extract(inner.a, first + from, t.bits, depth),
+        .ZeroExtend | .SignExtend => {
+            let narrow = v.width(inner.a)
+            if end <= narrow.to_u64() { return v.extract(inner.a, from, t.bits, depth) }
+            if from == 0 { return v.cons(Term { kind: inner.kind, bits: t.bits, a: inner.a, b: NONE, c: NONE }) }
+            if inner.kind == .ZeroExtend && from >= narrow { return v.constant(0, t.bits) }
+            v.cons(t)
+        }
+        .Concat => {
+            let low = v.width(inner.b)
+            if end <= low.to_u64() { return v.extract(inner.b, from, t.bits, depth) }
+            if from >= low { return v.extract(inner.a, from - low, t.bits, depth) }
+            v.cons(t)
+        }
+        // Cutting off the top commutes with these: the low bits of the result depend on the low bits only.
+        .Binary { op } => {
+            let commutes = op == .Add || op == .Subtract || op == .And || op == .Or || op == .Xor || op == .Multiply
+            if from != 0 || !commutes || depth >= SIMPLIFY_DEPTH { return v.cons(t) }
+            let a = v.extract(inner.a, 0, t.bits, depth)
+            let b = v.extract(inner.b, 0, t.bits, depth)
+            v.cons_binary(op, t.bits, a, b, depth)
+        }
+        _ => v.cons(t)
+    }
+}
+
+fn Values.simplify_concat(mut v: Values, t: Term, depth: u64) -> u32 {
+    let high = v.term(t.a)
+    let low = v.term(t.b)
+    if v.number(t.a) is .Some(n) && n == 0 {
+        return v.cons(Term { kind: .ZeroExtend, bits: t.bits, a: t.b, b: NONE, c: NONE })
+    }
+    // Two neighbouring pieces of one value, put together again.
+    if high.kind is .Extract { from: top } {
+        let (source, bottom) = match low.kind {
+            .Extract { from } => (low.a, from)
+            _ => (t.b, 0u16)
+        }
+        if source == high.a && bottom.to_u64() + low.bits.to_u64() == top.to_u64() {
+            return v.extract(source, bottom, t.bits, depth)
+        }
+    }
+    v.cons(t)
+}
+
+/// The result of a node whose parts have these values, by the one definition of the arithmetic in core. Nothing
+/// where it has no such value (a division that faults), is not arithmetic, or is wider than 64 bits.
+priv fn fold(t: Term, wa: u16, a: u64, wb: u16, b: u64, wc: u16, c: u64) -> Option<u64> {
+    if t.bits == 0 || t.bits > 64 || wa > 64 || wb > 64 || wc > 64 { return .None }
+    let kind: core.Kind = match t.kind {
+        .Unary { op } => .Unary { op }
+        .Binary { op } => .Binary { op }
+        .Divide { op } => .DivideWide { op }
+        .Compare { op } => .Compare { op }
+        .ZeroExtend => .ZeroExtend
+        .SignExtend => .SignExtend
+        .Extract { from } => .Extract { from }
+        .Concat => .Concat
+        .Select => .Select
+        _ => return .None
+    }
+    let args: Vec<core.Bits> = []
+    if t.a != NONE { args.push(core.Bits.from_u64(a, wa)) }
+    if t.b != NONE { args.push(core.Bits.from_u64(b, wb)) }
+    if t.c != NONE { args.push(core.Bits.from_u64(c, wc)) }
+    match core.evaluate(kind, t.bits, args) {
+        .Some(.Ok(v)) => .Some(v.low()),
+        _ => .None
+    }
+}
