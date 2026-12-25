@@ -1,0 +1,190 @@
+namespace flow
+
+// Stack slots that only the function itself can reach, and what is known of the numbers in them. It has such slots
+// only if it gives no address in its frame to anybody: not to a call, not to memory, not into a calculation whose
+// result is used as an address. From one address the whole object around it can be reached, to either side, and
+// where that begins and ends is not to be seen.
+
+/// A slot with something known about it. at is its distance from the stack pointer at entry.
+@derive(Copy, Eq)
+struct Slot {
+    at: i64
+    bytes: u32
+    /// The number in it, taken without sign, is at most this.
+    most: Option<u64>
+    /// The register whose low bytes hold the same number.
+    same: Option<u32>
+}
+
+fn Slot.overlaps(s: Slot, at: i64, bytes: u32) -> bool {
+    s.at < at.saturating_add(bytes.to_i64()) && at < s.at.saturating_add(s.bytes.to_i64())
+}
+
+/// The slot that lies exactly there.
+fn slot_at(slots: Vec<Slot>, at: i64, bytes: u32) -> Option<Slot> {
+    for s in slots { if s.at == at && s.bytes == bytes { return .Some(s) } }
+    .None
+}
+
+/// What a store leaves: nothing is known any more of what it touches, and of where it writes only what is given.
+fn stored(mut slots: Vec<Slot>, new: Slot) {
+    slots.retain { s => !s.overlaps(new.at, new.bytes) }
+    if new.most is .Some(_) || new.same is .Some(_) { slots.push(new) }
+}
+
+/// The register holds the number of the slot at the distance, which no other register was known to do.
+fn now_held(mut slots: Vec<Slot>, at: i64, register: u32) {
+    for i in 0..slots.len() {
+        if slots[i].at == at && slots[i].same is .None { slots[i].same = .Some(register) }
+    }
+}
+
+/// The registers from offset on for bytes bytes were written.
+fn registers_written(mut slots: Vec<Slot>, offset: u32, bytes: u32) {
+    for i in 0..slots.len() {
+        if slots[i].same is .Some(r) && r >= offset && r < offset + bytes { slots[i].same = .None }
+    }
+    slots.retain { s => s.most is .Some(_) || s.same is .Some(_) }
+}
+
+/// What a call leaves: the slots that are not below the stack pointer, where the called one keeps its own things,
+/// and of the equal registers those that it preserves.
+fn slots_after_call(mut slots: Vec<Slot>, stack: Option<i64>, preserved: Vec<core.Loc>) {
+    let Some(sp) = stack else {
+        slots.clear()
+        return
+    }
+    for i in 0..slots.len() {
+        if slots[i].same is .Some(r) && !(preserved.any { l => l.offset == r }) { slots[i].same = .None }
+    }
+    slots.retain { s => s.at >= sp && (s.most is .Some(_) || s.same is .Some(_)) }
+}
+
+/// What holds on both of two ways, and whether that is less than old. A bound that grows at least doubles, so that
+/// this comes to an end.
+fn joined(old: Vec<Slot>, new: Vec<Slot>) -> (Vec<Slot>, bool) {
+    let out: Vec<Slot> = []
+    let less = false
+    for s in old {
+        let Some(t) = slot_at(new, s.at, s.bytes) else {
+            less = true
+            continue
+        }
+        let most: Option<u64> = match (s.most, t.most) {
+            (.Some(a), .Some(b)) => .Some(if b <= a { a } else { ones_up_to(b) }),
+            _ => .None
+        }
+        let same: Option<u32> = if s.same == t.same { s.same } else { .None }
+        if most != s.most || same != s.same { less = true }
+        if most is .Some(_) || same is .Some(_) { out.push(Slot { at: s.at, bytes: s.bytes, most, same }) }
+    }
+    (out, less)
+}
+
+/// A value that comes from an address in the frame: the distance it was taken at, and whether it is that very
+/// address still or something worked out from it.
+@derive(Copy)
+struct From_ { at: i64, exact: bool }
+
+/// The registers and values of one block that come from addresses in the frame, and whether one was given away.
+struct Leaks {
+    registers: Vec<(u32, From_)>
+    values: Map<u32, From_>
+    given: bool
+}
+
+fn Leaks.give(mut l: Leaks) { l.given = true }
+
+fn Leaks.of(l: Leaks, id: core.OpId) -> Option<From_> {
+    if l.values.get_view(id.raw) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+fn Leaks.register(l: Leaks, offset: u32) -> Option<From_> {
+    for e in l.registers { if e.0 == offset { return .Some(e.1) } }
+    .None
+}
+
+/// One operation: what it makes of such values, and whether it lets one out of sight.
+fn Leaks.step(mut l: Leaks, im: core.Image, f: core.Func, id: core.OpId) {
+    let o = f.ops[id.index()]
+    match o.kind {
+        .Get { loc } => {
+            if loc.bits == im.arch.pointer_bits && l.register(loc.offset) is .Some(from) {
+                l.values.insert(id.raw, from)
+            }
+        }
+        .Frame { offset } => { l.values.insert(id.raw, From_ { at: offset, exact: true }) }
+        .Put { loc } => {
+            l.registers.retain { e => !(e.0 >= loc.offset && e.0 < loc.offset + loc.bytes()) }
+            if l.of(o.args[0]) is .Some(from) { l.registers.push((loc.offset, from)) }
+        }
+        // An address that was worked out from one in the frame may be anywhere from there on.
+        .Load { .. } => { if l.of(o.args[0]) is .Some(from) && !from.exact { l.give() } }
+        .Store { .. } => {
+            if l.of(o.args[0]) is .Some(from) && !from.exact { l.give() }
+            if l.of(o.args[1]) is .Some(from) { l.give() }
+        }
+        // A register that a call is free to change may be what it was given, as an argument or otherwise: a
+        // function inside a function is told in such a one where the outer one's variables are. That the callee
+        // leaves the register as it is does not say that it did not look into it.
+        .Call { index } => {
+            let stack = im.arch.stack.offset
+            for i in 0..l.registers.len() {
+                let register = l.registers[i].0
+                if register != stack && !(im.abi.preserved.any { r => r.offset == register }) { l.give() }
+            }
+            let preserved: Vec<core.Loc> = f.calls[index.to_u64()].preserved.clone()
+            l.registers.retain { e => e.0 == stack || preserved.any { r => r.offset == e.0 } }
+        }
+        .Intrinsic { index } => {
+            for loc in f.intrinsics[index.to_u64()].reads {
+                if l.register(loc.offset) is .Some(from) { l.give() }
+            }
+            for a in o.args { if l.of(a) is .Some(from) { l.give() } }
+        }
+        .Binary { op } => {
+            let by: Option<u64> = match f.ops[o.args[1].index()].kind { .Const { value } => .Some(value), _ => .None }
+            if (op == .Add || op == .Subtract) && by is .Some(n) && l.of(o.args[0]) is .Some(from) && from.exact {
+                let n = n.to_i64()
+                let at = if op == .Add { from.at.wrapping_add(n) } else { from.at.wrapping_sub(n) }
+                l.values.insert(id.raw, From_ { at, exact: true })
+            } else {
+                l.derived(im, o, id)
+            }
+        }
+        // Writes to memory what it was given, or takes addresses in ways that are not followed.
+        .FillMemory | .CopyMemory { .. } | .Atomic { .. } | .CompareExchange { .. } => {
+            for a in o.args { if l.of(a) is .Some(from) { l.give() } }
+        }
+        _ => l.derived(im, o, id)
+    }
+}
+
+/// The result of any other operation on such a value is one too, unless it is too narrow to be an address.
+fn Leaks.derived(mut l: Leaks, im: core.Image, o: core.Op, id: core.OpId) {
+    if o.bits < im.arch.pointer_bits { return }
+    let comes = false
+    for a in o.args { if l.of(a) is .Some(_) { comes = true } }
+    if comes { l.values.insert(id.raw, From_ { at: 0, exact: false }) }
+}
+
+/// Whether an address in the frame gets out of sight anywhere, so that others may reach the frame. h is what is
+/// known without looking at slots.
+fn gives_away(im: core.Image, f: core.Func, h: Heights) -> bool {
+    let l = Leaks { registers: [], values: Map.new(), given: false }
+    for b in 0..f.blocks.len() {
+        let Some(k) = h.at[b] else { continue }
+        l.registers = [(e.0, From_ { at: e.1, exact: true }) for e in k.regs]
+        l.values.clear()
+        for id in f.blocks[b].ops { l.step(im, f, id) }
+        // What a block after this one does not know to be an address is out of sight there.
+        for s in f.blocks[b].succs {
+            let Some(next) = h.at[s.index()] else { continue }
+            for i in 0..l.registers.len() {
+                let (register, from) = l.registers[i]
+                if !from.exact || next.find(register) != .Some(from.at) { l.give() }
+            }
+        }
+    }
+    l.given
+}

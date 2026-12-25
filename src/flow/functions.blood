@@ -111,6 +111,24 @@ fn Search_.seed(mut s: Search_, p: Program, im: core.Image) {
     s.seed_tables(p, im)
 }
 
+/// A function found by being used may stand at a global label that was given no type, as in hand-written code. It
+/// is called what the file calls it. Such a label alone does not make a function.
+fn Search_.name_labels(mut s: Search_, im: core.Image) {
+    let labels: Vec<u64> = [
+        i for i in 0..im.symbols.len()
+        if im.symbols[i].kind == .Other && im.symbols[i].global && !im.symbols[i].name.is_empty()
+    ]
+    labels.sort_unstable_by { (a: u64, b: u64) -> std.Ordering => im.symbols[a].name.cmp(im.symbols[b].name) }
+    for k in labels {
+        let at = im.symbols[k].at
+        if at.space != core.MEMORY || !im.executable(at) { continue }
+        let Some(i) = s.at.get_view(at.offset) else { continue }
+        let i = i.to_owned().to_u64()
+        if !s.found[i].name.is_empty() { continue }
+        s.found[i].name = im.symbols[k].name.clone()
+    }
+}
+
 fn Search_.seed_tables(mut s: Search_, p: Program, im: core.Image) {
     let width = im.arch.pointer_bits.to_u64() / 8
     for section in im.sections {
@@ -216,7 +234,7 @@ fn is_libc_start(p: Program, im: core.Image, to: core.Callee) -> bool {
 
 /// Every function start of the program, in address order.
 pub fn functions(im: core.Image) -> Vec<Found> needs { core.Cpu } {
-    let p = prepare(im, core.Known.none())
+    let p = laid_out(im, core.Known.none())
     let s = Search_ {
         found: [], at: Map.new(), work: [], pointers: [], spans: [], jumps: [], reaches: [], open: []
     }
@@ -230,6 +248,7 @@ pub fn functions(im: core.Image) -> Vec<Found> needs { core.Cpu } {
     s.guess_jumped(mut p, im)
     s.guess(mut p, im)
     s.drop_parts(im)
+    s.name_labels(im)
     let out = std.mem.take(mut s.found)
     out.sort_unstable_by { (a: Found, b: Found) -> std.Ordering => a.at.offset.cmp(b.at.offset) }
     out

@@ -363,8 +363,314 @@ __asm__(
     "9:  .long 2b - 9b, 3b - 9b, 4b - 9b, 5b - 9b, 6b - 9b, 7b - 9b\n"
     ".text\n");
 
+// One case in a loop leaves what the index is cut from below 8 already; the mask in front of the jump bounds it.
+WAY void s27(long x) {
+    unsigned k = (unsigned)x;
+    for (long i = 0; i < ((x >> 3) & 3) + 1; i++) {
+        switch (k & 7) {
+        case 0: h0(3100); break;
+        case 1: noise += 3; h1(3101); break;
+        case 2: k &= 15; k >>= 1; h2(3102); break;
+        case 3: h3(3103); break;
+        case 4: noise += 11; h0(3104); break;
+        case 5: h1(3105); break;
+        case 6: noise ^= 9; h2(3106); break;
+        case 7: noise += 1; h3(3107); break;
+        }
+    }
+}
+
+// Every way sets the index for the next round, one of them by adding.
+WAY void s28(long x) {
+    unsigned which = (unsigned)x & 7;
+    for (long i = 0; i < ((x >> 3) & 3) + 1; i++) {
+        switch (which) {
+        case 0: h0(3200); break;
+        case 1: h1(3201); which = 4; break;
+        case 2: h2(3202); break;
+        case 3: h3(3203); which = (unsigned)(x & 3) + 2; break;
+        case 4: h0(3204); break;
+        case 5: h1(3205); which = (x > i) + 2; break;
+        case 6: h2(3206); which = (unsigned)(x ^ i) & 7; break;
+        case 7: h3(3207); break;
+        }
+    }
+}
+
+// Cut to three bits before a loop that wants every register, so that the index waits on the stack.
+WAY void s29(long x) {
+    unsigned which = (unsigned)x & 7;
+    for (long i = 0; i < ((x >> 3) & 3); i++) {
+        __asm__ volatile("" ::: "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
+            "r14", "r15");
+        note(i);
+    }
+    switch (which) {
+        EIGHT(3300)
+    }
+}
+
+// The same value in two registers, one read by the check and one by the dispatch, in a loop.
+WAY void s30(long x) {
+    int k = (int)x;
+    for (long i = 0; i < ((x >> 3) & 3) + 1; i++) {
+        switch (k) {
+            SIX(3400)
+        default: h0(3499); break;
+        }
+        note(i);
+    }
+}
+
+// The index stays as it is through a loop, so that where to go can be worked out once, before it.
+WAY void s31(long x) {
+    unsigned long which = (unsigned long)x & 7;
+    for (long i = 0; i < ((x >> 3) & 3) + 1; i++) {
+        switch (which) {
+        case 0: h0(3500); break;
+        case 1: h0(3501 + i * 10); break;
+        case 2: h0(3502); h0(i); break;
+        case 3: h0(3503 ^ i); break;
+        case 4: h0(3504); break;
+        case 5: h0(3505 + i * 65); break;
+        case 6: h0(3506); break;
+        case 7: h0(3587 - i); break;
+        }
+    }
+}
+
+// The index waits in a stack slot over a loop, and is checked as 32 bits when it is back.
+void s32(long x);
+__asm__(
+    ".text\n"
+    ".globl s32\n"
+    ".type s32, @function\n"
+    "s32:\n"
+    "    sub $24, %rsp\n"
+    "    mov %edi, %eax\n"
+    "    and $7, %eax\n"
+    "    mov %rax, (%rsp)\n"
+    "    movq $2, 8(%rsp)\n"
+    "1:  xor %edi, %edi\n"
+    "    call note\n"
+    "    decq 8(%rsp)\n"
+    "    jg 1b\n"
+    "    mov (%rsp), %rsi\n"
+    "    cmp $6, %esi\n"
+    "    ja 50f\n"
+    "    lea 9f(%rip), %rax\n"
+    "    movslq (%rax,%rsi,4), %rdx\n"
+    "    add %rax, %rdx\n"
+    "    jmp *%rdx\n"
+    "2:  mov $3600, %edi\n"
+    "    call h0\n"
+    "    jmp 51f\n"
+    "3:  mov $3601, %edi\n"
+    "    call h1\n"
+    "    jmp 51f\n"
+    "4:  mov $3602, %edi\n"
+    "    call h2\n"
+    "    jmp 51f\n"
+    "5:  mov $3603, %edi\n"
+    "    call h3\n"
+    "    jmp 51f\n"
+    "6:  mov $3604, %edi\n"
+    "    call h0\n"
+    "    jmp 51f\n"
+    "7:  mov $3605, %edi\n"
+    "    call h1\n"
+    "    jmp 51f\n"
+    "8:  mov $3606, %edi\n"
+    "    call h2\n"
+    "    jmp 51f\n"
+    "50: mov $3699, %edi\n"
+    "    call h0\n"
+    "51: add $24, %rsp\n"
+    "    ret\n"
+    ".size s32, . - s32\n"
+    ".section .rodata\n"
+    ".align 4\n"
+    "9:  .long 2b - 9b, 3b - 9b, 4b - 9b, 5b - 9b, 6b - 9b, 7b - 9b, 8b - 9b\n"
+    ".text\n");
+
+// On one way the index waits in a slot of one byte while a function is called.
+void s33(long x);
+__asm__(
+    ".text\n"
+    ".globl s33\n"
+    ".type s33, @function\n"
+    "s33:\n"
+    "    push %rbx\n"
+    "    push %rbp\n"
+    "    sub $24, %rsp\n"
+    "    mov %edi, %ebx\n"
+    "    movq $3, 8(%rsp)\n"
+    "    mov %ebx, %edx\n"
+    "    and $7, %edx\n"
+    "1:  movzbl %dl, %ebp\n"
+    "    lea 9f(%rip), %rax\n"
+    "    movslq (%rax,%rbp,4), %rcx\n"
+    "    add %rax, %rcx\n"
+    "    jmp *%rcx\n"
+    "2:  mov $3700, %edi\n"
+    "    call h0\n"
+    "    jmp 40f\n"
+    "3:  mov $3701, %edi\n"
+    "    call h1\n"
+    "    jmp 40f\n"
+    "4:  mov $3702, %edi\n"
+    "    call h2\n"
+    "    jmp 40f\n"
+    "5:  mov $3703, %edi\n"
+    "    call h3\n"
+    "    jmp 40f\n"
+    "6:  mov $3704, %edi\n"
+    "    call h0\n"
+    "    jmp 40f\n"
+    "7:  mov $3705, %edi\n"
+    "    call h1\n"
+    "    jmp 40f\n"
+    "8:  mov $3706, %edi\n"
+    "    call h2\n"
+    "    jmp 40f\n"
+    "30: mov %ebx, %edx\n"
+    "    and $7, %edx\n"
+    "    mov %dl, 4(%rsp)\n"
+    "    mov $3707, %edi\n"
+    "    call h0\n"
+    "    decq 8(%rsp)\n"
+    "    jle 41f\n"
+    "    movzbl 4(%rsp), %edx\n"
+    "    jmp 1b\n"
+    "40: inc %ebx\n"
+    "    decq 8(%rsp)\n"
+    "    jle 41f\n"
+    "    mov %ebx, %edx\n"
+    "    and $7, %edx\n"
+    "    jmp 1b\n"
+    "41: add $24, %rsp\n"
+    "    pop %rbp\n"
+    "    pop %rbx\n"
+    "    ret\n"
+    ".size s33, . - s33\n"
+    ".section .rodata\n"
+    ".align 4\n"
+    "9:  .long 2b - 9b, 3b - 9b, 4b - 9b, 5b - 9b, 6b - 9b, 7b - 9b, 8b - 9b, 30b - 9b\n"
+    ".text\n");
+
+// The check reads a copy of the index in a stack slot, the table is read with another copy in a register.
+void s34(long x);
+__asm__(
+    ".text\n"
+    ".globl s34\n"
+    ".type s34, @function\n"
+    "s34:\n"
+    "    push %rbx\n"
+    "    sub $16, %rsp\n"
+    "    mov %edi, %ebx\n"
+    "    and $7, %ebx\n"
+    "    mov %ebx, %ecx\n"
+    "    mov %ebx, 12(%rsp)\n"
+    "    movq $2, (%rsp)\n"
+    "1:  cmpl $5, 12(%rsp)\n"
+    "    ja 8f\n"
+    "    lea 9f(%rip), %rax\n"
+    "    movslq (%rax,%rcx,4), %rdx\n"
+    "    add %rax, %rdx\n"
+    "    jmp *%rdx\n"
+    "2:  mov $3800, %edi\n"
+    "    call h0\n"
+    "    jmp 8f\n"
+    "3:  mov $3801, %edi\n"
+    "    call h1\n"
+    "    jmp 8f\n"
+    "4:  mov $3802, %edi\n"
+    "    call h2\n"
+    "    jmp 8f\n"
+    "5:  mov $3803, %edi\n"
+    "    call h3\n"
+    "    jmp 8f\n"
+    "6:  mov $3804, %edi\n"
+    "    call h0\n"
+    "    jmp 8f\n"
+    "7:  mov $3805, %edi\n"
+    "    call h1\n"
+    "    jmp 8f\n"
+    "8:  mov %ebx, %ecx\n"
+    "    decq (%rsp)\n"
+    "    jne 1b\n"
+    "    mov $3810, %edi\n"
+    "    call h0\n"
+    "    add $16, %rsp\n"
+    "    pop %rbx\n"
+    "    ret\n"
+    ".size s34, . - s34\n"
+    ".section .rodata\n"
+    ".align 4\n"
+    "9:  .long 2b - 9b, 3b - 9b, 4b - 9b, 5b - 9b, 6b - 9b, 7b - 9b\n"
+    ".text\n");
+
+// The index comes back from its slot before a loop that dispatches on it.
+void s35(long x);
+__asm__(
+    ".text\n"
+    ".globl s35\n"
+    ".type s35, @function\n"
+    "s35:\n"
+    "    sub $24, %rsp\n"
+    "    mov %edi, %eax\n"
+    "    and $7, %eax\n"
+    "    mov %eax, 4(%rsp)\n"
+    "    push %rbx\n"
+    "    push %r12\n"
+    "    mov %edi, %ebx\n"
+    "    xor %edi, %edi\n"
+    "    call note\n"
+    "    mov 20(%rsp), %ebx\n"
+    "    mov $2, %r12d\n"
+    "1:  lea 99f(%rip), %rax\n"
+    "    movslq (%rax,%rbx,4), %rdx\n"
+    "    add %rax, %rdx\n"
+    "    jmp *%rdx\n"
+    "2:  mov $3900, %edi\n"
+    "    call h0\n"
+    "    jmp 30f\n"
+    "3:  mov $3901, %edi\n"
+    "    call h1\n"
+    "    jmp 30f\n"
+    "4:  mov $3902, %edi\n"
+    "    call h2\n"
+    "    jmp 30f\n"
+    "5:  mov $3903, %edi\n"
+    "    call h3\n"
+    "    jmp 30f\n"
+    "6:  mov $3904, %edi\n"
+    "    call h0\n"
+    "    jmp 30f\n"
+    "7:  mov $3905, %edi\n"
+    "    call h1\n"
+    "    jmp 30f\n"
+    "8:  mov $3906, %edi\n"
+    "    call h2\n"
+    "    jmp 30f\n"
+    "9:  mov $3907, %edi\n"
+    "    call h3\n"
+    "    jmp 30f\n"
+    "30: dec %r12d\n"
+    "    jne 1b\n"
+    "    pop %r12\n"
+    "    pop %rbx\n"
+    "    add $24, %rsp\n"
+    "    ret\n"
+    ".size s35, . - s35\n"
+    ".section .rodata\n"
+    ".align 4\n"
+    "99: .long 2b - 99b, 3b - 99b, 4b - 99b, 5b - 99b, 6b - 99b, 7b - 99b, 8b - 99b, 9b - 99b\n"
+    ".text\n");
+
 typedef void (*switching)(long);
-static const switching all[] = {s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19, s20, s21, s22, s23, s24, s25, s26};
+static const switching all[] = {s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19, s20, s21, s22, s23, s24, s25, s26, s27, s28,
+    s29, s30, s31, s32, s33, s34, s35};
 
 int main(void) {
     static const long values[] = {

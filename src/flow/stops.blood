@@ -10,6 +10,7 @@ namespace flow
 // this, by calling and then running on into the function behind it. So the case never decides against a callee that
 // is known to return (a function whose own body reaches a return, an import that the library table describes), and
 // wherever it does decide, the function gets a warning, and so does each caller whose code is left out because of it.
+// What the callers as a whole show (callers.blood) can take the warning away, or make a refusal of it.
 
 /// Padding between functions is shorter than this many instructions.
 priv const MOST_PADDING: u64 = 64
@@ -25,16 +26,20 @@ priv fn pads(im: core.Image, insn: core.Insn) -> bool needs { core.Cpu } {
     core.Cpu.lift(im, insn, mut f, b) == .Next && f.blocks[0].ops.is_empty()
 }
 
+/// Where the section that the byte before from is in ends.
+fn code_end(im: core.Image, from: u64) -> u64 {
+    for s in im.sections {
+        if s.access.execute && from > 0 && s.range.holds(core.Addr.at(from - 1)) {
+            return s.range.start.offset.saturating_add(s.range.size)
+        }
+    }
+    std.u64.MAX
+}
+
 /// Whether there is nothing but padding from here, just behind a call, to where the file says other code begins or
 /// to the end of the code.
 fn Program.closes(p: Program, im: core.Image, from: u64) -> bool needs { core.Cpu } {
-    // Where the section of the call ends.
-    let end = std.u64.MAX
-    for s in im.sections {
-        if s.access.execute && from > 0 && s.range.holds(core.Addr.at(from - 1)) {
-            end = s.range.start.offset.saturating_add(s.range.size)
-        }
-    }
+    let end = code_end(im, from)
     let a = from
     for _ in 0..MOST_PADDING {
         if a >= end || !im.executable(core.Addr.at(a)) || holds(p.listed, a) { return true }
@@ -303,7 +308,7 @@ fn Program.never(mut p: Program, im: core.Image, callee: core.Callee) -> bool ne
 
 /// Which of the functions at starts never return, in address order.
 pub fn stops(im: core.Image, starts: Vec<core.Addr>, known: core.Known) -> Vec<core.Addr> needs { core.Cpu } {
-    let p = prepare(im, known)
+    let p = laid_out(im, known)
     let out: Vec<core.Addr> = []
     for a in starts {
         if a.space != core.MEMORY { continue }

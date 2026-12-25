@@ -4,7 +4,8 @@ namespace flow
 // copies of it as a distance from its place at the function's first instruction, registers set to a fixed number,
 // which is how an address computed before a loop is still known inside it, the most that a register can be, which is
 // how an index masked before a loop is still bounded inside it, and which registers hold one and the same number,
-// which is how a check of one copy of an index says something about another.
+// which is how a check of one copy of an index says something about another. A stack slot whose address the
+// function gives to nobody is as good as a register for the last two (slots.blood).
 
 /// In a pair: not a register, but what the register at so much less held when the function was entered.
 priv const AT_ENTRY: u32 = 0x4000_0000
@@ -23,6 +24,16 @@ struct Level {
     /// Pairs of registers with the same content, the smaller offset first; whoever is equal to one of a pair is
     /// paired with both.
     same: Vec<(u32, u32)>
+    slots: Vec<Slot>
+    /// (r, s): the register r holds the lower half of s, with 0 above it.
+    halves: Vec<(u32, u32)>
+    /// (register offset, block): every way here wrote the whole register last in that block.
+    defs: Vec<(u32, u32)>
+}
+
+fn Level.written_in(k: Level, offset: u32) -> Option<u64> {
+    for e in k.defs { if e.0 == offset { return .Some(e.1.to_u64()) } }
+    .None
 }
 
 fn Level.find(k: Level, offset: u32) -> Option<i64> {
@@ -37,6 +48,10 @@ fn Level.forget(mut k: Level, loc: core.Loc, bytes: u32) {
     k.same.retain { e =>
         !(e.0 < loc.offset + loc.bytes() && loc.offset < e.0 + bytes)
             && (e.1 >= AT_ENTRY || !(e.1 < loc.offset + loc.bytes() && loc.offset < e.1 + bytes))
+    }
+    k.halves.retain { e =>
+        !(e.0 < loc.offset + loc.bytes() && loc.offset < e.0 + bytes)
+            && !(e.1 < loc.offset + loc.bytes() && loc.offset < e.1 + bytes)
     }
 }
 
@@ -66,7 +81,10 @@ fn Level.number(k: Level, offset: u32) -> Option<u64> {
 }
 
 fn Level.duplicate(k: Level) -> Level {
-    Level { regs: k.regs.clone(), fixed: k.fixed.clone(), bounds: k.bounds.clone(), same: k.same.clone() }
+    Level {
+        regs: k.regs.clone(), fixed: k.fixed.clone(), bounds: k.bounds.clone(), same: k.same.clone(),
+        slots: k.slots.clone(), halves: k.halves.clone(), defs: k.defs.clone()
+    }
 }
 
 priv fn known(map: Map<u32, u64>, id: core.OpId) -> Option<u64> {
@@ -99,6 +117,12 @@ priv fn bound_of(f: core.Func, o: core.Op, most: Map<u32, u64>) -> Option<u64> {
                     (.None, .Some(y)) => .Some(y),
                     _ => .None
                 },
+                (.Add, _) => match (a, b) {
+                    // Without a carry out of the top, as neither is above LOWER_HALF.
+                    (.Some(x), .Some(y)) => if bits >= 64 || (x + y) < (1u64 << bits.to_u64()) { .Some(x + y) }
+                        else { .None },
+                    _ => .None
+                },
                 (.RemainderUnsigned, .Some(n)) => if n > 0 { .Some(n - 1) } else { .None },
                 (.ShiftRight, .Some(n)) => if a is .Some(x) && n < 64 { .Some(x >> n) } else { .None },
                 (.Or, _) | (.Xor, _) => match (a, b) {
@@ -127,12 +151,52 @@ priv fn bound_of(f: core.Func, o: core.Op, most: Map<u32, u64>) -> Option<u64> {
     }
 }
 
+/// Whether the operation takes a value from itself, which leaves 0: a lifted instruction reads it twice in a row.
+priv fn cancels(f: core.Func, o: core.Op) -> bool {
+    let takes = match o.kind { .Binary { op } => op == .Xor || op == .Subtract, _ => false }
+    if !takes || o.args[1].raw != o.args[0].raw + 1 { return false }
+    let first = f.ops[o.args[0].index()].kind
+    first is .Get { .. } && f.ops[o.args[1].index()].kind == first
+}
+
+/// The most that a register can be after its low 8 or 16 bits were written, where that follows from the most it was
+/// before and the most the part is.
+priv fn low_part(im: core.Image, k: Level, loc: core.Loc, bits: u16, part: Option<u64>) -> Option<u64> {
+    if loc.bits >= 32 || loc.bits >= im.arch.pointer_bits || bits != loc.bits { return .None }
+    let Some(before) = k.most(loc.offset) else { return .None }
+    let all = (1u64 << loc.bits.to_u64()) - 1
+    if before > all { .Some(before | all) } else { .Some(part ?? all) }
+}
+
 /// Which values of a block are the content of a register: all of it, or its lower half where the upper one is 0.
 /// Each with the number of writes that the register had seen.
 struct Copies {
     whole: Map<u32, (u32, u32)>
     low: Map<u32, (u32, u32)>
     written: Map<u32, u32>
+    /// Which values are the lower half of a register with 0 above it, whatever the register has above.
+    halves: Map<u32, (u32, u32)>
+    /// The first register that was given the lower half of another, and how often it had been written then; by
+    /// that other register and its writes.
+    first: Map<u64, (u32, u32)>
+}
+
+/// The register, which was just written, holds the value. Where that is a lower half, note of which register, and
+/// that another that was given the same lower half holds the same.
+fn Copies.twin(mut c: Copies, mut k: Level, value: core.OpId, register: u32) {
+    let Some(source) = c.halves.get_view(value.raw) else { return }
+    let source = source.to_owned()
+    if source.0 != register && c.now(source.0).1 == source.1 { k.halves.push((register, source.0)) }
+    let key = (source.0.to_u64() << 32) | source.1.to_u64()
+    if c.first.get_view(key) is .Some(found) {
+        let other = found.to_owned()
+        if other.0 != register && c.now(other.0).1 == other.1 {
+            k.copied(register, other.0)
+            return
+        }
+    }
+    let now = c.now(register)
+    c.first.insert(key, now)
 }
 
 fn Copies.now(c: Copies, offset: u32) -> (u32, u32) {
@@ -155,6 +219,8 @@ fn Copies.still(c: Copies, value: core.OpId) -> Option<u32> {
 fn Copies.forget_all(mut c: Copies) {
     c.whole = Map.new()
     c.low = Map.new()
+    c.halves = Map.new()
+    c.first = Map.new()
 }
 
 /// At the entry every register that can carry an argument holds what it held there.
@@ -162,97 +228,180 @@ priv fn arguments_at_entry(im: core.Image) -> Vec<(u32, u32)> {
     [(r.offset, r.offset + AT_ENTRY) for r in im.abi.integer_args]
 }
 
-/// Run the operations of a block. values receives the distance of each value that has one. Returns true if the block
-/// writes into the return address.
-priv fn through(im: core.Image, f: core.Func, block: u64, mut k: Level, mut values: Map<u32, i64>) -> bool {
-    let width = (im.arch.pointer_bits / 8).to_u32()
-    let numbers: Map<u32, u64> = Map.new()
-    let most: Map<u32, u64> = Map.new()
-    let overwrites = false
-    let copies = Copies { whole: Map.new(), low: Map.new(), written: Map.new() }
+/// What is noted about the values of a block while its operations are gone over.
+priv struct Walk {
+    block: u64
+    /// Whether the slots of the frame are the function's own.
+    own: bool
+    width: u32
+    /// The values that are a known number, and those with a known bound.
+    numbers: Map<u32, u64>
+    most: Map<u32, u64>
+    copies: Copies
+    /// Which values are 32 bits read from a register, and the register as it was then.
+    lows: Map<u32, (u32, u32)>
+    /// Which values were read from a slot of the function's own: the slot's distance.
+    loaded: Map<u32, i64>
+    /// Something was written into the return address.
+    overwrites: bool
+}
+
+/// Run the operations of a block. values receives the distance of each value that has one. own says whether the
+/// slots of the frame are the function's own. Returns true if the block writes into the return address.
+priv fn through(im: core.Image, f: core.Func, block: u64, own: bool, mut k: Level, mut values: Map<u32, i64>)
+    -> bool {
+    let w = Walk {
+        block, own, width: (im.arch.pointer_bits / 8).to_u32(), numbers: Map.new(), most: Map.new(),
+        copies: Copies { whole: Map.new(), low: Map.new(), written: Map.new(), halves: Map.new(), first: Map.new() },
+        lows: Map.new(), loaded: Map.new(), overwrites: false
+    }
     for id in f.blocks[block].ops {
         let o = f.ops[id.index()]
-        if bound_of(f, o, most) is .Some(x) { most.insert(id.raw, x) }
+        if bound_of(f, o, w.most) is .Some(x) { w.most.insert(id.raw, x) }
+        if cancels(f, o) { w.most.insert(id.raw, 0) }
         match o.kind {
-            .Get { loc } => {
-                if loc.bits == im.arch.pointer_bits {
-                    copies.whole.insert(id.raw, copies.now(loc.offset))
-                } else if loc.bits == 32 && k.most(loc.offset) is .Some(_) {
-                    copies.low.insert(id.raw, copies.now(loc.offset))
-                }
-                // What bounds the whole register bounds a low part of it that the bound fits in.
-                if k.most(loc.offset) is .Some(x) && (loc.bits >= 64 || x < (1u64 << loc.bits.to_u64())) {
-                    most.insert(id.raw, x)
-                }
-                if loc.bits == im.arch.pointer_bits {
-                    if k.find(loc.offset) is .Some(v) { values.insert(id.raw, v) }
-                    if k.number(loc.offset) is .Some(v) { numbers.insert(id.raw, v) }
-                }
-            }
-            .Put { loc } => {
-                let from: Option<u32> = if loc.bits == im.arch.pointer_bits { copies.still(o.args[0]) } else { .None }
-                copies.wrote(loc.offset)
-                k.forget(loc, width)
-                if from is .Some(r) && r != loc.offset { k.copied(loc.offset, r) }
-                if loc.bits == im.arch.pointer_bits && values.get_view(o.args[0].raw) is .Some(v) {
-                    k.regs.push((loc.offset, v.to_owned()))
-                }
-                if loc.bits == im.arch.pointer_bits && numbers.get_view(o.args[0].raw) is .Some(v) {
-                    k.fixed.push((loc.offset, v.to_owned()))
-                }
-                if loc.bits == im.arch.pointer_bits && known(most, o.args[0]) is .Some(x) {
-                    k.bounds.push((loc.offset, x))
-                }
-            }
-            .Const { value } => { numbers.insert(id.raw, value) }
-            .ZeroExtend => {
-                if o.bits == im.arch.pointer_bits && copies.low.get_view(o.args[0].raw) is .Some(v) {
-                    copies.whole.insert(id.raw, v.to_owned())
-                }
-                if numbers.get_view(o.args[0].raw) is .Some(v) { numbers.insert(id.raw, v.to_owned()) }
-            }
-            .Global { at } => { numbers.insert(id.raw, at.offset) }
+            .Get { loc } => { w.get(im, id, loc, k, mut values) }
+            .Put { loc } => { w.put(im, f, o.args[0], loc, mut k, values) }
+            .Const { value } => { w.numbers.insert(id.raw, value) }
+            .ZeroExtend => { w.zero_extend(id, o.args[0], o.bits == im.arch.pointer_bits) }
+            .Load { space } => { if space == core.MEMORY { w.load(im, id, o, k, values) } }
+            .Global { at } => { w.numbers.insert(id.raw, at.offset) }
             .Frame { offset } => { values.insert(id.raw, offset) }
-            .Binary { op } => {
-                if op == .Add || op == .Subtract {
-                    let (x, y) = (o.args[0], o.args[1])
-                    let (from, by) = match (f.ops[x.index()].kind, f.ops[y.index()].kind) {
-                        (_, .Const { value }) => (x, value)
-                        (.Const { value }, _) if op == .Add => (y, value)
-                        _ => continue
-                    }
-                    if values.get_view(from.raw) is .Some(v) {
-                        let by = by.to_i64()
-                        let v = v.to_owned()
-                        values.insert(id.raw, if op == .Add { v.wrapping_add(by) } else { v.wrapping_sub(by) })
-                    }
+            .Binary { op } => { moved(f, id, o, op, mut values) }
+            .Store { space } => {
+                if values.get_view(o.args[0].raw) is .Some(v) {
+                    w.store(im, f, id, v.to_owned(), space == core.MEMORY, mut k)
                 }
             }
-            .Store { .. } | .Atomic { .. } | .CompareExchange { .. } | .FillMemory | .CopyMemory { .. } => {
-                if values.get_view(o.args[0].raw) is .Some(v) && reaches_return(im, f, id, v.to_owned(), numbers) {
-                    overwrites = true
+            .Atomic { .. } | .CompareExchange { .. } | .FillMemory | .CopyMemory { .. } => {
+                if values.get_view(o.args[0].raw) is .Some(v)
+                    && reaches_return(im, f, id, v.to_owned(), w.numbers) {
+                    w.overwrites = true
                 }
             }
             .Call { index } => {
                 let preserved: Vec<core.Loc> = f.calls[index.to_u64()].preserved.clone()
-                preserved.push(im.arch.stack)
-                k.regs.retain { e => preserved.any { l => l.offset == e.0 && l.bytes() >= width } }
-                k.fixed.retain { e => preserved.any { l => l.offset == e.0 && l.bytes() >= width } }
-                k.bounds.retain { e => preserved.any { l => l.offset == e.0 && l.bytes() >= width } }
-                k.same.retain { e =>
-                    preserved.any { l => l.offset == e.0 && l.bytes() >= width }
-                        && (e.1 >= AT_ENTRY || preserved.any { l => l.offset == e.1 && l.bytes() >= width })
-                }
-                copies.forget_all()
+                w.call(im, mut preserved, mut k)
             }
             .Intrinsic { index } => {
-                for loc in f.intrinsics[index.to_u64()].writes { k.forget(loc, width) }
-                copies.forget_all()
+                for loc in f.intrinsics[index.to_u64()].writes { wrote(mut k, loc, w.width) }
+                w.copies.forget_all()
             }
             _ => {}
         }
     }
-    overwrites
+    w.overwrites
+}
+
+/// Nothing that was known about the register holds any more.
+priv fn wrote(mut k: Level, loc: core.Loc, width: u32) {
+    k.forget(loc, width)
+    k.defs.retain { e => !(e.0 >= loc.offset && e.0 < loc.offset + loc.bytes()) }
+    registers_written(mut k.slots, loc.offset, loc.bytes())
+}
+
+fn Walk.get(mut w: Walk, im: core.Image, id: core.OpId, loc: core.Loc, k: Level, mut values: Map<u32, i64>) {
+    let whole = loc.bits == im.arch.pointer_bits
+    if whole {
+        w.copies.whole.insert(id.raw, w.copies.now(loc.offset))
+    } else if loc.bits == 32 {
+        w.lows.insert(id.raw, w.copies.now(loc.offset))
+        if k.most(loc.offset) is .Some(_) { w.copies.low.insert(id.raw, w.copies.now(loc.offset)) }
+    }
+    // What bounds the whole register bounds a low part of it that the bound fits in.
+    if k.most(loc.offset) is .Some(x) && (loc.bits >= 64 || x < (1u64 << loc.bits.to_u64())) {
+        w.most.insert(id.raw, x)
+    }
+    if whole {
+        if k.find(loc.offset) is .Some(v) { values.insert(id.raw, v) }
+        if k.number(loc.offset) is .Some(v) { w.numbers.insert(id.raw, v) }
+    }
+}
+
+fn Walk.put(mut w: Walk, im: core.Image, f: core.Func, value: core.OpId, loc: core.Loc, mut k: Level,
+    values: Map<u32, i64>) {
+    let whole = loc.bits == im.arch.pointer_bits
+    let from: Option<u32> = if whole { w.copies.still(value) } else { .None }
+    w.copies.wrote(loc.offset)
+    let low = low_part(im, k, loc, f.ops[value.index()].bits, known(w.most, value))
+    wrote(mut k, loc, w.width)
+    if low is .Some(x) { k.bounds.push((loc.offset, x)) }
+    if !whole { return }
+    k.defs.push((loc.offset, w.block.to_u32()))
+    if w.loaded.get_view(value.raw) is .Some(at) { now_held(mut k.slots, at.to_owned(), loc.offset) }
+    if from is .Some(r) && r != loc.offset { k.copied(loc.offset, r) }
+    else { w.copies.twin(mut k, value, loc.offset) }
+    if values.get_view(value.raw) is .Some(v) { k.regs.push((loc.offset, v.to_owned())) }
+    if w.numbers.get_view(value.raw) is .Some(v) { k.fixed.push((loc.offset, v.to_owned())) }
+    if known(w.most, value) is .Some(x) { k.bounds.push((loc.offset, x)) }
+}
+
+fn Walk.zero_extend(mut w: Walk, id: core.OpId, from: core.OpId, whole: bool) {
+    if whole && w.copies.low.get_view(from.raw) is .Some(v) { w.copies.whole.insert(id.raw, v.to_owned()) }
+    if whole && w.lows.get_view(from.raw) is .Some(v) { w.copies.halves.insert(id.raw, v.to_owned()) }
+    if w.numbers.get_view(from.raw) is .Some(v) { w.numbers.insert(id.raw, v.to_owned()) }
+    if w.loaded.get_view(from.raw) is .Some(v) { w.loaded.insert(id.raw, v.to_owned()) }
+}
+
+/// What is read from a slot is what was put there.
+fn Walk.load(mut w: Walk, im: core.Image, id: core.OpId, o: core.Op, k: Level, values: Map<u32, i64>) {
+    let bytes = (o.bits.to_u32() + 7) / 8
+    let Some(v) = values.get_view(o.args[0].raw) else { return }
+    let Some(slot) = slot_at(k.slots, v.to_owned(), bytes) else { return }
+    w.loaded.insert(id.raw, slot.at)
+    if slot.most is .Some(x) { w.most.insert(id.raw, std.num.min(x, known(w.most, id) ?? x)) }
+    if slot.same is .Some(r) {
+        if o.bits == im.arch.pointer_bits { w.copies.whole.insert(id.raw, w.copies.now(r)) }
+        else if o.bits == 32 && slot.most is .Some(_) { w.copies.low.insert(id.raw, w.copies.now(r)) }
+    }
+}
+
+/// A distance with a number added or taken away is a distance.
+priv fn moved(f: core.Func, id: core.OpId, o: core.Op, op: core.Binary, mut values: Map<u32, i64>) {
+    if !(op == .Add || op == .Subtract) { return }
+    let (x, y) = (o.args[0], o.args[1])
+    let (from, by) = match (f.ops[x.index()].kind, f.ops[y.index()].kind) {
+        (_, .Const { value }) => (x, value)
+        (.Const { value }, _) if op == .Add => (y, value)
+        _ => return
+    }
+    if values.get_view(from.raw) is .Some(v) {
+        let by = by.to_i64()
+        let v = v.to_owned()
+        values.insert(id.raw, if op == .Add { v.wrapping_add(by) } else { v.wrapping_sub(by) })
+    }
+}
+
+/// A store at the distance `at` from the stack pointer at entry.
+fn Walk.store(mut w: Walk, im: core.Image, f: core.Func, id: core.OpId, at: i64, memory: bool, mut k: Level) {
+    if reaches_return(im, f, id, at, w.numbers) { w.overwrites = true }
+    let value = f.ops[id.index()].args[1]
+    let bytes = (f.ops[value.index()].bits.to_u32() + 7) / 8
+    if !(memory && w.own) { return }
+    let same: Option<u32> = if w.copies.still(value) is .Some(r) { .Some(r) }
+        else if w.copies.low.get_view(value.raw) is .Some(low) && bytes == 4 { .Some(low.0) }
+        else { .None }
+    stored(mut k.slots, Slot { at, bytes, most: known(w.most, value), same })
+}
+
+/// After a call only what the callee keeps is still known.
+fn Walk.call(mut w: Walk, im: core.Image, mut preserved: Vec<core.Loc>, mut k: Level) {
+    let width = w.width
+    k.halves.retain { e =>
+        preserved.any { l => l.offset == e.0 && l.bytes() >= width }
+            && preserved.any { l => l.offset == e.1 && l.bytes() >= width }
+    }
+    slots_after_call(mut k.slots, k.find(im.arch.stack.offset), preserved)
+    preserved.push(im.arch.stack)
+    k.defs.retain { e => preserved.any { l => l.offset == e.0 && l.bytes() >= width } }
+    k.regs.retain { e => preserved.any { l => l.offset == e.0 && l.bytes() >= width } }
+    k.fixed.retain { e => preserved.any { l => l.offset == e.0 && l.bytes() >= width } }
+    k.bounds.retain { e => preserved.any { l => l.offset == e.0 && l.bytes() >= width } }
+    k.same.retain { e =>
+        preserved.any { l => l.offset == e.0 && l.bytes() >= width }
+            && (e.1 >= AT_ENTRY || preserved.any { l => l.offset == e.1 && l.bytes() >= width })
+    }
+    w.copies.forget_all()
 }
 
 /// Whether the operation, which writes from the distance v from the stack pointer at entry, may write into the return
@@ -284,16 +433,29 @@ priv fn reaches_return(im: core.Image, f: core.Func, id: core.OpId, v: i64, numb
 }
 
 /// What is known at the start of each block; nothing for a block that cannot be reached.
-struct Heights { at: Vec<Option<Level>> }
+struct Heights {
+    at: Vec<Option<Level>>
+    /// Whether the slots of the frame are the function's own.
+    own: bool
+}
 
+/// Slots matter only to computed jumps, and whether they are the function's own is seen from what is known without
+/// them.
 priv fn heights(im: core.Image, f: core.Func) -> Heights {
+    let plain = levels(im, f, false)
+    if !(f.ops.any { o => o.kind == .JumpTo }) || gives_away(im, f, plain) { return plain }
+    levels(im, f, true)
+}
+
+priv fn levels(im: core.Image, f: core.Func, own: bool) -> Heights {
     let n = f.blocks.len()
     let at: Vec<Option<Level>> = [.None for _ in 0..n]
     let work: Vec<u64> = []
     let queued: Vec<bool> = [false for _ in 0..n]
     if n > 0 {
         at[0] = .Some(Level {
-            regs: [(im.arch.stack.offset, 0i64)], fixed: [], bounds: [], same: arguments_at_entry(im)
+            regs: [(im.arch.stack.offset, 0i64)], fixed: [], bounds: [], same: arguments_at_entry(im), slots: [], halves: [],
+            defs: []
         })
         work.push(0)
         queued[0] = true
@@ -303,7 +465,7 @@ priv fn heights(im: core.Image, f: core.Func) -> Heights {
         queued[b] = false
         let out = match at[b] { .Some(k) => k.duplicate(), .None => continue }
         let values: Map<u32, i64> = Map.new()
-        let _ = through(im, f, b, mut out, mut values)
+        let _ = through(im, f, b, own, mut out, mut values)
         for s in f.blocks[b].succs {
             let i = s.index()
             let changed = match at[i] {
@@ -312,6 +474,9 @@ priv fn heights(im: core.Image, f: core.Func) -> Heights {
                     let both: Vec<(u32, i64)> = [e for e in old.regs if out.find(e.0) == .Some(e.1)]
                     let same: Vec<(u32, u64)> = [e for e in old.fixed if out.number(e.0) == .Some(e.1)]
                     let pairs: Vec<(u32, u32)> = [e for e in old.same if out.same.contains(e)]
+                    let (slots, fewer) = joined(old.slots, out.slots)
+                    let halves: Vec<(u32, u32)> = [e for e in old.halves if out.halves.contains(e)]
+                    let defs: Vec<(u32, u32)> = [e for e in old.defs if out.defs.contains(e)]
                     let bounds: Vec<(u32, u64)> = []
                     let raised = false
                     for e in old.bounds {
@@ -324,10 +489,11 @@ priv fn heights(im: core.Image, f: core.Func) -> Heights {
                         }
                     }
                     if both.len() == old.regs.len() && same.len() == old.fixed.len()
-                        && bounds.len() == old.bounds.len() && pairs.len() == old.same.len() && !raised {
+                        && bounds.len() == old.bounds.len() && pairs.len() == old.same.len() && !raised && !fewer && defs.len() == old.defs.len()
+                        && halves.len() == old.halves.len() {
                         false
                     } else {
-                        at[i] = .Some(Level { regs: both, fixed: same, bounds, same: pairs })
+                        at[i] = .Some(Level { regs: both, fixed: same, bounds, same: pairs, slots, halves, defs })
                         true
                     }
                 }
@@ -338,7 +504,7 @@ priv fn heights(im: core.Image, f: core.Func) -> Heights {
             }
         }
     }
-    Heights { at }
+    Heights { at, own }
 }
 
 /// The smallest number of all ones that is at least x.
@@ -352,6 +518,6 @@ priv fn ones_up_to(x: u64) -> u64 {
 fn Heights.end(h: Heights, im: core.Image, f: core.Func, block: u64) -> (Option<i64>, bool) {
     let mut_state = match h.at[block] { .Some(k) => k.duplicate(), .None => return (.None, false) }
     let values: Map<u32, i64> = Map.new()
-    let overwrites = through(im, f, block, mut mut_state, mut values)
+    let overwrites = through(im, f, block, h.own, mut mut_state, mut values)
     (mut_state.find(im.arch.stack.offset), overwrites)
 }

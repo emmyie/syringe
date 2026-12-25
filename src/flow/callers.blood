@@ -1,0 +1,146 @@
+namespace flow
+
+// What the calls of a function tell about whether it comes back. A compiler leaves code behind a call only where it
+// expects the call to return. So nothing but padding behind a call says that it did not expect that, and code that
+// nothing else is seen to lead to says that it did. All code that the file lists is looked through once for this,
+// instruction by instruction, when the program is prepared.
+
+/// Instructions looked at in the one pass. Only an image made to be slow to go through has more.
+priv const MOST_SWEPT: u64 = 32_000_000
+
+/// What follows a call.
+@derive(Copy, Eq)
+enum Behind {
+    /// Only padding or a trap, and then other code begins or none does.
+    Nothing
+    /// Code that a jump leads to as well.
+    Shared
+    /// Code, beginning here, that no jump or call is seen to lead to.
+    Code { at: u64 }
+}
+
+/// The functions that call one function.
+@derive(Copy)
+struct Callers {
+    /// How many have nothing behind a call of it, and how many have code there that is lost without the return.
+    bare: u32 = 0,
+    losing: u32 = 0,
+    /// Whether one has code there that may be reached in a way that is not seen, so that it may be lost or not.
+    unsure: bool = false,
+    /// The function last counted in each, so that each is counted once.
+    last_bare: u64 = std.u64.MAX,
+    last_losing: u64 = std.u64.MAX
+}
+
+/// A direct call of a function of the program.
+@derive(Copy)
+struct Caller {
+    to: u64,
+    /// The address just behind the call.
+    behind: u64,
+    /// Where the code that holds the call begins.
+    from: u64,
+    /// Whether code that nothing is seen to lead to is surely not led to.
+    sure: bool
+}
+
+/// Everything the one pass over the code finds.
+struct Sweep {
+    calls: Vec<Caller>
+    called: std.Set<u64>
+    jumped: std.Set<u64>
+    left: u64
+}
+
+/// What follows from the address from, just behind a call, as far as the file and the sets of addresses say.
+fn Program.behind_call(p: Program, im: core.Image, from: u64, called: std.Set<u64>, jumped: std.Set<u64>) -> Behind
+    needs { core.Cpu } {
+    let end = code_end(im, from)
+    let a = from
+    for _ in 0..MOST_PADDING {
+        if a >= end || !im.executable(core.Addr.at(a)) { return .Nothing }
+        if holds(p.listed, a) || holds(p.starts, a) || called.contains(a) { return .Nothing }
+        if jumped.contains(a) { return .Shared }
+        let Some(insn) = fetch(im, a) else { return .Code { at: a } }
+        if insn.flow == .Stop { return .Nothing }
+        if !pads(im, insn) { return .Code { at: a } }
+        a = a.wrapping_add(insn.length.to_u64())
+    }
+    .Code { at: a }
+}
+
+/// Look through the code from one listed place to the next, for what it calls and where it jumps to.
+fn Program.sweep_from(p: Program, im: core.Image, from: u64, to: u64, mut s: Sweep) needs { core.Cpu } {
+    // Behind a call may lie what only the unwinder or a table leads to, and neither is seen here.
+    let sure = !(im.sections.any { section => section.name == ".gcc_except_table" })
+    let first = s.calls.len()
+    let computed = false
+    let a = from
+    while a < to && s.left > 0 {
+        s.left -= 1
+        let Some(insn) = fetch(im, a) else { break }
+        let next = a.wrapping_add(insn.length.to_u64())
+        match insn.flow {
+            .Call => {
+                if callee_of(p, im, insn) is .Function { at } && at.space == core.MEMORY {
+                    let _ = s.called.insert(at.offset)
+                    s.calls.push(Caller { to: at.offset, behind: next, from, sure })
+                }
+            }
+            .Branch | .Jump => {
+                if insn.target is .Some(t) { let _ = s.jumped.insert(t.offset) }
+                else if fixed_slot(insn) is .None { computed = true }
+            }
+            _ => {}
+        }
+        if next <= a { break }
+        a = next
+    }
+    if computed { for k in first..s.calls.len() { s.calls[k].sure = false } }
+}
+
+/// The functions that their callers show something of: true where two or more have nothing behind a call and none
+/// has code there, or may have, so that it does not come back; false where two or more have code there, so that it
+/// probably does.
+fn Program.shown_by_callers(p: Program, im: core.Image) -> Map<u64, bool> needs { core.Cpu } {
+    let s = Sweep { calls: [], called: std.Set.new(), jumped: std.Set.new(), left: MOST_SWEPT }
+    for i in 0..p.listed.len() {
+        let from = p.listed[i]
+        if i + 1 < p.listed.len() && p.listed[i + 1] == from { continue }
+        let end = code_end(im, from.saturating_add(1))
+        let to = if i + 1 < p.listed.len() && p.listed[i + 1] < end { p.listed[i + 1] } else { end }
+        p.sweep_from(im, from, to, mut s)
+    }
+    // Only now is it known what is jumped to and called, wherever that is from.
+    let callers: Map<u64, Callers> = Map.new()
+    let called: Vec<u64> = []
+    for i in 0..s.calls.len() {
+        let call = s.calls[i]
+        let seen = if callers.get_view(call.to) is .Some(found) { found.to_owned() } else {
+            called.push(call.to)
+            Callers {}
+        }
+        match p.behind_call(im, call.behind, s.called, s.jumped) {
+            .Nothing => if seen.last_bare != call.from {
+                seen.bare += 1
+                seen.last_bare = call.from
+            },
+            .Code { .. } => if !call.sure {
+                seen.unsure = true
+            } else if seen.last_losing != call.from {
+                seen.losing += 1
+                seen.last_losing = call.from
+            },
+            .Shared => {}
+        }
+        callers.insert(call.to, seen)
+    }
+    let shown: Map<u64, bool> = Map.new()
+    for k in 0..called.len() {
+        let Some(found) = callers.get_view(called[k]) else { continue }
+        let seen = found.to_owned()
+        if seen.losing >= 2 { shown.insert(called[k], false) }
+        else if seen.losing == 0 && !seen.unsure && seen.bare >= 2 { shown.insert(called[k], true) }
+    }
+    shown
+}
