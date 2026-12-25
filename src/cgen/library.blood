@@ -105,9 +105,47 @@ priv fn find_library(im: core.Image, known: core.Known, mut m: Maker) {
     }
 }
 
+/// Whether this address is compared, or a distance is taken from it. The other side may have come back from a call that
+/// got the same address, so all uses of it have to be one object in the C.
+priv fn is_measured(m: Maker, op: u32) -> bool {
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [op]
+    while work.try_pop() is .Some(i) {
+        if !seen.insert(i) { continue }
+        if seen.len() > 200 { return true }
+        for u in users(m.k, i) {
+            if !m.p.needed[u.to_u64()] { continue }
+            match m.f.ops[u.to_u64()].kind {
+                .Compare { .. } | .Binary { op: .Subtract } => return true
+                .Phi | .Select | .Concat | .Binary { op: .Add } => work.push(u)
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// The addresses in the program that count as numbers: a text of its own in the C would have another.
+priv fn compared_addresses(m: Maker) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for b in m.g.order {
+        for id in m.f.blocks[b.to_u64()].ops {
+            let .Global { at } = m.f.ops[id.index()].kind else { continue }
+            if m.p.needed[id.index()] && (is_measured(m, id.raw) || !stays_address(m.f, m.k, m.p, id.raw)) { out.push(at.offset) }
+        }
+    }
+    out
+}
+
+priv fn is_compared(compared: Vec<u64>, at: u64, size: u64) -> bool {
+    for c in compared { if c.wrapping_sub(at) <= size { return true } }
+    false
+}
+
 /// Print text constants as such where they go to a library function that takes text. Not if it could give the address
 /// back, or keep it in a place that is looked at later: two equal texts need not have one address.
 priv fn find_texts(im: core.Image, places: core.Places, mut m: Maker) {
+    let compared = compared_addresses(m)
     for b in m.g.order.clone() {
         for id in m.f.blocks[b.to_u64()].ops.clone() {
             let .Call { index } = m.f.ops[id.index()].kind else { continue }
@@ -124,6 +162,7 @@ priv fn find_texts(im: core.Image, places: core.Places, mut m: Maker) {
                 let a = m.f.ops[id.index()].args[n].index()
                 let .Global { at } = m.f.ops[a].kind else { continue }
                 let Some(bytes) = text_at(im, at) else { continue }
+                if is_compared(compared, at.offset, bytes.len()) { continue }
                 m.texts.push(bytes)
                 m.text_of[a] = (m.texts.len() - 1).to_u32()
             }
@@ -148,6 +187,7 @@ priv fn find_texts(im: core.Image, places: core.Places, mut m: Maker) {
                 _ => continue
             }
             let Some(bytes) = text_at(im, at) else { continue }
+            if is_compared(compared, at.offset, bytes.len()) { continue }
             m.texts.push(bytes)
             m.text_of[i] = (m.texts.len() - 1).to_u32()
         }

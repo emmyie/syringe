@@ -231,13 +231,71 @@ priv fn is_nameless(im: core.Image, at: core.Addr) -> bool {
     spots_of(im, one)[0].symbol == NONE
 }
 
+/// Whether the function never looks into these constants itself: it only compares their address, or hands it on. Then a
+/// declaration says all there is to say, and stands for the same address as in the program.
+priv fn only_address(f: core.Func, k: Facts, p: Plan, g: Group, touches: Vec<Touch>) -> bool {
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = []
+    for t in g.touches {
+        let x = touches[t.to_u64()]
+        if x.size != 0 || x.extent is .Bytes { .. } { return false }
+        work.push(x.op)
+    }
+    while work.try_pop() is .Some(i) {
+        if !seen.insert(i) { continue }
+        if seen.len() > 200 { return false }
+        for u in users(k, i) {
+            if !p.needed[u.to_u64()] { continue }
+            let o = f.ops[u.to_u64()]
+            match o.kind {
+                .Return | .Compare { .. } => {}
+                .Call { index } => if f.calls[index.to_u64()].to is .Value && o.args[0].raw == i { return false }
+                .Store { .. } => if o.args[0].raw == i { return false }
+                .Select => { if o.args[0].raw == i { return false }; work.push(u) }
+                .Phi => work.push(u)
+                _ => return false
+            }
+        }
+    }
+    true
+}
+
+/// Constants are either copied into the text or declared. With both, the same place would have two addresses.
+priv fn one_or_the_other(im: core.Image, groups: Vec<Group>, touches: Vec<Touch>) fails { core.Refused } {
+    for a in groups {
+        if !a.outside { continue }
+        for b in groups {
+            if b.data.len() == 0 { continue }
+            for t in a.touches {
+                let at = touches[t.to_u64()].at
+                let copied = at.wrapping_sub(b.start) <= b.data.len()
+                for n in 0..b.entries.len() {
+                    let .Some(bytes) = b.entries[n] else { continue }
+                    let Some(to) = address_at(im, b.start + 8 * n) else { continue }
+                    copied = copied || at.wrapping_sub(to) <= bytes.len()
+                }
+                if copied {
+                    fail refuse("not supported yet: constants without a name at 0x${hex(at)} whose address is used as a number")
+                }
+            }
+        }
+    }
+}
+
+
 /// Give g the bytes that stand for it in the text, if it is a constant without a name. Nobody could find it under a name
 /// made from its address, so what cannot stand in the text is refused.
-priv fn fill_table(im: core.Image, places: core.Places, f: core.Func, k: Facts, mut g: Group, touches: Vec<Touch>) fails { core.Refused } {
+priv fn fill_table(im: core.Image, places: core.Places, f: core.Func, k: Facts, p: Plan, mut g: Group, touches: Vec<Touch>) fails { core.Refused } {
     if g.stack || g.symbol != NONE { return }
     let start = core.Addr { space: core.MEMORY, offset: g.start }
     if !stays_same(im, g.start) || im.executable(start) { return }
     let where = "constants without a name at 0x${hex(g.start)}"
+    if g.write && only_address(f, k, p, g, touches) {
+        g.write = false
+        g.outside = true
+        g.why = "is only declared: the program compares its address, and a copy would have another"
+        return
+    }
     if g.write { fail refuse("not supported yet: $where whose address is used as a number") }
     let Some(end) = section_end(im, start) else { return }
     let run = entry_run(im, g.start, end)
@@ -315,7 +373,7 @@ priv fn join_tables(im: core.Image, groups: Vec<Group>, touches: Vec<Touch>) -> 
             }
         }
         if !joined { out.push(Group { start: g.start, stack: g.stack, size: g.size, symbol: g.symbol, touches: g.touches.clone(),
-            loose: g.loose, write: g.write, data: [], entries: [], why: "", list: g.list }) }
+            loose: g.loose, write: g.write, data: [], outside: false, entries: [], why: "", list: g.list }) }
     }
     out
 }

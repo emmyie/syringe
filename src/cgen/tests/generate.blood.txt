@@ -288,6 +288,8 @@ fn habits(mut f: core.Func, id: u64) {
         if given.len() > 0 && rng.below(2) == 0 { past_the_width(mut f, b, given[rng.below(given.len())], rng.below(1000)) }
         read_behind_call(mut f, b)
         hand_constants(mut f, b, rng.below(1 << 20))
+        if rng.below(4) == 0 { part_of_address(mut f, b, rng.below(1000)) }
+        if rng.below(4) == 0 { meet_constants(mut f, b, rng.below(1 << 20)) }
         if f.slots.len() > 0 && rng.below(2) == 0 { out_of_slot(mut f, b, rng.below(1000)) }
         // This stops the program for some inputs, so only in functions that may.
         if options(id).faults && given.len() > 1 && rng.below(3) == 0 {
@@ -433,6 +435,37 @@ fn hand_constants(mut f: core.Func, b: u64, dice: u64) {
     let wide = part_of(mut f, mut read, byte, 64)
     keep(mut f, mut read, wide, 28)
     before_last(mut f, b, read)
+}
+
+/// Compare the lowest bits of an address with 0.
+fn part_of_address(mut f: core.Func, b: u64, dice: u64) {
+    let new: Vec<core.OpId> = []
+    let place = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + 0x100 * (dice / 8 % 4)) }, 64, [])
+    let bits: [u16; 4] = [1, 8, 16, 4]
+    let part = part_of(mut f, mut new, place, bits[dice % 4])
+    let zero = push_op(mut f, mut new, .Const { value: 0 }, bits[dice % 4], [])
+    let same = push_op(mut f, mut new, .Compare { op: if dice / 4 % 2 == 0 { .Equal } else { .NotEqual } }, 1, [part, zero])
+    let wide = part_of(mut f, mut new, same, 64)
+    keep(mut f, mut new, wide, 27)
+    before_last(mut f, b, new)
+}
+
+/// Compare the address of constants with a number that is that address half of the time, as if it came from elsewhere.
+fn meet_constants(mut f: core.Func, b: u64, dice: u64) {
+    let all = pieces()
+    let (at, _, _) = all[dice % PIECES]
+    let new: Vec<core.OpId> = []
+    let place = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + 0x38) }, 64, [])
+    let any = push_op(mut f, mut new, .Load { space: core.MEMORY }, 64, [place])
+    let one = push_op(mut f, mut new, .Const { value: 1 }, 64, [])
+    let bit = push_op(mut f, mut new, .Binary { op: .And }, 64, [any, one])
+    let number = push_op(mut f, mut new, .Const { value: core.RANDOM_CONSTANTS + at }, 64, [])
+    let far = push_op(mut f, mut new, .Binary { op: .Add }, 64, [number, bit])
+    let here = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_CONSTANTS + at) }, 64, [])
+    let same = push_op(mut f, mut new, .Compare { op: if dice / 64 % 2 == 0 { .Equal } else { .LessUnsigned } }, 1, [far, here])
+    let wide = part_of(mut f, mut new, same, 64)
+    keep(mut f, mut new, wide, 29)
+    before_last(mut f, b, new)
 }
 
 /// Write to one place under its own name, and before and after read it as another place plus or minus a distance.
@@ -842,10 +875,29 @@ fn one(mut out: str, id: u64, f: core.Func, im: core.Image, inputs: u64) {
         for k in 0..times { if same { same = a == trace(mut machines[k % others.len()], others[k % others.len()], places, input, 2 + k) } }
         for k in 0..numbers.len() { if same { same = a == trace(mut settlers[k], numbers[k], places, input, 1) } }
         if !same { left_out += 1; continue }
+        out.push("I $n\n")
         for l in a { out.push(l); out.push("\n") }
     }
     out.push("L $left_out\n")
     for way in 0..2u64 { out.push("#C $id ${if way == 0 { "a" } else { "b" }}\n${made[way]}") }
+}
+
+/// Whether it matters for this input where the frame lies, as far as many places tell. Linux puts the stack somewhere
+/// else in every run, so then nothing can be said about a difference.
+fn frame_matters(id: u64, n: u64) -> bool {
+    let f = made(id)
+    let im = image(id / 16 % 2 == 1)
+    let places = places_for(id, f)
+    let input = core.noise(id, n, 99)
+    let first = machine(f, im, 0)
+    let a = trace(mut first, f, places, input, 1)
+    for k in 0..400 {
+        let by = 0x200_0000 + (core.noise(id, n, 1000 + k) & 0x3f_ffff_fff0)
+        let g = moved(f, by.to_i64())
+        let m = machine(g, im, by.to_i64())
+        if a != trace(mut m, g, places, input, 1) { return true }
+    }
+    false
 }
 
 fn pictures(mut out: str) {
@@ -878,6 +930,11 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } {
         return
     }
     let first = number(args[1])
+    if args[0] == "frame" {
+        out.push(if frame_matters(first, number(args[2])) { "matters\n" } else { "does not matter\n" })
+        flush(mut out)
+        return
+    }
     if args[0] == "show" {
         let f = made(first)
         out.push(core.show(f, core.x86_64()))

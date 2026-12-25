@@ -319,3 +319,31 @@ test "the empty text and short ones with a control character are texts" {
     // A zero of which nobody knows how much belongs to it.
     assert has(told(im, HANDED.replace("0x610000", "0x610001"), [0, 1, 4]), ["WARNING"]) == ""
 }
+
+/// Hands the constants at 0x610000 to a function and compares what comes back with FROM.
+const BACK: str = "func 0x401000 ssa
+  signature () -> eax:32
+b0:
+  v0:64 = global 0x610000
+  v5 = call 0x500000 (rdi:64) -> rax:64 [v0]
+  v1:64 = after v5 rax
+  v2:64 = global FROM
+  v3:1 = eq v1 v2
+  v4:32 = zext v3
+  return v4
+"
+
+test "constants are copied or declared and never both" {
+    let im = constants(bytes_of(["some text|"]))
+    let c = told(im, BACK.replace("FROM", "0x610000"), [0, 10])
+    // As a text of its own it would never be what comes back.
+    assert has(c, ["\"some text\";", "fn_500000(data_610000) == (uint64_t)data_610000"]) == ""
+    // Compared with something from elsewhere too, it cannot be a copy at all.
+    let far = BACK.replace("FROM", "0x610000").replace("  v1:64 = after v5 rax\n", "  v6:64 = global 0x600000\n  v1:64 = load v6\n")
+    let c = told(im, far, [0, 10])
+    assert has(c, ["extern const uint8_t ", "is only declared: the program compares"]) == ""
+    assert lacks(c, ["\"some text\"", "static", "refused"]) == ""
+    // Into the middle of it.
+    let c = told(im, BACK.replace("FROM", "0x610005"), [0, 5, 10])
+    assert lacks(c, ["\"some text\"", "static"]) == ""
+}
