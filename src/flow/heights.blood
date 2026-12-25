@@ -1,13 +1,20 @@
 namespace flow
 
 // What registers hold at the start of each block, where it is the same on every way there: the stack pointer and
-// copies of it as a distance from its place at the function's first instruction, and registers set to a fixed number,
-// which is how an address computed before a loop is still known inside it.
+// copies of it as a distance from its place at the function's first instruction, registers set to a fixed number,
+// which is how an address computed before a loop is still known inside it, and the most that a register can be,
+// which is how an index masked before a loop is still bounded inside it.
 
-/// Lists of (register offset, value), for whole registers only.
+/// Larger bounds are of no use to a jump table.
+priv const MOST_BOUND: u64 = 65_535
+
+/// Lists of (register offset, value), for whole registers only. What a called function changes is forgotten: only
+/// what its convention preserves is still known after a call.
 struct Level {
     regs: Vec<(u32, i64)>
     fixed: Vec<(u32, u64)>
+    /// The register, taken as a number without sign, is at most this.
+    bounds: Vec<(u32, u64)>
 }
 
 fn Level.find(k: Level, offset: u32) -> Option<i64> {
@@ -18,6 +25,12 @@ fn Level.find(k: Level, offset: u32) -> Option<i64> {
 fn Level.forget(mut k: Level, loc: core.Loc, bytes: u32) {
     k.regs.retain { e => !(e.0 < loc.offset + loc.bytes() && loc.offset < e.0 + bytes) }
     k.fixed.retain { e => !(e.0 < loc.offset + loc.bytes() && loc.offset < e.0 + bytes) }
+    k.bounds.retain { e => !(e.0 < loc.offset + loc.bytes() && loc.offset < e.0 + bytes) }
+}
+
+fn Level.most(k: Level, offset: u32) -> Option<u64> {
+    for e in k.bounds { if e.0 == offset { return .Some(e.1) } }
+    .None
 }
 
 fn Level.number(k: Level, offset: u32) -> Option<u64> {
@@ -25,18 +38,75 @@ fn Level.number(k: Level, offset: u32) -> Option<u64> {
     .None
 }
 
-fn Level.duplicate(k: Level) -> Level { Level { regs: k.regs.clone(), fixed: k.fixed.clone() } }
+fn Level.duplicate(k: Level) -> Level {
+    Level { regs: k.regs.clone(), fixed: k.fixed.clone(), bounds: k.bounds.clone() }
+}
+
+priv fn known(map: Map<u32, u64>, id: core.OpId) -> Option<u64> {
+    match map.get_view(id.raw) { .Some(v) => .Some(v.to_owned()), .None => .None }
+}
+
+/// The most that the result of an operation can be, from its own shape and what is known of its arguments: each
+/// rule is arithmetic without sign. Where ways meet, the larger bound holds.
+priv fn bound_of(f: core.Func, o: core.Op, most: Map<u32, u64>) -> Option<u64> {
+    let bits = o.bits
+    // Every number of so few bits.
+    let narrow: Option<u64> = if bits >= 1 && bits <= 16 { .Some((1u64 << bits.to_u64()) - 1) } else { .None }
+    let found: Option<u64> = match o.kind {
+        .Const { value } => .Some(value)
+        .ZeroExtend => {
+            let from = f.ops[o.args[0].index()].bits
+            if known(most, o.args[0]) is .Some(v) { .Some(v) }
+            else if from <= 16 { .Some((1u64 << from.to_u64()) - 1) }
+            else { .None }
+        }
+        .Extract { from } => if from == 0 { known(most, o.args[0]) } else { .None },
+        .Binary { op } => {
+            let a = known(most, o.args[0])
+            let b = known(most, o.args[1])
+            let fixed: Option<u64> = match f.ops[o.args[1].index()].kind { .Const { value } => .Some(value), _ => .None }
+            match (op, fixed) {
+                (.And, _) => match (a, b) {
+                    (.Some(x), .Some(y)) => .Some(std.num.min(x, y)),
+                    (.Some(x), .None) => .Some(x),
+                    (.None, .Some(y)) => .Some(y),
+                    _ => .None
+                },
+                (.RemainderUnsigned, .Some(n)) => if n > 0 { .Some(n - 1) } else { .None },
+                (.ShiftRight, .Some(n)) => if a is .Some(x) && n < 64 { .Some(x >> n) } else { .None },
+                _ => .None
+            }
+        }
+        .Select => match (known(most, o.args[1]), known(most, o.args[2])) {
+            (.Some(x), .Some(y)) => .Some(std.num.max(x, y)),
+            _ => .None
+        }
+        _ => .None
+    }
+    let found: Option<u64> = match (found, narrow) {
+        (.Some(x), .Some(n)) => .Some(std.num.min(x, n)),
+        (.Some(x), .None) => .Some(x),
+        (.None, n) => n
+    }
+    match found { .Some(x) => if x <= MOST_BOUND { .Some(x) } else { .None }, .None => .None }
+}
 
 /// Run the operations of a block. values receives the distance of each value that has one. Returns true if the block
 /// writes into the return address.
 priv fn through(im: core.Image, f: core.Func, block: u64, mut k: Level, mut values: Map<u32, i64>) -> bool {
     let width = (im.arch.pointer_bits / 8).to_u32()
     let numbers: Map<u32, u64> = Map.new()
+    let most: Map<u32, u64> = Map.new()
     let overwrites = false
     for id in f.blocks[block].ops {
         let o = f.ops[id.index()]
+        if bound_of(f, o, most) is .Some(x) { most.insert(id.raw, x) }
         match o.kind {
             .Get { loc } => {
+                // What bounds the whole register bounds a low part of it that the bound fits in.
+                if k.most(loc.offset) is .Some(x) && (loc.bits >= 64 || x < (1u64 << loc.bits.to_u64())) {
+                    most.insert(id.raw, x)
+                }
                 if loc.bits == im.arch.pointer_bits {
                     if k.find(loc.offset) is .Some(v) { values.insert(id.raw, v) }
                     if k.number(loc.offset) is .Some(v) { numbers.insert(id.raw, v) }
@@ -49,6 +119,9 @@ priv fn through(im: core.Image, f: core.Func, block: u64, mut k: Level, mut valu
                 }
                 if loc.bits == im.arch.pointer_bits && numbers.get_view(o.args[0].raw) is .Some(v) {
                     k.fixed.push((loc.offset, v.to_owned()))
+                }
+                if loc.bits == im.arch.pointer_bits && known(most, o.args[0]) is .Some(x) {
+                    k.bounds.push((loc.offset, x))
                 }
             }
             .Const { value } => { numbers.insert(id.raw, value) }
@@ -82,6 +155,7 @@ priv fn through(im: core.Image, f: core.Func, block: u64, mut k: Level, mut valu
                 preserved.push(im.arch.stack)
                 k.regs.retain { e => preserved.any { l => l.offset == e.0 && l.bytes() >= width } }
                 k.fixed.retain { e => preserved.any { l => l.offset == e.0 && l.bytes() >= width } }
+                k.bounds.retain { e => preserved.any { l => l.offset == e.0 && l.bytes() >= width } }
             }
             .Intrinsic { index } => {
                 for loc in f.intrinsics[index.to_u64()].writes { k.forget(loc, width) }
@@ -129,11 +203,11 @@ priv fn heights(im: core.Image, f: core.Func) -> Heights {
     let work: Vec<u64> = []
     let queued: Vec<bool> = [false for _ in 0..n]
     if n > 0 {
-        at[0] = .Some(Level { regs: [(im.arch.stack.offset, 0i64)], fixed: [] })
+        at[0] = .Some(Level { regs: [(im.arch.stack.offset, 0i64)], fixed: [], bounds: [] })
         work.push(0)
         queued[0] = true
     }
-    // Each block's knowledge only shrinks after it was first set, so this ends.
+    // Each block's knowledge only shrinks after it was first set, a bound by at least doubling, so this ends.
     while work.try_pop() is .Some(b) {
         queued[b] = false
         let out = match at[b] { .Some(k) => k.duplicate(), .None => continue }
@@ -146,10 +220,22 @@ priv fn heights(im: core.Image, f: core.Func) -> Heights {
                 .Some(old) => {
                     let both: Vec<(u32, i64)> = [e for e in old.regs if out.find(e.0) == .Some(e.1)]
                     let same: Vec<(u32, u64)> = [e for e in old.fixed if out.number(e.0) == .Some(e.1)]
-                    if both.len() == old.regs.len() && same.len() == old.fixed.len() {
+                    let bounds: Vec<(u32, u64)> = []
+                    let raised = false
+                    for e in old.bounds {
+                        let Some(x) = out.most(e.0) else { continue }
+                        if x <= e.1 {
+                            bounds.push(e)
+                        } else {
+                            bounds.push((e.0, ones_up_to(x)))
+                            raised = true
+                        }
+                    }
+                    if both.len() == old.regs.len() && same.len() == old.fixed.len()
+                        && bounds.len() == old.bounds.len() && !raised {
                         false
                     } else {
-                        at[i] = .Some(Level { regs: both, fixed: same })
+                        at[i] = .Some(Level { regs: both, fixed: same, bounds })
                         true
                     }
                 }
@@ -161,6 +247,13 @@ priv fn heights(im: core.Image, f: core.Func) -> Heights {
         }
     }
     Heights { at }
+}
+
+/// The smallest number of all ones that is at least x.
+priv fn ones_up_to(x: u64) -> u64 {
+    let out = x
+    for shift in [1u64, 2, 4, 8, 16, 32] { out = out | (out >> shift) }
+    out
 }
 
 /// The distance of the stack pointer at the end of a block, and whether the block writes into the return address.

@@ -10,8 +10,9 @@ priv const MOST_LENGTH: u64 = 48
 /// Parts of the target expression, and those of them that depend on the index.
 priv const MOST_PARTS: u64 = 256
 priv const MOST_DEPENDENT: u64 = 64
-/// Entries of one table.
+/// Entries of one table, and parts of the target that are tried as its index.
 priv const MOST_VALUES: u64 = 65_536
+priv const MOST_CANDIDATES: u64 = 8
 
 /// Where the switch finds its value: an operation made on the way to the jump, or a register at the jump.
 enum Source_ {
@@ -24,6 +25,8 @@ enum Solution {
     Table { table: Table, source: Source_, words: Vec<u64> }
     Direct { to: u64 }
     Import { index: u32 }
+    /// It cannot be carried out: it goes where nothing is, or no value gets this far.
+    Nowhere
     /// Through a pointer that the function was given or finds in memory: the jump ends the function.
     Pointer
     Unknown { why: str }
@@ -56,7 +59,7 @@ enum End {
     Import { index: u32 }
     /// seen: the pointer is loaded or produced on this way, not merely there at its beginning.
     Pointer { seen: bool }
-    /// No value gets this far.
+    /// No value gets this far, or it goes to where the program has nothing.
     Never
     Fail { why: str }
 }
@@ -158,6 +161,18 @@ fn Solver.walk(s: Solver, p: Program, im: core.Image, g: Graph, h: Heights, path
             let node = m.values.constant(e.1, bits)
             m.put(core.Loc { offset: e.0, bits }, node)
         }
+        // A register that is at most so much is some number cut down to that. The bound holds on every way here, so
+        // this changes no value that the program can have.
+        for e in k.bounds {
+            if k.find(e.0) is .Some(_) || k.number(e.0) is .Some(_) { continue }
+            let loc = core.Loc { offset: e.0, bits }
+            let any = m.get(s.layout, loc)
+            let all_ones = (e.1 & e.1.wrapping_add(1)) == 0
+            let op: core.Binary = if all_ones { .And } else { .RemainderUnsigned }
+            let by = m.values.constant(if all_ones { e.1 } else { e.1 + 1 }, bits)
+            let node = m.values.binary(op, bits, any, by)
+            m.put(loc, node)
+        }
     }
     let constraints: Vec<Constraint> = []
     let i = path.len()
@@ -188,6 +203,9 @@ fn Solver.along(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Hei
     let jump = g.f.blocks[path[0]].ops[count - 1]
     let target = m.arg(g.f, jump, 0)
     if m.values.number(target) is .Some(to) {
+        // As to a function that the program was built without: no system lets anything be put at 0 or in the pages
+        // next to it, so a jump there only ends the program.
+        if to == 0 || (to < 0x1000 && im.segment_of(core.Addr.at(to)) is .None) { return .Never }
         // A table of addresses the loader fills in holds nothing in the file.
         if !im.executable(core.Addr.at(to)) { return .Fail { why: "it goes to ${hex(to)}, where there is no code" } }
         return .Direct { to }
@@ -246,11 +264,15 @@ priv fn only_through(v: Values, root: u32, x: u32) -> bool {
     used
 }
 
-/// The index: the part of the target through which everything unknown goes and which can take the fewest values. Of
-/// equals, the one that the code has nearest at hand: 2 in a register at the jump, 1 made by an operation. Ways to
-/// the same jump then pick the same one. With it, its values and whether a branch bounds them.
-priv fn index_of_table(v: Values, parts: Vec<u32>, constraints: Vec<Constraint>, target: u32, at_hand: Map<u32, u8>)
-    -> Option<(u32, Set, bool)> {
+/// A part of the target that may be the index, with its values and whether a branch bounds them.
+struct Candidate { node: u32, values: Set, checked: bool }
+
+/// The parts of the target through which everything unknown goes, those first that can take the fewest values. Of
+/// equals, the one whose own making allows the fewest: a masked value before the address computed from it, also
+/// where a branch has left both a single value. Then the one that the code has nearest at hand: 2 in a register at
+/// the jump, 1 made by an operation. Ways to the same jump then pick the same one.
+priv fn candidates(v: Values, parts: Vec<u32>, constraints: Vec<Constraint>, target: u32, at_hand: Map<u32, u8>)
+    -> Vec<Candidate> {
     let own: Map<u32, Set> = Map.new()
     let bound: Map<u32, Set> = Map.new()
     for n in parts {
@@ -260,26 +282,36 @@ priv fn index_of_table(v: Values, parts: Vec<u32>, constraints: Vec<Constraint>,
         own.insert(n, shape)
         bound.insert(n, narrowed)
     }
-    let best: Option<(u32, u64, u16)> = .None
-    let nearest = 0u8
+    // (size, size by its making, how far from hand, width, node)
+    let order: Vec<(u64, u64, u8, u16, u32)> = []
     for n in parts {
         if n == target || v.number(n) is .Some(_) || v.width(n) > 64 || v.width(n) < 2 { continue }
         let size = match bound.get_view(n) { .Some(set) => set.size(), .None => continue }
         if size > MOST_VALUES { continue }
         let near: u8 = if at_hand.get_view(n) is .Some(rank) { rank.to_owned() } else { 0 }
-        let better = match best {
-            .None => true
-            .Some(b) => size < b.1 || (size == b.1 && (near > nearest || (near == nearest && v.width(n) < b.2)))
-        }
-        if better && only_through(v, target, n) {
-            best = .Some((n, size, v.width(n)))
-            nearest = near
+        let made = match own.get_view(n) { .Some(set) => set.size(), .None => continue }
+        order.push((size, made, 2 - near, v.width(n), n))
+    }
+    // Nodes come in the order of parts, which a stable sort keeps among equals.
+    order.sort_by { (a: (u64, u64, u8, u16, u32), b: (u64, u64, u8, u16, u32)) -> std.Ordering =>
+        match a.0.cmp(b.0) {
+            .Equal => match a.1.cmp(b.1) {
+                .Equal => match a.2.cmp(b.2) { .Equal => a.3.cmp(b.3), x => x },
+                x => x
+            }
+            x => x
         }
     }
-    let Some(b) = best else { return .None }
-    let set = match bound.get_view(b.0) { .Some(set) => set.duplicate(), .None => return .None }
-    let checked = match own.get_view(b.0) { .Some(shape) => set.size() < shape.size(), .None => false }
-    .Some((b.0, set, checked))
+    let out: Vec<Candidate> = []
+    for entry in order {
+        let n = entry.4
+        if out.len() >= MOST_CANDIDATES { break }
+        if !only_through(v, target, n) { continue }
+        let set = match bound.get_view(n) { .Some(set) => set.duplicate(), .None => continue }
+        let checked = match own.get_view(n) { .Some(shape) => set.size() < shape.size(), .None => false }
+        out.push(Candidate { node: n, values: move set, checked })
+    }
+    out
 }
 
 priv fn part_value(v: Values, now: Map<u32, u64>, n: u32) -> Option<u64> {
@@ -335,13 +367,35 @@ priv fn work_out(p: Program, im: core.Image, v: Values, parts: Vec<u32>, x: u32,
 /// Whether a jump of the function at start can go there.
 priv fn plausible(p: Program, im: core.Image, c: Code, start: u64, to: u64) -> bool needs { core.Cpu } {
     if to % std.num.max(im.arch.code_align, 1).to_u64() != 0 { return false }
-    if to == start || p.stub(to) is .Some(_) || p.is_start(to) { return false }
+    if to == start || p.stub(to) is .Some(_) { return false }
+    // A compiler puts what cannot happen, such as the abort for a value that no case has, into a piece of its own,
+    // which the unwind tables list like a function. A function that only gives up means the same taken as a case
+    // as when it is jumped to: nothing comes back from it.
+    if p.is_start(to) && (p.is_named(to) || !dead_end(p, im, to)) { return false }
     if p.sizes.get_view(start) is .Some(size) {
         let inside = to >= start && to - start < size.to_owned()
         if !inside && !inside_fragment(p.fragments, to, false) { return false }
     }
     if c.covered(to, im.arch.longest.to_u64()) { return false }
     fetch(im, to) is .Some(_)
+}
+
+/// Whether the code at an address comes, in a straight line and soon, to a call that never returns or to a trap.
+priv fn dead_end(p: Program, im: core.Image, from: u64) -> bool needs { core.Cpu } {
+    let a = from
+    for _ in 0..24u64 {
+        let Some(insn) = fetch(im, a) else { return false }
+        match insn.flow {
+            .Next | .System => {}
+            .Stop => return true
+            .Call => {
+                if callee_of(p, im, insn) is .Import { index } && p.never_import(index) { return true }
+            }
+            .Jump | .Branch | .Return => return false
+        }
+        a = a.wrapping_add(insn.length.to_u64())
+    }
+    false
 }
 
 /// The same numbers as the parts of x they are computed from, as far down as the steps can be undone: the value the
@@ -399,13 +453,33 @@ fn Solver.table(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, mut m:
             at_hand.insert(n, 1)
         }
     }
-    let Some((x, set, checked)) = index_of_table(m.values, parts, constraints, target, at_hand) else {
-        return .Err("no bound on the table index was found")
+    let tried = candidates(m.values, parts, constraints, target, at_hand)
+    if tried.is_empty() { return .Err("no bound on the table index was found") }
+    // Where the values of one do not give the targets, as with the mask of an index into a table that can change,
+    // the next is tried: a value computed from it may be what a table that cannot change is read with. Any of them
+    // may be taken: the target depends on nothing unknown but the candidate, and its values hold every value it can
+    // have, so a table that can be read from them leaves no way out.
+    let failed: str = ""
+    for k in 0..tried.len() {
+        let x = tried[k].node
+        let checked = tried[k].checked
+        let Some(values) = tried[k].values.values(MOST_VALUES) else { return .Err("the table is too long") }
+        if values.is_empty() { return .Ok(.Never) }
+        let words: Vec<u64> = []
+        match work_out(p, im, m.values, parts, x, target, values, mut words) {
+            .Ok(targets) => {
+                return s.shown(p, im, g, c, mut m, constraints, x, checked, values, move targets, move words)
+            }
+            .Err(why) => { if failed.is_empty() { failed = why } }
+        }
     }
-    let Some(values) = set.values(MOST_VALUES) else { return .Err("the table is too long") }
-    if values.is_empty() { return .Ok(.Never) }
-    let words: Vec<u64> = []
-    let targets = work_out(p, im, m.values, parts, x, target, values, mut words)?
+    .Err(failed)
+}
+
+/// The table that the values of x show, if every target is one.
+fn Solver.shown(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, mut m: Run, constraints: Vec<Constraint>, x: u32,
+    checked: bool, values: Vec<u64>, move targets: Vec<u64>, move words: Vec<u64>) -> Result<End, str>
+    needs { core.Cpu } {
     for i in 0..targets.len() {
         if !plausible(p, im, c, s.start, targets[i]) {
             return .Err("the index ${values[i]} leads to ${hex(targets[i])}, which is not code of this function")
@@ -513,6 +587,7 @@ priv fn combine(move ends: Vec<End>) -> Solution {
     let imports = sorted(move imports)
     let kinds = (if tables.is_empty() { 0u64 } else { 1 }) + (if direct.is_empty() { 0u64 } else { 1 })
         + (if imports.is_empty() { 0u64 } else { 1 }) + (if pointers == 0 { 0u64 } else { 1 })
+    if kinds == 0 { return .Nowhere }
     if kinds != 1 || direct.len() > 1 || imports.len() > 1 {
         return .Unknown { why: "the ways to it do not agree on what it is" }
     }
@@ -522,19 +597,47 @@ priv fn combine(move ends: Vec<End>) -> Solution {
     merge(tables)
 }
 
-/// The position of the choice of a table that a register holds, the furthest down.
-priv fn holding(t: Shown, loc: core.Loc) -> Option<u64> {
+/// The position of the choice of a table that a register holds, the furthest down, and how much of the register:
+/// all of it in one way and its lower half in another may hold the same number.
+priv fn holding(t: Shown, loc: core.Loc) -> Option<(u64, u16)> {
     let k = t.choices.len()
     while k > 0 {
         k -= 1
-        if t.choices[k].held.contains(loc) { return .Some(k) }
+        for held in t.choices[k].held { if held.offset == loc.offset { return .Some((k, held.bits)) } }
+    }
+    .None
+}
+
+/// The same register, as much of it as holds the index on every way. Every value fits in that part, so a way where
+/// more of the register holds it reads the same number there.
+priv fn in_register(tables: Vec<Shown>, loc: core.Loc) -> Option<(Source_, Vec<u64>)> {
+    let chosen: Vec<u64> = []
+    let bits = loc.bits
+    for t in 0..tables.len() {
+        let Some(found) = holding(tables[t], loc) else { return .None }
+        chosen.push(found.0)
+        bits = std.num.min(bits, found.1)
+    }
+    for t in 0..tables.len() {
+        if !(tables[t].choices[chosen[t]].values.all { v => v <= mask(bits) }) { return .None }
+    }
+    .Some((Source_.Held { loc: core.Loc { offset: loc.offset, bits } }, move chosen))
+}
+
+/// The position of the choice of a table that the operation made.
+priv fn made_by(t: Shown, op: u32) -> Option<u64> {
+    let k = t.choices.len()
+    while k > 0 {
+        k -= 1
+        if t.choices[k].made == .Some(op) { return .Some(k) }
     }
     .None
 }
 
 /// What the switch is on, and for each way which of its choices that is. With one way, the furthest down that is at
 /// hand: the value the program had before it worked the index out. Several ways need one register that has it on all
-/// of them.
+/// of them, or one operation before the jump that made it on all of them: an operation that every way has run
+/// through is before the jump whatever way was taken.
 priv fn agree(tables: Vec<Shown>) -> Option<(Source_, Vec<u64>)> {
     let k = tables[0].choices.len()
     while k > 0 {
@@ -547,11 +650,14 @@ priv fn agree(tables: Vec<Shown>) -> Option<(Source_, Vec<u64>)> {
             continue
         }
         for loc in tables[0].choices[k].held {
+            if in_register(tables, loc) is .Some(found) { return .Some(move found) }
+        }
+        if tables[0].choices[k].made is .Some(op) {
             let chosen: Vec<u64> = []
             for t in 0..tables.len() {
-                if holding(tables[t], loc) is .Some(c) { chosen.push(c) }
+                if made_by(tables[t], op) is .Some(c) { chosen.push(c) }
             }
-            if chosen.len() == tables.len() { return .Some((Source_.Held { loc }, move chosen)) }
+            if chosen.len() == tables.len() { return .Some((Source_.Made { op }, move chosen)) }
         }
     }
     .None

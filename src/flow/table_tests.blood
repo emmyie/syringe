@@ -198,3 +198,300 @@ test "no switch is made of a table that is not proven" {
         left_open(mut overlapping, words(entries), false)
     }
 }
+
+/// Run the function for every value in values: it must give want of it. The function must have no open jump.
+priv fn goes(f: core.Func, im: core.Image, label: str, values: Vec<u64>, want: Vec<u64>)
+    needs { std.test.Asserts } {
+    std.test.assert_eq("$label verifies", core.verify(f, im.arch).len(), 0u64)
+    let why: str = if f.warnings.is_empty() { "" } else { f.warnings[0].text.clone() }
+    std.test.assert_eq(label, why, "")
+    let m = core.Machine.new(f, im.arch)
+    for i in 0..values.len() {
+        match run_it(mut m, f, im, values[i]) {
+            .Ok(got) => std.test.assert_eq("$label value ${values[i]}", got, want[i]),
+            .Err(e) => std.test.assert_eq("$label value ${values[i]}: $e", false, true)
+        }
+    }
+}
+
+/// Places at labels 0 to count - 1, the one at label i gives 100 + i; label 1000 gives 7.
+priv fn places(mut a: Asm, count: u64) {
+    for p in 0..count {
+        a.label(p)
+        a.with_number(SET, [0u8], 100 + p)
+        a.byte(RET)
+    }
+    a.label(1000)
+    a.with_number(SET, [0u8], 7)
+    a.byte(RET)
+}
+
+priv fn table_of(a: Asm, count: u64) -> Vec<u8> { words([a.address(i) for i in 0..count]) }
+
+/// A segment that the program can write to, with these words.
+priv fn with_changing(mut im: core.Image, at: u64, values: Vec<u64>) {
+    let bytes = words(values)
+    im.segments.push(core.Segment {
+        start: core.Addr.at(at), size: bytes.len(), bytes, access: core.Access { read: true, write: true }
+    })
+}
+
+// The index is read from a table that can change and then mixed and masked: the switch is on what comes out, and the
+// mask of the first table's index is not taken for it.
+test "an index from memory that can change" {
+    provide { Toy } {
+        let changing = 0x20_0000u64
+        let a = Asm.new()
+        a.with_number(ANDI, [0u8], 3)
+        a.with_number(LDX, [1u8, 0u8], changing)
+        a.with_number(XORI, [1u8], 0xb)
+        a.with_number(ANDI, [1u8], 7)
+        a.jump(JA, [1u8], .Some(7), 1000)
+        a.with_number(LDX, [2u8, 1u8], TABLE)
+        a.op(JMPR, [2u8])
+        places(mut a, 8)
+        let code = a.finish()
+        let im = toy_image(code, table_of(a, 8))
+        with_changing(mut im, changing, [12u64, 3, 14, 9])
+        let f = build(im, core.Addr.at(CODE), core.Known.none())?
+        std.test.assert_eq("one switch", f.switches.len(), 1u64)
+        goes(f, im, "changing", [0u64, 1, 2, 3, 7], [107u64, 100, 105, 102, 102])
+    }
+}
+
+// The masked value is made once, after two ways have met, and the register that held it is loaded over before the
+// jump: the operation that made it is what every way has.
+test "an index that no register holds at the jump, reached in two ways" {
+    provide { Toy } {
+        let a = Asm.new()
+        a.jump(JZ, [0u8], .None, 900)
+        a.with_number(ADD, [0u8], 1)
+        a.label(900)
+        a.with_number(ANDI, [0u8], 3)
+        a.with_number(LDX, [0u8, 0u8], TABLE)
+        a.op(JMPR, [0u8])
+        places(mut a, 4)
+        let code = a.finish()
+        let im = toy_image(code, table_of(a, 4))
+        let f = build(im, core.Addr.at(CODE), core.Known.none())?
+        std.test.assert_eq("why", if f.warnings.is_empty() { "" } else { f.warnings[0].text.clone() }, "")
+        std.test.assert_eq("one switch", f.switches.len(), 1u64)
+        // One is added to all but 0.
+        goes(f, im, "made", [0u64, 1, 2, 3, 6], [100u64, 102, 103, 100, 103])
+    }
+}
+
+// The check is made on the low byte and the table is read with the whole register: the same bits.
+test "a check of the low byte bounds the index" {
+    provide { Toy } {
+        let a = Asm.new()
+        a.op(JAB, [0u8, 7u8, 5u8])
+        let at = a.bytes.len()
+        a.number(0)
+        a.fixups.push((at, a.bytes.len(), 1000))
+        a.with_number(ANDI, [0u8], 7)
+        a.with_number(LDX, [1u8, 0u8], TABLE)
+        a.op(JMPR, [1u8])
+        places(mut a, 6)
+        let code = a.finish()
+        // Only six entries: the other two values of the mask have none.
+        let im = toy_image(code, table_of(a, 6))
+        let f = build(im, core.Addr.at(CODE), core.Known.none())?
+        std.test.assert_eq("one switch", f.switches.len(), 1u64)
+        goes(f, im, "byte", [0u64, 5, 6, 7, 13, 14], [100u64, 105, 7, 7, 105, 7])
+    }
+}
+
+// The index is masked into a register that a call keeps, and then come more ways than are followed back.
+test "an index masked long before the jump" {
+    provide { Toy } {
+        let a = Asm.new()
+        a.with_number(SET, [4u8], 0)
+        a.op(ADDR, [4u8, 0u8])
+        a.with_number(ANDI, [4u8], 3)
+        for k in 0..10u64 {
+            a.jump(JZ, [1u8], .None, 2000 + k)
+            a.with_number(ADD, [2u8], k)
+            a.label(2000 + k)
+            a.op(NOP, [])
+        }
+        a.with_number(LDX, [3u8, 4u8], TABLE)
+        a.op(JMPR, [3u8])
+        places(mut a, 4)
+        let code = a.finish()
+        let im = toy_image(code, table_of(a, 4))
+        let f = build(im, core.Addr.at(CODE), core.Known.none())?
+        std.test.assert_eq("one switch", f.switches.len(), 1u64)
+        // r4 is 0 at the start of a run.
+        let m = core.Machine.new(f, im.arch)
+        for v in 0..6u64 {
+            m.reset(v)
+            m.load_image(im)
+            m.set_register(reg(0), core.Bits.from_u64(v, 64))
+            m.set_register(reg(4), core.Bits.from_u64(0, 64))
+            let _ = m.step_until(f, 10_000)
+            std.test.assert_eq("value $v", m.register(reg(0)).low(), 100 + (v & 3))
+        }
+    }
+}
+
+// As a program built without the function does it: the address is 0, and the jump is never taken.
+test "a jump to the fixed address 0 is the end of the way" {
+    provide { Toy } {
+        let a = Asm.new()
+        a.with_number(SET, [1u8], 0)
+        a.jump(JZ, [1u8], .None, 1)
+        a.op(JMPR, [1u8])
+        a.label(1)
+        a.byte(RET)
+        let f = build(toy_image(a.finish(), []), core.Addr.at(CODE), core.Known.none())?
+        std.test.assert_eq("no warning", f.warnings.len(), 0u64)
+        std.test.assert_eq("no call", f.calls.len(), 0u64)
+    }
+}
+
+// The value that no case has goes to a piece of its own which only gives up, and which the file lists like a
+// function. A listed function that returns is no entry of a table.
+test "a table entry that leads to a piece which only gives up" {
+    provide { Toy } {
+        for gives_up in [true, false] {
+            let a = Asm.new()
+            a.with_number(ANDI, [0u8], 3)
+            a.with_number(LDX, [1u8, 0u8], TABLE)
+            a.op(JMPR, [1u8])
+            places(mut a, 3)
+            a.label(3)
+            a.op(if gives_up { HALT } else { RET }, [])
+            let code = a.finish()
+            let im = toy_image(code, table_of(a, 4))
+            im.listed_starts = [core.Addr.at(a.address(3))]
+            let f = build(im, core.Addr.at(CODE), core.Known.none())?
+            std.test.assert_eq("switches, gives up: $gives_up", f.switches.len(), if gives_up { 1u64 } else { 0 })
+        }
+    }
+}
+
+/// x - 6 * (x / 6), written as a compiler writes it, with this factor for the division by 3.
+priv fn sixth(mut v: Values, factor: u64) -> u32 {
+    let x = v.unknown(64)
+    let number = v.constant(factor, 64)
+    let wide = v.make(.ZeroExtend, 128, x, NONE, NONE)
+    let by = v.make(.ZeroExtend, 128, number, NONE, NONE)
+    let product = v.binary(.Multiply, 128, wide, by)
+    let high = v.make(.Extract { from: 64 }, 64, product, NONE, NONE)
+    let one = v.constant(1, 64)
+    let third = v.binary(.ShiftRight, 64, high, one)
+    let even = v.constant(0u64.wrapping_sub(2), 64)
+    let twice_sixth = v.binary(.And, 64, third, even)
+    let two = v.constant(2, 64)
+    let doubled = v.binary(.Multiply, 64, twice_sixth, two)
+    let six_times = v.binary(.Add, 64, twice_sixth, doubled)
+    v.binary(.Subtract, 64, x, six_times)
+}
+
+test "a remainder of a division by a multiplication is below the divisor" {
+    let v = Values.new()
+    let right = sixth(mut v, 0xaaaa_aaaa_aaaa_aaab)
+    std.test.assert_eq("below 6", built(v, right, Map.new()).size(), 6u64)
+    // A factor that is not that of a division says nothing.
+    let wrong = sixth(mut v, 0xaaaa_aaaa_aaaa_aab7)
+    std.test.assert_eq("unbounded", built(v, wrong, Map.new()).size() > 1000, true)
+}
+
+test "what is taken for a division by a fixed number is one, for every value tried" {
+    let taken = 0u64
+    for seed in 0..3000u64 {
+        let d = 2 + pick(seed, 0, 1, if seed % 2 == 0 { 40 } else { 1_000_000 })
+        let k: u64 = 32 + (64 - d.leading_zeros()) - pick(seed, 0, 2, 2)
+        let factor = (1u64 << k) / d + pick(seed, 0, 3, 3)
+        if factor >= 0x1_0000_0000 { continue }
+        let v = Values.new()
+        let x = v.unknown(32)
+        let number = v.constant(factor, 64)
+        let wide = v.make(.ZeroExtend, 64, x, NONE, NONE)
+        let product = v.binary(.Multiply, 64, wide, number)
+        let Some(q) = divided(v, product, k) else { continue }
+        taken += 1
+        let n = pick(seed, 1, 4, 0x1_0000_0000 / q.d)
+        for value in [0u64, 1, q.d - 1, q.d, n * q.d, (n * q.d).wrapping_sub(1), 0xffff_ffff, 0xffff_fffe,
+            0xffff_ffff / q.d * q.d - 1, pick(seed, 2, 5, 0x1_0000_0000)] {
+            if value >= 0x1_0000_0000 { continue }
+            std.test.assert_eq("seed $seed: $value / ${q.d}", (value * factor) >> k, value / q.d)
+        }
+    }
+    std.test.assert_eq("divisions were recognised: $taken", taken > 300, true)
+}
+
+// The C library's error() comes back only for the status 0. A function of that name from elsewhere may do anything.
+test "a call of error with a status that is not 0 ends the way" {
+    provide { Toy } {
+        for case in [(0u64, "GLIBC_2.2.5", 2u64), (2, "GLIBC_2.2.5", 1), (2, "", 2)] {
+            let status = case.0
+            let version: str = case.1.clone()
+            let a = Asm.new()
+            a.with_number(SET, [0u8], status)
+            a.with_number(CALLM, [], DATA)
+            a.op(JMPR, [1u8])
+            let im = toy_image(a.finish(), words([0u64]))
+            im.imports.push(core.Import {
+                name: "error", version: version.clone(), kind: .Function, slot: .Some(core.Addr.at(DATA)), stubs: []
+            })
+            im.relocations.push(core.Relocation {
+                at: core.Addr.at(DATA), bytes: 8, value: .Import { import: 0, addend: 0 }
+            })
+            let f = build(im, core.Addr.at(CODE), core.Known.none())?
+            std.test.assert_eq("verifies", core.verify(f, im.arch).len(), 0u64)
+            std.test.assert_eq("calls, status $status, version $version", f.calls.len(), case.2)
+        }
+    }
+}
+
+// The linker's first piece pushes a word and jumps to the loader through a slot that only the loader fills.
+test "the jump from the linker's table to the loader" {
+    provide { Toy } {
+        for in_table in [true, false] {
+            let slot = 0x20_0000u64
+            let a = Asm.new()
+            a.op(SUBSP, [8u8])
+            a.with_number(JMPM, [], slot)
+            let code = a.finish()
+            let im = toy_image(code, [])
+            with_changing(mut im, slot, [0u64])
+            if in_table {
+                im.sections.push(core.Section {
+                    name: ".plt", range: core.Range { start: core.Addr.at(CODE), size: code.len() },
+                    access: core.Access { read: true, execute: true }
+                })
+            }
+            let f = build(im, core.Addr.at(CODE), core.Known.none())?
+            std.test.assert_eq("verifies", core.verify(f, im.arch).len(), 0u64)
+            std.test.assert_eq("warnings, in the table: $in_table", f.warnings.len(), if in_table { 0u64 } else { 1 })
+        }
+    }
+}
+
+priv fn function_symbol(name: str, at: u64, size: u64) -> core.Symbol {
+    core.Symbol { name: name.clone(), at: core.Addr.at(at), size, kind: .Function, global: false }
+}
+
+// A jump that passes over a function into the middle of a piece split off another leads to no function.
+test "no function is guessed inside a piece split off one" {
+    provide { Toy } {
+        let a = Asm.new()
+        a.jump(JMP, [], .None, 1)
+        a.label(0)
+        a.byte(RET)
+        a.label(2)
+        a.op(NOP, [])
+        a.label(1)
+        a.byte(RET)
+        let code = a.finish()
+        let im = toy_image(code, [])
+        im.symbols = [
+            function_symbol("f", CODE, 5), function_symbol("g", a.address(0), 1),
+            function_symbol("f.cold", a.address(2), 2)
+        ]
+        let found = functions(im)
+        std.test.assert_eq("two functions", found.len(), 2u64)
+    }
+}

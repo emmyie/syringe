@@ -25,6 +25,11 @@ priv const ADDSP: u8 = 18
 priv const LDB: u8 = 19
 /// Three registers: where to, the value, how many.
 priv const FILL: u8 = 20
+/// A register and a number.
+priv const ANDI: u8 = 21
+priv const XORI: u8 = 22
+/// A register, a mask and a limit of a byte each: jump if the masked low byte of the register is above the limit.
+priv const JAB: u8 = 23
 
 priv const CODE: u64 = 0x1000
 priv const DATA: u64 = 0x10_0000
@@ -42,6 +47,8 @@ priv fn length_of(op: u8) -> u64 {
         10 => 10,
         11 | 19 => 7,
         20 => 4,
+        21 | 22 => 6,
+        23 => 8,
         14 | 15 | 16 => 3,
         _ => 0
     }
@@ -65,7 +72,7 @@ priv fn toy_decode(im: core.Image, at: core.Addr) -> Result<core.Insn, core.Deco
     let operands: Vec<core.Operand> = []
     let flow: core.Flow = match b[0] {
         4 | 8 | 13 => .Jump,
-        5 | 10 => .Branch,
+        5 | 10 | 23 => .Branch,
         7 | 9 => .Call,
         6 => .Return,
         12 => .Stop,
@@ -75,6 +82,7 @@ priv fn toy_decode(im: core.Image, at: core.Addr) -> Result<core.Insn, core.Deco
         4 => .Some(core.Addr.at(next.wrapping_add(signed(number(b, 1))))),
         5 => .Some(core.Addr.at(next.wrapping_add(signed(number(b, 2))))),
         10 => .Some(core.Addr.at(next.wrapping_add(signed(number(b, 6))))),
+        23 => .Some(core.Addr.at(next.wrapping_add(signed(number(b, 4))))),
         7 => .Some(core.Addr.at(number(b, 1))),
         _ => .None
     }
@@ -227,6 +235,22 @@ priv fn toy_lift(im: core.Image, insn: core.Insn, mut f: core.Func, block: core.
             let back = f.push(block, .Const { value: 0 }, 1, [], l.source)
             let _ = f.push(block, .FillMemory, 0, [to, value, count, back], l.source)
             .Next
+        }
+        21 | 22 => {
+            let a = l.get(mut f, b[1])
+            let k = l.value(mut f, number(b, 2))
+            let out = l.binary(mut f, if b[0] == ANDI { .And } else { .Xor }, a, k)
+            l.put(mut f, b[1], out)
+            .Next
+        }
+        23 => {
+            let a = l.get(mut f, b[1])
+            let low = f.push(block, .Extract { from: 0 }, 8, [a], l.source)
+            let by = f.push(block, .Const { value: b[2].to_u64() }, 8, [], l.source)
+            let masked = f.push(block, .Binary { op: .And }, 8, [low, by], l.source)
+            let limit = f.push(block, .Const { value: b[3].to_u64() }, 8, [], l.source)
+            let when = f.push(block, .Compare { op: .LessUnsigned }, 1, [limit, masked], l.source)
+            .Branch { when, to: target }
         }
         _ => .Unsupported { why: "nothing" }
     }

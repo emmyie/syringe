@@ -1,0 +1,269 @@
+// Switches whose index is worked out in less plain ways: masked, mixed with other numbers, narrowed, taken from
+// memory that can change, or set long before the jump. Each way ends in a call with its own number, so what the
+// program prints says which way each value went.
+#include <stdio.h>
+
+#define WAY __attribute__((noinline))
+WAY void h0(long id) { printf("%ld\n", id); }
+WAY void h1(long id) { printf("%ld\n", id + 1 - 1); }
+WAY void h2(long id) { printf("%ld\n", id + 2 - 2); }
+WAY void h3(long id) { printf("%ld\n", id + 3 - 3); }
+volatile long noise;
+long changing[4] = {12, 3, 14, 9};
+int changing32[8] = {5, 2, 7, 0, 1, 6, 3, 4};
+unsigned char changing8[16] = {9, 1, 14, 6, 3, 11, 0, 8, 13, 2, 7, 15, 4, 10, 5, 12};
+
+#define EIGHT(base) \
+    case 0: h0(base + 0); break; \
+    case 1: noise += 3; h1(base + 1); break; \
+    case 2: noise ^= 5; h2(base + 2); break; \
+    case 3: h3(base + 3); break; \
+    case 4: noise += 11; h0(base + 4); break; \
+    case 5: h1(base + 5); break; \
+    case 6: noise ^= 9; h2(base + 6); break; \
+    case 7: noise += 1; h3(base + 7); break;
+
+#define SIX(base) \
+    case 0: h0(base + 0); break; \
+    case 1: noise += 3; h1(base + 1); break; \
+    case 2: noise ^= 5; h2(base + 2); break; \
+    case 3: h3(base + 3); break; \
+    case 4: noise += 11; h0(base + 4); break; \
+    case 5: h1(base + 5); break;
+
+// The mask is the whole bound.
+WAY void s0(long x) {
+    switch (x & 7) {
+        EIGHT(100)
+    }
+    noise++;
+}
+
+// Masked, then checked against less.
+WAY void s1(long x) {
+    switch ((unsigned)x & 7) {
+        SIX(200)
+    default: h2(299); break;
+    }
+}
+
+// The index comes from a table that can change.
+WAY void s2(long x) {
+    switch ((changing[x & 3] ^ 0xb) & 7) {
+        EIGHT(300)
+    }
+}
+
+WAY void s3(long x) {
+    switch ((changing32[x & 7] - 2) & 7) {
+        SIX(400)
+    default: h0(499); break;
+    }
+}
+
+WAY void s4(long x) {
+    switch (changing8[x & 15] & 7) {
+        EIGHT(500)
+    }
+}
+
+// Subtraction before the compare, both ways round.
+WAY void s5(long x) {
+    switch ((int)x - 40) {
+        SIX(600)
+    default: h1(699); break;
+    }
+}
+
+WAY void s6(long x) {
+    switch (500 - x) {
+        SIX(700)
+    default: h1(799); break;
+    }
+}
+
+// Cases far up in 64 bits.
+WAY void s7(long x) {
+    switch (x ^ 0x5a5a) {
+    case (1L << 40) + 0: h0(800); break;
+    case (1L << 40) + 1: noise += 2; h1(801); break;
+    case (1L << 40) + 2: h2(802); break;
+    case (1L << 40) + 3: noise += 4; h3(803); break;
+    case (1L << 40) + 4: h0(804); break;
+    case (1L << 40) + 5: noise += 6; h1(805); break;
+    default: h2(899); break;
+    }
+}
+
+// Sign extension of a narrow value.
+WAY void s8(long x) {
+    switch ((signed char)x) {
+    case -3: h0(900); break;
+    case -2: noise += 2; h1(901); break;
+    case -1: h2(902); break;
+    case 0: noise += 4; h3(903); break;
+    case 1: h0(904); break;
+    case 2: noise += 6; h1(905); break;
+    default: h2(999); break;
+    }
+}
+
+WAY void s9(long x) {
+    switch ((short)(x * 3)) {
+    case -9: h0(1000); break;
+    case -6: noise += 2; h1(1001); break;
+    case -3: h2(1002); break;
+    case 0: noise += 4; h3(1003); break;
+    case 3: h0(1004); break;
+    case 6: noise += 6; h1(1005); break;
+    default: h2(1099); break;
+    }
+}
+
+// A byte, so the type bounds it.
+WAY void s10(long x) {
+    switch ((unsigned char)(x ^ 0x5a)) {
+    case 0x5a: h0(1100); break;
+    case 0x5b: noise += 2; h1(1101); break;
+    case 0x58: h2(1102); break;
+    case 0x59: noise += 4; h3(1103); break;
+    case 0x5e: h0(1104); break;
+    case 0x5f: noise += 6; h1(1105); break;
+    default: h2(1199); break;
+    }
+}
+
+// Remainders, without sign and with it.
+WAY void s11(long x) {
+    switch ((unsigned long)x % 6) {
+        SIX(1200)
+    }
+}
+
+WAY void s12(long x) {
+    switch (x % 7) {
+    case -2: h0(1300); break;
+    case -1: noise += 2; h1(1301); break;
+    case 0: h2(1302); break;
+    case 1: noise += 4; h3(1303); break;
+    case 2: h0(1304); break;
+    case 3: noise += 6; h1(1305); break;
+    case 4: h3(1306); break;
+    default: h2(1399); break;
+    }
+}
+
+// Masked before a loop and many branches, switched on after them.
+WAY void s13(long x) {
+    long k = x & 7;
+    long rounds = (x >> 3) & 3;
+    for (long i = 0; i < rounds; i++) {
+        if ((x + i) & 1) noise += 3; else h0(1490);
+        if (x > 50) noise ^= 1;
+        if (x < -50) noise ^= 2; else h1(1491);
+    }
+    if (x & 64) h2(1492);
+    if (x & 128) h3(1493);
+    if (x & 256) h0(1494);
+    switch (k) {
+        EIGHT(1400)
+    }
+}
+
+// The same inside a loop that does not change it.
+WAY void s14(long x) {
+    unsigned k = (unsigned)x & 7;
+    for (int i = 0; i < 3; i++) {
+        switch (k) {
+            EIGHT(1500)
+        }
+    }
+}
+
+// Worked out in two ways before one switch.
+WAY void s15(long x) {
+    long k;
+    if (x & 1) k = (x >> 1) & 7;
+    else k = (changing[(x >> 1) & 3] + x) & 7;
+    switch (k) {
+        EIGHT(1600)
+    }
+}
+
+// Two switches on one value, one inside a case of the other.
+WAY void s16(long x) {
+    unsigned long r = (unsigned long)x * 2654435761UL;
+    unsigned k = r & 7;
+    switch ((x >> 4) & 3) {
+    case 0:
+        switch (k) {
+            EIGHT(1700)
+        }
+        break;
+    case 1:
+        noise += r >> 8;
+        switch (k) {
+            EIGHT(1800)
+        }
+        break;
+    case 2: h1(1910); break;
+    default: h2(1911); break;
+    }
+}
+
+// Labels in a table, taken by a jump of the program's own.
+WAY void s17(long x) {
+    static const void *const to[4] = {&&a, &&b, &&c, &&d};
+    goto *to[x & 3];
+a:
+    h0(2000);
+    return;
+b:
+    h1(2001);
+    return;
+c:
+    h2(2002);
+    return;
+d:
+    h3(2003);
+}
+
+// An index of two masked pieces.
+WAY void s18(long x) {
+    switch (((x & 3) << 1) | ((x >> 5) & 1)) {
+        EIGHT(2100)
+    }
+}
+
+// A check of the low byte of what is indexed with in full.
+WAY void s19(long x) {
+    unsigned k = (unsigned)x;
+    if ((unsigned char)(k & 7) > 5) {
+        h0(2299);
+        return;
+    }
+    switch (k & 7) {
+        SIX(2200)
+    default: __builtin_unreachable();
+    }
+}
+
+typedef void (*switching)(long);
+static const switching all[] = {s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19};
+
+int main(void) {
+    static const long values[] = {
+        -1000, -200, -129, -128, -100, -65, -51, -41, -10, -9, -8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6,
+        7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 23, 31, 32, 33, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+        48, 63, 64, 90, 127, 128, 129, 191, 255, 256, 257, 320, 383, 448, 494, 495, 496, 497, 498, 499, 500, 501,
+        0x5a5a, (1L << 40) ^ 0x5a5a, ((1L << 40) + 1) ^ 0x5a5a, ((1L << 40) + 2) ^ 0x5a5a,
+        ((1L << 40) + 3) ^ 0x5a5a, ((1L << 40) + 4) ^ 0x5a5a, ((1L << 40) + 5) ^ 0x5a5a,
+        ((1L << 40) + 6) ^ 0x5a5a, 65533, 65536, 4294967295L};
+    for (unsigned f = 0; f < sizeof all / sizeof *all; f++) {
+        for (unsigned i = 0; i < sizeof values / sizeof *values; i++) {
+            printf("%u %ld ", f, values[i]);
+            all[f](values[i]);
+        }
+    }
+    return 0;
+}
