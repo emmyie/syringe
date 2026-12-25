@@ -1,0 +1,88 @@
+namespace shape
+
+/// The smallest position of a group and whether it holds the default, which is the last position.
+priv fn group_key(g: Groups, group: u64, arms: u64) -> (u64, bool) {
+    (g.arms[group][0], g.arms[group][g.arms[group].len() - 1] == arms - 1)
+}
+
+/// The units in the order in which they stand in the text: by their first position, the default's unit last.
+priv fn units(p: Plan, o: Out, v: u64, g: Groups, l: Layout, c: Chains) -> Vec<Unit> {
+    let arms = p.f.succs[v].len()
+    let found: Vec<Unit> = []
+    let keys: Vec<u64> = []
+    for i in 0..l.segments.len() {
+        if c.linked[i] { continue }
+        let low = arms
+        let has_default = false
+        let at = i
+        while at != UNSET {
+            let group = o.group[l.segments[at]]
+            if group != UNSET {
+                let (first, last) = group_key(g, group, arms)
+                low = std.num.min(low, first)
+                has_default = has_default || last
+            }
+            at = c.link[at]
+        }
+        keys.push(low + if has_default { arms + 1 } else { 0 })
+        found.push(Unit { segment: i, group: UNSET })
+    }
+    for j in 0..g.to.len() {
+        if o.seen[g.to[j]] != UNSET { continue }
+        let (first, last) = group_key(g, j, arms)
+        // Without a default, values that no case names go past the switch, to the block where it ends.
+        if last && g.to[j] == l.end { continue }
+        keys.push(first + if last { arms + 1 } else { 0 })
+        found.push(Unit { segment: UNSET, group: j })
+    }
+    // Keys differ: every position is in one group.
+    let order: Vec<u64> = [keys[i] * found.len() + i for i in 0..found.len()]
+    order.sort_unstable()
+    [found[k % found.len()] for k in order]
+}
+
+priv fn put_switch(p: Plan, mut o: Out, v: u64, ctx: Ctx, list: u64, depth: u64) {
+    let g = groups(p, mut o, v)
+    let joins = joins_of(p, v)
+    let outer = outer_end(p, g, v, ctx)
+    let l = layout(p, mut o, v, joins, outer, depth >= MAX_DEPTH)
+    let c = link_segments(p, o, v, l.segments)
+    let ordered = units(p, o, v, g, l, c)
+    let inner = Ctx { next: UNSET, brk: l.end, cont: ctx.cont }
+    let arms: Vec<Vec<u64>> = []
+    let bodies: Vec<u64> = []
+    let tasks: Vec<Task> = []
+    let jumps: Vec<u64> = []
+    for unit in ordered {
+        if unit.group != UNSET {
+            arms.push(g.arms[unit.group].clone())
+            jumps.push(unit.group)
+            jumps.push(new_list(mut o))
+            bodies.push(jumps[jumps.len() - 1])
+            continue
+        }
+        let at = unit.segment
+        while at != UNSET {
+            let t = l.segments[at]
+            if o.group[t] != UNSET {
+                arms.push(g.arms[o.group[t]].clone())
+                bodies.push(new_list(mut o))
+            }
+            let next = if c.link[at] == UNSET { UNSET } else { l.segments[c.link[at]] }
+            let case = Ctx { next, brk: l.end, cont: ctx.cont }
+            tasks.push(.Node { v: t, ctx: case, list: bodies[bodies.len() - 1], depth: depth + 1 })
+            at = c.link[at]
+        }
+    }
+    drop_segments(mut o, l.segments)
+    for t in g.to { o.group[t] = UNSET }
+    add_part(mut o, list, .Switch { block: v, arms, bodies })
+    push_joins(mut o, l.follows, ctx, list, depth)
+    // The switch ends at a place outside it: say how to get there, which may be nothing at all.
+    if l.follows.len() == 0 && l.end != UNSET { edge(p, mut o, UNSET, l.end, ctx, list, depth) }
+    // The tasks of one chain share lists, so they must run in their order: the stack takes them backwards.
+    while (try tasks.pop()) is .Ok(task) { o.stack.push(move task) }
+    for i in 0..jumps.len() / 2 {
+        edge(p, mut o, v, g.to[jumps[2 * i]], inner, jumps[2 * i + 1], depth + 1)
+    }
+}

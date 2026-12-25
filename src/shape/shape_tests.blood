@@ -1,0 +1,179 @@
+// What structure() must get right, over many graphs.
+
+namespace shape
+
+/// Structured programs: the answer must be right; how many gotos it needed is counted and printed.
+fn structured_family(shared_return: bool, count: u64) needs { std.test.Asserts } {
+    let name = if shared_return { "structured, one shared return block" } else { "structured, a return block each" }
+    let b = bench()
+    let with = 0u64
+    let gotos = 0u64
+    let not_to_return = 0u64
+    let not_to_return_graphs = 0u64
+    let smallest = 1000u64
+    let example = 0u64
+    for i in 0..count {
+        let seed = i * 2 + (if shared_return { 1 } else { 0 })
+        let (_, g) = structured(seed, shared_return)
+        if judge(g, 5, 100, true, mut b) is .Some(why) { report(name, g, why, 5, 100) }
+        if b.ix.gotos > 0 {
+            with = with + 1
+            gotos = gotos + b.ix.gotos
+            let shape = structure(g)
+            let other = 0u64
+            for node in 0..shape.nodes.len() {
+                if shape.nodes[node] is .Goto { to } {
+                    if g.blocks[to.index()].ending != .Return { other = other + 1 }
+                }
+            }
+            not_to_return = not_to_return + other
+            if other > 0 { not_to_return_graphs = not_to_return_graphs + 1 }
+            if g.blocks.len() < smallest && other > 0 {
+                smallest = g.blocks.len()
+                example = seed
+            }
+        }
+    }
+    let out = "$name: ${b.graphs} graphs, $with with gotos, $gotos gotos in total; not to a return: $not_to_return gotos in $not_to_return_graphs graphs"
+    if not_to_return > 0 {
+        let (p, g) = structured(example, shared_return)
+        let s = structure(g)
+        let ix = index_new(0, 0)
+        let _ = examine(g, mut s, mut ix)
+        out.push("\nsmallest with a goto (seed $example), source:\n${program_text(p)}graph:\n${graph_text(g)}shape:\n${shape_text(g, s, ix)}")
+    }
+    tell(out)
+}
+
+@timeout(ms: 900000)
+test "structured programs, a return block each" { structured_family(false, 200000) }
+
+@timeout(ms: 900000)
+test "structured programs, shared return block" { structured_family(true, 200000) }
+
+fn raw_family(name: str, kind: u64, count: u64) needs { std.test.Asserts } {
+    let b = bench()
+    for i in 0..count {
+        let r = std.rand.seeded(i * 4 + kind)
+        let g = if kind == 0 { random_edges(mut r) } else if kind == 1 { irreducible(mut r) } else { switch_graph(mut r) }
+        if judge(g, 5, 100, i % 2 == 0, mut b) is .Some(why) {
+            report("$name, graph number $i", g, why, 5, 100)
+        }
+    }
+    tell("$name: ${b.graphs} graphs, ${b.events} events compared")
+}
+
+@timeout(ms: 900000)
+test "random edges" { raw_family("random edges", 0, 300000) }
+
+@timeout(ms: 900000)
+test "irreducible loops" { raw_family("irreducible loops", 1, 150000) }
+
+@timeout(ms: 900000)
+test "switches" { raw_family("switches", 2, 150000) }
+
+/// Every possible block of a graph of n blocks. with_switch adds Stop and switches of 2 and 3 arms.
+fn choices(n: u64, with_switch: bool) -> Vec<core.GraphBlock> {
+    let out: Vec<core.GraphBlock> = []
+    for q in 0..2 {
+        let silent = q == 1
+        out.push(block(.Return, silent, []))
+        for a in 0..n {
+            out.push(block(.Jump, silent, ids([a])))
+            for c in 0..n {
+                out.push(block(.Branch, silent, ids([a, c])))
+                if with_switch {
+                    out.push(block(.Switch, silent, ids([a, c])))
+                    for d in 0..n { out.push(block(.Switch, silent, ids([a, c, d]))) }
+                }
+            }
+        }
+        if with_switch { out.push(block(.Stop, silent, [])) }
+    }
+    out
+}
+
+/// All graphs of n blocks. With with_switch only those that have a switch or a Stop, the others being done already.
+fn exhaust(n: u64, with_switch: bool, mut b: Bench) needs { std.test.Asserts } {
+    let all = choices(n, with_switch)
+    let pick: Vec<u64> = Vec.filled(n, 0)
+    let seen = 0u64
+    loop {
+        let fresh = !with_switch
+        for i in 0..n {
+            let e = all[pick[i]].ending
+            if e == core.Ending.Switch || e == core.Ending.Stop { fresh = true }
+        }
+        if fresh {
+            let blocks: Vec<core.GraphBlock> = []
+            for i in 0..n {
+                let c = pick[i]
+                blocks.push(block(all[c].ending, all[c].silent, all[c].succs.clone()))
+            }
+            let g = core.Graph { blocks }
+            seen = seen + 1
+            if judge(g, 4, 24, seen % 8 == 0, mut b) is .Some(why) { report("all small graphs", g, why, 4, 24) }
+        }
+        let i = 0u64
+        while i < n {
+            pick[i] = pick[i] + 1
+            if pick[i] < all.len() { break }
+            pick[i] = 0
+            i = i + 1
+        }
+        if i == n { break }
+    }
+}
+
+@timeout(ms: 1800000)
+test "all graphs of up to four blocks" {
+    let b = bench()
+    for n in 1..5 { exhaust(n, false, mut b) }
+    tell("all graphs of 1 to 4 blocks without switches: ${b.graphs}")
+}
+
+@timeout(ms: 1800000)
+test "all graphs of up to three blocks with switches" {
+    let b = bench()
+    for n in 1..4 { exhaust(n, true, mut b) }
+    tell("all graphs of 1 to 3 blocks with a switch or stop: ${b.graphs}")
+}
+
+// ---------------------------------------------------------------------------
+// Ten programs to read.
+
+fn has(text: str, word: str) -> bool { text.contains(word) }
+
+fn wanted(k: u64, text: str) -> bool {
+    match k {
+        0 => has(text, "&&") && has(text, "while (") && !has(text, "do {"),
+        1 => has(text, "||") && has(text, "} else {"),
+        2 => has(text, "do {") && has(text, "continue;"),
+        3 => has(text, "for (;;)") && has(text, "break;"),
+        4 => has(text, "switch (") && has(text, "default:") && !has(text, "for") && !has(text, "while"),
+        5 => has(text, "switch (") && has(text, "while (") && has(text, "continue;"),
+        6 => has(text, "while (") && has(text, "return;"),
+        7 => has(text, "&&") && has(text, "||"),
+        8 => has(text, "do {") && has(text, "switch ("),
+        _ => has(text, "for (;;)") && has(text, "if (") && has(text, "return;"),
+    }
+}
+
+test "examples" {
+    let out = ""
+    for k in 0..10 {
+        for seed in 0..100000 {
+            let (p, g) = structured(seed * 31 + k, k % 2 == 1)
+            let source = program_text(p)
+            let lines = 0u64
+            for ch in source.chars() { if ch == '\n' { lines = lines + 1 } }
+            if lines > 22 || lines < 7 || !wanted(k, source) { continue }
+            let s = structure(g)
+            let ix = index_new(0, 0)
+            if examine(g, mut s, mut ix) is .Some(wrong) { report("examples", g, wrong, 5, 100) }
+            out.push("---- example ${k + 1}\nsource:\n${source}graph:\n${graph_text(g)}decompiled:\n${shape_text(g, s, ix)}")
+            break
+        }
+    }
+    tell(out)
+}

@@ -1,0 +1,125 @@
+namespace shape
+
+/// The successors without repeats, and the predecessors. An edge is cut if it enters a loop past its header: it is
+/// left out of the loops and of the dominators, and becomes a goto.
+priv struct Edges {
+    out: Vec<Vec<u64>>
+    preds: Vec<Vec<u64>>
+    /// Beside preds.
+    cut: Vec<Vec<bool>>
+}
+
+priv fn edges(f: Flow) -> Edges {
+    let n = f.kind.len()
+    let e = Edges { out: [], preds: [], cut: [] }
+    for _ in 0..n {
+        e.out.push([])
+        e.preds.push([])
+        e.cut.push([])
+    }
+    let seen = reached_from(f.succs, f.root)
+    let last = Vec.filled(n, UNSET)
+    for v in 0..n {
+        if !seen[v] { continue }
+        for s in f.succs[v] {
+            if last[s] != v {
+                last[s] = v
+                e.out[v].push(s)
+                e.preds[s].push(v)
+                e.cut[s].push(false)
+            }
+        }
+    }
+    e
+}
+
+/// A depth-first walk that goes to the first successor last, so that in the reverse of the finishing order the first
+/// successor comes first.
+priv struct Dfs {
+    /// Number in the order of discovery, UNSET if not reached.
+    pre: Vec<u64>
+    /// The highest number among the descendants.
+    last: Vec<u64>
+    order: Vec<u64>
+    /// Reverse finishing order: every edge except those back into a loop goes forward in it.
+    forward: Vec<u64>
+}
+
+/// Is b a descendant of a in the walk, or a itself?
+priv fn walk_holds(d: Dfs, a: u64, b: u64) -> bool { d.pre[a] <= d.pre[b] && d.pre[b] <= d.last[a] }
+
+priv fn walk(out: Vec<Vec<u64>>, root: u64) -> Dfs {
+    let n = out.len()
+    let d = Dfs { pre: Vec.filled(n, UNSET), last: Vec.filled(n, 0u64), order: [], forward: [] }
+    let path: Vec<u64> = [root]
+    let next: Vec<u64> = [0]
+    d.pre[root] = 0
+    d.order.push(root)
+    while path.len() > 0 {
+        let top = path.len() - 1
+        let v = path[top]
+        let k = next[top]
+        if k < out[v].len() {
+            next[top] = k + 1
+            let s = out[v][out[v].len() - 1 - k]
+            if d.pre[s] == UNSET {
+                d.pre[s] = d.order.len()
+                d.order.push(s)
+                path.push(s)
+                next.push(0)
+            }
+        } else {
+            d.last[v] = d.order.len() - 1
+            d.forward.push(v)
+            path.truncate(top)
+            next.truncate(top)
+        }
+    }
+    d.forward.reverse()
+    d
+}
+
+/// A tree that answers "which is the common ancestor" in logarithmic time, with jump pointers (Myers 1983).
+priv struct Tree { up: Vec<u64>, depth: Vec<u64>, jump: Vec<u64> }
+
+priv fn new_tree(n: u64) -> Tree {
+    Tree { up: Vec.filled(n, 0u64), depth: Vec.filled(n, 0u64), jump: Vec.filled(n, 0u64) }
+}
+
+priv fn tree_root(mut t: Tree, v: u64) {
+    t.up[v] = v
+    t.jump[v] = v
+}
+
+/// The parent must be in the tree already.
+priv fn tree_add(mut t: Tree, v: u64, parent: u64) {
+    t.up[v] = parent
+    t.depth[v] = t.depth[parent] + 1
+    let j = t.jump[parent]
+    let far = t.jump[j]
+    t.jump[v] = if t.depth[parent] - t.depth[j] == t.depth[j] - t.depth[far] { far } else { parent }
+}
+
+priv fn ancestor_at(t: Tree, v: u64, depth: u64) -> u64 {
+    let at = v
+    while t.depth[at] > depth {
+        at = if t.depth[t.jump[at]] >= depth { t.jump[at] } else { t.up[at] }
+    }
+    at
+}
+
+priv fn common_ancestor(t: Tree, a: u64, b: u64) -> u64 {
+    let depth = std.num.min(t.depth[a], t.depth[b])
+    let x = ancestor_at(t, a, depth)
+    let y = ancestor_at(t, b, depth)
+    while x != y {
+        if t.jump[x] != t.jump[y] {
+            x = t.jump[x]
+            y = t.jump[y]
+        } else {
+            x = t.up[x]
+            y = t.up[y]
+        }
+    }
+    x
+}

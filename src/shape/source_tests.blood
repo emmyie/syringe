@@ -1,0 +1,524 @@
+// Random structured programs: made as a tree, turned into blocks the way a compiler would do it, and
+// printed as C. The blocks of the graph give the statements and conditions their names.
+
+namespace shape
+
+/// Block number of a statement that was never lowered, or of a block that was dropped.
+const NOWHERE: u64 = 4294967295
+
+enum Cond {
+    Atom { block: u64, flipped: bool }
+    Not { a: u64 }
+    And { a: u64, b: u64 }
+    Or { a: u64, b: u64 }
+}
+
+struct SwitchCase {
+    values: Vec<u64>
+    default: bool
+    body: Vec<u64>
+    falls: bool
+}
+
+enum Stmt {
+    Plain { block: u64 }
+    If { c: u64, then: Vec<u64>, other: Vec<u64> }
+    While { c: u64, body: Vec<u64> }
+    DoWhile { body: Vec<u64>, c: u64 }
+    Forever { body: Vec<u64> }
+    Switch { block: u64, cases: Vec<SwitchCase> }
+    Break
+    Continue
+    Return { block: u64 }
+}
+
+struct Program {
+    stmts: Vec<Stmt>
+    conds: Vec<Cond>
+    top: Vec<u64>
+    /// Statements that no path reaches are not part of the program.
+    lowered: Vec<bool>
+}
+
+/// The room left while a program is made, and where it is.
+@derive(Copy)
+struct Room { depth: u64, in_loop: bool, in_switch: bool }
+
+fn add_stmt(mut p: Program, move s: Stmt) -> u64 {
+    p.stmts.push(move s)
+    p.lowered.push(false)
+    p.stmts.len() - 1
+}
+
+fn add_cond(mut p: Program, move c: Cond) -> u64 {
+    p.conds.push(move c)
+    p.conds.len() - 1
+}
+
+fn make_cond(mut p: Program, mut r: std.rand.Rng, depth: u64) -> u64 {
+    let roll = if depth >= 2 { 0 } else { r.below(10) }
+    if roll == 7 {
+        let a = make_cond(mut p, mut r, depth + 1)
+        return add_cond(mut p, .Not { a })
+    }
+    if roll >= 8 {
+        let a = make_cond(mut p, mut r, depth + 1)
+        let b = make_cond(mut p, mut r, depth + 1)
+        let c: Cond = if roll == 8 { .And { a, b } } else { .Or { a, b } }
+        return add_cond(mut p, move c)
+    }
+    add_cond(mut p, .Atom { block: NOWHERE, flipped: false })
+}
+
+fn make_list(mut p: Program, mut r: std.rand.Rng, room: Room) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = if room.depth == 0 { 1 + r.below(5) } else { r.below(4) }
+    for _ in 0..n { out.push(make_stmt(mut p, mut r, room)) }
+    out
+}
+
+fn make_stmt(mut p: Program, mut r: std.rand.Rng, room: Room) -> u64 {
+    let deeper = Room { depth: room.depth + 1, in_loop: room.in_loop, in_switch: room.in_switch }
+    let body = Room { depth: room.depth + 1, in_loop: true, in_switch: false }
+    let flat = room.depth >= 4 || p.stmts.len() > 14
+    let roll = if flat { r.below(40) } else { r.below(100) }
+    if roll < 25 { return add_stmt(mut p, .Plain { block: NOWHERE }) }
+    if roll < 30 { return add_stmt(mut p, .Return { block: NOWHERE }) }
+    if roll < 36 {
+        if room.in_loop || room.in_switch { return add_stmt(mut p, .Break) }
+        return add_stmt(mut p, .Plain { block: NOWHERE })
+    }
+    if roll < 40 {
+        if room.in_loop { return add_stmt(mut p, .Continue) }
+        return add_stmt(mut p, .Plain { block: NOWHERE })
+    }
+    if roll < 62 {
+        let c = make_cond(mut p, mut r, 0)
+        let then = make_list(mut p, mut r, deeper)
+        let other: Vec<u64> = if r.below(2) == 0 { make_list(mut p, mut r, deeper) } else { [] }
+        return add_stmt(mut p, .If { c, then, other })
+    }
+    if roll < 70 {
+        let c = make_cond(mut p, mut r, 0)
+        let inner = make_list(mut p, mut r, body)
+        return add_stmt(mut p, .While { c, body: inner })
+    }
+    if roll < 78 {
+        let inner = make_list(mut p, mut r, body)
+        let c = make_cond(mut p, mut r, 0)
+        return add_stmt(mut p, .DoWhile { body: inner, c })
+    }
+    if roll < 85 { return add_stmt(mut p, .Forever { body: make_list(mut p, mut r, body) }) }
+    make_switch(mut p, mut r, deeper)
+}
+
+fn make_switch(mut p: Program, mut r: std.rand.Rng, room: Room) -> u64 {
+    let inner = Room { depth: room.depth, in_loop: room.in_loop, in_switch: true }
+    let count = 1 + r.below(4)
+    let default_at = if r.below(3) == 0 { count } else { r.below(count) }
+    let cases: Vec<SwitchCase> = []
+    let value: u64 = 0
+    for i in 0..count {
+        let labels: u64 = if r.below(5) == 0 { 2 } else { 1 }
+        let values: Vec<u64> = []
+        if i != default_at || r.below(4) == 0 {
+            for _ in 0..labels { values.push(value); value = value + 1 }
+        }
+        let body = make_list(mut p, mut r, inner)
+        cases.push(SwitchCase { values, default: i == default_at, body, falls: r.below(4) == 0 })
+    }
+    // The order of the arms in the graph need not be the order in the text.
+    if r.below(4) == 0 && value > 1 {
+        let shift = 1 + r.below(value - 1)
+        for c in 0..cases.len() {
+            for k in 0..cases[c].values.len() { cases[c].values[k] = (cases[c].values[k] + shift) % value }
+        }
+    }
+    add_stmt(mut p, .Switch { block: NOWHERE, cases })
+}
+
+// ---------------------------------------------------------------------------
+// Lowering.
+
+struct Raw { busy: bool, ending: core.Ending, succs: Vec<u64> }
+
+struct Lower {
+    blocks: Vec<Raw>
+    /// Whether anything goes to the block.
+    entered: Vec<bool>
+    /// The block that is being filled, or NOWHERE after a jump away.
+    open: u64
+    breaks: Vec<u64>
+    continues: Vec<u64>
+    /// The one return block of variant B, or NOWHERE for variant A.
+    shared: u64
+}
+
+fn Lower.fresh(mut l: Lower) -> u64 {
+    l.blocks.push(Raw { busy: false, ending: .Return, succs: [] })
+    l.entered.push(false)
+    l.blocks.len() - 1
+}
+
+fn Lower.end(mut l: Lower, b: u64, ending: core.Ending, move succs: Vec<u64>) {
+    for t in succs { l.entered[t] = true }
+    l.blocks[b].ending = ending
+    l.blocks[b].succs = move succs
+}
+
+fn Lower.jump(mut l: Lower, to: u64) {
+    if l.open != NOWHERE {
+        l.end(l.open, .Jump, [to])
+        l.open = NOWHERE
+    }
+}
+
+/// Go on in b if anything goes there.
+fn Lower.go_on(mut l: Lower, b: u64) { l.open = if l.entered[b] { b } else { NOWHERE } }
+
+fn lower_cond(mut p: Program, mut l: Lower, mut r: std.rand.Rng, c: u64, at: u64, yes: u64, no: u64) {
+    match p.conds[c] {
+        .Atom { .. } => {
+            let flipped = r.below(3) == 0
+            p.conds[c] = .Atom { block: at, flipped }
+            l.end(at, .Branch, if flipped { [no, yes] } else { [yes, no] })
+        }
+        .Not { a } => lower_cond(mut p, mut l, mut r, a, at, no, yes),
+        .And { a, b } => {
+            let mid = l.fresh()
+            lower_cond(mut p, mut l, mut r, a, at, mid, no)
+            lower_cond(mut p, mut l, mut r, b, mid, yes, no)
+        }
+        .Or { a, b } => {
+            let mid = l.fresh()
+            lower_cond(mut p, mut l, mut r, a, at, yes, mid)
+            lower_cond(mut p, mut l, mut r, b, mid, yes, no)
+        }
+    }
+}
+
+fn lower_list(mut p: Program, mut l: Lower, mut r: std.rand.Rng, list: Vec<u64>) {
+    for s in list {
+        if l.open == NOWHERE { break }
+        lower_stmt(mut p, mut l, mut r, s)
+    }
+}
+
+fn lower_stmt(mut p: Program, mut l: Lower, mut r: std.rand.Rng, id: u64) {
+    p.lowered[id] = true
+    let taken = std.mem.replace(mut p.stmts[id], .Break)
+    let back: Stmt = match move taken {
+        .Plain { .. } => {
+            l.blocks[l.open].busy = true
+            .Plain { block: l.open }
+        }
+        .Return { .. } => {
+            let at = l.open
+            if l.shared == NOWHERE {
+                l.end(at, .Return, [])
+                l.open = NOWHERE
+            } else {
+                l.jump(l.shared)
+            }
+            .Return { block: at }
+        }
+        .Break => { l.jump(l.breaks[l.breaks.len() - 1]); .Break }
+        .Continue => { l.jump(l.continues[l.continues.len() - 1]); .Continue }
+        .If { c, then, other } => {
+            lower_if(mut p, mut l, mut r, c, then, other)
+            .If { c, then, other }
+        }
+        .While { c, body } => {
+            let head = l.fresh()
+            let inside = l.fresh()
+            let exit = l.fresh()
+            l.jump(head)
+            lower_cond(mut p, mut l, mut r, c, head, inside, exit)
+            lower_body(mut p, mut l, mut r, body, inside, exit, head)
+            l.jump(head)
+            l.go_on(exit)
+            .While { c, body }
+        }
+        .DoWhile { body, c } => {
+            lower_do(mut p, mut l, mut r, body, c)
+            .DoWhile { body, c }
+        }
+        .Forever { body } => {
+            let head = l.fresh()
+            let exit = l.fresh()
+            l.jump(head)
+            lower_body(mut p, mut l, mut r, body, head, exit, head)
+            l.jump(head)
+            l.go_on(exit)
+            .Forever { body }
+        }
+        .Switch { cases, .. } => {
+            let at = l.open
+            lower_switch(mut p, mut l, mut r, cases)
+            .Switch { block: at, cases }
+        }
+    }
+    p.stmts[id] = move back
+}
+
+fn lower_body(mut p: Program, mut l: Lower, mut r: std.rand.Rng, body: Vec<u64>, inside: u64, exit: u64, next: u64) {
+    l.breaks.push(exit)
+    l.continues.push(next)
+    l.open = inside
+    lower_list(mut p, mut l, mut r, body)
+    l.breaks.truncate(l.breaks.len() - 1)
+    l.continues.truncate(l.continues.len() - 1)
+}
+
+fn lower_if(mut p: Program, mut l: Lower, mut r: std.rand.Rng, c: u64, then: Vec<u64>, other: Vec<u64>) {
+    let yes = l.fresh()
+    let no = l.fresh()
+    let join = if other.len() == 0 { no } else { l.fresh() }
+    lower_cond(mut p, mut l, mut r, c, l.open, yes, no)
+    l.open = yes
+    lower_list(mut p, mut l, mut r, then)
+    l.jump(join)
+    if other.len() > 0 {
+        l.open = no
+        lower_list(mut p, mut l, mut r, other)
+        l.jump(join)
+    }
+    l.go_on(join)
+}
+
+fn lower_do(mut p: Program, mut l: Lower, mut r: std.rand.Rng, body: Vec<u64>, c: u64) {
+    let head = l.fresh()
+    let again = l.fresh()
+    let exit = l.fresh()
+    l.jump(head)
+    lower_body(mut p, mut l, mut r, body, head, exit, again)
+    if l.entered[again] {
+        // A continue: the condition needs a block of its own.
+        l.jump(again)
+        lower_cond(mut p, mut l, mut r, c, again, head, exit)
+    } else if l.open != NOWHERE {
+        lower_cond(mut p, mut l, mut r, c, l.open, head, exit)
+    }
+    l.go_on(exit)
+}
+
+fn lower_switch(mut p: Program, mut l: Lower, mut r: std.rand.Rng, cases: Vec<SwitchCase>) {
+    let at = l.open
+    let exit = l.fresh()
+    let values = 0u64
+    for case in cases { values = values + case.values.len() }
+    let entries: Vec<u64> = []
+    for _ in 0..cases.len() { entries.push(l.fresh()) }
+    let succs: Vec<u64> = Vec.filled(values + 1, exit)
+    for i in 0..cases.len() {
+        for v in cases[i].values { succs[v] = entries[i] }
+        if cases[i].default { succs[values] = entries[i] }
+    }
+    l.end(at, .Switch, move succs)
+    l.breaks.push(exit)
+    l.open = NOWHERE
+    for i in 0..cases.len() {
+        // What falls out of the case before comes in here.
+        l.jump(entries[i])
+        l.open = entries[i]
+        lower_list(mut p, mut l, mut r, cases[i].body)
+        if !cases[i].falls { l.jump(exit) }
+    }
+    l.jump(exit)
+    l.breaks.truncate(l.breaks.len() - 1)
+    l.go_on(exit)
+}
+
+/// Where an edge to t ends up when blocks that only jump are left out.
+fn threaded(blocks: Vec<Raw>, t: u64) -> u64 {
+    let at = t
+    for _ in 0..blocks.len() {
+        if blocks[at].busy || blocks[at].ending != core.Ending.Jump { return at }
+        at = blocks[at].succs[0]
+    }
+    at
+}
+
+/// Tidy up as a compiler does and number what is left. Fills `names` with the new number of every raw block.
+fn finish(mut l: Lower, mut r: std.rand.Rng, mut names: Vec<u64>) -> core.Graph {
+    let n = l.blocks.len()
+    for b in 0..n {
+        for k in 0..l.blocks[b].succs.len() {
+            let t = threaded(l.blocks, l.blocks[b].succs[k])
+            l.blocks[b].succs[k] = t
+        }
+    }
+    let preds: Vec<u64> = Vec.filled(n, 0)
+    let live: Vec<bool> = Vec.filled(n, false)
+    let todo: Vec<u64> = [0]
+    live[0] = true
+    while todo.len() > 0 {
+        let b = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        for t in l.blocks[b].succs {
+            preds[t] = preds[t] + 1
+            if !live[t] { live[t] = true; todo.push(t) }
+        }
+    }
+    let merged: Vec<u64> = []
+    for b in 0..n { merged.push(b) }
+    for a in 0..n {
+        if !live[a] || merged[a] != a { continue }
+        while l.blocks[a].ending == core.Ending.Jump {
+            let t = l.blocks[a].succs[0]
+            if t == a || t == 0 || preds[t] != 1 { break }
+            merged[t] = a
+            l.blocks[a].busy = l.blocks[a].busy || l.blocks[t].busy
+            l.blocks[a].ending = l.blocks[t].ending
+            l.blocks[a].succs = l.blocks[t].succs.clone()
+        }
+    }
+    number(l, mut r, live, merged, mut names)
+}
+
+fn number(l: Lower, mut r: std.rand.Rng, live: Vec<bool>, merged: Vec<u64>, mut names: Vec<u64>) -> core.Graph {
+    let n = l.blocks.len()
+    let order: Vec<u64> = []
+    for b in 0..n { if live[b] && merged[b] == b { order.push(b) } }
+    // Compilers do not always lay blocks out in the order of the text.
+    if r.below(4) == 0 && order.len() > 2 {
+        let i = order.len() - 1
+        while i > 1 {
+            let k = 1 + r.below(i)
+            let held = order[i]
+            order[i] = order[k]
+            order[k] = held
+            i = i - 1
+        }
+    }
+    names = Vec.filled(n, NOWHERE)
+    for i in 0..order.len() { names[order[i]] = i }
+    for b in 0..n {
+        let root = merged[b]
+        while merged[root] != root { root = merged[root] }
+        if root != b { names[b] = names[root] }
+    }
+    let blocks: Vec<core.GraphBlock> = []
+    for b in order {
+        let succs: Vec<core.BlockId> = []
+        for t in l.blocks[b].succs { succs.push(core.BlockId.of(names[t])) }
+        blocks.push(core.GraphBlock { succs, ending: l.blocks[b].ending, silent: !l.blocks[b].busy })
+    }
+    core.Graph { blocks }
+}
+
+fn rename(mut p: Program, names: Vec<u64>) {
+    for i in 0..p.conds.len() {
+        if p.conds[i] is .Atom { block, flipped } {
+            if block != NOWHERE { p.conds[i] = .Atom { block: names[block], flipped } }
+        }
+    }
+    for i in 0..p.stmts.len() {
+        let taken = std.mem.replace(mut p.stmts[i], .Break)
+        let back: Stmt = match move taken {
+            .Plain { block } => .Plain { block: if block == NOWHERE { NOWHERE } else { names[block] } },
+            .Return { block } => .Return { block: if block == NOWHERE { NOWHERE } else { names[block] } },
+            .Switch { block, cases } => .Switch { block: if block == NOWHERE { NOWHERE } else { names[block] }, cases },
+            other => other,
+        }
+        p.stmts[i] = move back
+    }
+}
+
+/// The structured program of a seed, and its graph.
+fn structured(seed: u64, shared_return: bool) -> (Program, core.Graph) {
+    let r = std.rand.seeded(seed)
+    loop {
+        let p = Program { stmts: [], conds: [], top: [], lowered: [] }
+        p.top = make_list(mut p, mut r, Room { depth: 0, in_loop: false, in_switch: false })
+        let l = Lower { blocks: [], entered: [], open: 0, breaks: [], continues: [], shared: NOWHERE }
+        let _ = l.fresh()
+        if shared_return { l.shared = l.fresh() }
+        let top = p.top.clone()
+        lower_list(mut p, mut l, mut r, top)
+        if l.shared != NOWHERE {
+            l.jump(l.shared)
+            if r.below(4) == 0 { l.blocks[l.shared].busy = true }
+        } else if l.open != NOWHERE {
+            l.end(l.open, .Return, [])
+        }
+        let names: Vec<u64> = []
+        let g = finish(mut l, mut r, mut names)
+        if g.blocks.len() > 60 { continue }
+        rename(mut p, names)
+        break (move p, move g)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The program as C.
+
+fn pad(mut out: str, depth: u64) { for _ in 0..depth { out.push("  ") } }
+
+fn row(mut out: str, depth: u64, text: str) {
+    pad(mut out, depth)
+    out.push(text)
+    out.push("\n")
+}
+
+fn cond_text(p: Program, c: u64) -> str {
+    match p.conds[c] {
+        .Atom { block, flipped } => if flipped { "!c$block" } else { "c$block" },
+        .Not { a } => "!(${cond_text(p, a)})",
+        .And { a, b } => "(${cond_text(p, a)} && ${cond_text(p, b)})",
+        .Or { a, b } => "(${cond_text(p, a)} || ${cond_text(p, b)})",
+    }
+}
+
+fn list_text(p: Program, list: Vec<u64>, depth: u64, mut out: str) {
+    for s in list { if p.lowered[s] { stmt_text(p, s, depth, mut out) } }
+}
+
+fn stmt_text(p: Program, s: u64, d: u64, mut out: str) {
+    match p.stmts[s] {
+        .Plain { block } => row(mut out, d, "s$block;"),
+        .Break => row(mut out, d, "break;"),
+        .Continue => row(mut out, d, "continue;"),
+        .Return { block } => row(mut out, d, "return;   // in block $block"),
+        .If { c, then, other } => {
+            row(mut out, d, "if (${cond_text(p, c)}) {")
+            list_text(p, then, d + 1, mut out)
+            if other.len() > 0 {
+                row(mut out, d, "} else {")
+                list_text(p, other, d + 1, mut out)
+            }
+            row(mut out, d, "}")
+        }
+        .While { c, body } => {
+            row(mut out, d, "while (${cond_text(p, c)}) {")
+            list_text(p, body, d + 1, mut out)
+            row(mut out, d, "}")
+        }
+        .DoWhile { body, c } => {
+            row(mut out, d, "do {")
+            list_text(p, body, d + 1, mut out)
+            row(mut out, d, "} while (${cond_text(p, c)});")
+        }
+        .Forever { body } => {
+            row(mut out, d, "for (;;) {")
+            list_text(p, body, d + 1, mut out)
+            row(mut out, d, "}")
+        }
+        .Switch { block, cases } => {
+            row(mut out, d, "switch (v$block) {")
+            for case in cases {
+                for v in case.values { row(mut out, d, "case $v:") }
+                if case.default { row(mut out, d, "default:") }
+                list_text(p, case.body, d + 1, mut out)
+                if !case.falls { row(mut out, d + 1, "break;") }
+            }
+            row(mut out, d, "}")
+        }
+    }
+}
+
+fn program_text(p: Program) -> str {
+    let out: str = ""
+    list_text(p, p.top, 1, mut out)
+    out
+}

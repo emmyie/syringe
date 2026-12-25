@@ -1,0 +1,198 @@
+namespace shape
+
+/// Deeper than this, a branch becomes a goto and its blocks are written after everything else.
+priv const MAX_DEPTH: u64 = 32
+
+/// Where control goes at this point of the text by itself, with break and with continue. UNSET where there is no such
+/// place: next is UNSET where the end of the list is never reached.
+@derive(Copy)
+priv struct Ctx { next: u64, brk: u64, cont: u64 }
+
+/// Work that is still to do: append the statements for block v to a list.
+priv enum Task {
+    Node { v: u64, ctx: Ctx, list: u64, depth: u64 }
+    /// The cond block at the end of a do-while body.
+    Tail { v: u64, list: u64 }
+}
+
+/// Which side of an If can be moved after it.
+@derive(Copy, Eq)
+priv enum Side { Neither, Then, Other }
+
+/// A statement. Lists are numbers, and a list's statements are made after the statement that holds the list.
+priv enum Part {
+    Block { block: u64 }
+    /// other is UNSET without an else.
+    If { cond: u64, then: u64, other: u64, rest: Side }
+    While { cond: u64, body: u64 }
+    DoWhile { cond: u64, body: u64 }
+    Forever { body: u64 }
+    Switch { block: u64, arms: Vec<Vec<u64>>, bodies: Vec<u64> }
+    Break
+    Continue
+    Goto { to: u64 }
+    End { block: u64 }
+}
+
+priv struct Out {
+    parts: Vec<Part>
+    lists: Vec<Vec<u64>>
+    stack: Vec<Task>
+    /// Blocks that were too deep.
+    later: Vec<u64>
+    named: Vec<bool>
+    /// Scratch space with one entry for each block, all UNSET between uses.
+    group: Vec<u64>
+    seen: Vec<u64>
+}
+
+priv fn add_part(mut o: Out, list: u64, move part: Part) {
+    o.lists[list].push(o.parts.len())
+    o.parts.push(move part)
+}
+
+priv fn new_list(mut o: Out) -> u64 {
+    o.lists.push([])
+    o.lists.len() - 1
+}
+
+/// Put down the block itself, after those that were moved in front of it.
+priv fn put_block(p: Plan, mut o: Out, v: u64, list: u64) {
+    for m in p.f.moved[v] { add_part(mut o, list, .Block { block: m }) }
+    if v < p.f.blocks { add_part(mut o, list, .Block { block: v }) }
+}
+
+/// Say "go from block `from` to block `to`" at the end of a list. UNSET as from: never write the target here.
+priv fn edge(p: Plan, mut o: Out, from: u64, to: u64, ctx: Ctx, list: u64, depth: u64) {
+    if from != UNSET && inside(p, to) && p.dom.tree.up[to] == from {
+        if depth <= MAX_DEPTH {
+            o.stack.push(.Node { v: to, ctx, list, depth })
+            return
+        }
+        o.later.push(to)
+    } else if to == ctx.next {
+        return
+    } else if to == ctx.brk {
+        add_part(mut o, list, .Break)
+        return
+    } else if to == ctx.cont {
+        add_part(mut o, list, .Continue)
+        return
+    }
+    put_goto(p, mut o, to, list)
+}
+
+priv fn put_goto(p: Plan, mut o: Out, v: u64, list: u64) {
+    // An added header stands for the block it jumps to.
+    let to = if v < p.f.blocks { v } else { p.f.succs[v][0] }
+    o.named[to] = true
+    add_part(mut o, list, .Goto { to })
+}
+
+priv fn push_joins(mut o: Out, joins: Vec<u64>, ctx: Ctx, list: u64, depth: u64) {
+    for i in 0..joins.len() {
+        let k = joins.len() - 1 - i
+        let next = if k + 1 < joins.len() { joins[k + 1] } else { ctx.next }
+        o.stack.push(.Node { v: joins[k], ctx: Ctx { next, brk: ctx.brk, cont: ctx.cont }, list, depth })
+    }
+}
+
+/// Everything after the block's own statements: its ending, and the blocks that its ways come together in.
+priv fn put_exit(p: Plan, mut o: Out, v: u64, ctx: Ctx, list: u64, depth: u64) {
+    match p.f.kind[v] {
+        .Return => add_part(mut o, list, .End { block: v }),
+        .Stop => add_part(mut o, list, .End { block: v }),
+        .Switch => put_switch(p, mut o, v, ctx, list, depth),
+        .Jump => {
+            let joins = joins_of(p, v)
+            let inner = Ctx { next: joins.get(0) ?? ctx.next, brk: ctx.brk, cont: ctx.cont }
+            push_joins(mut o, joins, ctx, list, depth)
+            edge(p, mut o, v, p.f.succs[v][0], inner, list, depth)
+        }
+        .Branch => {
+            let joins = joins_of(p, v)
+            let inner = Ctx { next: joins.get(0) ?? ctx.next, brk: ctx.brk, cont: ctx.cont }
+            push_joins(mut o, joins, ctx, list, depth)
+            put_branch(p, mut o, v, inner, list, depth)
+        }
+    }
+}
+
+/// Does the code for the way from v to x never reach the end of its list?
+priv fn leaves(p: Plan, v: u64, x: u64, ctx: Ctx) -> bool {
+    if x == ctx.next { return false }
+    if !(inside(p, x) && p.dom.tree.up[x] == v) { return true }
+    ctx.next == UNSET || arrivals(p, ctx.next, x) == 0
+}
+
+/// Would the way from v to x be one if statement and nothing else, so that it can be written as "else if"?
+priv fn else_if(p: Plan, v: u64, x: u64, ctx: Ctx) -> bool {
+    if !(inside(p, x) && p.dom.tree.up[x] == v) { return false }
+    if p.f.kind[x] != .Branch || !p.f.silent[x] || p.loops.header[x] || p.f.moved[x].len() > 0 { return false }
+    for cut in p.e.cut[x] {
+        if cut { return false }
+    }
+    if joins_of(p, x).len() > 0 { return false }
+    !leaves(p, x, p.f.succs[x][0], ctx) && !leaves(p, x, p.f.succs[x][1], ctx)
+}
+
+priv fn put_branch(p: Plan, mut o: Out, v: u64, ctx: Ctx, list: u64, depth: u64) {
+    let a = p.f.succs[v][0]
+    let b = p.f.succs[v][1]
+    let cond = p.f.cond[v]
+    if a == b {
+        let then = new_list(mut o)
+        add_part(mut o, list, .If { cond, then, other: UNSET, rest: .Neither })
+        edge(p, mut o, v, a, ctx, list, depth)
+        return
+    }
+    if a == ctx.next {
+        std.mem.swap(mut a, mut b)
+        cond ^= 1
+    }
+    let rest: Side = .Neither
+    let deeper_a = 1u64
+    let deeper_b = 1u64
+    if b != ctx.next {
+        let out_a = leaves(p, v, a, ctx)
+        let out_b = leaves(p, v, b, ctx)
+        if out_a && out_b {
+            let size_a = if inside(p, a) && p.dom.tree.up[a] == v { subtree_size(p.dom, a) } else { 0 }
+            let size_b = if inside(p, b) && p.dom.tree.up[b] == v { subtree_size(p.dom, b) } else { 0 }
+            rest = if size_a > size_b { .Then } else { .Other }
+        } else if out_a {
+            rest = .Other
+        } else if out_b {
+            rest = .Then
+        } else if else_if(p, v, b, ctx) {
+            deeper_b = 0
+        } else if else_if(p, v, a, ctx) {
+            std.mem.swap(mut a, mut b)
+            cond ^= 1
+            deeper_b = 0
+        }
+    }
+    if rest == .Then { deeper_a = 0 }
+    if rest == .Other { deeper_b = 0 }
+    let then = new_list(mut o)
+    let other = if b == ctx.next { UNSET } else { new_list(mut o) }
+    add_part(mut o, list, .If { cond, then, other, rest })
+    if other != UNSET { edge(p, mut o, v, b, ctx, other, depth + deeper_b) }
+    edge(p, mut o, v, a, ctx, then, depth + deeper_a)
+}
+
+/// Does the code for v open a level of nesting?
+priv fn nests(p: Plan, v: u64) -> bool { p.loops.header[v] || p.f.kind[v] == .Branch || p.f.kind[v] == .Switch }
+
+priv fn put_node(p: Plan, mut o: Out, v: u64, ctx: Ctx, list: u64, depth: u64) {
+    // What follows a construct deep inside a loop is deep too, though nothing led into it.
+    if depth > MAX_DEPTH && nests(p, v) {
+        put_goto(p, mut o, v, list)
+        o.later.push(v)
+    } else if p.loops.header[v] {
+        put_loop(p, mut o, v, ctx, list, depth)
+    } else {
+        put_block(p, mut o, v, list)
+        put_exit(p, mut o, v, ctx, list, depth)
+    }
+}

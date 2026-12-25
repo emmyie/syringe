@@ -1,0 +1,98 @@
+namespace shape
+
+/// Who dominates whom, over the edges that are neither cut nor back into a loop. Those form a graph without circles,
+/// so one pass in forward order is enough.
+priv struct Dom {
+    tree: Tree
+    /// Children of each block, in forward order.
+    children: Vec<Vec<u64>>
+    /// A numbering of the tree: a subtree is the numbers from pre to last.
+    pre: Vec<u64>
+    last: Vec<u64>
+    /// Has two or more predecessors on forward edges.
+    merge: Vec<bool>
+    /// The subtree holds a loop.
+    loopy: Vec<bool>
+    /// No edge leads out of the subtree: written where it is entered, it needs nothing else.
+    closed: Vec<bool>
+}
+
+priv fn dom_holds(dom: Dom, a: u64, b: u64) -> bool { dom.pre[a] <= dom.pre[b] && dom.pre[b] <= dom.last[a] }
+
+priv fn subtree_size(dom: Dom, v: u64) -> u64 { dom.last[v] - dom.pre[v] + 1 }
+
+priv fn dominators(e: Edges, d: Dfs, l: Loops, root: u64) -> Dom {
+    let n = e.out.len()
+    let dom = Dom {
+        tree: new_tree(n), children: [], pre: Vec.filled(n, UNSET), last: Vec.filled(n, 0u64),
+        merge: Vec.filled(n, false), loopy: Vec.filled(n, false), closed: Vec.filled(n, true),
+    }
+    for _ in 0..n { dom.children.push([]) }
+    tree_root(mut dom.tree, root)
+    for v in d.forward {
+        if v == root { continue }
+        let above = UNSET
+        let count = 0u64
+        for k in 0..e.preds[v].len() {
+            let p = e.preds[v][k]
+            if e.cut[v][k] || walk_holds(d, v, p) { continue }
+            count += 1
+            above = if above == UNSET { p } else { common_ancestor(dom.tree, above, p) }
+        }
+        tree_add(mut dom.tree, v, above)
+        dom.children[above].push(v)
+        dom.merge[v] = count > 1
+    }
+    number_tree(mut dom, root)
+    for i in 0..d.forward.len() {
+        let v = d.forward[d.forward.len() - 1 - i]
+        if l.header[v] { dom.loopy[v] = true }
+        if v != root && dom.loopy[v] { dom.loopy[dom.tree.up[v]] = true }
+    }
+    close(mut dom, e, d, root)
+    dom
+}
+
+/// Which subtrees does no edge leave? Children come before their parents, so the lowest and highest numbers that a
+/// subtree's edges lead to add up.
+priv fn close(mut dom: Dom, e: Edges, d: Dfs, root: u64) {
+    let low: Vec<u64> = dom.pre.clone()
+    let high: Vec<u64> = dom.pre.clone()
+    for i in 0..d.forward.len() {
+        let v = d.forward[d.forward.len() - 1 - i]
+        for s in e.out[v] {
+            low[v] = std.num.min(low[v], dom.pre[s])
+            high[v] = std.num.max(high[v], dom.pre[s])
+        }
+        dom.closed[v] = low[v] >= dom.pre[v] && high[v] <= dom.last[v]
+        if v != root {
+            let up = dom.tree.up[v]
+            low[up] = std.num.min(low[up], low[v])
+            high[up] = std.num.max(high[up], high[v])
+        }
+    }
+}
+
+priv fn number_tree(mut dom: Dom, root: u64) {
+    let count = 0u64
+    let path: Vec<u64> = [root]
+    let next: Vec<u64> = [0]
+    dom.pre[root] = 0
+    while path.len() > 0 {
+        let top = path.len() - 1
+        let v = path[top]
+        let k = next[top]
+        if k < dom.children[v].len() {
+            next[top] = k + 1
+            let c = dom.children[v][k]
+            count += 1
+            dom.pre[c] = count
+            path.push(c)
+            next.push(0)
+        } else {
+            dom.last[v] = count
+            path.truncate(top)
+            next.truncate(top)
+        }
+    }
+}

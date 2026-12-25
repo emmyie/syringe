@@ -1,0 +1,189 @@
+// The judge judged: shapes written by hand that are right, with every kind of statement and with jumps into
+// loops and cases, must pass; each of them with one thing changed must not.
+
+namespace shape
+
+fn put(mut nodes: Vec<core.Node>, move node: core.Node) -> core.NodeId {
+    nodes.push(move node)
+    core.NodeId.of(nodes.len() - 1)
+}
+
+fn code(mut n: Vec<core.Node>, b: u64) -> core.NodeId { put(mut n, .Block { block: core.BlockId.of(b) }) }
+fn finish_at(mut n: Vec<core.Node>, b: u64) -> core.NodeId { put(mut n, .End { block: core.BlockId.of(b) }) }
+fn jump_to(mut n: Vec<core.Node>, b: u64) -> core.NodeId { put(mut n, .Goto { to: core.BlockId.of(b) }) }
+fn list(mut n: Vec<core.Node>, move items: Vec<core.NodeId>) -> core.NodeId { put(mut n, .Sequence { items }) }
+fn of(b: u64) -> core.Test { .Of { block: core.BlockId.of(b), negated: false } }
+fn not_of(b: u64) -> core.Test { .Of { block: core.BlockId.of(b), negated: true } }
+
+fn done(move nodes: Vec<core.Node>, root: core.NodeId, labels: [u64]) -> core.Shape {
+    core.Shape { nodes, root, labels: ids(labels) }
+}
+
+/// What the judge says about an answer that did not come from structure().
+fn verdict(g: core.Graph, s: core.Shape) -> Option<str> {
+    let b = bench()
+    let answer = s.clone()
+    if examine(g, mut answer, mut b.ix) is .Some(why) { return .Some(why) }
+    compare(g, answer, 9, 100, 1, mut b)
+}
+
+/// The answer must pass. Without one of its break, continue or goto statements, or with one of its one-block
+/// conditions turned around, it must fail.
+fn holds(name: str, g: core.Graph, s: core.Shape) needs { std.test.Asserts } {
+    if verdict(g, s) is .Some(why) { std.test.fail_msg("$name: refused a right answer: $why") }
+    for i in 0..s.nodes.len() {
+        let changed: Option<core.Node> = match s.nodes[i] {
+            .Break => .Some(.Sequence { items: [] }),
+            .Continue => .Some(.Sequence { items: [] }),
+            .Goto { .. } => .Some(.Sequence { items: [] }),
+            .If { when, then, otherwise } => match when {
+                .Of { block, negated } => .Some(.If { when: .Of { block, negated: !negated }, then, otherwise }),
+                _ => .None,
+            },
+            .While { when, body } => match when {
+                .Of { block, negated } => .Some(.While { when: .Of { block, negated: !negated }, body }),
+                _ => .None,
+            },
+            .DoWhile { when, body } => match when {
+                .Of { block, negated } => .Some(.DoWhile { when: .Of { block, negated: !negated }, body }),
+                _ => .None,
+            },
+            _ => .None,
+        }
+        if changed is .Some(node) {
+            let wrong = s.clone()
+            wrong.nodes[i] = node.clone()
+            if verdict(g, wrong) is .None { std.test.fail_msg("$name: accepted a wrong answer, node $i changed") }
+        }
+    }
+}
+
+test "judge: while loop" {
+    let g = core.Graph { blocks: [
+        block(.Jump, false, ids([1])), block(.Branch, true, ids([2, 3])),
+        block(.Jump, false, ids([1])), block(.Return, false, []),
+    ] }
+    let n: Vec<core.Node> = []
+    let body = code(mut n, 2)
+    let a = code(mut n, 0)
+    let w = put(mut n, .While { when: of(1), body })
+    let c = code(mut n, 3)
+    let e = finish_at(mut n, 3)
+    let root = list(mut n, [a, w, c, e])
+    holds("while", g, done(move n, root, []))
+}
+
+test "judge: do while with continue" {
+    let g = core.Graph { blocks: [
+        block(.Jump, false, ids([1])), block(.Branch, false, ids([2, 3])), block(.Jump, false, ids([4])),
+        block(.Jump, false, ids([4])), block(.Branch, true, ids([1, 5])), block(.Return, false, []),
+    ] }
+    let n: Vec<core.Node> = []
+    let two = code(mut n, 2)
+    let go = put(mut n, .Continue)
+    let then = list(mut n, [two, go])
+    let one = code(mut n, 1)
+    let fork = put(mut n, .If { when: of(1), then, otherwise: .None })
+    let three = code(mut n, 3)
+    let body = list(mut n, [one, fork, three])
+    let a = code(mut n, 0)
+    let w = put(mut n, .DoWhile { when: of(4), body })
+    let c = code(mut n, 5)
+    let e = finish_at(mut n, 5)
+    let root = list(mut n, [a, w, c, e])
+    holds("do while", g, done(move n, root, []))
+}
+
+test "judge: switch in a loop, fall-through, break and continue" {
+    let g = core.Graph { blocks: [
+        block(.Jump, false, ids([1])), block(.Switch, false, ids([2, 3, 4])), block(.Jump, false, ids([3])),
+        block(.Jump, false, ids([1])), block(.Jump, false, ids([5])), block(.Branch, false, ids([1, 6])),
+        block(.Return, false, []),
+    ] }
+    let n: Vec<core.Node> = []
+    let zero = code(mut n, 2)
+    let three = code(mut n, 3)
+    let again = put(mut n, .Continue)
+    let first = list(mut n, [three, again])
+    let four = code(mut n, 4)
+    let out_of_switch = put(mut n, .Break)
+    let last = list(mut n, [four, out_of_switch])
+    let head = code(mut n, 1)
+    let choose = put(mut n, .Switch { block: core.BlockId.of(1), cases: [
+        core.Case { arms: [2u32], body: last }, core.Case { arms: [0u32], body: zero },
+        core.Case { arms: [1u32], body: first },
+    ] })
+    let five = code(mut n, 5)
+    let leave = put(mut n, .Break)
+    let test_end = put(mut n, .If { when: not_of(5), then: leave, otherwise: .None })
+    let body = list(mut n, [head, choose, five, test_end])
+    let a = code(mut n, 0)
+    let forever = put(mut n, .Forever { body })
+    let c = code(mut n, 6)
+    let e = finish_at(mut n, 6)
+    let root = list(mut n, [a, forever, c, e])
+    holds("switch in loop", g, done(move n, root, []))
+}
+
+test "judge: jump into a while body" {
+    let g = core.Graph { blocks: [
+        block(.Branch, false, ids([2, 1])), block(.Branch, true, ids([2, 3])),
+        block(.Jump, false, ids([1])), block(.Return, false, []),
+    ] }
+    let n: Vec<core.Node> = []
+    let go = jump_to(mut n, 2)
+    let a = code(mut n, 0)
+    let fork = put(mut n, .If { when: of(0), then: go, otherwise: .None })
+    let body = code(mut n, 2)
+    let w = put(mut n, .While { when: of(1), body })
+    let c = code(mut n, 3)
+    let e = finish_at(mut n, 3)
+    let root = list(mut n, [a, fork, w, c, e])
+    holds("jump into while", g, done(move n, root, [2]))
+}
+
+test "judge: jump into a case, which the case before falls into" {
+    let g = core.Graph { blocks: [
+        block(.Branch, false, ids([3, 1])), block(.Switch, false, ids([2, 3])),
+        block(.Jump, false, ids([3])), block(.Return, false, []),
+    ] }
+    let n: Vec<core.Node> = []
+    let go = jump_to(mut n, 3)
+    let a = code(mut n, 0)
+    let fork = put(mut n, .If { when: of(0), then: go, otherwise: .None })
+    let one = code(mut n, 1)
+    let two = code(mut n, 2)
+    let three = code(mut n, 3)
+    let e = finish_at(mut n, 3)
+    let tail = list(mut n, [three, e])
+    let choose = put(mut n, .Switch { block: core.BlockId.of(1), cases: [
+        core.Case { arms: [0u32], body: two }, core.Case { arms: [1u32], body: tail },
+    ] })
+    let root = list(mut n, [a, fork, one, choose])
+    holds("jump into case", g, done(move n, root, [3]))
+}
+
+test "judge: && and ||" {
+    let g = core.Graph { blocks: [
+        block(.Branch, false, ids([1, 3])), block(.Branch, true, ids([2, 3])),
+        block(.Jump, false, ids([3])), block(.Return, false, []),
+    ] }
+    let n: Vec<core.Node> = []
+    let two = code(mut n, 2)
+    let a = code(mut n, 0)
+    let fork = put(mut n, .If { when: .And { a: Box.new(of(0)), b: Box.new(of(1)) }, then: two, otherwise: .None })
+    let c = code(mut n, 3)
+    let e = finish_at(mut n, 3)
+    let root = list(mut n, [a, fork, c, e])
+    holds("and", g, done(move n, root, []))
+
+    let m: Vec<core.Node> = []
+    let nothing = list(mut m, [])
+    let other = code(mut m, 2)
+    let first = code(mut m, 0)
+    let either = put(mut m, .If { when: .Or { a: Box.new(not_of(0)), b: Box.new(not_of(1)) }, then: nothing, otherwise: .Some(other) })
+    let last = code(mut m, 3)
+    let end = finish_at(mut m, 3)
+    let top = list(mut m, [first, either, last, end])
+    holds("or", g, done(move m, top, []))
+}

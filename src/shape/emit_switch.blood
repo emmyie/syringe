@@ -1,0 +1,208 @@
+namespace shape
+
+/// The arms of a switch by target, in the order of their first position.
+priv struct Groups { to: Vec<u64>, arms: Vec<Vec<u64>> }
+
+priv fn groups(p: Plan, mut o: Out, v: u64) -> Groups {
+    let g = Groups { to: [], arms: [] }
+    for k in 0..p.f.succs[v].len() {
+        let t = p.f.succs[v][k]
+        if o.group[t] == UNSET {
+            o.group[t] = g.to.len()
+            g.to.push(t)
+            g.arms.push([])
+        }
+        g.arms[o.group[t]].push(k)
+    }
+    g
+}
+
+/// The child of v in the dominator tree that is or holds q; UNSET if q is v or not below it.
+priv fn child_of(p: Plan, v: u64, q: u64) -> u64 {
+    if q == v || !dom_holds(p.dom, v, q) { return UNSET }
+    let low = 0u64
+    let high = p.dom.children[v].len()
+    while low + 1 < high {
+        let middle = low + (high - low) / 2
+        if p.dom.pre[p.dom.children[v][middle]] <= p.dom.pre[q] { low = middle } else { high = middle }
+    }
+    p.dom.children[v][low]
+}
+
+/// How many different cases have a way to block c.
+priv fn cases_reaching(p: Plan, mut o: Out, v: u64, c: u64) -> u64 {
+    let count = 0u64
+    let marked: Vec<u64> = []
+    for q in p.e.preds[c] {
+        let case = child_of(p, v, q)
+        if case == UNSET || case == c || o.seen[case] == c { continue }
+        o.seen[case] = c
+        marked.push(case)
+        count += 1
+    }
+    for case in marked { o.seen[case] = UNSET }
+    count
+}
+
+/// A place outside the switch for it to end at: where the text goes on, or where break or continue around the switch
+/// would go. After the switch, one statement leads there. The place that saves the most gotos wins; continue works
+/// from inside a switch, so where it goes saves none.
+priv fn outer_end(p: Plan, g: Groups, v: u64, ctx: Ctx) -> u64 {
+    let best = UNSET
+    let saved = 0u64
+    let most = 0u64
+    for place in [ctx.next, ctx.brk, ctx.cont] {
+        if place == UNSET { continue }
+        // Only ways from the cases count: what stands after the switch is not inside it.
+        let count = 0u64
+        for t in g.to {
+            if t == place {
+                count += 1
+            } else if inside(p, t) && p.dom.tree.up[t] == v {
+                count += arrivals(p, place, t)
+            }
+        }
+        let saves = if place == ctx.cont { 0 } else { count }
+        if saves > saved || (saves == saved && count > most) {
+            best = place
+            saved = saves
+            most = count
+        }
+    }
+    best
+}
+
+/// Where break goes from the switch: the block where the cases come together. It is one of the joins of v, or a place
+/// outside the switch, given as next.
+priv fn switch_end(p: Plan, mut o: Out, v: u64, joins: Vec<u64>, next: u64) -> u64 {
+    // The join that the most ways lead to; then one that no case value names; then the last one.
+    let best = UNSET
+    let best_score = 0u64
+    let best_cases = 0u64
+    let best_arm = true
+    for c in joins {
+        let arm = o.group[c] != UNSET
+        let cases = cases_reaching(p, mut o, v, c)
+        let score = cases + if arm { 1u64 } else { 0 }
+        if best == UNSET || score > best_score || (score == best_score && (best_arm || !arm)) {
+            best = c
+            best_score = score
+            best_cases = cases
+            best_arm = arm
+        }
+    }
+    let entering = if next == UNSET { 0u64 } else { arrivals(p, next, v) }
+    if best == UNSET { return if entering > 0 { next } else { UNSET } }
+    // A join that a case value names and only one case runs into is that case falling through, if other cases go
+    // to what follows the switch.
+    if best_arm && best_cases < 2 && entering > 0 && entering > arrivals(p, next, best) { next } else { best }
+}
+
+/// The blocks that become case bodies: arms that are written here, and joins that only cases lead to.
+priv fn segments(p: Plan, mut o: Out, v: u64, joins: Vec<u64>, end: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for c in p.dom.children[v] {
+        if c == end { continue }
+        let arm = o.group[c] != UNSET
+        let take = if arm && inside(p, c) {
+            true
+        } else if p.dom.merge[c] && p.after[c] == UNSET && !p.latch[c] {
+            let all = true
+            for k in 0..p.e.preds[c].len() {
+                let q = p.e.preds[c][k]
+                if p.e.cut[c][k] || dom_holds(p.dom, c, q) || q == v { continue }
+                let case = child_of(p, v, q)
+                if case == UNSET || o.seen[case] == UNSET { all = false }
+            }
+            all
+        } else {
+            false
+        }
+        if take {
+            o.seen[c] = found.len()
+            found.push(c)
+        }
+    }
+    found
+}
+
+/// Which block the switch ends at, its case bodies and what follows it.
+priv struct Layout { end: u64, segments: Vec<u64>, follows: Vec<u64> }
+
+priv fn drop_segments(mut o: Out, segments: Vec<u64>) {
+    for c in segments { o.seen[c] = UNSET }
+}
+
+/// Leaves o.seen holding the number of each segment.
+priv fn layout(p: Plan, mut o: Out, v: u64, joins: Vec<u64>, outer: u64, deep: bool) -> Layout {
+    let end = switch_end(p, mut o, v, joins, outer)
+    let found: Vec<u64> = if deep { [] } else { segments(p, mut o, v, joins, end) }
+    let rest: Vec<u64> = [c for c in joins if o.seen[c] == UNSET && c != end]
+    let own = false
+    for c in joins {
+        if c == end { own = true }
+    }
+    if own {
+        let follows: Vec<u64> = [end]
+        for c in rest { follows.push(c) }
+        return Layout { end, segments: found, follows }
+    }
+    if rest.len() == 0 { return Layout { end, segments: found, follows: [] } }
+    // Something follows the switch, so break cannot lead past it: the first of those is where break goes.
+    drop_segments(mut o, found)
+    let first = rest[0]
+    let again: Vec<u64> = if deep { [] } else { segments(p, mut o, v, joins, first) }
+    let follows: Vec<u64> = [first]
+    for c in joins {
+        if c != first && o.seen[c] == UNSET { follows.push(c) }
+    }
+    Layout { end: first, segments: again, follows }
+}
+
+/// Segments that fall one into the next. link is the segment after, head the first one of the chain.
+priv struct Chains { link: Vec<u64>, head: Vec<u64>, tail: Vec<u64>, linked: Vec<bool> }
+
+/// A case falls into the first later case that it has a way to and that no other falls into. A join that no case value
+/// names has no label of its own, so it goes behind a chain that leads to it, whatever that chain ends with.
+priv fn link_segments(p: Plan, o: Out, v: u64, segments: Vec<u64>) -> Chains {
+    let n = segments.len()
+    let c = Chains {
+        link: Vec.filled(n, UNSET), head: [i for i in 0..n], tail: [i for i in 0..n], linked: Vec.filled(n, false),
+    }
+    for i in 0..n {
+        let t = segments[i]
+        let some = UNSET
+        // Only forward edges: they come from an earlier case, so a join without a label always finds a chain.
+        for k in 0..p.e.preds[t].len() {
+            if p.e.cut[t][k] { continue }
+            let case = child_of(p, v, p.e.preds[t][k])
+            if case == UNSET || case == t || o.seen[case] == UNSET { continue }
+            let j = o.seen[case]
+            some = j
+            if c.link[j] == UNSET && find(mut c.head, j) != i {
+                attach(mut c, j, i)
+                break
+            }
+        }
+        // o.group is UNSET for a block that no case value names.
+        if !c.linked[i] && o.group[t] == UNSET && some != UNSET {
+            let first = find(mut c.head, some)
+            let last = c.tail[first]
+            if first != i { attach(mut c, last, i) }
+        }
+    }
+    c
+}
+
+/// Put segment i, the first of its chain, after segment j, the last or an unlinked one of another.
+priv fn attach(mut c: Chains, j: u64, i: u64) {
+    let first = find(mut c.head, j)
+    c.link[j] = i
+    c.linked[i] = true
+    c.head[i] = first
+    c.tail[first] = c.tail[i]
+}
+
+/// What stands in one piece in a switch: a chain of segments, or one group of case labels with a jump.
+@derive(Copy)
+priv struct Unit { segment: u64, group: u64 }

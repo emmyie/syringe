@@ -1,0 +1,248 @@
+namespace shape
+
+@derive(Copy, Eq, Show)
+priv enum Style { While, DoWhile, Forever }
+
+/// What is decided before the statements are written: the form of every loop and where every block goes. A block
+/// stands after a loop (after), at the end of a do-while (latch), after the statements of its dominator (merge), or
+/// inside the branch that leads to it (all others).
+priv struct Plan {
+    f: Flow
+    e: Edges
+    loops: Loops
+    dom: Dom
+    /// The predecessors of each block as sorted numbers of the dominator tree.
+    from: Vec<Vec<u64>>
+    forward: Vec<u64>
+    style: Vec<Style>
+    /// Where Break goes from each loop, or UNSET.
+    out: Vec<u64>
+    /// The cond block at the end of each do-while loop.
+    tail_of: Vec<u64>
+    latch: Vec<bool>
+    /// The loop after which the block stands, or UNSET.
+    after: Vec<u64>
+    /// For each loop, the blocks after it: first where Break goes, if it is one of them.
+    follows: Vec<Vec<u64>>
+}
+
+/// The candidates for the block after a loop.
+priv struct Exits {
+    /// The first block, in forward order, of those that leave the loop and have several predecessors.
+    merge: Vec<u64>
+    /// The largest block that leaves the loop and has one predecessor, one that goes on rather than one that ends.
+    direct: Vec<u64>
+    /// A way out of the loop to a block that stands somewhere else.
+    other: Vec<u64>
+    /// A large piece of the function hangs below an exit: it must not end up inside the loop.
+    heavy: Vec<bool>
+}
+
+priv fn terminal(f: Flow, v: u64) -> bool { f.kind[v] == .Return || f.kind[v] == .Stop }
+
+priv fn exit_of(p: Plan, y: u64) -> u64 {
+    if y == p.f.root { UNSET } else { loop_left(p.loops, p.dom.tree.up[y], y) }
+}
+
+priv fn better_direct(p: Plan, a: u64, b: u64) -> bool {
+    if b == UNSET { return true }
+    let ends_a = terminal(p.f, a)
+    let ends_b = terminal(p.f, b)
+    if ends_a != ends_b { return ends_b }
+    subtree_size(p.dom, a) > subtree_size(p.dom, b)
+}
+
+/// Is a break in block v taken by a switch rather than by the loop around it?
+priv fn switched(p: Plan) -> Vec<bool> {
+    let found = Vec.filled(p.f.kind.len(), false)
+    for v in p.forward {
+        if v == p.f.root || p.loops.header[v] || p.dom.merge[v] { continue }
+        let d = p.dom.tree.up[v]
+        found[v] = p.f.kind[d] == .Switch || found[d]
+    }
+    found
+}
+
+priv fn exits(p: Plan, taken: Vec<bool>) -> Exits {
+    let n = p.f.kind.len()
+    let x = Exits {
+        merge: Vec.filled(n, UNSET), direct: Vec.filled(n, UNSET),
+        other: Vec.filled(n, UNSET), heavy: Vec.filled(n, false),
+    }
+    for y in p.forward {
+        let h = exit_of(p, y)
+        if h != UNSET {
+            if p.dom.merge[y] {
+                if x.merge[h] == UNSET { x.merge[h] = y }
+            } else {
+                // Moved after the loop, a block that break cannot reach would cost a goto.
+                let d = p.dom.tree.up[y]
+                let reached = p.loops.of[d] == h && p.f.kind[d] != .Switch && !taken[d]
+                if reached && better_direct(p, y, x.direct[h]) { x.direct[h] = y }
+                if !terminal(p.f, y) && (subtree_size(p.dom, y) > 4 || p.dom.loopy[y]) { x.heavy[h] = true }
+            }
+        }
+        for k in 0..p.e.preds[y].len() {
+            let q = p.e.preds[y][k]
+            if p.e.cut[y][k] { continue }
+            let left = loop_left(p.loops, q, y)
+            if left == UNSET || x.other[left] != UNSET { continue }
+            // A block with one predecessor is written there and not after the loop, unless the edge leads back to it.
+            if p.dom.merge[y] || dom_holds(p.dom, y, q) { x.other[left] = y }
+        }
+    }
+    x
+}
+
+/// The other successor of a two-way branch of which exactly one side stays in loop h, or UNSET.
+priv fn way_out(p: Plan, h: u64, v: u64) -> u64 {
+    if p.f.kind[v] != .Branch { return UNSET }
+    let yes = p.f.succs[v][0]
+    let no = p.f.succs[v][1]
+    let stays = in_loop(p.loops, h, yes)
+    if yes == no || stays == in_loop(p.loops, h, no) { return UNSET }
+    if stays { no } else { yes }
+}
+
+/// The one block that goes back to the header, if it is a branch that either goes back or leaves. UNSET otherwise.
+priv fn tail_test(p: Plan, h: u64) -> u64 {
+    let tail = UNSET
+    for q in p.e.preds[h] {
+        if !in_loop(p.loops, h, q) { continue }
+        if tail != UNSET { return UNSET }
+        tail = q
+    }
+    if tail == UNSET || p.loops.of[tail] != h || way_out(p, h, tail) == UNSET { return UNSET }
+    if p.f.succs[tail][0] != h && p.f.succs[tail][1] != h { return UNSET }
+    tail
+}
+
+/// Is out a poor condition for loop h? So it is if the way out only ends here while the loop has another way out that
+/// needs the place after the loop: a large piece of the function, or a jump that only break can say.
+priv fn poor(p: Plan, x: Exits, h: u64, out: u64) -> bool {
+    terminal(p.f, out) && !p.dom.merge[out] && (x.heavy[h] || (x.other[h] != UNSET && x.other[h] != out))
+}
+
+/// Is the block in a case of a switch from which another way leads out of loop h?
+priv fn inside_case(p: Plan, taken: Vec<bool>, h: u64, v: u64) -> bool {
+    let d = p.dom.tree.up[v]
+    if p.f.kind[d] != .Switch { return taken[d] }
+    for s in p.f.succs[d] {
+        if !in_loop(p.loops, h, s) { return true }
+    }
+    false
+}
+
+/// Would a while loop need a goto that a do-while does not? The header's way out can be written where it starts, and
+/// the other one needs the place after the loop.
+priv fn turned(p: Plan, out: u64, after: u64, tail: u64) -> bool {
+    if out == after || p.dom.merge[out] { return false }
+    if p.dom.closed[out] && !(p.dom.closed[after] && !p.dom.merge[after]) { return true }
+    subtree_size(p.dom, out) <= 4 && !p.dom.loopy[out] && (p.dom.merge[after] || dom_holds(p.dom, after, tail))
+}
+
+/// A while loop if the header only tests, else do-while if the single way back tests, else for (;;).
+priv fn choose(mut p: Plan, x: Exits, taken: Vec<bool>, h: u64) {
+    let out = way_out(p, h, h)
+    let tail = tail_test(p, h)
+    let after = if tail == UNSET { UNSET } else { way_out(p, h, tail) }
+    let turned = out != UNSET && after != UNSET && turned(p, out, after, tail)
+    if p.f.silent[h] && out != UNSET && !turned && !poor(p, x, h, out) {
+        p.style[h] = .While
+        p.out[h] = out
+        return
+    }
+    if tail != UNSET {
+        // continue cannot run the statements of the test block, and a block that only a case leads to is better
+        // written in the case than reached by a goto at the end of the body.
+        let in_case = !p.f.silent[tail] && tail != h && !p.dom.merge[tail] && inside_case(p, taken, h, tail)
+        if !in_case && !poor(p, x, h, after) {
+            p.style[h] = .DoWhile
+            p.out[h] = after
+            p.tail_of[h] = tail
+            if tail != h { p.latch[tail] = true }
+            return
+        }
+    }
+    p.style[h] = .Forever
+    let pick = x.merge[h]
+    if pick != UNSET && terminal(p.f, pick) && x.heavy[h] { pick = x.direct[h] }
+    if pick == UNSET {
+        let direct = x.direct[h]
+        pick = if direct != UNSET && !terminal(p.f, direct) { direct }
+            else if x.other[h] != UNSET { x.other[h] }
+            else { direct }
+    }
+    p.out[h] = pick
+}
+
+priv fn place(mut p: Plan) {
+    let taken = switched(p)
+    let x = exits(p, taken)
+    let n = p.f.kind.len()
+    for h in 0..n {
+        if p.loops.header[h] { choose(mut p, x, taken, h) }
+    }
+    // Only now: a block that ends a do-while body has its place there and nowhere else.
+    for h in 0..n {
+        let out = p.out[h]
+        if out != UNSET && !p.latch[out] && exit_of(p, out) == h { p.after[out] = h }
+    }
+    for y in p.forward {
+        if p.dom.merge[y] && p.after[y] == UNSET && !p.latch[y] { p.after[y] = exit_of(p, y) }
+    }
+    for h in 0..n {
+        let out = p.out[h]
+        if out != UNSET && p.after[out] == h { p.follows[h].push(out) }
+    }
+    for y in p.forward {
+        let h = p.after[y]
+        if h != UNSET && p.out[h] != y { p.follows[h].push(y) }
+    }
+}
+
+priv fn plan(move f: Flow) -> Plan {
+    let e = edges(f)
+    let d = walk(e.out, f.root)
+    let l = loops(mut e, d)
+    let dom = dominators(e, d, l, f.root)
+    let n = f.kind.len()
+    let p = Plan {
+        f, e, loops: l, dom, from: [], forward: d.forward.clone(),
+        style: Vec.filled(n, .Forever), out: Vec.filled(n, UNSET), tail_of: Vec.filled(n, UNSET),
+        latch: Vec.filled(n, false), after: Vec.filled(n, UNSET), follows: [],
+    }
+    for v in 0..n {
+        let numbers: Vec<u64> = [p.dom.pre[q] for q in p.e.preds[v]]
+        numbers.sort_unstable()
+        p.from.push(move numbers)
+        p.follows.push([])
+    }
+    place(mut p)
+    p
+}
+
+/// Is the block written inside the one branch that leads to it?
+priv fn inside(p: Plan, v: u64) -> bool {
+    v != p.f.root && !p.latch[v] && p.after[v] == UNSET && !p.dom.merge[v]
+}
+
+/// The blocks that stand after the statements of v, in order.
+priv fn joins_of(p: Plan, v: u64) -> Vec<u64> {
+    [c for c in p.dom.children[v] if p.dom.merge[c] && p.after[c] == UNSET && !p.latch[c]]
+}
+
+/// How many predecessors of v lie in the subtree of top.
+priv fn arrivals(p: Plan, v: u64, top: u64) -> u64 {
+    lower_bound(p.from[v], p.dom.last[top] + 1) - lower_bound(p.from[v], p.dom.pre[top])
+}
+
+priv fn lower_bound(sorted: Vec<u64>, value: u64) -> u64 {
+    let low = 0u64
+    let high = sorted.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if sorted[middle] < value { low = middle + 1 } else { high = middle }
+    }
+    low
+}

@@ -1,0 +1,353 @@
+// The whole judgement of one graph, shrinking of a failing one, and the graph families built from raw edges.
+
+namespace shape
+
+/// Buffers that are used again for every graph, and what was counted.
+struct Bench {
+    ix: Index
+    graph: Walk
+    tree: Walk
+    graphs: u64
+    events: u64
+}
+
+fn bench() -> Bench {
+    Bench { ix: index_new(0, 0), graph: Walk { trace: [], times: [], idle: 0 }, tree: Walk { trace: [], times: [], idle: 0 }, graphs: 0, events: 0 }
+}
+
+/// Print every graph before it is structured. For finding the graph that makes the process die.
+const LOG_GRAPHS: bool = false
+
+/// A test may not write to the terminal here: the package grants no access to it. dbg() prints without that,
+/// but only in a build that is not a release build (--show-output shows it). Set this to see the numbers of a
+/// release build: the tests that have numbers then fail, with the numbers as the message.
+const NUMBERS_BY_FAILING: bool = false
+
+fn tell(text: str) needs { std.test.Asserts } {
+    if NUMBERS_BY_FAILING { std.test.fail_msg(text) }
+    let _ = dbg(text.clone())
+}
+
+/// Whether two shapes are the same tree. Both must have passed examine().
+fn same_shape(a: core.Shape, b: core.Shape, ia: Index, ib: Index) -> bool {
+    if a.labels.len() != b.labels.len() { return false }
+    for i in 0..a.labels.len() { if a.labels[i].index() != b.labels[i].index() { return false } }
+    let todo: Vec<(u64, u64)> = [(a.root.index(), b.root.index())]
+    while todo.len() > 0 {
+        let (x, y) = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if !same_node(a, b, ia, ib, x, y, mut todo) { return false }
+    }
+    true
+}
+
+fn same_test(ia: Index, ib: Index, x: u64, y: u64) -> bool {
+    if ia.token_count[x] != ib.token_count[y] { return false }
+    for i in 0..ia.token_count[x].to_u64() {
+        if ia.tokens[ia.token_from[x].to_u64() + i] != ib.tokens[ib.token_from[y].to_u64() + i] { return false }
+    }
+    true
+}
+
+fn same_node(a: core.Shape, b: core.Shape, ia: Index, ib: Index, x: u64, y: u64, mut todo: Vec<(u64, u64)>) -> bool {
+    match (a.nodes[x], b.nodes[y]) {
+        (.Block { block }, .Block { block: other }) => block.index() == other.index(),
+        (.Sequence { items }, .Sequence { items: other }) => {
+            if items.len() != other.len() { return false }
+            for i in 0..items.len() { todo.push((items[i].index(), other[i].index())) }
+            true
+        }
+        (.If { then, otherwise, .. }, .If { then: t2, otherwise: o2, .. }) => {
+            todo.push((then.index(), t2.index()))
+            match (otherwise, o2) {
+                (.Some(p), .Some(q)) => todo.push((p.index(), q.index())),
+                (.None, .None) => {}
+                _ => { return false }
+            }
+            same_test(ia, ib, x, y)
+        }
+        (.While { body, .. }, .While { body: other, .. }) => {
+            todo.push((body.index(), other.index()))
+            same_test(ia, ib, x, y)
+        }
+        (.DoWhile { body, .. }, .DoWhile { body: other, .. }) => {
+            todo.push((body.index(), other.index()))
+            same_test(ia, ib, x, y)
+        }
+        (.Forever { body }, .Forever { body: other }) => { todo.push((body.index(), other.index())); true }
+        (.Switch { block, cases }, .Switch { block: bl, cases: other }) => {
+            if block.index() != bl.index() || cases.len() != other.len() { return false }
+            for i in 0..cases.len() {
+                if cases[i].arms.len() != other[i].arms.len() { return false }
+                for k in 0..cases[i].arms.len() { if cases[i].arms[k] != other[i].arms[k] { return false } }
+                todo.push((cases[i].body.index(), other[i].body.index()))
+            }
+            true
+        }
+        (.Break, .Break) => true,
+        (.Continue, .Continue) => true,
+        (.Goto { to }, .Goto { to: other }) => to.index() == other.index(),
+        (.End { block }, .End { block: other }) => block.index() == other.index(),
+        _ => false,
+    }
+}
+
+/// Walk both for every run and compare. Only after examine() has passed.
+fn compare(g: core.Graph, s: core.Shape, runs: u64, limit: u64, seed: u64, mut b: Bench) -> Option<str> {
+    let chooses = false
+    for i in 0..g.blocks.len() {
+        if g.blocks[i].ending == core.Ending.Branch || g.blocks[i].ending == core.Ending.Switch { chooses = true }
+    }
+    // Without any decision there is only one way through.
+    let count = if chooses { runs } else { 1 }
+    for r in 0..count {
+        let run = Run { seed: seed + r * 7919, bias: r % 3 }
+        let sg = walk_graph(g, run, limit, mut b.graph)
+        let st = walk_shape(g, s, b.ix, run, limit, mut b.tree)
+        b.events = b.events + b.graph.trace.len()
+        let equal = sg == st && b.graph.trace.len() == b.tree.trace.len()
+        if equal { for i in 0..b.graph.trace.len() { if b.graph.trace[i] != b.tree.trace[i] { equal = false; break } } }
+        if !equal {
+            return .Some("the walks differ (seed ${run.seed}, bias ${run.bias})\n${trace_text(b.graph.trace, sg, b.tree.trace, st)}")
+        }
+    }
+    .None
+}
+
+/// Everything that is asked of the answer for one graph.
+fn judge(g: core.Graph, runs: u64, limit: u64, twice: bool, mut b: Bench) -> Option<str> {
+    if LOG_GRAPHS { let _ = dbg(graph_text(g)) }
+    let s = structure(g)
+    b.graphs = b.graphs + 1
+    if examine(g, mut s, mut b.ix) is .Some(wrong) { return .Some(wrong) }
+    if twice {
+        let again = structure(g)
+        let other = index_new(0, 0)
+        if examine(g, mut again, mut other) is .Some(wrong) { return .Some("second answer for the same graph: $wrong") }
+        if !same_shape(s, again, b.ix, other) { return .Some("the same graph gave two different shapes") }
+    }
+    compare(g, s, runs, limit, 12345, mut b)
+}
+
+fn copy_graph(g: core.Graph) -> core.Graph {
+    let blocks: Vec<core.GraphBlock> = []
+    for i in 0..g.blocks.len() {
+        blocks.push(core.GraphBlock { succs: g.blocks[i].succs.clone(), ending: g.blocks[i].ending, silent: g.blocks[i].silent })
+    }
+    core.Graph { blocks }
+}
+
+/// The graph without block `gone`; edges to it go where it went, or to block 0.
+fn without(g: core.Graph, gone: u64) -> core.Graph {
+    let other = if g.blocks[gone].succs.len() > 0 { g.blocks[gone].succs[0].index() } else { 0 }
+    if other == gone { other = 0 }
+    let blocks: Vec<core.GraphBlock> = []
+    for i in 0..g.blocks.len() {
+        if i == gone { continue }
+        let succs: Vec<core.BlockId> = []
+        for t in g.blocks[i].succs {
+            let to = if t.index() == gone { other } else { t.index() }
+            succs.push(core.BlockId.of(if to > gone { to - 1 } else { to }))
+        }
+        blocks.push(core.GraphBlock { succs, ending: g.blocks[i].ending, silent: g.blocks[i].silent })
+    }
+    core.Graph { blocks }
+}
+
+/// The `n`th simpler graph, or None when there are no more.
+fn simpler(g: core.Graph, n: u64) -> Option<core.Graph> {
+    let count = g.blocks.len()
+    if n + 1 < count { return .Some(without(g, n + 1)) }
+    let k = n + 1 - std.num.max(count, 1)
+    for i in 0..count {
+        let succs = g.blocks[i].succs.len()
+        let ending = g.blocks[i].ending
+        let here = (if ending != core.Ending.Return { 1 } else { 0 }) + (if succs > 1 { succs } else { 0 }) + (if g.blocks[i].silent { 1 } else { 0 })
+        if k >= here { k = k - here; continue }
+        let c = copy_graph(g)
+        if ending != core.Ending.Return {
+            if k == 0 {
+                c.blocks[i].ending = .Return
+                c.blocks[i].succs.clear()
+                return .Some(c)
+            }
+            k = k - 1
+        }
+        if succs > 1 {
+            if k < succs {
+                let kept: Vec<core.BlockId> = []
+                for j in 0..succs { if j != k { kept.push(g.blocks[i].succs[j]) } }
+                c.blocks[i].succs = move kept
+                if ending == core.Ending.Branch { c.blocks[i].ending = .Jump }
+                return .Some(c)
+            }
+        }
+        c.blocks[i].silent = false
+        return .Some(c)
+    }
+    .None
+}
+
+/// Make a failing graph as small as it can be made, then stop the test with all there is to see.
+fn report(family: str, g: core.Graph, why: str, runs: u64, limit: u64) needs { std.test.Asserts } {
+    let b = bench()
+    let small = copy_graph(g)
+    let reason = why.clone()
+    let tries = 0u64
+    if g.blocks.len() <= 200 {
+        let n = 0u64
+        while tries < 20000 {
+            let .Some(c) = simpler(small, n) else { break }
+            tries = tries + 1
+            if judge(c, runs, limit, true, mut b) is .Some(w) {
+                small = move c
+                reason = move w
+                n = 0
+            } else {
+                n = n + 1
+            }
+        }
+    }
+    let out = "FAILED in $family: $reason\n"
+    if small.blocks.len() <= 200 {
+        out.push("graph (block: ending, successors):\n${graph_text(small)}")
+        let s = structure(small)
+        let ix = index_new(0, 0)
+        let _ = examine(small, mut s, mut ix)
+        out.push("shape:\n${shape_text(small, s, ix)}")
+    } else {
+        out.push("the graph has ${small.blocks.len()} blocks, too many to print")
+    }
+    std.test.fail_msg(out)
+}
+
+// ---------------------------------------------------------------------------
+// Graphs from raw edges.
+
+fn block(ending: core.Ending, silent: bool, move succs: Vec<core.BlockId>) -> core.GraphBlock {
+    core.GraphBlock { succs: move succs, ending, silent }
+}
+
+fn ids(list: [u64]) -> Vec<core.BlockId> {
+    let out: Vec<core.BlockId> = []
+    for i in 0..list.len() { out.push(core.BlockId.of(list[i])) }
+    out
+}
+
+/// A target that is often a near block, so that long paths come about.
+fn target(mut r: std.rand.Rng, i: u64, n: u64) -> u64 {
+    match r.below(4) {
+        0 => std.num.min(i + 1 + r.below(3), n - 1),
+        _ => r.below(n),
+    }
+}
+
+fn random_block(mut r: std.rand.Rng, i: u64, n: u64) -> core.GraphBlock {
+    let silent = r.below(2) == 0
+    let roll = r.below(100)
+    if roll < 28 { return block(.Jump, silent, ids([target(mut r, i, n)])) }
+    if roll < 76 {
+        let a = target(mut r, i, n)
+        let c = if r.below(8) == 0 { a } else { target(mut r, i, n) }
+        return block(.Branch, silent, ids([a, c]))
+    }
+    if roll < 86 {
+        let arms = 1 + r.below(6)
+        let succs: Vec<core.BlockId> = []
+        for _ in 0..arms { succs.push(core.BlockId.of(target(mut r, i, n))) }
+        return block(.Switch, silent, move succs)
+    }
+    block(if roll < 95 { core.Ending.Return } else { core.Ending.Stop }, silent, [])
+}
+
+fn size(mut r: std.rand.Rng) -> u64 {
+    match r.below(10) {
+        0 | 1 | 2 | 3 => 1 + r.below(7),
+        4 | 5 | 6 => 1 + r.below(16),
+        _ => 1 + r.below(60),
+    }
+}
+
+fn random_edges(mut r: std.rand.Rng) -> core.Graph {
+    let n = size(mut r)
+    let blocks: Vec<core.GraphBlock> = []
+    for i in 0..n { blocks.push(random_block(mut r, i, n)) }
+    core.Graph { blocks }
+}
+
+/// A line of blocks with loops in it, and jumps from outside into the middle of those loops.
+fn irreducible(mut r: std.rand.Rng) -> core.Graph {
+    let n = 3 + r.below(58)
+    let other: Vec<u64> = Vec.filled(n, 4294967295)
+    for _ in 0..1 + r.below(4) {
+        let a = r.below(n - 1)
+        let z = a + 1 + r.below(std.num.min(n - a - 1, 8))
+        other[z] = a
+        // Two entries or more: from before the loop, and from after it.
+        for _ in 0..1 + r.below(3) {
+            let inside = a + 1 + r.below(z - a)
+            let from = if r.below(3) == 0 && z + 1 < n { z + r.below(n - z) } else { r.below(a + 1) }
+            other[from] = inside
+        }
+    }
+    let blocks: Vec<core.GraphBlock> = []
+    for i in 0..n {
+        let silent = r.below(3) == 0
+        let next = std.num.min(i + 1, n - 1)
+        if other[i] != 4294967295 {
+            let flip = r.below(2) == 0
+            let succs = if flip { ids([other[i], next]) } else { ids([next, other[i]]) }
+            blocks.push(block(.Branch, silent, move succs))
+        } else if i + 1 == n {
+            blocks.push(block(.Return, silent, []))
+        } else {
+            match r.below(10) {
+                0 => blocks.push(block(.Branch, silent, ids([next, r.below(n)]))),
+                1 => blocks.push(block(.Return, silent, [])),
+                2 => blocks.push(block(.Jump, silent, ids([r.below(n)]))),
+                _ => blocks.push(block(.Jump, silent, ids([next]))),
+            }
+        }
+    }
+    core.Graph { blocks }
+}
+
+/// Switches with shared targets, fall-through between case blocks, many arms, and loops around them.
+fn switch_graph(mut r: std.rand.Rng) -> core.Graph {
+    let n = 3 + r.below(58)
+    let exit = n - 1
+    let blocks: Vec<core.GraphBlock> = []
+    for i in 0..n {
+        let silent = r.below(3) == 0
+        if i == exit {
+            let back = r.below(n)
+            if r.below(2) == 0 { blocks.push(block(.Branch, silent, ids([back, i]))) }
+            else { blocks.push(block(.Return, silent, [])) }
+            continue
+        }
+        let roll = if i == 0 { 0 } else { r.below(100) }
+        if roll < 22 {
+            let arms = if r.below(4) == 0 { 1 + r.below(40) } else { 1 + r.below(7) }
+            let pool = 1 + r.below(8)
+            let same = r.below(10) == 0
+            let base = std.num.min(i + 1, exit)
+            let only = base + r.below(n - base)
+            let succs: Vec<core.BlockId> = []
+            for _ in 0..arms {
+                let t = if same { only } else if r.below(10) == 0 { r.below(n) } else { std.num.min(base + r.below(pool), exit) }
+                succs.push(core.BlockId.of(t))
+            }
+            blocks.push(block(.Switch, silent, move succs))
+        } else if roll < 55 {
+            blocks.push(block(.Jump, silent, ids([i + 1])))
+        } else if roll < 72 {
+            blocks.push(block(.Jump, silent, ids([exit])))
+        } else if roll < 92 {
+            let a = if r.below(2) == 0 { exit } else { r.below(n) }
+            blocks.push(block(.Branch, silent, ids([i + 1, a])))
+        } else {
+            blocks.push(block(.Return, silent, []))
+        }
+    }
+    core.Graph { blocks }
+}
