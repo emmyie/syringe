@@ -5,13 +5,13 @@ fn bytes_of(text: view str) -> Vec<u8> {
     [b for b in raw]
 }
 
-/// A program with one constant string and the imports printf, sscanf, open and exit.
+/// A program with one constant string and the imports printf, sscanf, open, exit, one that nobody knows, and dcgettext.
 fn image_with(text: view str) -> core.Image {
     let im = test_image()
     let bytes = bytes_of(text)
     bytes.push(0)
     im.segments.push(core.Segment { start: core.Addr.at(0x2000), size: 4096, bytes, access: core.Access { read: true } })
-    for name in ["printf", "sscanf", "open", "exit", "nobody_knows"] {
+    for name in ["printf", "sscanf", "open", "exit", "nobody_knows", "dcgettext"] {
         im.imports.push(core.Import { name: name.clone(), version: "", kind: .Function, slot: .None, stubs: [] })
     }
     im
@@ -144,4 +144,146 @@ b0:
     if g.signature is .Some(s) { assert s.params.len() == 6 }
     let guessed = must_convert(im, read_func(text), core.Known.none())
     assert guessed.calls[0].signature is .Some(s) && s.params.len() == 7
+}
+
+/// A call whose arguments are set to these values, and what it turns out to hand over beyond the signature.
+fn extra_of(im: core.Image, known: core.Known, set: str, callee: str) -> (u32, u64) needs { std.test.Asserts } {
+    let text = "func 0x1000 machine\nb0:\n  v0:64 = get rsp\n  v1:64 = const 24\n  v2:64 = sub v0 v1\n  put rsp v2\n"
+    let n: u64 = 4
+    for pair in set.split(" ") {
+        let parts: Vec<str> = [x.clone() for x in pair.split("=")]
+        if parts.len() != 2 { continue }
+        let value: str = if parts[1] == "0x2000" { "global 0x2000" } else { "const ${parts[1]}" }
+        text.push("  v$n:64 = $value\n  put ${parts[0]} v$n\n")
+        n += 2
+    }
+    text.push("  call $callee keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  put rsp v0\n  return\n")
+    let g = must_convert(im, read_func(text), known)
+    (g.calls[0].extra, g.warnings.len())
+}
+
+test "open takes a mode only if it can make a file" {
+    let im = image_with("name")
+    let none = core.Known.none()
+    assert extra_of(im, none, "rdi=0x2000 rsi=0x241 rdx=0x1b6", "import 2") == (1, 0)
+    assert extra_of(im, none, "rdi=0x2000 rsi=0 rdx=0x1b6", "import 2") == (0, 0)
+}
+
+/// A function of the program at 0x9000 that takes a string and more.
+fn knows_log() -> core.Known {
+    let known = core.Known.none()
+    known.functions.push(core.KnownFunction { at: core.Addr.at(0x9000), name: "log", signature: .Some(core.Signature {
+        params: [core.Carrier { place: .Register { loc: reg("rdi") }, bits: 64 }], result: .None, variadic: true, stops: false, kept: [], origin: .Inferred }) })
+    known
+}
+
+test "a format for a function of the program counts if it fits what is set" {
+    let im = image_with("%d %s")
+    assert extra_of(im, knows_log(), "rdi=0x2000 rsi=5 rdx=0x2000 rax=0", "0x9000") == (2, 0)
+    // One more was set than the string asks for, or an address where it asks for an int, or a vector register is in use.
+    assert extra_of(im, knows_log(), "rdi=0x2000 rsi=5 rdx=0x2000 rcx=7 rax=0", "0x9000") == (3, 1)
+    assert extra_of(im, knows_log(), "rdi=0x2000 rsi=0x2000 rdx=5 rax=0", "0x9000") == (2, 1)
+    assert extra_of(im, knows_log(), "rdi=0x2000 rsi=5 rdx=0x2000 rax=1", "0x9000").1 == 1
+}
+
+test "a call that uses no vector registers hands none over" {
+    let im = image_with("%")
+    let text = r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const 24
+  v2:64 = sub v0 v1
+  put rsp v2
+  v4:64 = global 0x2000
+  put rdi v4
+  v6:128 = load v4
+  put xmm0 v6
+  v8:64 = const COUNT
+  put rax v8
+  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)
+  put rsp v0
+  return
+"#
+    for count in [0u32, 1] {
+        let g = must_convert(im, read_func(text.replace("COUNT", "$count")), knows_log())
+        assert g.calls[0].extra == count
+    }
+}
+
+test "a translated format asks for the same as the original" {
+    let im = image_with("%d %s")
+    let g = must_convert(im, read_func(r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const 24
+  v2:64 = sub v0 v1
+  put rsp v2
+  v4:64 = const 0
+  put rdi v4
+  v6:64 = global 0x2000
+  put rsi v6
+  v8:32 = const 5
+  put edx v8
+  call import 5 keeps(rbx, rsp, rbp, r12, r13, r14, r15)
+  v11:64 = get rax
+  put rdi v11
+  v13:64 = const 7
+  put rsi v13
+  put rdx v6
+  put rax v4
+  call import 0 keeps(rbx, rsp, rbp, r12, r13, r14, r15)
+  put rsp v0
+  return
+"#), core.Known.none())
+    assert g.warnings.len() == 0
+    assert g.calls[1].extra == 2
+}
+
+/// What GCC makes of "int f(int a, const char *b, ...)": the rest of the registers goes to an area of six places, and
+/// two addresses go into the list.
+const SAVES: str = r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const -72
+  v2:64 = add v0 v1
+  put rsp v2
+  v4:64 = const 40
+  v5:64 = add v2 v4
+  v6:64 = get rdx
+  store v5 v6
+  v8:64 = const 48
+  v9:64 = add v2 v8
+  v10:64 = get rcx
+  store v9 v10
+  v12:64 = const 56
+  v13:64 = add v2 v12
+  v14:64 = get r8
+  store v13 v14
+  v16:64 = const 64
+  v17:64 = add v2 v16
+  v18:64 = get r9
+  store v17 v18
+  v20:64 = const 8
+  v21:64 = add v0 v20
+  store v2 v21
+  v23:64 = const 24
+  v24:64 = add v2 v23
+  v25:64 = add v2 v20
+  store v25 v24
+  v27:64 = get rsi
+  v28:8 = load v27
+  put rdx v2
+  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)
+  put rsp v0
+  return
+"#
+
+test "a function that saves the rest of the argument registers takes any number of them" {
+    let im = test_image()
+    let s = try { ssa.summarise(im, read_func(SAVES), core.Known.none())? } catch { core.Refused { reason } => { assert reason == ""; return } }
+    assert s.variadic
+    assert s.params.len() == 2
+    let f = read_func(SAVES)
+    let reason = try { ssa.convert(im, mut f, core.Known.none(), .None)?; "" } catch { core.Refused { reason } => reason }
+    assert reason == "the function takes a variable number of arguments"
 }
