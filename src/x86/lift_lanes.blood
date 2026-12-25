@@ -1,0 +1,430 @@
+namespace x86
+
+// Vector operations lane by lane, and those that only put lanes in another order.
+
+/// What happens to one pair of lanes.
+@derive(Copy, Eq)
+enum LaneOp {
+    Add
+    Subtract
+    Equal
+    /// Signed; all ones if the destination's lane is the greater one.
+    Greater
+    Least { signed: bool }
+    Most { signed: bool }
+    MultiplyLow
+    MultiplyHigh { signed: bool }
+    AddSaturated { signed: bool }
+    SubtractSaturated { signed: bool }
+    Average
+    /// Of the source alone.
+    Absolute
+}
+
+fn lane_action(op: u16) -> Option<VectorAct> {
+    if arithmetic_lanes(op) is .Some(pair) { return .Some(.Lanes { w: pair.0, op: pair.1 }) }
+    let act: VectorAct = match op {
+        x86.op.PSLLW => .ShiftLanes { w: 16, op: .ShiftLeft },
+        x86.op.PSLLD => .ShiftLanes { w: 32, op: .ShiftLeft },
+        x86.op.PSLLQ => .ShiftLanes { w: 64, op: .ShiftLeft },
+        x86.op.PSRLW => .ShiftLanes { w: 16, op: .ShiftRight },
+        x86.op.PSRLD => .ShiftLanes { w: 32, op: .ShiftRight },
+        x86.op.PSRLQ => .ShiftLanes { w: 64, op: .ShiftRight },
+        x86.op.PSRAW => .ShiftLanes { w: 16, op: .ShiftRightSigned },
+        x86.op.PSRAD => .ShiftLanes { w: 32, op: .ShiftRightSigned },
+        x86.op.PSLLDQ => .ShiftBytes { op: .ShiftLeft },
+        x86.op.PSRLDQ => .ShiftBytes { op: .ShiftRight },
+        x86.op.PMOVMSKB => .Mask { w: 8 },
+        x86.op.MOVMSKPS => .Mask { w: 32 },
+        x86.op.MOVMSKPD => .Mask { w: 64 },
+        x86.op.PEXTRB => .LaneOut { w: 8 },
+        x86.op.PEXTRW => .LaneOut { w: 16 },
+        x86.op.PEXTRD => .LaneOut { w: 32 },
+        x86.op.PEXTRQ => .LaneOut { w: 64 },
+        x86.op.PINSRB => .LaneIn { w: 8 },
+        x86.op.PINSRW => .LaneIn { w: 16 },
+        x86.op.PINSRD => .LaneIn { w: 32 },
+        x86.op.PINSRQ => .LaneIn { w: 64 },
+        x86.op.PTEST => .Test,
+        _ => return widening(op),
+    }
+    .Some(act)
+}
+
+fn arithmetic_lanes(op: u16) -> Option<(u16, LaneOp)> {
+    let pair: (u16, LaneOp) = match op {
+        x86.op.PADDB => (8, .Add), x86.op.PADDW => (16, .Add),
+        x86.op.PADDD => (32, .Add), x86.op.PADDQ => (64, .Add),
+        x86.op.PSUBB => (8, .Subtract), x86.op.PSUBW => (16, .Subtract),
+        x86.op.PSUBD => (32, .Subtract), x86.op.PSUBQ => (64, .Subtract),
+        x86.op.PCMPEQB => (8, .Equal), x86.op.PCMPEQW => (16, .Equal),
+        x86.op.PCMPEQD => (32, .Equal), x86.op.PCMPEQQ => (64, .Equal),
+        x86.op.PCMPGTB => (8, .Greater), x86.op.PCMPGTW => (16, .Greater),
+        x86.op.PCMPGTD => (32, .Greater), x86.op.PCMPGTQ => (64, .Greater),
+        x86.op.PMINUB => (8, .Least { signed: false }), x86.op.PMINUW => (16, .Least { signed: false }),
+        x86.op.PMINUD => (32, .Least { signed: false }), x86.op.PMINSB => (8, .Least { signed: true }),
+        x86.op.PMINSW => (16, .Least { signed: true }), x86.op.PMINSD => (32, .Least { signed: true }),
+        x86.op.PMAXUB => (8, .Most { signed: false }), x86.op.PMAXUW => (16, .Most { signed: false }),
+        x86.op.PMAXUD => (32, .Most { signed: false }), x86.op.PMAXSB => (8, .Most { signed: true }),
+        x86.op.PMAXSW => (16, .Most { signed: true }), x86.op.PMAXSD => (32, .Most { signed: true }),
+        x86.op.PMULLW => (16, .MultiplyLow), x86.op.PMULLD => (32, .MultiplyLow),
+        x86.op.PMULHW => (16, .MultiplyHigh { signed: true }),
+        x86.op.PMULHUW => (16, .MultiplyHigh { signed: false }),
+        x86.op.PADDUSB => (8, .AddSaturated { signed: false }),
+        x86.op.PADDUSW => (16, .AddSaturated { signed: false }),
+        x86.op.PADDSB => (8, .AddSaturated { signed: true }),
+        x86.op.PADDSW => (16, .AddSaturated { signed: true }),
+        x86.op.PSUBUSB => (8, .SubtractSaturated { signed: false }),
+        x86.op.PSUBUSW => (16, .SubtractSaturated { signed: false }),
+        x86.op.PSUBSB => (8, .SubtractSaturated { signed: true }),
+        x86.op.PSUBSW => (16, .SubtractSaturated { signed: true }),
+        x86.op.PAVGB => (8, .Average), x86.op.PAVGW => (16, .Average),
+        x86.op.PABSB => (8, .Absolute), x86.op.PABSW => (16, .Absolute), x86.op.PABSD => (32, .Absolute),
+        _ => return .None,
+    }
+    .Some(pair)
+}
+
+fn widening(op: u16) -> Option<VectorAct> {
+    let act: VectorAct = match op {
+        x86.op.PMOVZXBW => .Widen { from: 8, to: 16, signed: false },
+        x86.op.PMOVSXBW => .Widen { from: 8, to: 16, signed: true },
+        x86.op.PMOVZXBD => .Widen { from: 8, to: 32, signed: false },
+        x86.op.PMOVSXBD => .Widen { from: 8, to: 32, signed: true },
+        x86.op.PMOVZXBQ => .Widen { from: 8, to: 64, signed: false },
+        x86.op.PMOVSXBQ => .Widen { from: 8, to: 64, signed: true },
+        x86.op.PMOVZXWD => .Widen { from: 16, to: 32, signed: false },
+        x86.op.PMOVSXWD => .Widen { from: 16, to: 32, signed: true },
+        x86.op.PMOVZXWQ => .Widen { from: 16, to: 64, signed: false },
+        x86.op.PMOVSXWQ => .Widen { from: 16, to: 64, signed: true },
+        x86.op.PMOVZXDQ => .Widen { from: 32, to: 64, signed: false },
+        x86.op.PMOVSXDQ => .Widen { from: 32, to: 64, signed: true },
+        _ => return .None,
+    }
+    .Some(act)
+}
+
+/// All ones or all zeros, w bits of it, as the bit says.
+fn all_or_none(mut b: Build, when: core.OpId, w: u16) -> core.OpId { b.sext(when, w) }
+
+fn one_lane(mut b: Build, op: LaneOp, x: core.OpId, y: core.OpId) -> core.OpId {
+    let w = b.width(x)
+    match op {
+        .Add => b.add(x, y),
+        .Subtract => b.sub(x, y),
+        .Equal => all_or_none(mut b, b.eq(x, y), w),
+        .Greater => all_or_none(mut b, b.compare(.LessSigned, y, x), w),
+        .Least { signed } => {
+            let less: core.Compare = if signed { .LessSigned } else { .LessUnsigned }
+            let first = b.compare(less, x, y)
+            b.select(first, x, y)
+        }
+        .Most { signed } => {
+            let less: core.Compare = if signed { .LessSigned } else { .LessUnsigned }
+            let second = b.compare(less, x, y)
+            b.select(second, y, x)
+        }
+        .MultiplyLow => b.bin(.Multiply, x, y),
+        .MultiplyHigh { signed } => {
+            let wx = if signed { b.sext(x, w * 2) } else { b.zext(x, w * 2) }
+            let wy = if signed { b.sext(y, w * 2) } else { b.zext(y, w * 2) }
+            let product = b.bin(.Multiply, wx, wy)
+            b.extract(product, w, w)
+        }
+        .AddSaturated { signed } => saturated_add(mut b, x, y, signed),
+        .SubtractSaturated { signed } => saturated_subtract(mut b, x, y, signed),
+        .Average => {
+            // (x + y + 1) / 2 in one bit more, so that nothing is lost.
+            let one = b.konst(1, w + 1)
+            let sum = b.add(b.add(b.zext(x, w + 1), b.zext(y, w + 1)), one)
+            b.extract(sum, 1, w)
+        }
+        .Absolute => {
+            let zero = b.konst(0, w)
+            let below = b.compare(.LessSigned, y, zero)
+            let turned = b.unary(.Negate, y)
+            b.select(below, turned, y)
+        }
+    }
+}
+
+/// The largest signed number if x is not negative, else the smallest: the end a sum that overflows runs past.
+fn signed_limit(mut b: Build, x: core.OpId) -> core.OpId {
+    let w = b.width(x)
+    let negative = b.top(x)
+    let smallest = b.konst(1u64 << (w - 1).to_u64(), w)
+    let largest = b.konst(core_mask(w - 1), w)
+    b.select(negative, smallest, largest)
+}
+
+fn saturated_add(mut b: Build, x: core.OpId, y: core.OpId, signed: bool) -> core.OpId {
+    let w = b.width(x)
+    let sum = b.add(x, y)
+    if signed {
+        let over = b.compare(.AddOverflowsSigned, x, y)
+        let limit = signed_limit(mut b, x)
+        b.select(over, limit, sum)
+    } else {
+        let over = b.compare(.AddOverflowsUnsigned, x, y)
+        let most = b.konst(u64.MAX, w)
+        b.select(over, most, sum)
+    }
+}
+
+fn saturated_subtract(mut b: Build, x: core.OpId, y: core.OpId, signed: bool) -> core.OpId {
+    let w = b.width(x)
+    let difference = b.sub(x, y)
+    if signed {
+        let over = b.compare(.SubtractOverflowsSigned, x, y)
+        let limit = signed_limit(mut b, x)
+        b.select(over, limit, difference)
+    } else {
+        let under = b.compare(.LessUnsigned, x, y)
+        let zero = b.konst(0, w)
+        b.select(under, zero, difference)
+    }
+}
+
+fn lanes(mut b: Build, im: core.Image, insn: core.Insn, w: u16, op: LaneOp) fails { Unlifted } {
+    let (d, x, y) = two_vectors(mut b, im, insn, 2)?
+    let out: Vec<core.OpId> = []
+    for i in 0..(128 / w) {
+        let a = b.extract(x, i * w, w)
+        let c = b.extract(y, i * w, w)
+        out.push(one_lane(mut b, op, a, c))
+    }
+    write(mut b, d, b.join(out))?
+}
+
+/// Every lane by the same amount: a number, or the low 64 bits of the second register or of memory. An amount of
+/// the lane's width or more clears the lane, or fills it with its sign.
+fn shift_lanes(mut b: Build, im: core.Image, insn: core.Insn, w: u16, op: core.Binary) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = vector_register(mut b, im, insn, 0)?
+    let x = read(mut b, d, 128)?
+    let amount = lane_amount(mut b, im, insn, w)?
+    let out: Vec<core.OpId> = []
+    for lane in b.split(x, w) { out.push(b.bin(op, lane, amount)) }
+    write(mut b, d, b.join(out))?
+}
+
+/// The shift amount of a vector shift, at the width of a lane and never above it.
+fn lane_amount(mut b: Build, im: core.Image, insn: core.Insn, w: u16) -> core.OpId fails { Unlifted } {
+    if insn.operands[1].value is .Immediate { .. } {
+        let n = immediate(insn, 1)?
+        return b.konst(std.num.min(n, w.to_u64()), w)
+    }
+    let s = place(mut b, im, insn, 1)?
+    let whole = read(mut b, s, 128)?
+    let count = b.extract(whole, 0, 64)
+    let most = b.konst((w - 1).to_u64(), 64)
+    let big = b.compare(.LessUnsigned, most, count)
+    let width = b.konst(w.to_u64(), w)
+    let small = b.extract(count, 0, w)
+    b.select(big, width, small)
+}
+
+fn shift_bytes(mut b: Build, im: core.Image, insn: core.Insn, op: core.Binary) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = vector_register(mut b, im, insn, 0)?
+    let x = read(mut b, d, 128)?
+    let bytes = std.num.min(immediate(insn, 1)?, 16u64)
+    let n = b.konst(bytes * 8, 128)
+    let r = b.bin(op, x, n)
+    write(mut b, d, r)?
+}
+
+fn order_action(op: u16) -> Option<VectorAct> {
+    let act: VectorAct = match op {
+        x86.op.PUNPCKLBW => .Unpack { w: 8, high: false },
+        x86.op.PUNPCKLWD => .Unpack { w: 16, high: false },
+        x86.op.PUNPCKLDQ | x86.op.UNPCKLPS => .Unpack { w: 32, high: false },
+        x86.op.PUNPCKLQDQ | x86.op.UNPCKLPD => .Unpack { w: 64, high: false },
+        x86.op.PUNPCKHBW => .Unpack { w: 8, high: true },
+        x86.op.PUNPCKHWD => .Unpack { w: 16, high: true },
+        x86.op.PUNPCKHDQ | x86.op.UNPCKHPS => .Unpack { w: 32, high: true },
+        x86.op.PUNPCKHQDQ | x86.op.UNPCKHPD => .Unpack { w: 64, high: true },
+        x86.op.PSHUFD => .ShuffleDwords,
+        x86.op.PSHUFLW => .ShuffleWords { high: false },
+        x86.op.PSHUFHW => .ShuffleWords { high: true },
+        x86.op.SHUFPS => .ShuffleSingles,
+        x86.op.SHUFPD => .ShuffleDoubles,
+        x86.op.PSHUFB => .ShuffleBytes,
+        x86.op.PALIGNR => .AlignRight,
+        x86.op.PMULUDQ => .MultiplyDwords { signed: false },
+        x86.op.PMULDQ => .MultiplyDwords { signed: true },
+        x86.op.PMADDWD => .MultiplyAddWords,
+        x86.op.PSADBW => .SumDifferences,
+        x86.op.PACKSSWB => .Pack { w: 16, signed: true },
+        x86.op.PACKSSDW => .Pack { w: 32, signed: true },
+        x86.op.PACKUSWB => .Pack { w: 16, signed: false },
+        x86.op.PACKUSDW => .Pack { w: 32, signed: false },
+        x86.op.PBLENDW => .BlendWords,
+        _ => return .None,
+    }
+    .Some(act)
+}
+
+/// The operations that make the new register from pieces of the two old values.
+fn reorder(mut b: Build, im: core.Image, insn: core.Insn, act: VectorAct) fails { Unlifted } {
+    let operands: u64 = match act {
+        .ShuffleDwords | .ShuffleWords { .. } | .ShuffleSingles | .ShuffleDoubles => 3,
+        .AlignRight | .BlendWords => 3,
+        _ => 2,
+    }
+    let (d, x, y) = two_vectors(mut b, im, insn, operands)?
+    let n: u64 = if operands == 3 { immediate(insn, 2)? } else { 0 }
+    let r = match act {
+        .Unpack { w, high } => unpack(mut b, x, y, w, high),
+        .ShuffleDwords => {
+            let parts: Vec<core.OpId> = []
+            for i in 0..4u64 { parts.push(b.extract(y, chosen(n, i) * 32, 32)) }
+            b.join(parts)
+        }
+        .ShuffleWords { high } => shuffle_words(mut b, y, n, high),
+        .ShuffleSingles => {
+            let parts: Vec<core.OpId> = []
+            for i in 0..4u64 { parts.push(b.extract(if i < 2 { x } else { y }, chosen(n, i) * 32, 32)) }
+            b.join(parts)
+        }
+        .ShuffleDoubles => {
+            let low_part = b.extract(x, (n & 1).to_u32().to_u16() * 64, 64)
+            let high_part = b.extract(y, ((n >> 1) & 1).to_u32().to_u16() * 64, 64)
+            b.concat(high_part, low_part)
+        }
+        .ShuffleBytes => shuffle_bytes(mut b, x, y),
+        .AlignRight => {
+            let both = b.concat(x, y)
+            let by = b.konst(std.num.min(n, 32u64) * 8, 256)
+            b.extract(b.shr(both, by), 0, 128)
+        }
+        .MultiplyDwords { signed } => multiply_dwords(mut b, x, y, signed),
+        .MultiplyAddWords => multiply_add(mut b, x, y),
+        .SumDifferences => sum_differences(mut b, x, y),
+        .Pack { w, signed } => pack(mut b, x, y, w, signed),
+        .BlendWords => blend_words(mut b, x, y, n),
+        _ => fail Unlifted {},
+    }
+    write(mut b, d, r)?
+}
+
+/// pblendw: word i from the source if bit i of the number is set.
+fn blend_words(mut b: Build, x: core.OpId, y: core.OpId, n: u64) -> core.OpId {
+    let parts: Vec<core.OpId> = []
+    for i in 0..8u64 {
+        let from = if ((n >> i) & 1) == 1 { y } else { x }
+        parts.push(b.extract(from, i.to_u32().to_u16() * 16, 16))
+    }
+    b.join(parts)
+}
+
+/// The two bits of a shuffle's number that pick the source of lane i.
+fn chosen(n: u64, i: u64) -> u16 { ((n >> (2 * i)) & 3).to_u32().to_u16() }
+
+fn unpack(mut b: Build, x: core.OpId, y: core.OpId, w: u16, high: bool) -> core.OpId {
+    let count = 64 / w
+    let first: u16 = if high { count } else { 0 }
+    let parts: Vec<core.OpId> = []
+    for i in 0..count {
+        parts.push(b.extract(x, (first + i) * w, w))
+        parts.push(b.extract(y, (first + i) * w, w))
+    }
+    b.join(parts)
+}
+
+/// pshuflw and pshufhw: four words of one half in another order, the other half as it is.
+fn shuffle_words(mut b: Build, y: core.OpId, n: u64, high: bool) -> core.OpId {
+    let base: u16 = if high { 64 } else { 0 }
+    let parts: Vec<core.OpId> = []
+    for i in 0..4u64 { parts.push(b.extract(y, base + chosen(n, i) * 16, 16)) }
+    let shuffled = b.join(parts)
+    let kept = b.extract(y, 64 - base, 64)
+    if high { b.concat(shuffled, kept) } else { b.concat(kept, shuffled) }
+}
+
+/// pshufb: each byte of the source picks a byte of the destination by its low four bits, or gives 0 if its top
+/// bit is set.
+fn shuffle_bytes(mut b: Build, x: core.OpId, y: core.OpId) -> core.OpId {
+    let parts: Vec<core.OpId> = []
+    let zero = b.konst(0, 8)
+    for pick in b.split(y, 8) {
+        let low_four = b.konst(15, 8)
+        let index = b.zext(b.and(pick, low_four), 128)
+        let eight = b.konst(8, 128)
+        let by = b.bin(.Multiply, index, eight)
+        let byte = b.extract(b.shr(x, by), 0, 8)
+        let none = b.top(pick)
+        parts.push(b.select(none, zero, byte))
+    }
+    b.join(parts)
+}
+
+/// pmuludq and pmuldq: the lanes 0 and 2 of 32 bits, each pair to a product of 64.
+fn multiply_dwords(mut b: Build, x: core.OpId, y: core.OpId, signed: bool) -> core.OpId {
+    let parts: Vec<core.OpId> = []
+    for i in 0..2u64 {
+        let from = i.to_u32().to_u16() * 64
+        let a = b.extract(x, from, 32)
+        let c = b.extract(y, from, 32)
+        let wa = if signed { b.sext(a, 64) } else { b.zext(a, 64) }
+        let wc = if signed { b.sext(c, 64) } else { b.zext(c, 64) }
+        parts.push(b.bin(.Multiply, wa, wc))
+    }
+    b.join(parts)
+}
+
+/// pmaddwd: signed words multiplied to 32 bits, neighbours added. Only -32768 four times wraps.
+fn multiply_add(mut b: Build, x: core.OpId, y: core.OpId) -> core.OpId {
+    let parts: Vec<core.OpId> = []
+    for i in 0..4u64 {
+        let products: Vec<core.OpId> = []
+        for j in 0..2u64 {
+            let from = (2 * i + j).to_u32().to_u16() * 16
+            let a = b.sext(b.extract(x, from, 16), 32)
+            let c = b.sext(b.extract(y, from, 16), 32)
+            products.push(b.bin(.Multiply, a, c))
+        }
+        parts.push(b.add(products[0], products[1]))
+    }
+    b.join(parts)
+}
+
+/// psadbw: for each half, the sum of the distances between its eight bytes.
+fn sum_differences(mut b: Build, x: core.OpId, y: core.OpId) -> core.OpId {
+    let halves: Vec<core.OpId> = []
+    for half in 0..2u64 {
+        let sum = b.konst(0, 16)
+        for j in 0..8u64 {
+            let from = (8 * half + j).to_u32().to_u16() * 8
+            let a = b.extract(x, from, 8)
+            let c = b.extract(y, from, 8)
+            let less = b.compare(.LessUnsigned, a, c)
+            let distance = b.select(less, b.sub(c, a), b.sub(a, c))
+            sum = b.add(sum, b.zext(distance, 16))
+        }
+        halves.push(b.zext(sum, 64))
+    }
+    b.join(halves)
+}
+
+/// The signed number v, held to what fits half its width, signed or not.
+fn narrowed_lane(mut b: Build, v: core.OpId, signed: bool) -> core.OpId {
+    let w = b.width(v)
+    let half = w / 2
+    let most: u64 = if signed { core_mask(half - 1) } else { core_mask(half) }
+    let least: u64 = if signed { core_mask(w) ^ core_mask(half - 1) } else { 0 }
+    let high = b.konst(most, w)
+    let low_end = b.konst(least, w)
+    let above = b.compare(.LessSigned, high, v)
+    let capped = b.select(above, high, v)
+    let below = b.compare(.LessSigned, capped, low_end)
+    let held = b.select(below, low_end, capped)
+    b.extract(held, 0, half)
+}
+
+fn pack(mut b: Build, x: core.OpId, y: core.OpId, w: u16, signed: bool) -> core.OpId {
+    let parts: Vec<core.OpId> = []
+    for lane in b.split(x, w) { parts.push(narrowed_lane(mut b, lane, signed)) }
+    for lane in b.split(y, w) { parts.push(narrowed_lane(mut b, lane, signed)) }
+    b.join(parts)
+}

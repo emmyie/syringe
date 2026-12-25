@@ -1,8 +1,278 @@
 namespace x86
 
+// The 128-bit registers as compilers use them to copy, clear, compare and add small blocks of data. These are the
+// legacy SSE forms, which leave the upper halves of ymm and zmm as they are. A lane is an Extract, and lanes are put
+// back together with Concat. The fault of an aligned form on an address that is not is left out: nothing in the
+// intermediate form says it. A program that runs without that fault means the same here.
+
 @derive(Copy)
-enum VectorAct { Nothing }
+enum VectorAct {
+    /// 128 bits from a register or memory to a register or memory.
+    Move
+    /// movd and movq: the low w bits, to or from a general register or memory, zeros above in a vector register.
+    MoveLow { w: u16 }
+    /// movss and movsd: between registers the other lanes stay, from memory they are cleared.
+    MoveScalar { w: u16 }
+    /// movlps, movhps and the pd forms: one half of a register to or from memory.
+    MoveHalf { high: bool }
+    /// movlhps: the low half of the source into the high half.
+    LowToHigh
+    /// movhlps: the high half of the source into the low half.
+    HighToLow
+    DuplicateLow
+    /// and, or, xor on all 128 bits; invert turns the destination around first, as pandn does.
+    Logic { op: core.Binary, invert: bool }
+    Lanes { w: u16, op: LaneOp }
+    ShiftLanes { w: u16, op: core.Binary }
+    /// pslldq and psrldq: the whole register by bytes.
+    ShiftBytes { op: core.Binary }
+    Unpack { w: u16, high: bool }
+    ShuffleDwords
+    ShuffleWords { high: bool }
+    ShuffleSingles
+    ShuffleDoubles
+    ShuffleBytes
+    AlignRight
+    MultiplyDwords { signed: bool }
+    MultiplyAddWords
+    SumDifferences
+    /// pmovmskb, movmskps, movmskpd: the top bit of every lane into a general register.
+    Mask { w: u16 }
+    LaneOut { w: u16 }
+    LaneIn { w: u16 }
+    /// Two vectors of signed lanes of w bits, saturated to half the width.
+    Pack { w: u16, signed: bool }
+    Widen { from: u16, to: u16, signed: bool }
+    BlendWords
+    Test
+}
 
-fn vector_action(op: u16) -> Option<VectorAct> { .None }
+fn vector_action(op: u16) -> Option<VectorAct> {
+    if move_action(op) is .Some(v) { return .Some(v) }
+    if lane_action(op) is .Some(v) { return .Some(v) }
+    order_action(op)
+}
 
-fn vector(mut b: Build, im: core.Image, insn: core.Insn, act: VectorAct) fails { Unlifted } { fail Unlifted {} }
+fn move_action(op: u16) -> Option<VectorAct> {
+    let act: VectorAct = match op {
+        x86.op.MOVUPS | x86.op.MOVAPS | x86.op.MOVUPD | x86.op.MOVAPD => .Move,
+        x86.op.MOVDQA | x86.op.MOVDQU | x86.op.LDDQU | x86.op.MOVNTDQA => .Move,
+        x86.op.MOVD => .MoveLow { w: 32 },
+        x86.op.MOVQ => .MoveLow { w: 64 },
+        x86.op.MOVSS => .MoveScalar { w: 32 },
+        x86.op.MOVSD => .MoveScalar { w: 64 },
+        x86.op.MOVLPS | x86.op.MOVLPD => .MoveHalf { high: false },
+        x86.op.MOVHPS | x86.op.MOVHPD => .MoveHalf { high: true },
+        x86.op.MOVLHPS => .LowToHigh,
+        x86.op.MOVHLPS => .HighToLow,
+        x86.op.MOVDDUP => .DuplicateLow,
+        x86.op.PXOR | x86.op.XORPS | x86.op.XORPD => .Logic { op: .Xor, invert: false },
+        x86.op.PAND | x86.op.ANDPS | x86.op.ANDPD => .Logic { op: .And, invert: false },
+        x86.op.POR | x86.op.ORPS | x86.op.ORPD => .Logic { op: .Or, invert: false },
+        x86.op.PANDN | x86.op.ANDNPS | x86.op.ANDNPD => .Logic { op: .And, invert: true },
+        _ => return .None,
+    }
+    .Some(act)
+}
+
+fn vector(mut b: Build, im: core.Image, insn: core.Insn, act: VectorAct) fails { Unlifted } {
+    match act {
+        .Move => move_vector(mut b, im, insn)?,
+        .MoveLow { w } => move_low(mut b, im, insn, w)?,
+        .MoveScalar { w } => {
+            // movsd is also the string step of 32 bits, which shows no operands.
+            if shown(insn) == 0 { string_move(mut b, insn, 4)? } else { move_scalar(mut b, im, insn, w)? }
+        }
+        .MoveHalf { high } => move_half(mut b, im, insn, high)?,
+        .LowToHigh | .HighToLow | .DuplicateLow => move_across(mut b, im, insn, act)?,
+        .Logic { op, invert } => {
+            let (d, x, y) = two_vectors(mut b, im, insn, 2)?
+            let first = if invert { b.not(x) } else { x }
+            let r = b.bin(op, first, y)
+            write(mut b, d, r)?
+        }
+        .Lanes { w, op } => lanes(mut b, im, insn, w, op)?,
+        .ShiftLanes { w, op } => shift_lanes(mut b, im, insn, w, op)?,
+        .ShiftBytes { op } => shift_bytes(mut b, im, insn, op)?,
+        .Mask { w } => mask_of_lanes(mut b, im, insn, w)?,
+        .LaneOut { w } => lane_out(mut b, im, insn, w)?,
+        .LaneIn { w } => lane_in(mut b, im, insn, w)?,
+        .Widen { from, to, signed } => widen_lanes(mut b, im, insn, from, to, signed)?,
+        .Test => test_vector(mut b, im, insn)?,
+        _ => reorder(mut b, im, insn, act)?,
+    }
+}
+
+/// The vector register that operand k names.
+fn vector_register(mut b: Build, im: core.Image, insn: core.Insn, k: u64) -> Place fails { Unlifted } {
+    let p = place(mut b, im, insn, k)?
+    if !is_vector(p) { fail Unlifted {} }
+    p
+}
+
+/// The destination register, its old value and the 128 bits of the source, for an instruction of n operands.
+fn two_vectors(mut b: Build, im: core.Image, insn: core.Insn, n: u64) -> (Place, core.OpId, core.OpId)
+    fails { Unlifted } {
+    takes(insn, n)?
+    let d = vector_register(mut b, im, insn, 0)?
+    let s = place(mut b, im, insn, 1)?
+    let x = read(mut b, d, 128)?
+    let y = read(mut b, s, 128)?
+    (d, x, y)
+}
+
+fn immediate(insn: core.Insn, k: u64) -> u64 fails { Unlifted } {
+    if k >= insn.operands.len() { fail Unlifted {} }
+    let .Immediate { value } = insn.operands[k].value else { fail Unlifted {} }
+    value & 0xff
+}
+
+fn move_vector(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = place(mut b, im, insn, 0)?
+    let s = place(mut b, im, insn, 1)?
+    if !is_vector(d) && !is_vector(s) { fail Unlifted {} }
+    let v = read(mut b, s, 128)?
+    write(mut b, d, v)?
+}
+
+fn move_low(mut b: Build, im: core.Image, insn: core.Insn, w: u16) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = place(mut b, im, insn, 0)?
+    let s = place(mut b, im, insn, 1)?
+    if !is_vector(d) && !is_vector(s) { fail Unlifted {} }
+    let v = read_low(mut b, s, w)?
+    let r = if is_vector(d) { b.zext(v, 128) } else { v }
+    write(mut b, d, r)?
+}
+
+fn move_scalar(mut b: Build, im: core.Image, insn: core.Insn, w: u16) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = place(mut b, im, insn, 0)?
+    let s = place(mut b, im, insn, 1)?
+    if !is_vector(d) && !is_vector(s) { fail Unlifted {} }
+    let v = read_low(mut b, s, w)?
+    if !is_vector(d) {
+        write(mut b, d, v)?
+    } else if is_vector(s) {
+        let old = read(mut b, d, 128)?
+        let kept = b.extract(old, w, 128 - w)
+        write(mut b, d, b.concat(kept, v))?
+    } else {
+        write(mut b, d, b.zext(v, 128))?
+    }
+}
+
+fn move_half(mut b: Build, im: core.Image, insn: core.Insn, high: bool) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = place(mut b, im, insn, 0)?
+    let s = place(mut b, im, insn, 1)?
+    if is_vector(d) == is_vector(s) { fail Unlifted {} }
+    let from: u16 = if high { 64 } else { 0 }
+    if is_vector(d) {
+        let old = read(mut b, d, 128)?
+        let new = read(mut b, s, 64)?
+        let kept = b.extract(old, 64 - from, 64)
+        let r = if high { b.concat(new, kept) } else { b.concat(kept, new) }
+        write(mut b, d, r)?
+    } else {
+        let whole = read(mut b, s, 128)?
+        let half = b.extract(whole, from, 64)
+        write(mut b, d, half)?
+    }
+}
+
+/// movlhps, movhlps and movddup.
+fn move_across(mut b: Build, im: core.Image, insn: core.Insn, act: VectorAct) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = vector_register(mut b, im, insn, 0)?
+    let s = place(mut b, im, insn, 1)?
+    let r = match act {
+        .LowToHigh => {
+            if !is_vector(s) { fail Unlifted {} }
+            let x = read(mut b, d, 128)?
+            let y = read(mut b, s, 128)?
+            b.concat(b.extract(y, 0, 64), b.extract(x, 0, 64))
+        }
+        .HighToLow => {
+            if !is_vector(s) { fail Unlifted {} }
+            let x = read(mut b, d, 128)?
+            let y = read(mut b, s, 128)?
+            b.concat(b.extract(x, 64, 64), b.extract(y, 64, 64))
+        }
+        _ => {
+            let y = read_low(mut b, s, 64)?
+            b.concat(y, y)
+        }
+    }
+    write(mut b, d, r)?
+}
+
+fn mask_of_lanes(mut b: Build, im: core.Image, insn: core.Insn, w: u16) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = general(mut b, im, insn, 0)?
+    let s = vector_register(mut b, im, insn, 1)?
+    let width = d.width()?
+    if !(d is .Reg { .. }) || (width != 32 && width != 64) { fail Unlifted {} }
+    let x = read(mut b, s, 128)?
+    let tops: Vec<core.OpId> = []
+    for lane in b.split(x, w) { tops.push(b.top(lane)) }
+    let mask = b.join(tops)
+    write(mut b, d, b.zext(mask, width))?
+}
+
+/// pextr: one lane to a general register, zeros above it, or to memory.
+fn lane_out(mut b: Build, im: core.Image, insn: core.Insn, w: u16) fails { Unlifted } {
+    takes(insn, 3)?
+    let d = general(mut b, im, insn, 0)?
+    let s = vector_register(mut b, im, insn, 1)?
+    let n = immediate(insn, 2)? % (128 / w).to_u64()
+    let x = read(mut b, s, 128)?
+    let v = b.extract(x, n.to_u32().to_u16() * w, w)
+    let width = d.width()?
+    if width < w { fail Unlifted {} }
+    write(mut b, d, b.zext(v, width))?
+}
+
+/// pinsr: the low w bits of a general register or memory into one lane.
+fn lane_in(mut b: Build, im: core.Image, insn: core.Insn, w: u16) fails { Unlifted } {
+    takes(insn, 3)?
+    let d = vector_register(mut b, im, insn, 0)?
+    let s = general(mut b, im, insn, 1)?
+    let n = immediate(insn, 2)? % (128 / w).to_u64()
+    let width = s.width()?
+    if width < w { fail Unlifted {} }
+    let whole = read(mut b, s, width)?
+    let v = b.extract(whole, 0, w)
+    let x = read(mut b, d, 128)?
+    let parts = b.split(x, w)
+    parts[n] = v
+    write(mut b, d, b.join(parts))?
+}
+
+/// pmovzx and pmovsx: the low lanes of the source, each made wider.
+fn widen_lanes(mut b: Build, im: core.Image, insn: core.Insn, from: u16, to: u16, signed: bool) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = vector_register(mut b, im, insn, 0)?
+    let s = place(mut b, im, insn, 1)?
+    let used = 128 / to * from
+    let x = read_low(mut b, s, used)?
+    let parts: Vec<core.OpId> = []
+    for i in 0..(128 / to) {
+        let lane = b.extract(x, i * from, from)
+        parts.push(if signed { b.sext(lane, to) } else { b.zext(lane, to) })
+    }
+    write(mut b, d, b.join(parts))?
+}
+
+/// ptest: ZF if the two have no bit in common, CF if the source has no bit that the destination lacks.
+fn test_vector(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    let (_, x, y) = two_vectors(mut b, im, insn, 2)?
+    let common = b.and(x, y)
+    let zf = b.is_zero(common)
+    let lacking = b.and(b.not(x), y)
+    let cf = b.is_zero(lacking)
+    b.put(ZF, zf)
+    b.put(CF, cf)
+    for flag in [OF, SF, AF, PF] { put_flag(mut b, flag, 0) }
+}

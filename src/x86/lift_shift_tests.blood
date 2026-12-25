@@ -1,0 +1,427 @@
+namespace x86
+
+// Shifts, rotates and the instructions on single bits, against their definitions done here on plain numbers. A flag
+// is 0, 1 or OPEN; every run starts once with all six clear and once with all six set, so that a flag that should
+// stay is told apart from one that is written.
+
+const OPEN: u64 = 2
+
+struct Flags { cf: u64, pf: u64, af: u64, zf: u64, sf: u64, of: u64 }
+
+fn all_flags(v: u64) -> Flags { Flags { cf: v, pf: v, af: v, zf: v, sf: v, of: v } }
+
+fn one_letter(v: u64, letter: view str) -> str { if v == OPEN { "?" } else if v == 1 { "$letter" } else { "-" } }
+
+fn shown_flags(f: Flags) -> str {
+    let out = ""
+    for part in [one_letter(f.cf, "c"), one_letter(f.pf, "p"), one_letter(f.af, "a"), one_letter(f.zf, "z"),
+        one_letter(f.sf, "s"), one_letter(f.of, "o")] {
+        out.push(part)
+    }
+    out
+}
+
+fn start_flags(v: u64) -> str { if v == 0 { "------" } else { "cpazso" } }
+
+fn top_of(v: u64, w: u16) -> u64 { (v >> (w - 1).to_u64()) & 1 }
+
+fn zero_bit(v: u64) -> u64 { if v == 0 { 1 } else { 0 } }
+
+fn with_result(mut f: Flags, r: u64, w: u16) {
+    f.zf = zero_bit(r)
+    f.sf = top_of(r, w)
+    f.pf = ones_even(r)
+}
+
+fn shift_values(w: u16) -> Vec<u64> {
+    let all = core_mask(w)
+    let out: Vec<u64> = []
+    for v in [0u64, 1u64, 1u64 << (w - 1).to_u64(), all, 0x5a5a5a5a5a5a5a5au64 & all, 0x9234567890abcdefu64 & all] {
+        out.push(v)
+    }
+    out
+}
+
+const AMOUNTS: [u64; 16] = [0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255]
+
+fn masked(n: u64, w: u16) -> u64 { if w == 64 { n & 63 } else { n & 31 } }
+
+struct Shifted { r: u64, open: bool, flags: Flags }
+
+/// shl (4), shr (5) and sar (7), by the number of their encoding.
+@overflow(wrap)
+fn expected_shift(kind: u64, x: u64, amount: u64, w: u16, before: u64) -> Shifted {
+    let f = all_flags(before)
+    let n = masked(amount, w)
+    if n == 0 { return Shifted { r: x, open: false, flags: f } }
+    let ww = w.to_u64()
+    let all = core_mask(w)
+    let sign = top_of(x, w)
+    let r: u64 = 0
+    if kind == 4 {
+        if n < ww { r = (x << n) & all }
+        f.cf = if n < ww { (x >> (ww - n)) & 1 } else { OPEN }
+    } else if kind == 5 {
+        if n < ww { r = x >> n }
+        f.cf = if n < ww { (x >> (n - 1)) & 1 } else { OPEN }
+    } else {
+        let copies = if sign == 1 { all } else { 0 }
+        r = if n < ww { (x >> n) | (copies ^ (copies >> n)) } else { copies }
+        f.cf = if n <= ww { (x >> (n - 1)) & 1 } else { sign }
+    }
+    with_result(mut f, r, w)
+    f.af = OPEN
+    f.of = if n != 1 { OPEN } else if kind == 4 { top_of(r, w) ^ f.cf } else if kind == 5 { sign } else { 0 }
+    Shifted { r, open: false, flags: f }
+}
+
+/// rol (0), ror (1), rcl (2) and rcr (3), one bit at a time.
+@overflow(wrap)
+fn expected_rotate(kind: u64, x: u64, amount: u64, w: u16, before: u64) -> Shifted {
+    let f = all_flags(before)
+    let n = masked(amount, w)
+    if n == 0 { return Shifted { r: x, open: false, flags: f } }
+    let ww = w.to_u64()
+    let all = core_mask(w)
+    let turns = if kind < 2 { n % ww } else if w == 8 { n % 9 } else if w == 16 { n % 17 } else { n }
+    let r = x
+    let carry = before
+    for _ in 0..turns {
+        if kind == 0 {
+            r = ((r << 1) | top_of(r, w)) & all
+        } else if kind == 1 {
+            r = (r >> 1) | ((r & 1) << (ww - 1))
+        } else if kind == 2 {
+            let out = top_of(r, w)
+            r = ((r << 1) | carry) & all
+            carry = out
+        } else {
+            let out = r & 1
+            r = (r >> 1) | (carry << (ww - 1))
+            carry = out
+        }
+    }
+    f.cf = if kind == 0 { r & 1 } else if kind == 1 { top_of(r, w) } else { carry }
+    let second = (r >> (ww - 2)) & 1
+    f.of = if n != 1 { OPEN } else if kind == 0 || kind == 2 { top_of(r, w) ^ f.cf } else { top_of(r, w) ^ second }
+    Shifted { r, open: false, flags: f }
+}
+
+/// shld (left) and shrd: x is the destination, y gives the bits that come in.
+@overflow(wrap)
+fn expected_double(left: bool, x: u64, y: u64, amount: u64, w: u16, before: u64) -> Shifted {
+    let f = all_flags(before)
+    let n = masked(amount, w)
+    if n == 0 { return Shifted { r: x, open: false, flags: f } }
+    let ww = w.to_u64()
+    if n > ww { return Shifted { r: 0, open: true, flags: all_flags(OPEN) } }
+    let all = core_mask(w)
+    let r = if n == ww { y } else if left { ((x << n) | (y >> (ww - n))) & all } else { ((x >> n) | (y << (ww - n))) & all }
+    f.cf = if left { (x >> (ww - n)) & 1 } else { (x >> (n - 1)) & 1 }
+    with_result(mut f, r, w)
+    f.af = OPEN
+    f.of = if n == 1 { top_of(r, w) ^ top_of(x, w) } else { OPEN }
+    Shifted { r, open: false, flags: f }
+}
+
+fn prefix_of(w: u16) -> str { if w == 16 { "66 " } else if w == 64 { "48 " } else { "" } }
+
+/// Run once and hold the low register of rax, its upper part and the flags against what is expected.
+fn check_shifted(mut s: Sim, l: Lifting, a: u64, w: u16, e: Shifted, what: str) needs { std.test.Asserts } {
+    assert s.carry_out(l) == "next"
+    let got = s.flags()
+    let want = shown_flags(e.flags)
+    if got != want { std.test.fail_msg("$what width $w: flags $got, not $want") }
+    if e.open { assert s.is_open(core.Loc { offset: 0, bits: w }) }
+    else if s.get("rax") != merged(a, e.r, w) { std.test.fail_msg("$what width $w: ${s.get("rax")}, not ${e.r}") }
+}
+
+fn start(x: u64, w: u16, before: u64) -> (Sim, u64) needs { std.test.Asserts } {
+    let s = Sim.new()
+    let a = x | (DIRT & (u64.MAX ^ core_mask(w)))
+    s.set("rax", a)
+    s.set_flags(start_flags(before))
+    (s, a)
+}
+
+fn shift_like(kind: u64, x: u64, n: u64, w: u16, before: u64) -> Shifted {
+    if kind >= 4 { expected_shift(kind, x, n, w, before) } else { expected_rotate(kind, x, n, w, before) }
+}
+
+/// One kind at one width: by cl over all amounts, and by an immediate over a few.
+fn check_shift_kind(kind: u64, w: u16) needs { Zx, std.test.Asserts } {
+    let modrm = 0xc0 + kind * 8
+    let by_cl = lifting("${prefix_of(w)}${hex_byte(if w == 8 { 0xd2 } else { 0xd3 })} ${hex_byte(modrm)}")
+    for x in shift_values(w) {
+        for n in AMOUNTS {
+            for before in [0u64, 1u64] {
+                let (s, a) = start(x, w, before)
+                s.set("rcx", 0x1234500 | n)
+                check_shifted(mut s, by_cl, a, w, shift_like(kind, x, n, w, before), "kind $kind of $x by cl $n")
+            }
+        }
+    }
+    for n in [0u64, 1u64, 8u64, 33u64] {
+        let op = if w == 8 { 0xc0 } else { 0xc1 }
+        let by_imm = lifting("${prefix_of(w)}${hex_byte(op)} ${hex_byte(modrm)} ${hex_byte(n)}")
+        for x in shift_values(w) {
+            for before in [0u64, 1u64] {
+                let (s, a) = start(x, w, before)
+                check_shifted(mut s, by_imm, a, w, shift_like(kind, x, n, w, before), "kind $kind of $x by $n")
+            }
+        }
+    }
+}
+
+test "shl, shr and sar at every width and amount" {
+    provide { std.Unsafe, Zx } {
+        for w in [8u16, 16u16, 32u16, 64u16] {
+            for kind in [4u64, 5u64, 7u64] { check_shift_kind(kind, w) }
+        }
+    }
+}
+
+test "rol, ror, rcl and rcr at every width and amount" {
+    provide { std.Unsafe, Zx } {
+        for w in [8u16, 16u16, 32u16, 64u16] {
+            for kind in [0u64, 1u64, 2u64, 3u64] { check_shift_kind(kind, w) }
+        }
+    }
+}
+
+test "shld and shrd, with the amounts beyond a word left open" {
+    provide { std.Unsafe, Zx } {
+        for w in [16u16, 32u16, 64u16] {
+            for left in [true, false] {
+                let l = lifting("${prefix_of(w)}0f ${hex_byte(if left { 0xa5 } else { 0xad })} d8")
+                for x in shift_values(w) {
+                    let y = 0xc3a5f00f12345678u64 & core_mask(w)
+                    for n in AMOUNTS {
+                        for before in [0u64, 1u64] {
+                            let (s, a) = start(x, w, before)
+                            s.set("rbx", y)
+                            s.set("rcx", n)
+                            let e = expected_double(left, x, y, n, w, before)
+                            check_shifted(mut s, l, a, w, e, "double $left of $x by $n")
+                        }
+                    }
+                }
+            }
+        }
+        // shld eax, ebx, 4 takes its amount from the instruction.
+        let s = Sim.new()
+        s.set("rax", 0x12345678)
+        s.set("rbx", 0x9abcdef0u64)
+        assert s.run("0f a4 d8 04") == "next"
+        assert s.get("rax") == 0x23456789u64
+        assert s.run("0f ac d8 08") == "next"
+        assert s.get("rax") == 0xf0234567u64
+    }
+}
+
+test "bt, bts, btr and btc on a register take the index modulo the width" {
+    provide { std.Unsafe, Zx } {
+        for w in [16u16, 32u16, 64u16] {
+            // Opcode with a register index, and the reg field of the form with a number.
+            for form in [(0xa3u64, 4u64), (0xabu64, 5u64), (0xb3u64, 6u64), (0xbbu64, 7u64)] {
+                let by_reg = lifting("${prefix_of(w)}0f ${hex_byte(form.0)} d8")
+                for x in [0u64, core_mask(w), 0x9234567890abcdefu64 & core_mask(w)] {
+                    for n in [0u64, 1u64, 15u64, 16u64, 31u64, 33u64, 63u64, 64u64, 67u64] {
+                        let bit = n % w.to_u64()
+                        let old = (x >> bit) & 1
+                        let one = 1u64 << bit
+                        let r = if form.1 == 4 { x } else if form.1 == 5 { x | one }
+                            else if form.1 == 6 { x & (u64.MAX ^ one) } else { x ^ one }
+                        let e = Flags { cf: old, pf: OPEN, af: OPEN, zf: 1, sf: OPEN, of: OPEN }
+                        let kept = form.1 == 4
+                        let (s, a) = start(x, w, 1)
+                        s.set("rbx", n)
+                        assert s.carry_out(by_reg) == "next"
+                        assert s.flags() == shown_flags(e)
+                        assert s.get("rax") == (if kept { a } else { merged(a, r, w) })
+                        if n < 64 {
+                            let by_imm = lifting("${prefix_of(w)}0f ba ${hex_byte(0xc0 + form.1 * 8)} ${hex_byte(n)}")
+                            let (t, a2) = start(x, w, 1)
+                            assert t.carry_out(by_imm) == "next"
+                            assert t.flags() == shown_flags(e)
+                            assert t.get("rax") == (if kept { a2 } else { merged(a2, r, w) })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a register index on memory reaches beyond the operand, in both directions" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        s.set("rbx", 0x3000)
+        s.poke(0x3010, 64, 0x20)
+        s.set("rcx", 133)                               // bit 5 of the word 16 bytes on
+        assert s.run("48 0f a3 0b") == "next"           // bt [rbx], rcx
+        assert s.flags() == "c??-??"
+        s.set("rcx", u64.MAX)                           // the bit below the operand
+        s.poke(0x2ffc, 32, 0x7fffffff)
+        assert s.run("0f ab 0b") == "next"              // bts [rbx], ecx
+        assert s.peek(0x2ffc, 32) == 0xffffffffu64
+        assert s.flags() == "-??-??"
+        s.set("rcx", 0xffef)                            // cx = -17: bit 15 of the word 4 bytes below
+        s.poke(0x2ffc, 16, 0)
+        assert s.run("66 0f bb 0b") == "next"           // btc [rbx], cx
+        assert s.peek(0x2ffc, 16) == 0x8000
+    }
+}
+
+fn check_scan(l: Lifting, x: u64, w: u16, position: u64) needs { std.test.Asserts } {
+    let s = Sim.new()
+    s.set("rax", DIRT)
+    s.set("rbx", x)
+    assert s.carry_out(l) == "next"
+    assert s.flags() == (if x == 0 { "???z??" } else { "???-??" })
+    if x == 0 { assert s.is_open(core.Loc { offset: 0, bits: w }) }
+    else { assert s.get("rax") == merged(DIRT, position, w) }
+}
+
+fn check_count(l: Lifting, x: u64, w: u16, count: u64) needs { std.test.Asserts } {
+    let s = Sim.new()
+    s.set("rax", DIRT)
+    s.set("rbx", x)
+    assert s.carry_out(l) == "next"
+    assert s.get("rax") == merged(DIRT, count, w)
+    let e = Flags { cf: zero_bit(x), pf: OPEN, af: OPEN, zf: zero_bit(count), sf: OPEN, of: OPEN }
+    assert s.flags() == shown_flags(e)
+}
+
+test "bsf, bsr, tzcnt, lzcnt and popcnt, also of zero" {
+    provide { std.Unsafe, Zx } {
+        for w in [16u16, 32u16, 64u16] {
+            let p = prefix_of(w)
+            let wide = if w == 16 { "66 " } else { "" }
+            let rex = if w == 64 { "48 " } else { "" }
+            let bsf = lifting("${p}0f bc c3")
+            let bsr = lifting("${p}0f bd c3")
+            let tz = lifting("${wide}f3 ${rex}0f bc c3")
+            let lz = lifting("${wide}f3 ${rex}0f bd c3")
+            let pop = lifting("${wide}f3 ${rex}0f b8 c3")
+            for x in shift_values(w) {
+                let ww = w.to_u64()
+                let low: u64 = 0
+                while low < ww && ((x >> low) & 1) == 0 { low = low + 1 }
+                let high: u64 = ww
+                while high > 0 && ((x >> (high - 1)) & 1) == 0 { high = high - 1 }
+                let ones: u64 = 0
+                for i in 0..ww { ones = ones + ((x >> i) & 1) }
+
+                check_scan(bsf, x, w, low)
+                check_scan(bsr, x, w, if x == 0 { 0 } else { high - 1 })
+                let below = if x == 0 { ww } else { ww - high }
+                check_count(tz, x, w, low)
+                check_count(lz, x, w, below)
+                let s = Sim.new()
+                s.set("rax", DIRT)
+                s.set("rbx", x)
+                s.set_flags("cpazso")
+                assert s.carry_out(pop) == "next"
+                assert s.get("rax") == merged(DIRT, ones, w)
+                assert s.flags() == (if x == 0 { "---z--" } else { "------" })
+            }
+        }
+    }
+}
+
+/// Run an instruction with rbx and rcx set and compare rax and the flags.
+fn check_field(hex: view str, w: u16, src: u64, control: u64, r: u64, f: Flags) needs { Zx, std.test.Asserts } {
+    let s = Sim.new()
+    s.set("rax", DIRT)
+    s.set("rbx", src)
+    s.set("rcx", control)
+    s.set_flags("cpazso")
+    assert s.run(hex) == "next"
+    if s.get("rax") != r { std.test.fail_msg("$hex of $src, $control: ${s.get("rax")}, not $r") }
+    let got = s.flags()
+    let want = shown_flags(f)
+    if got != want { std.test.fail_msg("$hex of $src, $control: flags $got, not $want") }
+}
+
+@overflow(wrap)
+fn check_bit_fields(w: u16) needs { Zx, std.test.Asserts } {
+    let v = if w == 64 { "e0" } else { "60" }
+    let v0 = if w == 64 { "f8" } else { "78" }
+    let v1 = if w == 64 { "f0" } else { "70" }
+    let ww = w.to_u64()
+    let all = core_mask(w)
+    for x in shift_values(w) {
+        // andn rax, rbx, rcx: rcx without the bits of rbx.
+        for y in shift_values(w) {
+            let r = (x ^ all) & y
+            let f = Flags { cf: 0, pf: OPEN, af: OPEN, zf: zero_bit(r), sf: top_of(r, w), of: 0 }
+            check_field("c4 e2 $v f2 c1", w, x, y, r, f)
+        }
+        let lowest = x & (0u64 - x) & all
+        let rest = x & (x - 1) & all
+        let through = (x ^ (x - 1)) & all
+        let empty = zero_bit(x)
+        check_field("c4 e2 $v0 f3 db", w, x, 0, lowest,
+            Flags { cf: 1 - empty, pf: OPEN, af: OPEN, zf: zero_bit(lowest), sf: top_of(lowest, w), of: 0 })
+        check_field("c4 e2 $v0 f3 cb", w, x, 0, rest,
+            Flags { cf: empty, pf: OPEN, af: OPEN, zf: zero_bit(rest), sf: top_of(rest, w), of: 0 })
+        check_field("c4 e2 $v0 f3 d3", w, x, 0, through,
+            Flags { cf: empty, pf: OPEN, af: OPEN, zf: 0, sf: top_of(through, w), of: 0 })
+        for from in [0u64, 1u64, 5u64, ww - 1, ww, 200u64] {
+            // bzhi: clear from bit n on.
+            let kept = if from < ww { x & ((1u64 << from) - 1) } else { x }
+            let beyond: u64 = if from > ww - 1 { 1 } else { 0 }
+            check_field("c4 e2 $v1 f5 c3", w, x, 0xab00 | from, kept,
+                Flags { cf: beyond, pf: OPEN, af: OPEN, zf: zero_bit(kept), sf: top_of(kept, w), of: 0 })
+            for length in [0u64, 1u64, 8u64, ww - 1, ww, 255u64] {
+                let moved = if from < ww { x >> from } else { 0 }
+                let field = if length < ww { moved & ((1u64 << length) - 1) } else { moved }
+                check_field("c4 e2 $v1 f7 c3", w, x, (length << 8) | from, field,
+                    Flags { cf: 0, pf: OPEN, af: OPEN, zf: zero_bit(field), sf: OPEN, of: 0 })
+            }
+        }
+    }
+}
+
+test "andn, bextr, blsi, blsr, blsmsk and bzhi" {
+    provide { std.Unsafe, Zx } {
+        check_bit_fields(32)
+        check_bit_fields(64)
+    }
+}
+
+test "the shifts and the multiplication of BMI2 touch no flag" {
+    provide { std.Unsafe, Zx } {
+        for before in ["------", "cpazso"] {
+            let s = Sim.new()
+            s.set_flags(before)
+            s.set("rbx", 0x80000000f0000001u64)
+            s.set("rcx", 68)
+            assert s.run("c4 e2 71 f7 c3") == "next"    // shlx eax, ebx, ecx
+            assert s.get("rax") == 0x10
+            assert s.run("c4 e2 f1 f7 c3") == "next"    // shlx rax, rbx, rcx
+            assert s.get("rax") == 0x0000000f00000010u64
+            assert s.run("c4 e2 f3 f7 c3") == "next"    // shrx
+            assert s.get("rax") == 0x080000000f000000u64
+            assert s.run("c4 e2 72 f7 c3") == "next"    // sarx eax
+            assert s.get("rax") == 0xff000000u64
+            assert s.run("c4 e2 f2 f7 c3") == "next"    // sarx rax
+            assert s.get("rax") == 0xf80000000f000000u64
+            assert s.run("c4 e3 7b f0 c3 07") == "next" // rorx eax, ebx, 7
+            assert s.get("rax") == 0x03e00000u64
+            assert s.run("c4 e3 fb f0 c3 44") == "next" // rorx rax, rbx, 68
+            assert s.get("rax") == 0x180000000f000000u64
+            assert s.flags() == before
+            s.set("rdx", 0x100000003u64)
+            s.set("rbx", 0x200000005u64)
+            assert s.run("c4 e2 73 f6 c3") == "next"    // mulx eax, ecx, ebx: 3 * 5 in 32 bits
+            assert s.get("rax") == 0 && s.get("rcx") == 15
+            assert s.run("c4 e2 f3 f6 c3") == "next"    // mulx rax, rcx, rbx
+            assert s.get("rax") == 2 && s.get("rcx") == 0xb0000000fu64
+            assert s.run("c4 e2 fb f6 c3") == "next"    // mulx rax, rax, rbx: the high half stays
+            assert s.get("rax") == 2
+            assert s.flags() == before
+        }
+    }
+}

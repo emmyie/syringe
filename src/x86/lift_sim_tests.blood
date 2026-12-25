@@ -134,21 +134,46 @@ fn Sim.machine(s: Sim, f: core.Func) -> core.Machine needs { std.test.Asserts } 
     m
 }
 
-fn Sim.carry_out(mut s: Sim, l: Lifting) -> str needs { std.test.Asserts } {
-    let m = s.machine(l.f)
+/// What a run ran into: whether it faulted, and the address a call of a value went to.
+struct Ran { faulted: bool, called: u64 }
+
+fn ran(mut m: core.Machine, f: core.Func) -> Ran needs { std.test.Asserts } {
     let called: u64 = 0
     loop {
-        match m.step_until(l.f, 100000) {
+        match m.step_until(f, 100000) {
             .Stopped { .. } => break,
             .Call { target, .. } => called = target ?? 0,
-            .Fault { .. } => return "fault",
+            .Fault { .. } => return Ran { faulted: true, called },
             _ => {
                 assert false
                 break
             }
         }
     }
+    Ran { faulted: false, called }
+}
+
+/// Run with two seeds. What is not called open here must come out the same under both, so that nothing depends on
+/// a value nobody has said without saying so.
+fn Sim.carry_out(mut s: Sim, l: Lifting) -> str needs { std.test.Asserts } {
+    let m = s.machine(l.f)
+    s.seed = s.seed + 1
+    let other = s.machine(l.f)
+    let first = ran(mut m, l.f)
+    let second = ran(mut other, l.f)
+    assert first.faulted == second.faulted
+    if first.faulted { return "fault" }
     s.take_back(m, l.f)
+    for r in whole_registers() {
+        let theirs = other.register(r)
+        for i in 0..r.bytes().to_u64() {
+            if s.open[r.offset.to_u64() + i] { continue }
+            let byte = (theirs.words[i / 8] >> (8 * (i % 8))) & 255
+            assert byte == s.reg[r.offset.to_u64() + i].to_u64()
+        }
+    }
+    assert m.changes().len() == other.changes().len()
+    let called = first.called
     match l.answer {
         .Next => "next",
         .Jump { to } => "jump ${to.offset}",
