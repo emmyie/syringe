@@ -12,6 +12,7 @@ downloads something. Each entry has:
   version  the exact tag or version number
   asset    regular expression for the release file's name (only for "github:")
   url, sha256
+  commit   optional, only for "github:": the commit of that tag, for scripts that also need the source
   hold     optional {"prefix", "why"}: stay on versions that start with this prefix
   notes    optional regular expression for release files that describe changes; they go to .tools/notes/
 
@@ -76,8 +77,10 @@ def candidates(item):
             result[release["tag_name"]] = {"files": files, "all": release["assets"]}
         return result
     if kind == "github-tags":
+        if item["version"] not in item["url"]:
+            raise CannotCheck("the url does not contain the version, so the next one cannot be derived")
         tags = json.loads(get(f"https://api.github.com/repos/{where}/tags?per_page=100"))
-        return {t["name"]: {"url": f"https://github.com/{where}/archive/refs/tags/{t['name']}.tar.gz"}
+        return {t["name"]: {"url": item["url"].replace(item["version"], t["name"])}
                 for t in tags if number(t["name"]) and not UNSTABLE.search(t["name"])}
     if kind == "sqlite":
         page = get("https://sqlite.org/download.html").decode()
@@ -88,28 +91,53 @@ def candidates(item):
     raise CannotCheck(f"no way to check \"{item['track']}\"")
 
 
+def tag_date(item, tag):
+    repo = item["track"].partition(":")[2]
+    return json.loads(get(f"https://api.github.com/repos/{repo}/commits/{tag}"))["commit"]["committer"]["date"]
+
+
+def newest_of(item, versions):
+    """The highest version, without the trap of old numbering: r131 or v1.04 can be older than v1.3.0.
+
+    A tag only counts as newer than the pinned one if its commit is newer too.
+    """
+    pinned = item["version"]
+    higher = sorted((v for v in versions if number(v) > number(pinned)), key=number, reverse=True)
+    if not higher or not item["track"].startswith("github"):
+        return higher[0] if higher else pinned
+    style = lambda v: re.match(r"\D*", v).group()
+    since, old_styles = tag_date(item, pinned), set()
+    for v in higher:
+        if style(v) in old_styles:
+            continue
+        if tag_date(item, v) > since:
+            return v
+        if style(v) != style(pinned):
+            old_styles.add(style(v))
+    return pinned
+
+
 def look(item):
     """Return (newest allowed version, its details, a remark or None)."""
     found = candidates(item)
     if not found:
         raise CannotCheck("no stable release found")
-    newest = max(found, key=number)
+    newest = newest_of(item, found)
     hold, remark = item.get("hold"), None
     if hold:
         allowed = [v for v in found if v.startswith(hold["prefix"])]
         if not allowed:
             raise CannotCheck(f"no release starts with {hold['prefix']}")
-        best = max(allowed, key=number)
+        best = newest_of(item, allowed)
         if number(newest) > number(best):
             remark = f"{newest} exists, held at {hold['prefix']}* because: {hold['why']}"
         newest = best
-    if number(newest) <= number(item["version"]):
+    if newest == item["version"]:
         # A release file that changes after publication is a warning sign.
         for f in found.get(item["version"], {}).get("files", []):
             digest = (f.get("digest") or "").removeprefix("sha256:")
             if f["browser_download_url"] == item["url"] and digest and digest != item["sha256"]:
                 raise CannotCheck(f"the file behind {item['version']} was replaced upstream; do not use it before finding out why")
-        newest = item["version"]
     return newest, found.get(newest), remark
 
 
@@ -212,7 +240,11 @@ def new_pin(item, version, details):
             raise CannotCheck(f"{url} does not match the hash its publisher states")
     else:
         print("  warning: the publisher states no hash, so this download is taken as it is")
-    return {**item, "version": version, "url": url, "sha256": hashlib.sha256(data).hexdigest()}
+    pin = {**item, "version": version, "url": url, "sha256": hashlib.sha256(data).hexdigest()}
+    if "commit" in item:
+        repo = item["track"].partition(":")[2]
+        pin["commit"] = json.loads(get(f"https://api.github.com/repos/{repo}/commits/{version}"))["sha"]
+    return pin
 
 
 def save_notes(name, item, newest):
@@ -274,9 +306,6 @@ def prune(name, keep):
 
 
 def update(names):
-    user = tools_in_use()
-    if user:
-        sys.exit(f"deps: process {user} is using the tools in .tools/. Update when nothing is being built.")
     rows, bad = survey(), 0
     missing = set(names) - {r[1] for r in rows}
     if missing:
@@ -291,6 +320,11 @@ def update(names):
         if newest == item["version"]:
             continue
         print(f"{name}: {item['version']} -> {newest}")
+        user = tools_in_use() if path == setup.PINS else None
+        if user:
+            print(f"  not updated: process {user} is using the tools in .tools/. Update when nothing is being built.")
+            bad += 1
+            continue
         before = path.read_text()
         try:
             save_notes(name, item, newest)
