@@ -303,6 +303,14 @@ fn compare_exchange(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlif
     let old = read(mut b, d, w)?
     let new = read(mut b, s, w)?
     let expected = get_gpr(mut b, AX, w)
+    // A store that faults leaves rax and the flags, so memory is written before them.
+    if d is .Mem { .. } {
+        let equal = b.eq(expected, old)
+        let stored = b.select(equal, new, old)
+        write(mut b, d, stored)?
+        let _ = compared_with_accumulator(mut b, expected, old)
+        return
+    }
     let same = compared_with_accumulator(mut b, expected, old)
     // After rax: if the destination is rax itself, the new value is what stays.
     if d is .Reg { loc } && w == 32 {
@@ -335,7 +343,8 @@ fn compared_with_accumulator(mut b: Build, expected: core.OpId, old: core.OpId) 
     same
 }
 
-/// The source gets the old destination, then the destination the sum: the same register ends with the sum.
+/// The source gets the old destination, then the destination the sum: the same register ends with the sum. Memory
+/// is written first, so that a store that faults leaves the source.
 fn exchange_add(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
     takes(insn, 2)?
     let d = general(mut b, im, insn, 0)?
@@ -345,8 +354,13 @@ fn exchange_add(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted 
     let x = read(mut b, d, w)?
     let y = read(mut b, s, w)?
     let sum = plus(mut b, x, y, .None)
-    write(mut b, s, x)?
-    write(mut b, d, sum.result)?
+    if d is .Mem { .. } {
+        write(mut b, d, sum.result)?
+        write(mut b, s, x)?
+    } else {
+        write(mut b, s, x)?
+        write(mut b, d, sum.result)?
+    }
     b.put(CF, sum.unsigned)
     sum_flags(mut b, x, y, sum.result, sum.signed)
 }
