@@ -1,0 +1,113 @@
+/// Phis with one value, and rules that use which bits are surely 0 or 1.
+namespace opt
+
+/// A phi whose operands, apart from itself, are all one value is that value: every way into the block has passed
+/// where it was computed.
+pub fn trivial_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    if kind(f, id) != core.Kind.Phi { return false }
+    let only: Option<core.OpId> = .None
+    let constant: Option<u64> = .None
+    let one_value = true
+    let one_constant = true
+    for k in 0..f.ops[id.index()].args.len() {
+        let a = f.ops[id.index()].args[k]
+        if a == id { continue }
+        match only {
+            .Some(x) => { one_value = one_value && x == a }
+            .None => {
+                only = .Some(a)
+                constant = const_of(f, a)
+            }
+        }
+        // Constants are the same value wherever they are made.
+        match (constant, const_of(f, a)) {
+            (.Some(x), .Some(y)) => { one_constant = one_constant && x == y }
+            _ => { one_constant = false }
+        }
+    }
+    let Some(value) = only else { return false }
+    if one_value { return s.replace(mut f, id, value) }
+    if !one_constant { return false }
+    let Some(c) = constant else { return false }
+    to_constant(mut f, mut s, id, c)
+}
+
+/// The smallest and largest signed value that fits, as bit patterns.
+priv fn signed_range(k: Bits, w: u16) -> (u64, u64) {
+    let sign = sign_bit(w)
+    let low = k.smallest()
+    let high = k.largest(w)
+    if (k.zero | k.one) & sign != 0 { return (low, high) }
+    (low | sign, high & ~sign)
+}
+
+/// The result of a comparison, if the ranges of the operands settle it.
+priv fn compared(op: core.Compare, a: Bits, b: Bits, w: u16) -> Option<bool> {
+    match op {
+        .Equal | .NotEqual => {
+            if a.one & b.zero == 0 && a.zero & b.one == 0 { return .None }
+            .Some(op == .NotEqual)
+        }
+        .LessUnsigned => {
+            if a.largest(w) < b.smallest() { return .Some(true) }
+            if a.smallest() >= b.largest(w) { return .Some(false) }
+            .None
+        }
+        .LessEqualUnsigned => {
+            if a.largest(w) <= b.smallest() { return .Some(true) }
+            if a.smallest() > b.largest(w) { return .Some(false) }
+            .None
+        }
+        .LessSigned | .LessEqualSigned => {
+            let (a_low, a_high) = signed_range(a, w)
+            let (b_low, b_high) = signed_range(b, w)
+            if core.small_compare(op, a_high, b_low, w) { return .Some(true) }
+            if !core.small_compare(op, a_low, b_high, w) { return .Some(false) }
+            .None
+        }
+        .AddOverflowsUnsigned | .AddOverflowsSigned | .SubtractOverflowsSigned | .MultiplyOverflowsUnsigned
+            | .MultiplyOverflowsSigned => .None
+    }
+}
+
+/// Whether x & y is x, or x | y is x, because of what is known.
+priv fn keeps(op: core.Binary, x: Bits, y: Bits, m: u64) -> bool {
+    match op {
+        // Every bit is either one in y or already zero in x.
+        .And => (y.one | x.zero) & m == m
+        // Every bit is either zero in y or already one in x.
+        .Or => (y.zero | x.one) & m == m
+        _ => false
+    }
+}
+
+/// Values whose every bit is known become constants, comparisons that the ranges settle too, and masks that
+/// change nothing go away.
+pub fn known_bits_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let i = id.index()
+    let w = f.ops[i].bits
+    if w == 0 || w > 64 { return false }
+    let may_be_constant = match f.ops[i].kind {
+        .Unary { .. } | .Compare { .. } | .ZeroExtend | .SignExtend | .Extract { .. } | .Concat | .Select
+            | .Phi => true
+        // A division stays, so that its fault does.
+        .Binary { .. } => !is_division(f.ops[i].kind)
+        _ => false
+    }
+    if !may_be_constant { return false }
+    let m = core.low_mask(w)
+    let mine = s.known[i]
+    if (mine.zero | mine.one) & m == m { return to_constant(mut f, mut s, id, mine.one) }
+    if f.ops[i].kind is .Compare { op } {
+        let a = f.ops[i].args[0]
+        let b = f.ops[i].args[1]
+        let aw = width(f, a)
+        if aw > 64 { return false }
+        let Some(holds) = compared(op, s.known[a.index()], s.known[b.index()], aw) else { return false }
+        return to_constant(mut f, mut s, id, if holds { 1 } else { 0 })
+    }
+    let Some((op, a, b)) = binary(f, id) else { return false }
+    if keeps(op, s.known[a.index()], s.known[b.index()], m) { return s.replace(mut f, id, a) }
+    if keeps(op, s.known[b.index()], s.known[a.index()], m) { return s.replace(mut f, id, b) }
+    false
+}

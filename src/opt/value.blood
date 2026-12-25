@@ -1,0 +1,123 @@
+/// Questions about single values that many rules ask.
+namespace opt
+
+
+/// The smallest signed number of this width, as a bit pattern. Widths 1 to 64.
+pub fn sign_bit(bits: u16) -> u64 {
+    if bits == 0 || bits > 64 { 0 } else { 1u64 << (bits.to_u64() - 1) }
+}
+
+pub fn width(f: core.Func, v: core.OpId) -> u16 { f.ops[v.index()].bits }
+
+pub fn kind(f: core.Func, v: core.OpId) -> core.Kind { f.ops[v.index()].kind }
+
+pub fn arg(f: core.Func, v: core.OpId, i: u64) -> core.OpId { f.ops[v.index()].args[i] }
+
+/// The value of a constant of at most 64 bits.
+pub fn const_of(f: core.Func, v: core.OpId) -> Option<u64> {
+    if f.ops[v.index()].kind is .Const { value } { .Some(value) } else { .None }
+}
+
+pub fn is_const(f: core.Func, v: core.OpId, value: u64) -> bool {
+    match const_of(f, v) {
+        .Some(c) => c == value
+        .None => false
+    }
+}
+
+/// All bits set, at this value's width (at most 64).
+pub fn is_all_ones(f: core.Func, v: core.OpId) -> bool { is_const(f, v, core.low_mask(width(f, v))) }
+
+/// (op, a, b) if v is a Binary.
+pub fn binary(f: core.Func, v: core.OpId) -> Option<(core.Binary, core.OpId, core.OpId)> {
+    let o = f.ops[v.index()]
+    if o.kind is .Binary { op } { .Some((op, o.args[0], o.args[1])) } else { .None }
+}
+
+/// (a, b) if v is this Binary.
+pub fn operands(f: core.Func, v: core.OpId, want: core.Binary) -> Option<(core.OpId, core.OpId)> {
+    match binary(f, v) {
+        .Some((op, a, b)) if op == want => .Some((a, b))
+        _ => .None
+    }
+}
+
+/// The operand of this Unary.
+pub fn unary(f: core.Func, v: core.OpId, want: core.Unary) -> Option<core.OpId> {
+    let o = f.ops[v.index()]
+    if o.kind is .Unary { op } && op == want { .Some(o.args[0]) } else { .None }
+}
+
+/// (x, c) if v is this Binary with a constant on the right.
+pub fn with_const(f: core.Func, v: core.OpId, want: core.Binary) -> Option<(core.OpId, u64)> {
+    let Some((a, b)) = operands(f, v, want) else { return .None }
+    let Some(c) = const_of(f, b) else { return .None }
+    .Some((a, c))
+}
+
+/// Surely the same value: the same operation, or two operations that compute the same from the same. Loads,
+/// calls, phis and undefined values are only the same as themselves.
+pub fn same(f: core.Func, a: core.OpId, b: core.OpId) -> bool { same_to(f, a, b, 4) }
+
+priv fn same_to(f: core.Func, a: core.OpId, b: core.OpId, depth: u32) -> bool {
+    if a == b { return true }
+    let x = f.ops[a.index()]
+    let y = f.ops[b.index()]
+    if depth == 0 || x.kind != y.kind || x.bits != y.bits || x.args.len() != y.args.len() { return false }
+    let repeatable = match x.kind {
+        .Const { .. } | .Wide { .. } | .Global { .. } | .Frame { .. } | .Param { .. } | .Entry { .. }
+            | .Unary { .. } | .Binary { .. } | .Compare { .. } | .ZeroExtend | .SignExtend | .Extract { .. }
+            | .Concat | .Select => true
+        .Dead | .Undefined | .Get { .. } | .Put { .. } | .DivideWide { .. } | .Load { .. } | .Store { .. } | .Phi
+            | .Call { .. } | .After { .. } | .Intrinsic { .. } | .Jump | .Branch | .Switch { .. } | .JumpTo
+            | .Return | .Stop | .FillMemory | .CopyMemory { .. } | .Atomic { .. } | .CompareExchange { .. } => false
+    }
+    if !repeatable { return false }
+    for i in 0..x.args.len() {
+        if !same_to(f, x.args[i], y.args[i], depth - 1) { return false }
+    }
+    true
+}
+
+/// v written as base + add, at v's width. base is nothing for a constant.
+@derive(Copy)
+pub struct Linear { base: Option<core.OpId>, add: u64 }
+
+/// Follows additions and subtractions of constants. Widths up to 64.
+@overflow(wrap)
+pub fn linear(f: core.Func, v: core.OpId) -> Linear {
+    let at = v
+    let add: u64 = 0
+    let m = core.low_mask(width(f, v))
+    for _ in 0..8u32 {
+        if const_of(f, at) is .Some(c) { return Linear { base: .None, add: (add + c) & m } }
+        if with_const(f, at, .Add) is .Some((x, c)) {
+            add += c
+            at = x
+            continue
+        }
+        if with_const(f, at, .Subtract) is .Some((x, c)) {
+            add -= c
+            at = x
+            continue
+        }
+        break
+    }
+    Linear { base: .Some(at), add: add & m }
+}
+
+pub fn same_base(f: core.Func, a: Option<core.OpId>, b: Option<core.OpId>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => same(f, x, y)
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+/// What an operation is at one moment, to look at while the function is changed.
+pub struct Seen { kind: core.Kind, bits: u16, args: Vec<core.OpId> }
+
+pub fn seen(f: core.Func, v: core.OpId) -> Seen {
+    let i = v.index()
+    Seen { kind: f.ops[i].kind, bits: f.ops[i].bits, args: f.ops[i].args.clone() }
+}

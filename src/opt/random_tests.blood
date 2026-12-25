@@ -1,0 +1,109 @@
+/// Random functions, simplified and run before and after. The rules are checked in groups, one by one and all
+/// together, with the verifier after every change.
+namespace opt
+
+/// What a run over many random functions found.
+struct Sweep {
+    fired: Vec<u64>
+    compared: u64
+    skipped: u64
+    /// Empty if all went well, otherwise what went wrong for the first seed it did for.
+    trouble: str
+}
+
+fn bare_image() -> core.Image {
+    let im = test_image(false)
+    im.segments = []
+    im
+}
+
+fn sweep(first: u64, count: u64, inputs: u64, rules: Rules, options: core.RandomOptions, check: bool) -> Sweep {
+    let out = Sweep { fired: Vec.filled(RULE_COUNT, 0u64), compared: 0, skipped: 0, trouble: "" }
+    let im = bare_image()
+    for seed in first..first + count {
+        let before = core.random_func(seed, options)
+        let after = core.random_func(seed, options)
+        let report = simplify_report(im, mut after, rules, check)
+        for i in 0..out.fired.len() { out.fired[i] += report.fired[i] }
+        if report.broken.len() > 0 {
+            out.trouble = "seed $seed broke the function: "
+            for line in report.broken { out.trouble.push("$line\n") }
+        } else if report.stopped is .Some(why) {
+            out.trouble = "seed $seed: $why"
+        } else if problems_of(after) != "" {
+            out.trouble = "seed $seed: ${problems_of(after)}"
+        } else {
+            let c = core.compare(before, after, core.x86_64(), inputs, seed)
+            out.compared += c.compared
+            out.skipped += c.skipped
+            if c.difference != "" { out.trouble = "seed $seed: ${c.difference}" }
+        }
+        if out.trouble != "" {
+            out.trouble.push("\n${shown(before)}\n${shown(after)}")
+            break
+        }
+    }
+    out
+}
+
+/// Faults that nobody uses may go, so they are not made where Dead runs.
+fn quiet_options() -> core.RandomOptions { core.RandomOptions { faults: false } }
+
+/// Empty if nothing differed and enough runs said something.
+fn verdict(s: Sweep, at_least: u64) -> str {
+    if s.trouble != "" { return s.trouble.clone() }
+    if s.compared < at_least { return "compared ${s.compared} of at least $at_least, skipped ${s.skipped}" }
+    ""
+}
+
+/// Every rule together on functions without faults.
+@timeout(ms: 600000)
+test "all rules together on random functions" {
+    let s = sweep(1, 300, 40, Rules.all(), quiet_options(), true)
+    let said = verdict(s, 6000)
+    assert said == ""
+}
+
+@timeout(ms: 600000)
+test "the default rules on random functions" {
+    let s = sweep(80_000, 300, 40, default_rules(), quiet_options(), true)
+    let said = verdict(s, 6000)
+    assert said == ""
+}
+
+/// Without the removal of unused values nothing may lose a fault.
+@timeout(ms: 600000)
+test "all rules but the removal keep every fault" {
+    let rules = without(.Dead)
+    let s = sweep(20_000, 200, 40, rules, core.RandomOptions.default(), true)
+    let said = verdict(s, 3000)
+    assert said == ""
+}
+
+@timeout(ms: 600000)
+test "each rule alone on random functions" {
+    for rule in all_rules() {
+        let s = sweep(40_000, 40, 20, Rules.only([rule]), quiet_options(), true)
+        let said = verdict(s, 300)
+        assert said == ""
+    }
+}
+
+@timeout(ms: 600000)
+test "groups of rules on random functions" {
+    let groups = [
+        Rules.only([.Fold, .Algebra, .Constants, .KnownBits, .Trivial, .Multiply, .Dead]),
+        Rules.only([.Flags, .Compare, .Negation, .Select, .BranchCondition, .Fold, .Dead]),
+        Rules.only([.Casts, .Narrow, .Extension, .Fold, .Dead]),
+        Rules.only([.Forward, .DeadStore, .Subexpression, .Address, .Dead]),
+        Rules.only([.Branch, .Blocks, .Unreachable, .Fold, .Trivial, .Dead]),
+        Rules.only([.Divide, .WideDivide, .Abs, .Rotate, .ByteSwap, .Casts, .Fold, .Dead]),
+    ]
+    let start: u64 = 60_000
+    for rules in groups {
+        let s = sweep(start, 100, 30, rules, quiet_options(), true)
+        let said = verdict(s, 1500)
+        assert said == ""
+        start += 1000
+    }
+}

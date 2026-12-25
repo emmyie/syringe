@@ -1,0 +1,139 @@
+/// Multiplication by constants, as gcc writes it with shifts, additions and address arithmetic.
+namespace opt
+
+/// One line of a gcc listing: what is done with the result so far (r) and the argument (x).
+/// "lea A B K" is r' = A + B * K, "shl K", "add-self", "sub-x", "add-x", "neg", "x-r" (x - r).
+fn step(mut l: Lines, w: u16, r: view str, what: view str, k: u64) -> str {
+    let x: str = "v0"
+    let r = r.to_owned()
+    if what == "shl" || what == "x-shl" {
+        let c = l.add(w, "const $k")
+        return l.add(w, "shl $r $c")
+    }
+    if what == "double" { return l.add(w, "add $r $r") }
+    if what == "sub-x" { return l.add(w, "sub $r $x") }
+    if what == "add-x" { return l.add(w, "add $r $x") }
+    if what == "neg" { return l.add(w, "neg $r") }
+    if what == "x-r" { return l.add(w, "sub $x $r") }
+    // x + r * k and r + r * k, the address arithmetic of the processor.
+    let base = if what == "x+r*k" { x } else { r.clone() }
+    let times = if k == 1 {
+        r
+    } else if k == 2 {
+        let one = l.add(w, "const 1")
+        l.add(w, "shl $r $one")
+    } else {
+        let c = l.add(w, "const $k")
+        l.add(w, "mul $r $c")
+    }
+    l.add(w, "add $base $times")
+}
+
+/// The constant and the listing for it.
+struct Listing {
+    k: i64
+    steps: Vec<(str, u64)>
+}
+
+fn listing(k: i64, steps: [(str, u64)]) -> Listing {
+    let out: Vec<(str, u64)> = []
+    for s in steps { out.push((s.0.clone(), s.1)) }
+    Listing { k, steps: move out }
+}
+
+/// gcc 14 -O2 for x86-64, multiplication of a 32-bit value.
+fn listings() -> Vec<Listing> {
+    [
+        listing(3, [("r+r*k", 2)]),
+        listing(5, [("r+r*k", 4)]),
+        listing(6, [("r+r*k", 2), ("double", 0)]),
+        listing(7, [("shl", 3), ("sub-x", 0)]),
+        listing(9, [("r+r*k", 8)]),
+        listing(10, [("r+r*k", 4), ("double", 0)]),
+        listing(11, [("r+r*k", 4), ("x+r*k", 2)]),
+        listing(12, [("r+r*k", 2), ("shl", 2)]),
+        listing(13, [("r+r*k", 2), ("x+r*k", 4)]),
+        listing(15, [("shl", 4), ("sub-x", 0)]),
+        listing(17, [("shl", 4), ("add-x", 0)]),
+        listing(19, [("r+r*k", 8), ("x+r*k", 2)]),
+        listing(21, [("r+r*k", 4), ("x+r*k", 4)]),
+        listing(24, [("r+r*k", 2), ("shl", 3)]),
+        listing(25, [("r+r*k", 4), ("r+r*k", 4)]),
+        listing(27, [("r+r*k", 2), ("r+r*k", 8)]),
+        listing(31, [("shl", 5), ("sub-x", 0)]),
+        listing(37, [("r+r*k", 8), ("x+r*k", 4)]),
+        listing(41, [("r+r*k", 4), ("x+r*k", 8)]),
+        listing(63, [("shl", 6), ("sub-x", 0)]),
+        listing(73, [("r+r*k", 8), ("x+r*k", 8)]),
+        listing(81, [("r+r*k", 8), ("r+r*k", 8)]),
+        listing(129, [("shl", 7), ("add-x", 0)]),
+        listing(255, [("shl", 8), ("sub-x", 0)]),
+        listing(-3, [("shl", 2), ("x-r", 0)]),
+        listing(-5, [("r+r*k", 4), ("neg", 0)]),
+        listing(-7, [("shl", 3), ("x-r", 0)]),
+        listing(-8, [("neg", 0), ("shl", 3)]),
+        listing(-9, [("r+r*k", 8), ("neg", 0)]),
+        listing(-15, [("shl", 4), ("x-r", 0)]),
+        listing(-31, [("shl", 5), ("x-r", 0)]),
+    ]
+}
+
+@timeout(ms: 600000)
+test "multiplication by a constant written with shifts and additions" {
+    for w in [8u16, 16, 32, 64] {
+        for one in listings() {
+            // gcc shifts 32-bit registers: at 8 bits a shift by 8 would be all there is.
+            let too_far = false
+            for s in one.steps { too_far = too_far || (s.0 == "shl" && s.1 >= w.to_u64()) }
+            if too_far { continue }
+            let l = lines_of(w)
+            let r: str = "v0"
+            for s in one.steps { r = step(mut l, w, r, s.0.clone(), s.1) }
+            let out = checked(function_of(l, w, r), .Multiply, if w == 8 { 0 } else { 500 })
+            let id = returned(out.f)
+            let want = (if one.k < 0 { 0u64.wrapping_sub((0 - one.k).to_u64()) } else { one.k.to_u64() }) & core.low_mask(w)
+            let good = if want == 1 || want == 0 {
+                true
+            } else {
+                out.f.ops[id.index()].kind == (core.Kind.Binary { op: .Multiply })
+                    && const_of(out.f, out.f.ops[id.index()].args[1]) is .Some(c) && c == want
+            }
+            // At a width where the constant is a power of two it is a shift, and times -1 is a negation.
+            let shift = want & (want.wrapping_sub(1)) == 0 || want == core.low_mask(w)
+            let said = if good || shift { "" } else { "not x * ${one.k} at $w\n${shown(out.f)}" }
+            assert said == ""
+        }
+    }
+}
+
+/// Every constant at 8 bits, built from its bits, every input.
+@timeout(ms: 600000)
+test "a product put together from the bits of the constant" {
+    let im = test_image(false)
+    for k in 2..256u64 {
+        if k & (k - 1) == 0 { continue }
+        let l = lines_of(8)
+        let sum = ""
+        for bit in 0..8u64 {
+            if k & (1u64 << bit) == 0 { continue }
+            let part = if bit == 0 {
+                "v0"
+            } else {
+                let c = l.add(8, "const $bit")
+                l.add(8, "shl v0 $c")
+            }
+            sum = if sum == "" { part } else { l.add(8, "add $sum $part") }
+        }
+        let out = checked_with(function_of(l, 8, sum), Rules.all(), im, 0)
+        let id = returned(out.f)
+        // Times -1 is written as a negation.
+        let good = if k == 255 {
+            out.f.ops[id.index()].kind == (core.Kind.Unary { op: .Negate })
+        } else {
+            out.f.ops[id.index()].kind == (core.Kind.Binary { op: .Multiply })
+                && const_of(out.f, out.f.ops[id.index()].args[1]) is .Some(c) && c == k
+        }
+        let said = if good { "" } else { "not x * $k\n${shown(out.f)}" }
+        assert said == ""
+    }
+}

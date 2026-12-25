@@ -1,0 +1,45 @@
+/// Not of a comparison.
+namespace opt
+
+fn negated(w: u16, compare: view str, how: view str) -> str {
+    let lines = "  v2:1 = $compare v0 v1\n$how"
+    two_params(w, 1, lines, "v4")
+}
+
+@timeout(ms: 600000)
+test "not of a comparison is the opposite comparison" {
+    let forms = ["  v3:1 = or v2 v2\n  v4:1 = not v2\n", "  v3:1 = const 1\n  v4:1 = xor v2 v3\n",
+        "  v3:1 = const 0\n  v4:1 = eq v2 v3\n"]
+    let pairs: [(str, core.Compare, bool); 6] = [
+        ("eq", .NotEqual, false), ("ne", .Equal, false), ("lessu", .LessEqualUnsigned, true),
+        ("lessequ", .LessUnsigned, true), ("lesss", .LessEqualSigned, true), ("lesseqs", .LessSigned, true),
+    ]
+    for w in [8u16, 32, 64] {
+        for pair in pairs {
+            let (name, op, turned) = (pair.0.clone(), pair.1, pair.2)
+            for i in 0..forms.len() {
+                let text = negated(w, name, forms[i].clone())
+                // The last form, a comparison with 0, is the work of the rule for comparisons.
+                let out = if i < 2 {
+                    checked(text, .Negation, 3000)
+                } else {
+                    checked_with(text, Rules.all(), test_image(false), 3000)
+                }
+                let good = if is_comparison(out.f, op, turned) { "" } else { "not $name at $w\n${shown(out.f)}" }
+                assert good == ""
+            }
+        }
+    }
+}
+
+/// There is no comparison that says "does not overflow", so these stay as they are.
+@timeout(ms: 600000)
+test "not of an overflow test stays" {
+    for w in [8u16, 32] {
+        for name in ["uaddo", "saddo", "ssubo", "umulo", "smulo"] {
+            let text = negated(w, name, "  v3:1 = or v2 v2\n  v4:1 = not v2\n")
+            let out = checked_with(text, Rules.all(), test_image(false), 3000)
+            assert count_ops(out.f) { kind => kind is .Unary { op: .Not } } == 1
+        }
+    }
+}

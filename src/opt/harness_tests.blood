@@ -1,0 +1,366 @@
+/// What the tests share: programs and functions from text, and running a function before and after, to see that
+/// everything outside stays the same.
+namespace opt
+
+/// Where the data of the test programs lies: a part that can be written and a part that cannot.
+const CONSTANTS: u64 = 0x60_0000
+const GLOBALS: u64 = 0x60_1000
+const DATA_SIZE: u64 = 64
+const FUEL: u64 = 100_000
+
+fn test_image(movable: bool) -> core.Image {
+    let read_only: Vec<u8> = []
+    let writable: Vec<u8> = []
+    for i in 0..DATA_SIZE {
+        read_only.push(((i * 37 + 11) % 256).to_u8())
+        writable.push(((i * 29 + 5) % 256).to_u8())
+    }
+    let fixed = core.Segment {
+        start: core.Addr.at(CONSTANTS), size: DATA_SIZE, bytes: move read_only, access: core.Access { read: true },
+    }
+    let changing = core.Segment {
+        start: core.Addr.at(GLOBALS), size: DATA_SIZE, bytes: move writable,
+        access: core.Access { read: true, write: true },
+    }
+    core.Image {
+        arch: core.x86_64(), abi: core.sysv_x86_64(), moved_by: 0, movable, entry: .None,
+        segments: [move fixed, move changing], sections: [], symbols: [], imports: [], relocations: [],
+        listed_starts: [], notes: [],
+    }
+}
+
+/// The problems of a function as one text; empty if it has none.
+fn problems_of(f: core.Func) -> str {
+    let out = ""
+    for p in core.verify(f, core.x86_64()) { out.push("$p\n") }
+    out
+}
+
+fn parsed(text: view str) -> core.Func {
+    try {
+        let f = core.parse(text, core.x86_64())?
+        let said = problems_of(f)
+        assert said == ""
+        f
+    } catch {
+        e => {
+            let message = "the test's text: line ${e.line}: ${e.message}"
+            assert message == ""
+            core.Func.new(core.Addr.at(0))
+        }
+    }
+}
+
+fn shown(f: core.Func) -> str { core.show(f, core.x86_64()) }
+
+/// A pseudo-random number that depends on both arguments.
+@overflow(wrap)
+fn roll(seed: u64, k: u64) -> u64 { std.rand.splitmix_mix(seed * 0x9e3779b97f4a7c15 + k) }
+
+/// Numbers at the edges of a width and anywhere in between.
+@overflow(wrap)
+fn value_for(seed: u64, k: u64, bits: u16) -> u64 {
+    let r = roll(seed, k)
+    let m = core.low_mask(bits)
+    let low = sign_bit(bits)
+    let edges = [0u64, 1, 2, 3, m, m - 1, m - 2, low, low - 1, low + 1, 7, 8, 9, 15, 16, 100]
+    if r % 4 == 0 { edges[(r >> 8) % edges.len()] & m } else if r % 4 == 1 { (r >> 8) % 32 & m } else { (r >> 3) & m }
+}
+
+/// The addresses, sizes and values that leave a run, in order.
+struct Trace {
+    log: Vec<u64>
+    /// 0, or why the run faulted: 1 divide by zero, 2 quotient too large, 3 load, 4 store.
+    fault: u64
+}
+
+/// The bytes that changed, except in the function's own frame.
+fn record_changes(m: core.Machine, mut log: Vec<u64>) {
+    let top = m.entry_stack()
+    for change in m.changes() {
+        let (at, byte) = change
+        if at.space == core.MEMORY && at.offset < top && at.offset >= top - core.FRAME_BELOW { continue }
+        log.push(at.space.to_u64())
+        log.push(at.offset)
+        log.push(byte.to_u64())
+    }
+}
+
+fn record(mut log: Vec<u64>, v: core.Bits) {
+    log.push(v.width.to_u64())
+    log.push(v.words[0])
+    if v.width > 64 { log.push(v.words[1]) }
+}
+
+/// What a callee does at a call stop: it reads what it was given a pointer to, changes registers, and writes to
+/// global memory and through the pointer.
+fn serve_call(mut m: core.Machine, f: core.Func, index: u32, args: Vec<core.Bits>, seed: u64, n: u64,
+    mut log: Vec<u64>) {
+    let top = m.entry_stack()
+    log.push(1)
+    log.push(index.to_u64())
+    for a in args { record(mut log, a) }
+    record_changes(m, mut log)
+    for a in args {
+        let p = a.words[0]
+        if a.width != 64 || p >= top || p < top - 0x1000 { continue }
+        match m.read(core.Addr.at(p), 8) {
+            .Some(v) => record(mut log, v)
+            .None => log.push(0)
+        }
+        let _ = m.write(core.Addr.at(p), core.Bits.from_u64(roll(seed, 1000 + n), 64))
+    }
+    m.clobber(f.calls[index.to_u64()].preserved)
+    if f.calls[index.to_u64()].signature is .Some(sig) && sig.result is .Some(carrier) {
+        if carrier.place is .Register { loc } {
+            m.set_register(loc, core.Bits.from_u64(roll(seed, 2000 + n), 64))
+        }
+    }
+    let _ = m.write(core.Addr.at(GLOBALS + 8 * (roll(seed, 3000 + n) % 4)), core.Bits.from_u64(roll(seed, n), 64))
+}
+
+fn run(mut m: core.Machine, f: core.Func, seed: u64, inputs: Vec<u64>) -> Trace {
+    m.reset(seed)
+    if f.signature is .Some(sig) {
+        for i in 0..sig.params.len() {
+            if i < inputs.len() && sig.params[i].place is .Register { loc } {
+                m.set_register(loc, core.Bits.from_u64(inputs[i], 64))
+            }
+        }
+    }
+    let t = Trace { log: [], fault: 0 }
+    let calls: u64 = 0
+    loop {
+        match m.step_until(f, FUEL) {
+            .Returned { value } => {
+                t.log.push(2)
+                if value is .Some(v) { record(mut t.log, v) }
+                record_changes(m, mut t.log)
+                return t
+            }
+            .Call { index, target, args, .. } => {
+                if target is .Some(to) { t.log.push(to) }
+                serve_call(mut m, f, index, args, seed, calls, mut t.log)
+                calls += 1
+            }
+            .Intrinsic { index, args, .. } => {
+                t.log.push(3)
+                t.log.push(index.to_u64())
+                for a in args { record(mut t.log, a) }
+            }
+            .Stopped { .. } => {
+                t.log.push(4)
+                record_changes(m, mut t.log)
+                return t
+            }
+            .Jumped { to, .. } => {
+                t.log.push(5)
+                t.log.push(to)
+                record_changes(m, mut t.log)
+                return t
+            }
+            .Fault { fault, .. } => {
+                t.fault = match fault {
+                    .DivideByZero => 1
+                    .DivideOverflow => 2
+                    .Load { .. } => 3
+                    .Store { .. } => 4
+                }
+                t.log.push(6)
+                t.log.push(t.fault)
+                record_changes(m, mut t.log)
+                return t
+            }
+            .OutOfFuel => {
+                t.log.push(7)
+                return t
+            }
+            .NotSupported { why } => {
+                let message = "the interpreter does not run it: $why\n${shown(f)}"
+                assert message == ""
+                return t
+            }
+        }
+    }
+}
+
+fn equal_logs(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+fn param_widths(f: core.Func) -> Vec<u16> {
+    let out: Vec<u16> = []
+    if f.signature is .Some(sig) {
+        for i in 0..sig.params.len() {
+            if sig.params[i].place is .Register { loc } { out.push(loc.bits) }
+        }
+    }
+    out
+}
+
+/// Runs both on the same inputs: every combination if the parameters have 16 bits or less together, else runs
+/// random ones. Returns the number of runs and, if they differ, how.
+fn compare_runs(before: core.Func, after: core.Func, im: core.Image, runs: u64) -> (u64, str) {
+    let widths = param_widths(before)
+    let all_bits: u64 = 0
+    for w in widths { all_bits += w.to_u64() }
+    let small = all_bits > 0 && all_bits <= 16
+    let total = if small { 1u64 << all_bits } else { runs }
+    let m0 = core.Machine.new(before, core.x86_64())
+    let m1 = core.Machine.new(after, core.x86_64())
+    m0.load_image(im)
+    m1.load_image(im)
+    for n in 0..total {
+        let inputs: Vec<u64> = []
+        let used: u64 = 0
+        for i in 0..widths.len() {
+            let w = widths[i]
+            inputs.push(if small { (n >> used) & core.low_mask(w) } else { value_for(n, i, w) })
+            used += w.to_u64()
+        }
+        // The same seed on both sides; it changes from run to run, and so do the undefined values.
+        let a = run(mut m0, before, n % 7, inputs)
+        let b = run(mut m1, after, n % 7, inputs)
+        if !equal_logs(a.log, b.log) {
+            let text = "differs for inputs"
+            for v in inputs { text.push(" $v") }
+            text.push("\nbefore: ")
+            for v in a.log { text.push("$v ") }
+            text.push("\nafter:  ")
+            for v in b.log { text.push("$v ") }
+            text.push("\n${shown(before)}\n${shown(after)}")
+            return (n + 1, text)
+        }
+    }
+    (total, "")
+}
+
+/// What one checked simplification did.
+struct Checked {
+    f: core.Func
+    fired: Vec<u64>
+    runs: u64
+}
+
+/// Simplifies with the given rules, verifying after every change, and compares the runs.
+fn checked_with(text: view str, rules: Rules, im: core.Image, runs: u64) -> Checked {
+    let before = parsed(text)
+    let after = parsed(text)
+    let report = simplify_report(im, mut after, rules, true)
+    let trouble = ""
+    for line in report.broken { trouble.push("$line\n") }
+    if trouble != "" { trouble.push("${shown(before)}\n${shown(after)}") }
+    assert trouble == ""
+    assert problems_of(after) == ""
+    let stopped = match report.stopped {
+        .Some(why) => "$why\n${shown(before)}\n${shown(after)}"
+        .None => ""
+    }
+    assert stopped == ""
+    let (done, difference) = compare_runs(before, after, im, runs)
+    assert difference == ""
+    Checked { f: move after, fired: report.fired.clone(), runs: done }
+}
+
+/// The function simplified by one rule alone, by it and the removal of what is unused, and by all rules; each
+/// compared with the original. Returns the last, and checks that the rule did something when it was alone.
+fn checked(text: view str, rule: Rule, runs: u64) -> Checked {
+    let im = test_image(false)
+    let alone = checked_with(text, Rules.only([rule]), im, runs)
+    let fired = if alone.fired[rule.index()] > 0 { "" } else { "rule $rule did nothing:\n$text" }
+    assert fired == ""
+    let _ = checked_with(text, Rules.only([rule, .Dead]), im, runs)
+    checked_with(text, Rules.all(), im, runs)
+}
+
+/// The operation whose value is returned by the first return of the function.
+fn returned(f: core.Func) -> core.OpId {
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            if f.ops[id.index()].kind == core.Kind.Return && f.ops[id.index()].args.len() == 1 {
+                return f.ops[id.index()].args[0]
+            }
+        }
+    }
+    core.OpId.of(0)
+}
+
+/// How many operations of the function satisfy the test.
+fn count_ops(f: core.Func, wanted: |core.Kind| -> bool) -> u64 {
+    let n: u64 = 0
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            if wanted(f.ops[id.index()].kind) { n += 1 }
+        }
+    }
+    n
+}
+
+/// A function of one block with two parameters of the width, which returns the last value named.
+fn two_params(bits: u16, result_bits: u16, lines: view str, result: view str) -> str {
+    let (a, b, out) = if bits == 8 {
+        ("dil", "sil", "al")
+    } else if bits == 16 {
+        ("di", "si", "ax")
+    } else if bits == 32 {
+        ("edi", "esi", "eax")
+    } else {
+        ("rdi", "rsi", "rax")
+    }
+    let out = if result_bits == bits {
+        out
+    } else if result_bits == 1 {
+        "zf"
+    } else if result_bits == 8 {
+        "al"
+    } else if result_bits == 16 {
+        "ax"
+    } else if result_bits == 32 {
+        "eax"
+    } else {
+        "rax"
+    }
+    "func 0x10 ssa\n  signature ($a:$bits, $b:$bits) -> $out:$result_bits\nb0:\n  v0:$bits = param 0\n  v1:$bits = param 1\n$lines  return $result\n"
+}
+
+/// Every rule but one.
+fn without(rule: Rule) -> Rules {
+    let r = Rules.all()
+    r.set(rule, false)
+    r
+}
+
+/// The rules as the pipeline has them unless somebody says otherwise.
+fn default_rules() -> Rules { Rules {} }
+
+/// Lines of a function being written.
+struct Lines {
+    text: str
+    next: u64
+}
+
+/// A function of one parameter of width w whose value is v0.
+fn lines_of(w: u16) -> Lines { Lines { text: "  v0:$w = param 0\n", next: 1 } }
+
+/// Appends one operation and returns its name.
+fn Lines.add(mut l: Lines, bits: u16, op: view str) -> str {
+    let name = "v${l.next}"
+    l.next += 1
+    l.text.push("  $name:$bits = $op\n")
+    name
+}
+
+fn function_of(l: Lines, w: u16, result: view str) -> str {
+    let (reg, out) = if w == 8 {
+        ("dil", "al")
+    } else if w == 16 {
+        ("di", "ax")
+    } else if w == 32 {
+        ("edi", "eax")
+    } else {
+        ("rdi", "rax")
+    }
+    "func 0x10 ssa\n  signature ($reg:$w) -> $out:$w\nb0:\n${l.text}  return $result\n"
+}

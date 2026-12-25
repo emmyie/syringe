@@ -1,0 +1,209 @@
+/// Comparisons by themselves, their negation, and Select.
+namespace opt
+
+fn unsigned_of(op: core.Compare) -> core.Compare {
+    match op {
+        .LessSigned => .LessUnsigned
+        .LessEqualSigned => .LessEqualUnsigned
+        .Equal | .NotEqual | .LessUnsigned | .LessEqualUnsigned | .AddOverflowsUnsigned | .AddOverflowsSigned
+            | .SubtractOverflowsSigned | .MultiplyOverflowsUnsigned | .MultiplyOverflowsSigned => op
+    }
+}
+
+/// The comparisons that only ask about order.
+fn is_order(op: core.Compare) -> bool {
+    op == .Equal || op == .NotEqual || op == .LessUnsigned || op == .LessEqualUnsigned || op == .LessSigned
+        || op == .LessEqualSigned
+}
+
+fn to_compare(mut f: core.Func, mut s: State, id: core.OpId, op: core.Compare, a: core.OpId, b: core.OpId) -> bool {
+    s.become(mut f, id, .Compare { op }, 1, [a, b])
+}
+
+fn to_compare_const(mut f: core.Func, mut s: State, id: core.OpId, op: core.Compare, a: core.OpId, value: u64) -> bool {
+    let bits = width(f, a)
+    let c = s.constant(mut f, id, bits, value)
+    to_compare(mut f, mut s, id, op, a, c)
+}
+
+/// id is the one-bit value b, or its opposite.
+fn to_bit(mut f: core.Func, mut s: State, id: core.OpId, b: core.OpId, negated: bool) -> bool {
+    if negated { s.become(mut f, id, .Unary { op: .Not }, 1, [b]) } else { s.replace(mut f, id, b) }
+}
+
+/// a == c or a != c, with what was done to a undone on c. Addition of a constant, xor with a constant, negation
+/// and complement are all one-to-one, so equality survives them.
+@overflow(wrap)
+priv fn equality(mut f: core.Func, mut s: State, id: core.OpId, op: core.Compare, a: core.OpId, c: u64) -> bool {
+    let w = width(f, a)
+    if c == 0 && operands(f, a, .Subtract) is .Some((p, q)) { return to_compare(mut f, mut s, id, op, p, q) }
+    if c == 0 && operands(f, a, .Xor) is .Some((p, q)) { return to_compare(mut f, mut s, id, op, p, q) }
+    if with_const(f, a, .Add) is .Some((p, k)) { return to_compare_const(mut f, mut s, id, op, p, c - k) }
+    if with_const(f, a, .Subtract) is .Some((p, k)) { return to_compare_const(mut f, mut s, id, op, p, c + k) }
+    if with_const(f, a, .Xor) is .Some((p, k)) { return to_compare_const(mut f, mut s, id, op, p, c ^ k) }
+    if operands(f, a, .Subtract) is .Some((p, q)) && const_of(f, p) is .Some(k) {
+        return to_compare_const(mut f, mut s, id, op, q, (k - c) & core.low_mask(w))
+    }
+    if unary(f, a, .Negate) is .Some(p) { return to_compare_const(mut f, mut s, id, op, p, 0 - c) }
+    if unary(f, a, .Not) is .Some(p) { return to_compare_const(mut f, mut s, id, op, p, ~c) }
+    false
+}
+
+/// A comparison of extended values is a comparison of the values.
+priv fn narrow_compare(mut f: core.Func, mut s: State, id: core.OpId, op: core.Compare, a: core.OpId, b: core.OpId) -> bool {
+    if !is_order(op) { return false }
+    let x = seen(f, a)
+    if x.kind != core.Kind.ZeroExtend && x.kind != core.Kind.SignExtend { return false }
+    let inner = x.args[0]
+    let iw = width(f, inner)
+    // Sign extension keeps both orders. Zero extension makes both the unsigned one, as nothing is negative.
+    let narrow = if x.kind == core.Kind.ZeroExtend { unsigned_of(op) } else { op }
+    let y = seen(f, b)
+    if y.kind == x.kind && width(f, y.args[0]) == iw {
+        return to_compare(mut f, mut s, id, narrow, inner, y.args[0])
+    }
+    let Some(c) = const_of(f, b) else { return false }
+    let w = width(f, a)
+    if w > 64 || iw > 64 { return false }
+    let part = c & core.low_mask(iw)
+    let back = if x.kind == core.Kind.ZeroExtend { part } else { core.small_signed(part, iw).to_u64() & core.low_mask(w) }
+    if back != c { return false }
+    to_compare_const(mut f, mut s, id, narrow, inner, part)
+}
+
+pub fn compare_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let .Compare { op } = kind(f, id) else { return false }
+    let a = arg(f, id, 0)
+    let b = arg(f, id, 1)
+    let w = width(f, a)
+    let ordering = op == .Equal || op == .NotEqual
+    if const_of(f, a) is .Some(_) && const_of(f, b) is .None {
+        if ordering || op == .AddOverflowsUnsigned || op == .AddOverflowsSigned || op == .MultiplyOverflowsUnsigned
+            || op == .MultiplyOverflowsSigned { return to_compare(mut f, mut s, id, op, b, a) }
+    }
+    if ordering && w == 1 && const_of(f, b) is .Some(c) {
+        return to_bit(mut f, mut s, id, a, (op == .Equal) == (c == 0))
+    }
+    // A bit that was extended is 0 or 1, or 0 or all ones.
+    let x = seen(f, a)
+    if ordering && (x.kind == core.Kind.ZeroExtend || x.kind == core.Kind.SignExtend) && width(f, x.args[0]) == 1
+        && w <= 64 && const_of(f, b) is .Some(c) {
+        let set = if x.kind == core.Kind.ZeroExtend { 1 } else { core.low_mask(w) }
+        if c != 0 && c != set { return to_constant(mut f, mut s, id, if op == .Equal { 0 } else { 1 }) }
+        return to_bit(mut f, mut s, id, x.args[0], (op == .Equal) == (c == 0))
+    }
+    if ordering && w <= 64 && const_of(f, b) is .Some(c) && equality(mut f, mut s, id, op, a, c) { return true }
+    if const_of(f, b) is .Some(c) && c == 1 && w > 1 {
+        if op == .LessUnsigned { return to_compare_const(mut f, mut s, id, .Equal, a, 0) }
+    }
+    if const_of(f, b) is .Some(c) && c == 0 && op == .LessEqualUnsigned {
+        return to_compare(mut f, mut s, id, .Equal, a, b)
+    }
+    if const_of(f, a) is .Some(c) && c == 0 && op == .LessUnsigned {
+        return to_compare(mut f, mut s, id, .NotEqual, b, a)
+    }
+    if const_of(f, a) is .Some(c) && c == 1 && w > 1 && op == .LessEqualUnsigned {
+        return to_compare_const(mut f, mut s, id, .NotEqual, b, 0)
+    }
+    narrow_compare(mut f, mut s, id, op, a, b)
+}
+
+/// The opposite comparison, for those that have one.
+fn opposite(op: core.Compare, a: core.OpId, b: core.OpId) -> Option<(core.Compare, core.OpId, core.OpId)> {
+    match op {
+        .Equal => .Some((.NotEqual, a, b))
+        .NotEqual => .Some((.Equal, a, b))
+        .LessUnsigned => .Some((.LessEqualUnsigned, b, a))
+        .LessEqualUnsigned => .Some((.LessUnsigned, b, a))
+        .LessSigned => .Some((.LessEqualSigned, b, a))
+        .LessEqualSigned => .Some((.LessSigned, b, a))
+        .AddOverflowsUnsigned | .AddOverflowsSigned | .SubtractOverflowsSigned | .MultiplyOverflowsUnsigned
+            | .MultiplyOverflowsSigned => .None
+    }
+}
+
+/// Not of a comparison, written as Not or as xor with 1.
+pub fn negation_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    if width(f, id) != 1 { return false }
+    let inner = match unary(f, id, .Not) {
+        .Some(x) => x
+        .None => match with_const(f, id, .Xor) {
+            .Some((x, c)) if c == 1 => x
+            _ => return false
+        }
+    }
+    let .Compare { op } = kind(f, inner) else { return false }
+    let Some((other, a, b)) = opposite(op, arg(f, inner, 0), arg(f, inner, 1)) else { return false }
+    to_compare(mut f, mut s, id, other, a, b)
+}
+
+priv fn select_bits(mut f: core.Func, mut s: State, id: core.OpId, c: core.OpId, a: core.OpId, b: core.OpId) -> bool {
+    match (const_of(f, a), const_of(f, b)) {
+        (.Some(x), .Some(y)) => {
+            if x == y { return s.replace(mut f, id, a) }
+            to_bit(mut f, mut s, id, c, x == 0)
+        }
+        (.Some(x), .None) => {
+            if x == 1 { return to_binary(mut f, mut s, id, .Or, c, b) }
+            let not = s.make(mut f, id, .Unary { op: .Not }, 1, [c])
+            to_binary(mut f, mut s, id, .And, not, b)
+        }
+        (.None, .Some(y)) => {
+            if y == 0 { return to_binary(mut f, mut s, id, .And, c, a) }
+            let not = s.make(mut f, id, .Unary { op: .Not }, 1, [c])
+            to_binary(mut f, mut s, id, .Or, not, a)
+        }
+        (.None, .None) => false
+    }
+}
+
+pub fn select_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    match kind(f, id) {
+        .Select => select_itself(mut f, mut s, id)
+        // (c ? 3 : 5) == 3 is c.
+        .Compare { op } => {
+            if op != .Equal && op != .NotEqual { return false }
+            let x = arg(f, id, 0)
+            if kind(f, x) != core.Kind.Select { return false }
+            let Some(k) = const_of(f, arg(f, id, 1)) else { return false }
+            let Some(yes) = const_of(f, arg(f, x, 1)) else { return false }
+            let Some(no) = const_of(f, arg(f, x, 2)) else { return false }
+            let want = op == .Equal
+            if (yes == k) == (no == k) {
+                return to_constant(mut f, mut s, id, if (yes == k) == want { 1 } else { 0 })
+            }
+            let c = arg(f, x, 0)
+            to_bit(mut f, mut s, id, c, (yes == k) != want)
+        }
+        _ => false
+    }
+}
+
+priv fn select_itself(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let c = arg(f, id, 0)
+    let a = arg(f, id, 1)
+    let b = arg(f, id, 2)
+    let w = width(f, id)
+    if const_of(f, c) is .Some(v) { return s.replace(mut f, id, if v != 0 { a } else { b }) }
+    if same(f, a, b) { return s.replace(mut f, id, a) }
+    if unary(f, c, .Not) is .Some(d) { return s.become(mut f, id, .Select, w, [d, b, a]) }
+    if kind(f, a) == core.Kind.Select && same(f, arg(f, a, 0), c) {
+        let inner = arg(f, a, 1)
+        return s.set_arg(mut f, id, 1, inner)
+    }
+    if kind(f, b) == core.Kind.Select && same(f, arg(f, b, 0), c) {
+        let inner = arg(f, b, 2)
+        return s.set_arg(mut f, id, 2, inner)
+    }
+    if w == 1 { return select_bits(mut f, mut s, id, c, a, b) }
+    if w > 64 { return false }
+    let Some(x) = const_of(f, a) else { return false }
+    let Some(y) = const_of(f, b) else { return false }
+    if x == 1 && y == 0 { return to_cast(mut f, mut s, id, .ZeroExtend, w, c) }
+    if x == core.low_mask(w) && y == 0 { return to_cast(mut f, mut s, id, .SignExtend, w, c) }
+    if x == 0 && y == 1 {
+        let not = s.make(mut f, id, .Unary { op: .Not }, 1, [c])
+        return to_cast(mut f, mut s, id, .ZeroExtend, w, not)
+    }
+    false
+}

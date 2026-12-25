@@ -1,0 +1,121 @@
+/// Loads after stores, stores nobody reads, and the operations on memory that a pass must neither remove, repeat
+/// nor move things across.
+namespace opt
+
+/// A function with one 32-bit parameter v0 that returns the last 32-bit value named. v1 and v2 are two places in
+/// writable memory, 16 bytes apart.
+fn on_globals(lines: view str, result: view str) -> str {
+    let second = GLOBALS + 16
+    "func 0x10 ssa\n  signature (edi:32) -> eax:32\nb0:\n  v0:32 = param 0\n  v1:64 = global $GLOBALS\n  v2:64 = global $second\n$lines  return $result\n"
+}
+
+fn loads(f: core.Func) -> u64 { count_ops(f) { kind => kind is .Load { .. } } }
+
+/// The function after all rules, checked against the original.
+fn after_all(text: view str) -> Checked { checked_with(text, Rules.all(), test_image(false), 500) }
+
+@timeout(ms: 600000)
+test "a load after a store to the same place is the value stored" {
+    let out = after_all(on_globals("  store v1 v0\n  v3:32 = load v1\n", "v3"))
+    assert loads(out.f) == 0
+    // A part of it too, and through a store to another place.
+    let part = after_all(on_globals("  store v1 v0\n  store v2 v0\n  v3:64 = const 1\n  v4:64 = add v1 v3\n  v5:16 = load v4\n  v6:32 = zext v5\n", "v6"))
+    assert loads(part.f) == 0
+    // Two loads of one place are one.
+    let twice = after_all(on_globals("  v3:32 = load v1\n  v4:32 = load v1\n  v5:32 = add v3 v4\n", "v5"))
+    assert loads(twice.f) == 1
+}
+
+/// Each of these may write the first place, so a load behind it has to stay.
+@timeout(ms: 600000)
+test "nothing is taken past a write that may reach it" {
+    let writes = [
+        "  v3:64 = const 4\n  v4:1 = const 0\n  fillmemory v1 v0 v3 v4\n",
+        "  v3:64 = const 3\n  v4:1 = const 1\n  fillmemory v2 v0 v3 v4\n  v5:64 = const 8\n  v6:64 = sub v2 v5\n  fillmemory v6 v0 v3 v4\n",
+        "  v3:64 = const 2\n  v4:1 = const 0\n  copymemory.64 v1 v2 v3 v4\n",
+        "  v3:64 = zext v0\n  v4:64 = const 7\n  v5:64 = and v3 v4\n  v6:1 = const 0\n  fillmemory v1 v0 v5 v6\n",
+        "  v3:32 = atomicexchange v1 v0\n",
+        "  v3:32 = atomicadd v1 v0\n",
+        "  v3:32 = const 5\n  v4:32 = cmpxchg v1 v0 v3\n",
+        "  v3:32 = load v1\n  v4:32 = cmpxchg v1 v3 v0\n",
+        "  v3:64 = zext v0\n  v4:64 = const 12\n  v5:64 = and v3 v4\n  v6:64 = add v1 v5\n  store v6 v0\n",
+    ]
+    for write in writes {
+        let text = on_globals("  v20:32 = const 77\n  store v1 v20\n$write  v30:32 = load v1\n", "v30")
+        let out = after_all(text)
+        let said = if loads(out.f) >= 1 { "" } else { "forwarded past $write\n${shown(out.f)}" }
+        assert said == ""
+    }
+}
+
+@timeout(ms: 600000)
+test "a write that is proven apart is passed" {
+    let writes = [
+        "  v3:64 = const 4\n  v4:1 = const 0\n  fillmemory v2 v0 v3 v4\n",
+        "  v3:64 = const 4\n  v4:1 = const 1\n  v5:64 = const 28\n  v6:64 = add v1 v5\n  fillmemory v6 v0 v3 v4\n",
+        "  v3:64 = const 2\n  v4:1 = const 0\n  copymemory.64 v2 v1 v3 v4\n",
+        "  v3:64 = const 0\n  v4:1 = const 0\n  fillmemory v1 v0 v3 v4\n",
+        "  v3:32 = atomicadd v2 v0\n",
+    ]
+    for write in writes {
+        let text = on_globals("  v20:32 = const 77\n  store v1 v20\n$write  v30:32 = load v1\n", "v30")
+        let out = after_all(text)
+        let said = if loads(out.f) == 0 { "" } else { "not forwarded past $write\n${shown(out.f)}" }
+        assert said == ""
+    }
+}
+
+@timeout(ms: 600000)
+test "atomic operations stay, each of them" {
+    let text = on_globals("  v3:32 = atomicadd v1 v0\n  v4:32 = atomicadd v1 v0\n  v5:32 = cmpxchg v2 v0 v0\n  v6:32 = cmpxchg v2 v0 v0\n  v7:32 = atomicor v1 v0\n", "v0")
+    let out = after_all(text)
+    assert count_ops(out.f) { kind => kind is .Atomic { .. } } == 3
+    assert count_ops(out.f) { kind => kind is .CompareExchange { .. } } == 2
+}
+
+/// A function that keeps a value in a slot of its own stack, does something, and returns a value.
+fn with_slot(lines: view str, result: view str) -> str {
+    "func 0x10 ssa\n  signature (edi:32) -> eax:32\n  slot -32 16\nb0:\n  v0:32 = param 0\n  v1:64 = frame -32\n  v2:64 = global $GLOBALS\n$lines  return $result\n"
+}
+
+fn stores(f: core.Func) -> u64 { count_ops(f) { kind => kind is .Store { .. } } }
+
+@timeout(ms: 600000)
+test "a store into the function's own slot that nobody reads goes" {
+    assert stores(after_all(with_slot("  store v1 v0\n", "v0")).f) == 0
+    // Read back, the value is known, and then nobody reads the slot.
+    let back = after_all(with_slot("  store v1 v0\n  v3:32 = load v1\n", "v3"))
+    assert stores(back.f) == 0 && loads(back.f) == 0
+    // Written again before it is read.
+    let again = with_slot("  store v1 v0\n  v3:32 = const 3\n  store v1 v3\n  v4:64 = zext v0\n  v5:64 = const 4\n  v6:64 = and v4 v5\n  v7:64 = add v1 v6\n  v8:32 = load v7\n", "v8")
+    let _ = after_all(again)
+}
+
+/// Whoever is handed the address, or reads through it, sees the store.
+@timeout(ms: 600000)
+test "a store that something else may read stays" {
+    let readers = [
+        "  v3:64 = const 2\n  v4:1 = const 0\n  copymemory.32 v2 v1 v3 v4\n",
+        "  v3:32 = atomicadd v1 v0\n",
+        "  v3:32 = cmpxchg v1 v0 v0\n",
+        "  call 0x500000 (rdi:64) [v1] keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n",
+        "  store v2 v1\n  call 0x500000 () keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n",
+        "  v3:64 = const 3\n  v4:1 = const 0\n  fillmemory v1 v0 v3 v4\n  v5:64 = const 2\n  copymemory.32 v2 v1 v5 v4\n",
+    ]
+    for read in readers {
+        let out = after_all(with_slot("  store v1 v0\n$read", "v0"))
+        let said = if stores(out.f) >= 1 { "" } else { "the store is gone before $read\n${shown(out.f)}" }
+        assert said == ""
+    }
+}
+
+@timeout(ms: 600000)
+test "a number used as an address is a place of the program" {
+    let second = GLOBALS + 8
+    let text = "func 0x10 ssa\n  signature (edi:32) -> eax:32\nb0:\n  v0:32 = param 0\n  v1:64 = const $GLOBALS\n  v2:64 = const $second\n  store v1 v0\n  v3:64 = const 2\n  v4:1 = const 0\n  copymemory.32 v2 v1 v3 v4\n  v5:32 = atomicadd v1 v0\n  v6:32 = load v2\n  return v6\n"
+    let out = checked(text, .Address, 500)
+    assert count_ops(out.f) { kind => kind is .Global { .. } } >= 2
+    // In a program that can be loaded anywhere it stays a number.
+    let movable = checked_with(text, Rules.only([.Address]), test_image(true), 100)
+    assert count_ops(movable.f) { kind => kind is .Global { .. } } == 0
+}

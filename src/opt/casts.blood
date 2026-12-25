@@ -1,0 +1,146 @@
+/// Extract, ZeroExtend, SignExtend and Concat that cancel each other, and values that are widened and then
+/// narrowed again.
+namespace opt
+
+pub fn to_cast(mut f: core.Func, mut s: State, id: core.OpId, kind: core.Kind, bits: u16, a: core.OpId) -> bool {
+    s.become(mut f, id, kind, bits, [a])
+}
+
+/// Bits from on, bits wide, of v. v itself if that is all of it.
+fn extract_of(mut f: core.Func, mut s: State, id: core.OpId, v: core.OpId, from: u16) -> bool {
+    let bits = width(f, id)
+    if from == 0 && width(f, v) == bits { return s.replace(mut f, id, v) }
+    to_cast(mut f, mut s, id, .Extract { from }, bits, v)
+}
+
+priv fn extract_rule(mut f: core.Func, mut s: State, id: core.OpId, from: u16) -> bool {
+    let a = arg(f, id, 0)
+    let w = width(f, id)
+    let aw = width(f, a)
+    if from == 0 && w == aw { return s.replace(mut f, id, a) }
+    let x = seen(f, a)
+    match x.kind {
+        .Extract { from: inner } => extract_of(mut f, mut s, id, x.args[0], from + inner)
+        .ZeroExtend | .SignExtend => {
+            let inner = x.args[0]
+            let iw = width(f, inner)
+            if from + w <= iw { return extract_of(mut f, mut s, id, inner, from) }
+            if x.kind == core.Kind.ZeroExtend && from >= iw { return to_constant(mut f, mut s, id, 0) }
+            if from == 0 { return to_cast(mut f, mut s, id, x.kind, w, inner) }
+            if x.kind == core.Kind.ZeroExtend {
+                let part = s.make(mut f, id, .Extract { from }, iw - from, [inner])
+                return to_cast(mut f, mut s, id, .ZeroExtend, w, part)
+            }
+            false
+        }
+        .Concat => {
+            let high = x.args[0]
+            let low = x.args[1]
+            let lw = width(f, low)
+            if from + w <= lw { return extract_of(mut f, mut s, id, low, from) }
+            if from >= lw { return extract_of(mut f, mut s, id, high, from - lw) }
+            if from == 0 {
+                let part = s.low(mut f, id, high, w - lw)
+                return s.become(mut f, id, .Concat, w, [part, low])
+            }
+            false
+        }
+        .Binary { op } => {
+            let Some(by) = const_of(f, x.args[1]) else { return false }
+            let y = x.args[0]
+            match op {
+                // The bits of a right shift come from further up, as long as none of them is filled in.
+                .ShiftRight | .ShiftRightSigned => {
+                    if by >= aw.to_u64() || by + from.to_u64() + w.to_u64() > aw.to_u64() { return false }
+                    extract_of(mut f, mut s, id, y, from + by.to_u16())
+                }
+                .ShiftLeft => {
+                    if by > from.to_u64() { return false }
+                    extract_of(mut f, mut s, id, y, from - by.to_u16())
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn zero_extend_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let a = arg(f, id, 0)
+    let w = width(f, id)
+    let x = seen(f, a)
+    match x.kind {
+        .ZeroExtend => to_cast(mut f, mut s, id, .ZeroExtend, w, x.args[0])
+        .Extract { from: 0 } => {
+            // Cutting and filling up with zeros changes nothing if there was nothing but zeros.
+            let y = x.args[0]
+            if width(f, y) != w || w > 64 { return false }
+            if s.known[y.index()].largest(w) > core.low_mask(x.bits) { return false }
+            s.replace(mut f, id, y)
+        }
+        _ => false
+    }
+}
+
+priv fn sign_extend_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let a = arg(f, id, 0)
+    let w = width(f, id)
+    let x = seen(f, a)
+    match x.kind {
+        .SignExtend => to_cast(mut f, mut s, id, .SignExtend, w, x.args[0])
+        // The top bit of a value that was filled up with zeros is 0.
+        .ZeroExtend => to_cast(mut f, mut s, id, .ZeroExtend, w, x.args[0])
+        _ => false
+    }
+}
+
+/// h is made of copies of the top bit of l, whatever its width.
+fn is_sign_of(f: core.Func, h: core.OpId, l: core.OpId) -> bool {
+    let w = width(f, l).to_u64()
+    let x = seen(f, h)
+    match x.kind {
+        .SignExtend => {
+            let y = x.args[0]
+            let inner = f.ops[y.index()]
+            if inner.kind is .Extract { from } {
+                return inner.bits == 1 && from.to_u64() == w - 1 && same(f, inner.args[0], l)
+            }
+            inner.kind == core.Kind.Compare { op: .LessSigned } && same(f, inner.args[0], l) && w <= 64
+                && is_const(f, inner.args[1], 0)
+        }
+        .Binary { op } => op == .ShiftRightSigned && same(f, x.args[0], l)
+            && const_of(f, x.args[1]) is .Some(by) && by >= w - 1
+        .Extract { from } => {
+            let y = x.args[0]
+            let inner = f.ops[y.index()]
+            inner.kind == core.Kind.SignExtend && from.to_u64() >= w && same(f, inner.args[0], l)
+        }
+        _ => false
+    }
+}
+
+priv fn concat_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let h = arg(f, id, 0)
+    let l = arg(f, id, 1)
+    let w = width(f, id)
+    if f.constant_value(h) is .Some(v) && v.is_zero() { return to_cast(mut f, mut s, id, .ZeroExtend, w, l) }
+    if is_sign_of(f, h, l) { return to_cast(mut f, mut s, id, .SignExtend, w, l) }
+    // Two neighbouring parts of one value are one part of it.
+    let x = seen(f, h)
+    let y = seen(f, l)
+    if x.kind is .Extract { from: high_from } && y.kind is .Extract { from: low_from }
+        && same(f, x.args[0], y.args[0]) && high_from == low_from + y.bits {
+        return extract_of(mut f, mut s, id, x.args[0], low_from)
+    }
+    false
+}
+
+pub fn casts_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    match kind(f, id) {
+        .Extract { from } => extract_rule(mut f, mut s, id, from)
+        .ZeroExtend => zero_extend_rule(mut f, mut s, id)
+        .SignExtend => sign_extend_rule(mut f, mut s, id)
+        .Concat => concat_rule(mut f, mut s, id)
+        _ => false
+    }
+}

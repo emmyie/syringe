@@ -1,0 +1,454 @@
+/// Memory: what can be known about an address, loads of what cannot change, values that were just stored or
+/// loaded, stores that nobody reads, and constants that are used as addresses.
+namespace opt
+
+/// Where an address lies, as far as can be told.
+@derive(Copy, Eq)
+enum Area {
+    /// An offset from the stack pointer at entry.
+    Frame
+    /// An address of the program, which moves with it.
+    Global
+    /// A number.
+    Absolute
+    /// An offset from a value.
+    From
+}
+
+@derive(Copy)
+struct Place {
+    area: Area
+    /// The value the offset counts from, for From.
+    base: core.OpId
+    at: u64
+    bytes: u64
+    space: u16
+}
+
+@overflow(wrap)
+priv fn place_of(f: core.Func, address: core.OpId, space: u16, bytes: u64) -> Place {
+    let l = linear(f, address)
+    let none = Place { area: .Absolute, base: address, at: l.add, bytes, space }
+    let Some(base) = l.base else { return none }
+    let plain = Place { area: .From, base, at: l.add, bytes, space }
+    if space != core.MEMORY { return plain }
+    match kind(f, base) {
+        .Frame { offset } => Place { area: .Frame, base, at: offset.to_u64() + l.add, bytes, space }
+        .Global { at } => if at.space == core.MEMORY {
+            Place { area: .Global, base, at: at.offset + l.add, bytes, space }
+        } else {
+            plain
+        }
+        _ => plain
+    }
+}
+
+/// Both offsets count from the same thing.
+priv fn comparable(f: core.Func, a: Place, b: Place) -> bool {
+    a.space == b.space && a.area == b.area && (a.area != .From || same(f, a.base, b.base))
+}
+
+/// How far b begins behind a, going round at the top of the address space.
+@overflow(wrap)
+priv fn distance(a: Place, b: Place) -> u64 { b.at - a.at }
+
+priv fn ranges_apart(a: Place, b: Place) -> bool { distance(a, b) >= a.bytes && distance(b, a) >= b.bytes }
+
+/// Which parts of the function's own stack only the function itself can reach: the slots whose address is used for
+/// nothing but loading and storing there.
+///
+/// Once a number has been added to the address of one slot, or it has been mixed with others in any way, no slot
+/// is taken to be private: whoever made the slots may not have seen how far such a pointer reaches.
+pub struct Private {
+    slots: Vec<core.Slot>
+}
+
+pub fn Private.of(f: core.Func) -> Private {
+    let escaped = Vec.filled(f.slots.len(), false)
+    let all = false
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let o = f.ops[id.index()]
+            for k in 0..o.args.len() {
+                let .Frame { offset } = kind(f, o.args[k]) else { continue }
+                let direct = k == 0 && (o.kind is .Load { .. } || o.kind is .Store { .. })
+                if direct { continue }
+                // Handed on as it is, it still points into its own slot.
+                all = all || !(o.kind is .Store { .. } | .Call { .. } | .Intrinsic { .. } | .Compare { .. } | .Return)
+                match slot_holding(f.slots, offset, 1) {
+                    .Some(i) => { escaped[i] = true }
+                    .None => { all = true }
+                }
+            }
+        }
+    }
+    let slots: Vec<core.Slot> = []
+    for i in 0..f.slots.len() {
+        if !all && !escaped[i] { slots.push(f.slots[i]) }
+    }
+    // Loads and stores know their place by its offset, so the list is searched by it.
+    slots.sort_unstable_by { a, b => a.offset.cmp(b.offset) }
+    Private { slots }
+}
+
+@overflow(wrap)
+priv fn inside(slot: core.Slot, offset: i64, bytes: u64) -> bool {
+    offset >= slot.offset && (offset - slot.offset).to_u64() < slot.size
+        && bytes <= slot.size - (offset - slot.offset).to_u64()
+}
+
+priv fn slot_holding(slots: Vec<core.Slot>, offset: i64, bytes: u64) -> Option<u64> {
+    for i in 0..slots.len() { if inside(slots[i], offset, bytes) { return .Some(i) } }
+    .None
+}
+
+priv fn Private.slot(p: Private, place: Place) -> Option<core.Slot> {
+    if place.area != .Frame { return .None }
+    let offset = place.at.to_i64()
+    // The last slot that starts at or before the offset.
+    let lo: u64 = 0
+    let hi = p.slots.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if p.slots[mid].offset <= offset { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 || !inside(p.slots[lo - 1], offset, place.bytes) { return .None }
+    .Some(p.slots[lo - 1])
+}
+
+priv fn Private.holds(p: Private, place: Place) -> bool { p.slot(place) is .Some(_) }
+
+/// Whether two accesses surely touch different bytes. Different address spaces do not tell: fs and gs are offsets
+/// from somewhere in the same memory.
+priv fn apart(f: core.Func, own: Private, a: Place, b: Place) -> bool {
+    if comparable(f, a, b) { return ranges_apart(a, b) }
+    // Nothing but the frame's own offsets leads into a slot whose address goes nowhere.
+    (own.holds(a) && b.area != .Frame) || (own.holds(b) && a.area != .Frame)
+}
+
+/// Memory that is known to hold a value.
+@derive(Copy)
+struct Known {
+    place: Place
+    value: core.OpId
+}
+
+/// More than this is rarely of use and costs a look at each store.
+const MOST_KNOWN: u64 = 32
+
+priv fn remember(mut known: Vec<Known>, place: Place, value: core.OpId) {
+    if known.len() >= MOST_KNOWN { let _ = known.remove(0) ?? Known { place, value } }
+    known.push(Known { place, value })
+}
+
+/// Takes the value of a load from what is known, if all its bytes are in one known piece.
+priv fn forward_load(mut f: core.Func, mut s: State, id: core.OpId, place: Place, known: Vec<Known>, big: bool) -> bool {
+    let k = known.len()
+    while k > 0 {
+        k -= 1
+        let have = known[k]
+        if !comparable(f, have.place, place) { continue }
+        let into = distance(have.place, place)
+        if into >= have.place.bytes || place.bytes > have.place.bytes - into { continue }
+        let value = have.value
+        let bits = width(f, id)
+        let held = width(f, value)
+        if kind(f, value) == core.Kind.Dead || held.to_u64() != 8 * have.place.bytes { return false }
+        if into == 0 && held == bits { return s.replace(mut f, id, value) }
+        let skipped = if big { have.place.bytes - into - place.bytes } else { into }
+        let from = (8 * skipped).to_u16()
+        return s.become(mut f, id, .Extract { from }, bits, [value])
+    }
+    false
+}
+
+/// The largest stretch whose ends are worked out; beyond it everything is taken to be written.
+const MOST_STRETCH: u64 = 0x1_0000_0000
+
+/// What FillMemory or CopyMemory writes: from to on, count times width bytes, upwards or downwards. Nothing if
+/// that is not known.
+@overflow(wrap)
+priv fn stretch(f: core.Func, to: core.OpId, count: core.OpId, backwards: core.OpId, width_bytes: u64) -> Option<Place> {
+    let n = const_of(f, count)?
+    let down = const_of(f, backwards)?
+    if n > MOST_STRETCH || width_bytes == 0 { return .None }
+    let place = place_of(f, to, core.MEMORY, n * width_bytes)
+    if down != 0 && n > 0 { place.at -= (n - 1) * width_bytes }
+    .Some(place)
+}
+
+/// Forgets what an operation may have written. written is the stretch, if it is known; otherwise only what
+/// nothing but the function's own loads and stores can reach is kept.
+priv fn forget(f: core.Func, own: Private, mut known: Vec<Known>, written: Option<Place>) {
+    match written {
+        .Some(place) => if place.bytes > 0 { known.retain { have => apart(f, own, have.place, place) } }
+        .None => known.retain { have => own.holds(have.place) }
+    }
+}
+
+/// A load right after a store or load of surely the same address, with nothing in between that might write there.
+/// It cannot fault where the earlier access did not.
+pub fn forward_pass(mut f: core.Func, mut s: State, big: bool) {
+    let own = Private.of(f)
+    let order = Order.of(f)
+    let left: Vec<Vec<Known>> = [[] for _ in 0..f.blocks.len()]
+    for b in order.blocks {
+        let known: Vec<Known> = []
+        // What one block knew holds at the start of the next only if there is no other way in.
+        if b != 0 && f.blocks[b].preds.len() == 1 && f.blocks[b].preds[0].index() != b {
+            for have in left[f.blocks[b].preds[0].index()] { known.push(have) }
+        }
+        for k in 0..f.blocks[b].ops.len() {
+            let id = f.blocks[b].ops[k]
+            let i = id.index()
+            match f.ops[i].kind {
+                .Load { space } => {
+                    let place = place_of(f, f.ops[i].args[0], space, f.ops[i].bits.to_u64() / 8)
+                    if !forward_load(mut f, mut s, id, place, known, big) { remember(mut known, place, id) }
+                }
+                .Store { space } => {
+                    let value = f.ops[i].args[1]
+                    let bytes = width(f, value).to_u64() / 8
+                    let place = place_of(f, f.ops[i].args[0], space, bytes)
+                    known.retain { have => apart(f, own, have.place, place) }
+                    remember(mut known, place, value)
+                }
+                // A call can write anything but the slots that it has no way to reach.
+                .Call { .. } => forget(f, own, mut known, .None)
+                .Intrinsic { index } => {
+                    if f.intrinsics[index.to_u64()].writes_memory { forget(f, own, mut known, .None) }
+                }
+                .FillMemory => {
+                    let bytes = width(f, f.ops[i].args[1]).to_u64() / 8
+                    let written = stretch(f, f.ops[i].args[0], f.ops[i].args[2], f.ops[i].args[3], bytes)
+                    forget(f, own, mut known, written)
+                }
+                .CopyMemory { bits } => {
+                    let written = stretch(f, f.ops[i].args[0], f.ops[i].args[2], f.ops[i].args[3], bits.to_u64() / 8)
+                    forget(f, own, mut known, written)
+                }
+                .Atomic { space, .. } => {
+                    let place = place_of(f, f.ops[i].args[0], space, f.ops[i].bits.to_u64() / 8)
+                    forget(f, own, mut known, .Some(place))
+                }
+                .CompareExchange { space } => {
+                    let place = place_of(f, f.ops[i].args[0], space, f.ops[i].bits.to_u64() / 8)
+                    forget(f, own, mut known, .Some(place))
+                }
+                _ => {}
+            }
+        }
+        left[b] = move known
+    }
+}
+
+/// The parts of the frame that some load reads, merged.
+priv fn loaded(f: core.Func) -> Vec<(i64, i64)> {
+    let ranges: Vec<(i64, i64)> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let o = f.ops[id.index()]
+            let .Load { space } = o.kind else { continue }
+            let place = place_of(f, o.args[0], space, o.bits.to_u64() / 8)
+            if place.area != .Frame { continue }
+            let at = place.at.to_i64()
+            ranges.push((at, at.checked_add(place.bytes.to_i64()) ?? 0x7fff_ffff_ffff_ffff))
+        }
+    }
+    ranges.sort_unstable_by { a, b => a.0.cmp(b.0) }
+    let merged: Vec<(i64, i64)> = []
+    for r in ranges {
+        let n = merged.len()
+        if n > 0 && r.0 <= merged[n - 1].1 {
+            if r.1 > merged[n - 1].1 { merged[n - 1].1 = r.1 }
+        } else {
+            merged.push(r)
+        }
+    }
+    merged
+}
+
+priv fn read_anywhere(merged: Vec<(i64, i64)>, place: Place) -> bool {
+    let start = place.at.to_i64()
+    let end = start.checked_add(place.bytes.to_i64()) ?? 0x7fff_ffff_ffff_ffff
+    let lo: u64 = 0
+    let hi = merged.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if merged[mid].1 <= start { lo = mid + 1 } else { hi = mid }
+    }
+    lo < merged.len() && merged[lo].0 < end
+}
+
+/// Removes a store into the function's own private slot whose bytes are never loaded, or are all written again
+/// before they are. The frame is gone when the function has returned.
+///
+/// Only loads are asked about reading: CopyMemory and the atomic operations read too, but a slot whose address
+/// is one of their operands is not private (Private.of), and no other address leads into a private one.
+pub fn dead_store_pass(mut f: core.Func, mut s: State) {
+    let own = Private.of(f)
+    let reads = loaded(f)
+    for b in 0..f.blocks.len() {
+        let later: Vec<Place> = []
+        let dead: Vec<core.OpId> = []
+        let k = f.blocks[b].ops.len()
+        while k > 0 {
+            k -= 1
+            let id = f.blocks[b].ops[k]
+            let o = f.ops[id.index()]
+            match o.kind {
+                .Load { space } => {
+                    let place = place_of(f, o.args[0], space, o.bits.to_u64() / 8)
+                    later.retain { w => w.area != place.area || ranges_apart(w, place) }
+                }
+                .Store { space } => {
+                    let bytes = width(f, o.args[1]).to_u64() / 8
+                    let place = place_of(f, o.args[0], space, bytes)
+                    let Some(slot) = own.slot(place) else { continue }
+                    // Only the function's own frame dies with it: offsets from 0 on belong to the caller.
+                    if slot.offset >= 0 || (0 - (slot.offset + 1)).to_u64() + 1 < slot.size { continue }
+                    let covered = false
+                    for w in later {
+                        let into = distance(w, place)
+                        covered = covered || (into < w.bytes && place.bytes <= w.bytes - into)
+                    }
+                    if covered || !read_anywhere(reads, place) {
+                        dead.push(id)
+                    } else if later.len() < MOST_KNOWN {
+                        later.push(place)
+                    }
+                }
+                _ => {}
+            }
+        }
+        for id in dead {
+            if !s.spend() { return }
+            s.kill(mut f, id)
+            s.note()
+        }
+    }
+}
+
+/// A load from memory that nothing can change is the value that lies there.
+pub fn constant_load_rule(im: core.Image, mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let i = id.index()
+    let .Load { space } = f.ops[i].kind else { return false }
+    let bits = f.ops[i].bits
+    if bits == 0 || bits > 64 || bits % 8 != 0 || space != core.MEMORY { return false }
+    let address = f.ops[i].args[0]
+    let at = match kind(f, address) {
+        .Global { at } => if at.space == core.MEMORY { at.offset } else { return false }
+        // In a program that can be loaded anywhere a number is not one of its addresses.
+        .Const { value } => if im.movable { return false } else { value }
+        _ => return false
+    }
+    let bytes = bits.to_u64() / 8
+    let place = core.Addr.at(at)
+    // An address of the program that the loader writes there can still be named.
+    if bits == im.arch.pointer_bits && im.pointer(place) is .Some(to) {
+        return s.become(mut f, id, .Global { at: to }, bits, [])
+    }
+    let Some(value) = im.constant(place, bytes) else { return false }
+    let value = if im.arch.big_endian { value.swap_bytes() >> (64 - 8 * bytes) } else { value }
+    s.become(mut f, id, .Const { value }, bits, [])
+}
+
+priv fn in_segment(im: core.Image, at: u64) -> bool { im.segment_of(core.Addr.at(at)) is .Some(_) }
+
+/// A constant that is used as an address and lies in the program names a place of the program. The new value, or
+/// nothing if the address is to stay as it is.
+priv fn as_global(im: core.Image, mut f: core.Func, mut s: State, id: core.OpId, a: core.OpId) -> Option<core.OpId> {
+    if width(f, a) != im.arch.pointer_bits { return .None }
+    if const_of(f, a) is .Some(v) {
+        if !in_segment(im, v) { return .None }
+        return .Some(s.make(mut f, id, .Global { at: core.Addr.at(v) }, im.arch.pointer_bits, []))
+    }
+    // An element of an array: something plus the array's start.
+    let (p, c) = with_const(f, a, .Add)?
+    if !in_segment(im, c) || kind(f, p) is .Global { .. } { return .None }
+    if kind(f, p) is .Frame { .. } { return .None }
+    let start = s.make(mut f, id, .Global { at: core.Addr.at(c) }, im.arch.pointer_bits, [])
+    .Some(s.make_binary(mut f, id, .Add, p, start))
+}
+
+/// Constant offsets move into Frame and Global, and constants that are addresses become Global.
+@overflow(wrap)
+pub fn address_rule(im: core.Image, mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let i = id.index()
+    // How many of the first operands are addresses.
+    let addresses: u64 = match f.ops[i].kind {
+        .Load { space } => if space == core.MEMORY { 1 } else { 0 }
+        .Store { space } => if space == core.MEMORY { 1 } else { 0 }
+        .Atomic { space, .. } => if space == core.MEMORY { 1 } else { 0 }
+        .CompareExchange { space } => if space == core.MEMORY { 1 } else { 0 }
+        .FillMemory => 1
+        .CopyMemory { .. } => 2
+        .Call { index } => if f.calls[index.to_u64()].to is .Value { 1 } else { 0 }
+        .JumpTo => 1
+        _ => 0
+    }
+    if addresses > 0 {
+        // In a program that can be loaded anywhere a number is not one of its addresses.
+        if im.movable { return false }
+        let changed = false
+        for k in 0..addresses {
+            let a = f.ops[i].args[k]
+            let Some(global) = as_global(im, mut f, mut s, id, a) else { continue }
+            if s.set_arg(mut f, id, k, global) { changed = true }
+        }
+        return changed
+    }
+    let Some((op, a, b)) = binary(f, id) else { return false }
+    if op != .Add && op != .Subtract { return false }
+    let Some(c) = const_of(f, b) else { return false }
+    let bits = width(f, id)
+    if bits != im.arch.pointer_bits || bits != 64 { return false }
+    let add = if op == .Add { c } else { 0 - c }
+    match kind(f, a) {
+        .Frame { offset } => {
+            let moved = (offset.to_u64() + add).to_i64()
+            s.become(mut f, id, .Frame { offset: moved }, 64, [])
+        }
+        .Global { at } => {
+            let moved = core.Addr { space: at.space, offset: at.offset + add }
+            // Only within the segment: a place outside it is not tied to where the program lies.
+            let Some(segment) = im.segment_of(at) else { return false }
+            let Some(other) = im.segment_of(moved) else { return false }
+            if other != segment { return false }
+            s.become(mut f, id, .Global { at: moved }, 64, [])
+        }
+        _ => false
+    }
+}
+
+/// So many warnings about numbers that look like addresses are enough.
+const MOST_ADDRESS_WARNINGS: u64 = 8
+
+/// Numbers that lie in the program and are not used as addresses here may still be addresses, of something that
+/// another function reads. Nothing is changed; the user is told.
+pub fn address_warnings(im: core.Image, mut f: core.Func) {
+    if im.movable { return }
+    let seen: Vec<u64> = []
+    let found: Vec<core.Warning> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            for a in f.ops[id.index()].args {
+                if seen.len() >= MOST_ADDRESS_WARNINGS { break }
+                if width(f, a) != im.arch.pointer_bits { continue }
+                let Some(v) = const_of(f, a) else { continue }
+                if !in_segment(im, v) || seen.contains(v) { continue }
+                seen.push(v)
+                let number = core.Bits.from_u64(v, 64).hex()
+                let text = "the number $number lies inside the program and may be an address; it is kept as a number"
+                found.push(core.Warning { at: place_in_code(f, id), text })
+            }
+        }
+    }
+    for w in found { f.warnings.push(w.clone()) }
+}
+
+/// The first instruction that an operation came from, or the start of the function.
+pub fn place_in_code(f: core.Func, id: core.OpId) -> core.Addr {
+    let source = f.ops[id.index()].source.index()
+    if source < f.sources.len() && f.sources[source].len() > 0 { f.sources[source][0] } else { f.entry }
+}

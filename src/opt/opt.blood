@@ -1,0 +1,169 @@
+/// The order in which the rules run.
+///
+/// One round goes over the whole function: the rules that look at single operations, from a list of those that may
+/// have something to do, then the passes that look at the graph or the memory. Rounds are repeated until nothing
+/// changes. Every change counts against a budget, and a value that gets a definition it had before stops all
+/// further work: the function is then as far as it got, which is still right, and carries a warning.
+namespace opt
+
+/// Far more than any function needs that settles at all.
+const MOST_ROUNDS: u32 = 24
+
+/// What happened during a simplification.
+pub struct Report {
+    /// How often each rule changed something, by Rule.index.
+    fired: Vec<u64>
+    steps: u64
+    rounds: u32
+    /// Why it stopped before nothing was left to do.
+    stopped: Option<str>
+    /// What core.verify said after the first change that broke the function, when asked to check.
+    broken: Vec<str>
+}
+
+/// Simplifies a function in stage Ssa; one in another stage is left alone. The image says what is constant memory
+/// and which numbers lie inside the program.
+pub fn simplify(im: core.Image, mut f: core.Func, rules: Rules) {
+    let _ = simplify_report(im, mut f, rules, false)
+}
+
+struct Run {
+    rules: Rules
+    /// Run core.verify after every change. Slow: for tests.
+    check: bool
+    broken: Vec<str>
+}
+
+/// simplify, telling what it did.
+pub fn simplify_report(im: core.Image, mut f: core.Func, rules: Rules, check: bool) -> Report {
+    if !(f.stage is .Ssa) || f.blocks.len() == 0 {
+        return Report { fired: Vec.filled(RULE_COUNT, 0u64), steps: 0, rounds: 0, stopped: .None, broken: [] }
+    }
+    let s = State.new(f)
+    s.learn_all(f)
+    let run = Run { rules, check, broken: [] }
+    let rounds = 0u32
+    loop {
+        s.changed = false
+        s.round_start = f.ops.len()
+        round(im, mut f, mut s, mut run)
+        rounds += 1
+        if !s.changed || s.stopped is .Some(_) || run.broken.len() > 0 { break }
+        if rounds >= MOST_ROUNDS {
+            s.stopped = .Some("simplification stopped: the function did not settle")
+            break
+        }
+    }
+    s.materialize(mut f)
+    if s.stopped is .Some(text) { f.warnings.push(core.Warning { at: f.entry, text: text.clone() }) }
+    if rules.address { address_warnings(im, mut f) }
+    Report { fired: s.fired.clone(), steps: s.steps, rounds, stopped: s.stopped.clone(), broken: run.broken.clone() }
+}
+
+/// Whether the rule is to run now. Sets what the state has to know about it.
+priv fn enter(f: core.Func, mut s: State, run: Run, rule: Rule) -> bool {
+    if s.stopped is .Some(_) || run.broken.len() > 0 || !run.rules.on(rule) { return false }
+    s.current = rule
+    s.fresh_from = f.ops.len()
+    true
+}
+
+/// Puts the function back in order after a pass, and checks it if asked to.
+priv fn leave(im: core.Image, mut f: core.Func, mut s: State, mut run: Run) {
+    s.materialize(mut f)
+    if !run.check || run.broken.len() > 0 { return }
+    let said = core.verify(f, im.arch)
+    if said.len() == 0 { return }
+    run.broken.push("after the rule ${s.current}")
+    for line in said { run.broken.push(line.clone()) }
+}
+
+priv fn round(im: core.Image, mut f: core.Func, mut s: State, mut run: Run) {
+    if enter(f, mut s, run, .Unreachable) {
+        unreachable_pass(mut f, mut s)
+        leave(im, mut f, mut s, mut run)
+    }
+    single(im, mut f, mut s, mut run)
+    if enter(f, mut s, run, .Branch) {
+        branch_pass(mut f, mut s)
+        leave(im, mut f, mut s, mut run)
+    }
+    if enter(f, mut s, run, .Unreachable) {
+        unreachable_pass(mut f, mut s)
+        leave(im, mut f, mut s, mut run)
+    }
+    if enter(f, mut s, run, .BranchCondition) {
+        branch_condition_pass(mut f, mut s)
+        leave(im, mut f, mut s, mut run)
+    }
+    if enter(f, mut s, run, .Blocks) {
+        block_pass(mut f, mut s)
+        leave(im, mut f, mut s, mut run)
+    }
+    if enter(f, mut s, run, .Forward) {
+        forward_pass(mut f, mut s, im.arch.big_endian)
+        leave(im, mut f, mut s, mut run)
+    }
+    if enter(f, mut s, run, .Subexpression) {
+        subexpression_pass(mut f, mut s)
+        leave(im, mut f, mut s, mut run)
+    }
+    if enter(f, mut s, run, .Narrow) {
+        let narrowed = narrow_pass(mut f, mut s)
+        leave(im, mut f, mut s, mut run)
+        if narrowed { s.learn_all(f) }
+    }
+    if enter(f, mut s, run, .DeadStore) {
+        dead_store_pass(mut f, mut s)
+        leave(im, mut f, mut s, mut run)
+    }
+    if enter(f, mut s, run, .Dead) {
+        dead_pass(mut f, mut s)
+        leave(im, mut f, mut s, mut run)
+    }
+}
+
+/// The rules that look at one operation and what it is made of, in the order they are tried.
+priv fn one_operation(im: core.Image, mut f: core.Func, mut s: State, run: Run, id: core.OpId) -> bool {
+    if enter(f, mut s, run, .Fold) && fold_rule(mut f, mut s, id) { return true }
+    if enter(f, mut s, run, .Trivial) && trivial_rule(mut f, mut s, id) { return true }
+    if enter(f, mut s, run, .Algebra) && algebra_rule(mut f, mut s, id) { return true }
+    if enter(f, mut s, run, .Address) && address_rule(im, mut f, mut s, id) { return true }
+    if enter(f, mut s, run, .ConstantLoad) && constant_load_rule(im, mut f, mut s, id) { return true }
+    if enter(f, mut s, run, .Casts) && casts_rule(mut f, mut s, id) { return true }
+    if enter(f, mut s, run, .Flags) && flags_rule(mut f, mut s, id) { return true }
+    if enter(f, mut s, run, .Compare) && compare_rule(mut f, mut s, id) { return true }
+    if enter(f, mut s, run, .Negation) && negation_rule(mut f, mut s, id) { return true }
+    if enter(f, mut s, run, .Select) && select_rule(mut f, mut s, id) { return true }
+    if enter(f, mut s, run, .Divide) && divide_rule(mut f, mut s, id) { return true }
+    if enter(f, mut s, run, .WideDivide) && wide_divide_rule(mut f, mut s, id) { return true }
+    if enter(f, mut s, run, .Constants) && constants_rule(mut f, mut s, id) { return true }
+    if enter(f, mut s, run, .Multiply) && multiply_rule(mut f, mut s, id) { return true }
+    if enter(f, mut s, run, .Abs) && abs_rule(mut f, mut s, id) { return true }
+    if enter(f, mut s, run, .Rotate) && rotate_rule(mut f, mut s, id) { return true }
+    if enter(f, mut s, run, .Extension) && extension_rule(mut f, mut s, id) { return true }
+    if enter(f, mut s, run, .ByteSwap) && byte_swap_rule(mut f, mut s, id) { return true }
+    enter(f, mut s, run, .KnownBits) && known_bits_rule(mut f, mut s, id)
+}
+
+priv fn single(im: core.Image, mut f: core.Func, mut s: State, mut run: Run) {
+    // The last one in is the first one out: values are looked at before what is made of them.
+    let b = f.blocks.len()
+    while b > 0 {
+        b -= 1
+        let k = f.blocks[b].ops.len()
+        while k > 0 {
+            k -= 1
+            s.push(f, f.blocks[b].ops[k])
+        }
+    }
+    while s.queue.try_pop() is .Some(id) {
+        s.queued[id.index()] = false
+        if f.ops[id.index()].kind == core.Kind.Dead { continue }
+        let changed = one_operation(im, mut f, mut s, run, id)
+        if changed && run.check { leave(im, mut f, mut s, mut run) }
+        if s.stopped is .Some(_) || run.broken.len() > 0 { break }
+    }
+    while s.queue.try_pop() is .Some(id) { s.queued[id.index()] = false }
+    leave(im, mut f, mut s, mut run)
+}

@@ -1,0 +1,587 @@
+/// Conditions as compilers compute them from flags, such as "sign xor overflow" or "zero or carry", become one
+/// comparison of the original two operands.
+///
+/// This works from what the flags of a - b mean and not from a list of instruction pairs. Every bit that the rule
+/// understands depends only on four facts about a and b: whether a < b without sign, whether a == b, whether
+/// a < b with sign, and whether a - b overflows as a signed number. (The sign of a - b is "less with sign" xor
+/// "overflows".) So a condition built from such bits is a function of those four facts: it is worked out for
+/// every combination that two numbers can have, and compared with the same table for each single comparison.
+/// Where two tables are equal, the condition and the comparison are equal for all a and b.
+namespace opt
+
+/// An operand of an atom: a constant or a value.
+@derive(Copy)
+struct Side {
+    id: core.OpId
+    value: Option<u64>
+}
+
+/// A comparison inside a condition.
+@derive(Copy)
+struct Atom {
+    op: core.Compare
+    left: Side
+    right: Side
+    width: u16
+    /// The operation that is this comparison, unless it is the top bit of left.
+    real: bool
+}
+
+@derive(Copy)
+enum Node {
+    Value { bit: bool }
+    Atom { index: u32 }
+    Not { a: u32 }
+    And { a: u32, b: u32 }
+    Or { a: u32, b: u32 }
+    Xor { a: u32, b: u32 }
+    Choose { c: u32, a: u32, b: u32 }
+}
+
+struct Condition {
+    nodes: Vec<Node>
+    atoms: Vec<Atom>
+}
+
+/// What an atom says about a and b.
+@derive(Copy, Eq)
+enum Says {
+    Equal, NotEqual, Below, BelowEqual, Above, AboveEqual, Less, LessEqual, Greater, GreaterEqual, Overflow,
+    Sign, SignOrZero, NoSign, NoSignNoZero, Never, Always,
+}
+
+/// One combination of the four facts, as bits of a number from 0 to 15.
+const BELOW: u64 = 1
+const EQUAL: u64 = 2
+const LESS: u64 = 4
+const OVERFLOWS: u64 = 8
+
+fn says(what: Says, state: u64) -> bool {
+    let below = state & BELOW != 0
+    let equal = state & EQUAL != 0
+    let less = state & LESS != 0
+    let overflows = state & OVERFLOWS != 0
+    let sign = less != overflows
+    match what {
+        .Equal => equal
+        .NotEqual => !equal
+        .Below => below
+        .BelowEqual => below || equal
+        .Above => !below && !equal
+        .AboveEqual => !below
+        .Less => less
+        .LessEqual => less || equal
+        .Greater => !less && !equal
+        .GreaterEqual => !less
+        .Overflow => overflows
+        .Sign => sign
+        .SignOrZero => sign || equal
+        .NoSign => !sign
+        .NoSignNoZero => !sign && !equal
+        .Never => false
+        .Always => true
+    }
+}
+
+@overflow(wrap)
+priv fn state_of(a: u64, b: u64, w: u16) -> u64 {
+    let state: u64 = 0
+    if a < b { state = state | BELOW }
+    if a == b { state = state | EQUAL }
+    if core.small_compare(.LessSigned, a, b, w) { state = state | LESS }
+    if core.small_compare(.SubtractOverflowsSigned, a, b, w) { state = state | OVERFLOWS }
+    state
+}
+
+/// The combinations that occur, as a set of bits: bit n is combination n.
+@overflow(wrap)
+priv fn occurring(b: Option<u64>, w: u16) -> u64 {
+    let found: u64 = 0
+    match b {
+        .Some(k) => {
+            // As a runs round the circle of numbers, each fact changes only at 0, at k, at the smallest signed
+            // number and where a - k starts to overflow. Those points and their neighbours show every case.
+            let m = core.low_mask(w)
+            let low = sign_bit(w)
+            for point in [0u64, k, low, k + low] {
+                for near in [point - 1, point, point + 1] { found = found | (1u64 << state_of(near & m, k, w)) }
+            }
+        }
+        .None => {
+            let all: [u64; 7] = [
+                EQUAL, BELOW | LESS, 0, BELOW, BELOW | OVERFLOWS, LESS, LESS | OVERFLOWS,
+            ]
+            for state in all { found = found | (1u64 << state) }
+        }
+    }
+    found
+}
+
+priv fn side(f: core.Func, v: core.OpId) -> Side { Side { id: v, value: const_of(f, v) } }
+
+priv fn side_is(f: core.Func, x: Side, y: Side) -> bool {
+    match (x.value, y.value) {
+        (.Some(a), .Some(b)) => a == b
+        (.None, .None) => same(f, x.id, y.id)
+        _ => false
+    }
+}
+
+fn Condition.node(mut c: Condition, node: Node) -> u32 {
+    c.nodes.push(node)
+    (c.nodes.len() - 1).to_u32()
+}
+
+fn Condition.atom(mut c: Condition, atom: Atom) -> u32 {
+    let index = c.atoms.len().to_u32()
+    c.atoms.push(atom)
+    c.node(.Atom { index })
+}
+
+/// Reads the condition in the one-bit value v. Nothing if a part of it is something else.
+fn Condition.read(mut c: Condition, f: core.Func, v: core.OpId, depth: u32) -> Option<u32> {
+    if depth == 0 || c.nodes.len() > 24 || width(f, v) != 1 { return .None }
+    let o = f.ops[v.index()]
+    let d = depth - 1
+    match o.kind {
+        .Const { value } => .Some(c.node(.Value { bit: value != 0 }))
+        .Unary { op } => {
+            if op != .Not { return .None }
+            let a = c.read(f, o.args[0], d)?
+            .Some(c.node(.Not { a }))
+        }
+        .Binary { op } => {
+            if op != .And && op != .Or && op != .Xor { return .None }
+            let a = c.read(f, o.args[0], d)?
+            let b = c.read(f, o.args[1], d)?
+            let node: Node = if op == .And { .And { a, b } } else if op == .Or { .Or { a, b } } else { .Xor { a, b } }
+            .Some(c.node(node))
+        }
+        .Select => {
+            let s = c.read(f, o.args[0], d)?
+            let a = c.read(f, o.args[1], d)?
+            let b = c.read(f, o.args[2], d)?
+            .Some(c.node(.Choose { c: s, a, b }))
+        }
+        .Compare { op } => {
+            let w = width(f, o.args[0])
+            // Two flags compared are a xor of them.
+            if w == 1 && (op == .Equal || op == .NotEqual) {
+                let a = c.read(f, o.args[0], d)?
+                let b = c.read(f, o.args[1], d)?
+                let x = c.node(.Xor { a, b })
+                return .Some(if op == .Equal { c.node(.Not { a: x }) } else { x })
+            }
+            if w > 64 { return .None }
+            .Some(c.atom(Atom { op, left: side(f, o.args[0]), right: side(f, o.args[1]), width: w, real: true }))
+        }
+        .Extract { from } => {
+            let a = o.args[0]
+            let w = width(f, a)
+            if w > 64 || w < 2 || from + 1 != w { return .None }
+            let zero = Side { id: a, value: .Some(0) }
+            .Some(c.atom(Atom { op: .LessSigned, left: side(f, a), right: zero, width: w, real: false }))
+        }
+        _ => .None
+    }
+}
+
+/// Whether v is a - b.
+@overflow(wrap)
+priv fn is_difference(f: core.Func, v: core.OpId, a: core.OpId, b: Side) -> bool {
+    match b.value {
+        .Some(k) => {
+            let x = linear(f, v)
+            let y = linear(f, a)
+            same_base(f, x.base, y.base) && x.add == ((y.add - k) & core.low_mask(width(f, a)))
+        }
+        .None => match operands(f, v, .Subtract) {
+            .Some((p, q)) => same(f, p, a) && same(f, q, b.id)
+            .None => false
+        }
+    }
+}
+
+/// The meaning of an atom for the pair a, b, if it has one.
+@overflow(wrap)
+priv fn meaning(f: core.Func, atom: Atom, a: core.OpId, b: Side) -> Option<Says> {
+    let w = atom.width
+    if w != width(f, a) { return .None }
+    let left = atom.left
+    let right = atom.right
+    let op = atom.op
+    let first = Side { id: a, value: const_of(f, a) }
+    if side_is(f, left, first) && side_is(f, right, b) {
+        match op {
+            .Equal => return .Some(.Equal)
+            .NotEqual => return .Some(.NotEqual)
+            .LessUnsigned => return .Some(.Below)
+            .LessEqualUnsigned => return .Some(.BelowEqual)
+            .LessSigned => return .Some(.Less)
+            .LessEqualSigned => return .Some(.LessEqual)
+            .SubtractOverflowsSigned => return .Some(.Overflow)
+            .AddOverflowsUnsigned | .AddOverflowsSigned | .MultiplyOverflowsUnsigned
+                | .MultiplyOverflowsSigned => {}
+        }
+    }
+    if side_is(f, left, b) && side_is(f, right, first) {
+        match op {
+            .Equal => return .Some(.Equal)
+            .NotEqual => return .Some(.NotEqual)
+            .LessUnsigned => return .Some(.Above)
+            .LessEqualUnsigned => return .Some(.AboveEqual)
+            .LessSigned => return .Some(.Greater)
+            .LessEqualSigned => return .Some(.GreaterEqual)
+            .SubtractOverflowsSigned | .AddOverflowsUnsigned | .AddOverflowsSigned | .MultiplyOverflowsUnsigned
+                | .MultiplyOverflowsSigned => {}
+        }
+    }
+    // a + c overflows exactly when a - (-c) does, if -c is a number of the same kind.
+    if (op == .AddOverflowsSigned || op == .AddOverflowsUnsigned) && left.value is .None && same(f, left.id, a)
+        && right.value is .Some(c) && b.value is .Some(k) && k == negate_at(c, w) {
+        if op == .AddOverflowsSigned && c != sign_bit(w) { return .Some(.Overflow) }
+        // a + c carries exactly when a >= -c without sign, for c other than 0.
+        if op == .AddOverflowsUnsigned && c != 0 { return .Some(.AboveEqual) }
+    }
+    // Tests of the difference against zero.
+    if right.value is .Some(0) && left.value is .None && is_difference(f, left.id, a, b) {
+        match op {
+            .Equal | .LessEqualUnsigned => return .Some(.Equal)
+            .NotEqual => return .Some(.NotEqual)
+            .LessSigned => return .Some(.Sign)
+            .LessEqualSigned => return .Some(.SignOrZero)
+            .LessUnsigned => return .Some(.Never)
+            .SubtractOverflowsSigned | .AddOverflowsUnsigned | .AddOverflowsSigned | .MultiplyOverflowsUnsigned
+                | .MultiplyOverflowsSigned => {}
+        }
+    }
+    if left.value is .Some(0) && right.value is .None && is_difference(f, right.id, a, b) {
+        match op {
+            .Equal => return .Some(.Equal)
+            .NotEqual | .LessUnsigned => return .Some(.NotEqual)
+            .LessSigned => return .Some(.NoSignNoZero)
+            .LessEqualSigned => return .Some(.NoSign)
+            .LessEqualUnsigned => return .Some(.Always)
+            .SubtractOverflowsSigned | .AddOverflowsUnsigned | .AddOverflowsSigned | .MultiplyOverflowsUnsigned
+                | .MultiplyOverflowsSigned => {}
+        }
+    }
+    // x == c says a == b whenever x - c is a - b.
+    if (op == .Equal || op == .NotEqual) && b.value is .Some(k) && right.value is .Some(c) && left.value is .None {
+        let x = linear(f, left.id)
+        let y = linear(f, a)
+        if same_base(f, x.base, y.base) && ((x.add - c) & core.low_mask(w)) == ((y.add - k) & core.low_mask(w)) {
+            return .Some(if op == .Equal { .Equal } else { .NotEqual })
+        }
+    }
+    .None
+}
+
+/// The value of the condition, given those of its atoms.
+priv fn holds(c: Condition, atoms: Vec<bool>, root: u32, mut values: Vec<bool>) -> bool {
+    values.clear()
+    for node in c.nodes {
+        let v = match node {
+            .Value { bit } => bit
+            .Atom { index } => atoms[index.to_u64()]
+            .Not { a } => !values[a.to_u64()]
+            .And { a, b } => values[a.to_u64()] && values[b.to_u64()]
+            .Or { a, b } => values[a.to_u64()] || values[b.to_u64()]
+            .Xor { a, b } => values[a.to_u64()] != values[b.to_u64()]
+            .Choose { c: s, a, b } => if values[s.to_u64()] { values[a.to_u64()] } else { values[b.to_u64()] }
+        }
+        values.push(v)
+    }
+    values[root.to_u64()]
+}
+
+/// An atom as a test of (x + add) against a constant: op(x + add, c), or op(c, x + add).
+@derive(Copy)
+struct Probe {
+    op: core.Compare
+    add: u64
+    c: u64
+    turned: bool
+}
+
+/// The atoms as tests of one value against constants, if they all are.
+priv fn probes(f: core.Func, c: Condition) -> Option<(core.OpId, Vec<Probe>)> {
+    let found: Vec<Probe> = []
+    let subject: Option<core.OpId> = .None
+    for atom in c.atoms {
+        let turned = atom.left.value is .Some(_)
+        let other = if turned { atom.right } else { atom.left }
+        let fixed = if turned { atom.left } else { atom.right }
+        if other.value is .Some(_) { return .None }
+        let k = fixed.value?
+        let l = linear(f, other.id)
+        let x = l.base?
+        if width(f, x) != atom.width { return .None }
+        match subject {
+            .Some(seen) => if !same(f, seen, x) { return .None }
+            .None => { subject = .Some(x) }
+        }
+        found.push(Probe { op: atom.op, add: l.add, c: k, turned })
+    }
+    let x = subject?
+    .Some((x, move found))
+}
+
+/// Values of x such that every test is constant from one of them to the next: each place where a test can change,
+/// and its two neighbours. Sorted, without repeats.
+@overflow(wrap)
+priv fn breakpoints(tests: Vec<Probe>, w: u16) -> Vec<u64> {
+    let m = core.low_mask(w)
+    let low = sign_bit(w)
+    let points: Vec<u64> = [0u64, m, low, low - 1]
+    for t in tests {
+        for p in [0u64, t.c, t.c + 1, low, t.c + low, 0 - t.c, low - t.c] {
+            let at = p - t.add
+            points.push((at - 1) & m)
+            points.push(at & m)
+            points.push((at + 1) & m)
+        }
+    }
+    points.sort_unstable()
+    let out: Vec<u64> = []
+    for p in points {
+        if out.len() == 0 || out[out.len() - 1] != p { out.push(p) }
+    }
+    out
+}
+
+/// One comparison of x with a constant.
+@derive(Copy)
+struct Single {
+    op: core.Compare
+    k: u64
+    turned: bool
+}
+
+/// The comparison that is true for exactly the points where the condition is, if the points are in the order of
+/// this kind of comparison and change only once. original are the constants that the program compared with.
+@overflow(wrap)
+priv fn ordered(points: Vec<u64>, truth: Vec<bool>, signed: bool, original: Vec<u64>, w: u16) -> Option<Single> {
+    let flip = if signed { sign_bit(w) } else { 0 }
+    let order: Vec<(u64, bool)> = []
+    for i in 0..points.len() { order.push((points[i] ^ flip, truth[i])) }
+    order.sort_unstable_by { a, b => a.0.cmp(b.0) }
+    let change: Option<u64> = .None
+    for i in 1..order.len() {
+        if order[i].1 == order[i - 1].1 { continue }
+        if change is .Some(_) { return .None }
+        change = .Some(order[i].0 ^ flip)
+    }
+    // The first value for which the answer is the other one.
+    let k = change?
+    let m = core.low_mask(w)
+    let below = (k - 1) & m
+    let loose = original.contains(below) && !original.contains(k)
+    let less: core.Compare = if signed { .LessSigned } else { .LessUnsigned }
+    let at_most: core.Compare = if signed { .LessEqualSigned } else { .LessEqualUnsigned }
+    if order[0].1 {
+        // x < k, or x <= k - 1.
+        .Some(if loose {
+            Single { op: at_most, k: below, turned: false }
+        } else {
+            Single { op: less, k, turned: false }
+        })
+    } else if original.contains(k) && !original.contains(below) {
+        // k <= x.
+        .Some(Single { op: at_most, k, turned: true })
+    } else {
+        // k - 1 < x.
+        .Some(Single { op: less, k: below, turned: true })
+    }
+}
+
+/// A condition made of tests of one value against constants, such as "below 5 or equal to 5", as one test if it is
+/// one. Every test is constant between two breakpoints, so agreeing on those is agreeing everywhere.
+@overflow(wrap)
+priv fn about_one_value(mut f: core.Func, mut s: State, id: core.OpId, c: Condition, root: u32) -> bool {
+    let Some((x, tests)) = probes(f, c) else { return false }
+    let w = width(f, x)
+    let points = breakpoints(tests, w)
+    let m = core.low_mask(w)
+    let truth: Vec<bool> = []
+    let atoms: Vec<bool> = []
+    let values: Vec<bool> = []
+    let yes: u64 = 0
+    for p in points {
+        atoms.clear()
+        for t in tests {
+            let y = (p + t.add) & m
+            let (left, right) = if t.turned { (t.c, y) } else { (y, t.c) }
+            atoms.push(core.small_compare(t.op, left, right, w))
+        }
+        let v = holds(c, atoms, root, mut values)
+        if v { yes += 1 }
+        truth.push(v)
+    }
+    if yes == 0 { return to_constant(mut f, mut s, id, 0) }
+    if yes == points.len() { return to_constant(mut f, mut s, id, 1) }
+    // One test as it stands is left to the rules for comparisons, or the two would undo each other.
+    if c.nodes.len() == 1 && c.atoms[0].real && tests[0].add == 0 { return false }
+    let single: Option<Single> = if yes == 1 || yes + 1 == points.len() {
+        let wanted = yes == 1
+        let at: u64 = 0
+        while truth[at] != wanted { at += 1 }
+        let op: core.Compare = if wanted { .Equal } else { .NotEqual }
+        .Some(Single { op, k: points[at], turned: false })
+    } else {
+        let original = [(t.c - t.add) & m for t in tests]
+        match ordered(points, truth, false, original, w) {
+            .Some(found) => .Some(found)
+            .None => ordered(points, truth, true, original, w)
+        }
+    }
+    let Some(found) = single else { return false }
+    let k = s.constant(mut f, id, w, found.k)
+    let (a, b) = if found.turned { (k, x) } else { (x, k) }
+    s.become(mut f, id, .Compare { op: found.op }, 1, [a, b])
+}
+
+/// The set of combinations, among those that occur, for which the condition is 1.
+priv fn table(c: Condition, meanings: [Says], root: u32, occur: u64) -> u64 {
+    let result: u64 = 0
+    let values: Vec<bool> = []
+    for state in 0..16u64 {
+        if occur & (1u64 << state) == 0 { continue }
+        values.clear()
+        for node in c.nodes {
+            let v = match node {
+                .Value { bit } => bit
+                .Atom { index } => says(meanings[index.to_u64()], state)
+                .Not { a } => !values[a.to_u64()]
+                .And { a, b } => values[a.to_u64()] && values[b.to_u64()]
+                .Or { a, b } => values[a.to_u64()] || values[b.to_u64()]
+                .Xor { a, b } => values[a.to_u64()] != values[b.to_u64()]
+                .Choose { c: s, a, b } => if values[s.to_u64()] { values[a.to_u64()] } else { values[b.to_u64()] }
+            }
+            values.push(v)
+        }
+        if values[root.to_u64()] { result = result | (1u64 << state) }
+    }
+    result
+}
+
+/// The pairs that an atom could be about. Operands that were subtracted come first: they are the originals.
+@overflow(wrap)
+priv fn pairs(f: core.Func, c: Condition) -> Vec<(core.OpId, Side)> {
+    let found: Vec<(core.OpId, Side)> = []
+    for atom in c.atoms {
+        if atom.right.value is .Some(0) && atom.left.value is .None {
+            let v = atom.left.id
+            if operands(f, v, .Subtract) is .Some((p, q)) && const_of(f, p) is .None {
+                found.push((p, side(f, q)))
+            }
+            if with_const(f, v, .Add) is .Some((p, k)) {
+                found.push((p, Side { id: arg(f, v, 1), value: .Some(negate_at(k, atom.width)) }))
+            }
+        }
+    }
+    for atom in c.atoms {
+        let adds = atom.op == .AddOverflowsSigned || atom.op == .AddOverflowsUnsigned
+        if atom.left.value is .None {
+            if adds && atom.right.value is .Some(k) {
+                found.push((atom.left.id, Side { id: atom.right.id, value: .Some(negate_at(k, atom.width)) }))
+            }
+            found.push((atom.left.id, atom.right))
+        } else if atom.right.value is .None {
+            found.push((atom.right.id, atom.left))
+        }
+    }
+    found
+}
+
+/// The single comparisons, the simplest first.
+priv fn choices() -> [Says; 13] {
+    [
+        .Never, .Always, .Equal, .NotEqual, .Less, .LessEqual, .Greater, .GreaterEqual, .Below, .BelowEqual,
+        .Above, .AboveEqual, .Overflow,
+    ]
+}
+
+/// The side as an operand: constants are made anew, since the one in the atom may have another value.
+priv fn operand(mut f: core.Func, mut s: State, id: core.OpId, x: Side, bits: u16) -> core.OpId {
+    match x.value {
+        .Some(v) => if const_of(f, x.id) is .Some(have) && have == v && width(f, x.id) == bits {
+            x.id
+        } else {
+            s.constant(mut f, id, bits, v)
+        }
+        .None => x.id
+    }
+}
+
+priv fn write(mut f: core.Func, mut s: State, id: core.OpId, what: Says, a: core.OpId, b: Side) -> bool {
+    if what == .Never || what == .Always { return to_constant(mut f, mut s, id, if what == .Always { 1 } else { 0 }) }
+    let other = operand(mut f, mut s, id, b, width(f, a))
+    let (op, x, y): (core.Compare, core.OpId, core.OpId) = match what {
+        .Equal => (.Equal, a, other)
+        .NotEqual => (.NotEqual, a, other)
+        .Below => (.LessUnsigned, a, other)
+        .BelowEqual => (.LessEqualUnsigned, a, other)
+        .Above => (.LessUnsigned, other, a)
+        .AboveEqual => (.LessEqualUnsigned, other, a)
+        .Less => (.LessSigned, a, other)
+        .LessEqual => (.LessEqualSigned, a, other)
+        .Greater => (.LessSigned, other, a)
+        .GreaterEqual => (.LessEqualSigned, other, a)
+        .Overflow => (.SubtractOverflowsSigned, a, other)
+        .Sign | .SignOrZero | .NoSign | .NoSignNoZero | .Never | .Always => return false
+    }
+    s.become(mut f, id, .Compare { op }, 1, [x, y])
+}
+
+pub fn flags_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    if width(f, id) != 1 { return false }
+    // The top bit of a value says whether it is negative.
+    if kind(f, id) is .Extract { from } {
+        let a = arg(f, id, 0)
+        let w = width(f, a)
+        if w > 64 || w < 2 || from + 1 != w { return false }
+        let zero = s.constant(mut f, id, w, 0)
+        return s.become(mut f, id, .Compare { op: .LessSigned }, 1, [a, zero])
+    }
+    let c = Condition { nodes: [], atoms: [] }
+    let Some(root) = c.read(f, id, 8) else { return false }
+    if c.atoms.len() == 0 { return false }
+    if about_one_value(mut f, mut s, id, c, root) { return true }
+    // A single comparison that is already about two values stays as it is, unless it can be seen through.
+    let alone = c.nodes.len() == 1
+    let meanings: Vec<Says> = []
+    for pair in pairs(f, c) {
+        let (a, b) = pair
+        meanings.clear()
+        for atom in c.atoms {
+            match meaning(f, atom, a, b) {
+                .Some(what) => meanings.push(what)
+                .None => break
+            }
+        }
+        if meanings.len() != c.atoms.len() { continue }
+        let occur = occurring(b.value, width(f, a))
+        let want = table(c, meanings.view_of(), root, occur)
+        for what in choices() {
+            let have: u64 = states_of(what, occur)
+            if have != want { continue }
+            if alone {
+                let atom = c.atoms[0]
+                let direct = atom.left.value is .None && same(f, atom.left.id, a) && side_is(f, atom.right, b)
+                if direct && what != .Never && what != .Always { break }
+            }
+            if write(mut f, mut s, id, what, a, b) { return true }
+            break
+        }
+    }
+    false
+}
+
+priv fn states_of(what: Says, occur: u64) -> u64 {
+    let result: u64 = 0
+    for state in 0..16u64 {
+        if occur & (1u64 << state) != 0 && says(what, state) { result = result | (1u64 << state) }
+    }
+    result
+}

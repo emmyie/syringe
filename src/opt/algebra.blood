@@ -1,0 +1,252 @@
+/// Identities of arithmetic and logic. Each holds for every value of the width, so also for undefined ones: both
+/// uses of one operation see the same value, which is why x ^ x is 0 even then.
+namespace opt
+
+/// Makes id the constant value, if it is narrow enough to be one.
+pub fn to_constant(mut f: core.Func, mut s: State, id: core.OpId, value: u64) -> bool {
+    let bits = f.ops[id.index()].bits
+    if bits > 64 { return false }
+    s.become(mut f, id, .Const { value: value & core.low_mask(bits) }, bits, [])
+}
+
+pub fn to_binary(mut f: core.Func, mut s: State, id: core.OpId, op: core.Binary, a: core.OpId, b: core.OpId) -> bool {
+    let bits = f.ops[id.index()].bits
+    s.become(mut f, id, .Binary { op }, bits, [a, b])
+}
+
+/// (a op constant), with the constant made in front of id.
+pub fn to_binary_const(mut f: core.Func, mut s: State, id: core.OpId, op: core.Binary, a: core.OpId, value: u64) -> bool {
+    let bits = f.ops[id.index()].bits
+    let c = s.constant(mut f, id, bits, value)
+    to_binary(mut f, mut s, id, op, a, c)
+}
+
+pub fn to_unary(mut f: core.Func, mut s: State, id: core.OpId, op: core.Unary, a: core.OpId) -> bool {
+    let bits = f.ops[id.index()].bits
+    s.become(mut f, id, .Unary { op }, bits, [a])
+}
+
+fn commutes(op: core.Binary) -> bool {
+    op == .Add || op == .Multiply || op == .And || op == .Or || op == .Xor
+}
+
+pub fn algebra_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let o = f.ops[id.index()]
+    match o.kind {
+        .Binary { op } => binary_identity(mut f, mut s, id, op)
+        .Unary { op } => {
+            // Doing it twice gives the value back.
+            let a = o.args[0]
+            if op == .CountOnes || op == .LeadingZeros || op == .TrailingZeros { return false }
+            match unary(f, a, op) {
+                .Some(x) => s.replace(mut f, id, x)
+                .None => false
+            }
+        }
+        .Compare { op } => {
+            let a = o.args[0]
+            let b = o.args[1]
+            if !same(f, a, b) { return false }
+            match op {
+                .Equal | .LessEqualUnsigned | .LessEqualSigned => to_constant(mut f, mut s, id, 1)
+                .NotEqual | .LessUnsigned | .LessSigned | .SubtractOverflowsSigned => to_constant(mut f, mut s, id, 0)
+                .AddOverflowsUnsigned | .AddOverflowsSigned | .MultiplyOverflowsUnsigned
+                    | .MultiplyOverflowsSigned => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn binary_identity(mut f: core.Func, mut s: State, id: core.OpId, op: core.Binary) -> bool {
+    let a = arg(f, id, 0)
+    let b = arg(f, id, 1)
+    let w = width(f, id)
+    if commutes(op) && const_of(f, a) is .Some(_) && const_of(f, b) is .None {
+        return to_binary(mut f, mut s, id, op, b, a)
+    }
+    let c = const_of(f, b)
+    let all = core.low_mask(w)
+    let zero = c is .Some(x) && x == 0
+    let ones = w <= 64 && c is .Some(x) && x == all
+    let one = c is .Some(x) && x == 1
+    let equal = same(f, a, b)
+    match op {
+        .Add => {
+            if zero { return s.replace(mut f, id, a) }
+            if unary(f, b, .Negate) is .Some(y) { return to_binary(mut f, mut s, id, .Subtract, a, y) }
+            if unary(f, a, .Negate) is .Some(y) { return to_binary(mut f, mut s, id, .Subtract, b, y) }
+            if one && unary(f, a, .Not) is .Some(y) { return to_unary(mut f, mut s, id, .Negate, y) }
+            false
+        }
+        .Subtract => {
+            if zero { return s.replace(mut f, id, a) }
+            if equal { return to_constant(mut f, mut s, id, 0) }
+            if is_const(f, a, 0) { return to_unary(mut f, mut s, id, .Negate, b) }
+            if unary(f, b, .Negate) is .Some(y) { return to_binary(mut f, mut s, id, .Add, a, y) }
+            false
+        }
+        .Multiply => {
+            if zero { return to_constant(mut f, mut s, id, 0) }
+            if one { return s.replace(mut f, id, a) }
+            if ones { return to_unary(mut f, mut s, id, .Negate, a) }
+            false
+        }
+        .And => {
+            if zero { return to_constant(mut f, mut s, id, 0) }
+            if ones || equal { return s.replace(mut f, id, a) }
+            if unary(f, b, .Not) is .Some(y) && same(f, a, y) { return to_constant(mut f, mut s, id, 0) }
+            false
+        }
+        .Or => {
+            if zero || equal { return s.replace(mut f, id, a) }
+            if ones { return to_constant(mut f, mut s, id, all) }
+            false
+        }
+        .Xor => {
+            if zero { return s.replace(mut f, id, a) }
+            if equal { return to_constant(mut f, mut s, id, 0) }
+            if ones { return to_unary(mut f, mut s, id, .Not, a) }
+            false
+        }
+        .ShiftLeft | .ShiftRight | .ShiftRightSigned => {
+            if zero || is_const(f, a, 0) { return s.replace(mut f, id, a) }
+            let Some(by) = c else { return false }
+            if by < w.to_u64() { return false }
+            if op != .ShiftRightSigned { return to_constant(mut f, mut s, id, 0) }
+            // Every amount from width - 1 on leaves copies of the top bit.
+            if width(f, b) > 64 { return false }
+            to_binary_const(mut f, mut s, id, op, a, w.to_u64() - 1)
+        }
+        .RotateLeft | .RotateRight => {
+            if is_const(f, a, 0) { return s.replace(mut f, id, a) }
+            let Some(by) = c else { return false }
+            if by % w.to_u64() == 0 { return s.replace(mut f, id, a) }
+            if by < w.to_u64() { return false }
+            to_binary_const(mut f, mut s, id, op, a, by % w.to_u64())
+        }
+        .DivideUnsigned => if one { s.replace(mut f, id, a) } else { false }
+        .RemainderUnsigned => if one { to_constant(mut f, mut s, id, 0) } else { false }
+        // At width 1 the pattern 1 is the number -1.
+        .DivideSigned => if one && w > 1 { s.replace(mut f, id, a) } else { false }
+        .RemainderSigned => if one && w > 1 { to_constant(mut f, mut s, id, 0) } else { false }
+    }
+}
+
+/// base + k, written the way C would say it: x - 5 and not x + 0xfffffffb.
+priv fn to_offset(mut f: core.Func, mut s: State, id: core.OpId, base: core.OpId, k: u64) -> bool {
+    let w = width(f, id)
+    let k = k & core.low_mask(w)
+    if k == 0 { return s.replace(mut f, id, base) }
+    let negative = k & sign_bit(w) != 0 && k != sign_bit(w)
+    let op: core.Binary = if negative { .Subtract } else { .Add }
+    let value = if negative { negate_at(k, w) } else { k }
+    if operands(f, id, op) is .Some((a, b)) && a == base && is_const(f, b, value) { return false }
+    to_binary_const(mut f, mut s, id, op, base, value)
+}
+
+@overflow(wrap)
+pub fn negate_at(value: u64, width: u16) -> u64 { (0u64 - value) & core.low_mask(width) }
+
+@overflow(wrap)
+pub fn constants_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let Some((op, a, b)) = binary(f, id) else { return false }
+    let w = width(f, id)
+    if w > 64 { return false }
+    // c - (x + d)  is  (c - d) - x
+    if op == .Subtract && const_of(f, a) is .Some(c) && const_of(f, b) is .None {
+        let l = linear(f, b)
+        let Some(base) = l.base else { return false }
+        if base == b { return false }
+        let value = s.constant(mut f, id, w, c - l.add)
+        return to_binary(mut f, mut s, id, .Subtract, value, base)
+    }
+    let Some(c) = const_of(f, b) else { return false }
+    match op {
+        .Add | .Subtract => {
+            let add = if op == .Add { c } else { 0 - c }
+            // (d - x) + c  is  (d + c) - x
+            if operands(f, a, .Subtract) is .Some((p, q)) && const_of(f, p) is .Some(d) && const_of(f, q) is .None {
+                let value = s.constant(mut f, id, w, d + add)
+                return to_binary(mut f, mut s, id, .Subtract, value, q)
+            }
+            let l = linear(f, a)
+            let Some(base) = l.base else { return false }
+            to_offset(mut f, mut s, id, base, l.add + add)
+        }
+        .And | .Or | .Xor | .Multiply => {
+            let Some((x, d)) = with_const(f, a, op) else { return false }
+            let done = core.small_binary(op, c, d, w)
+            if done is .Ok(both) { return to_binary_const(mut f, mut s, id, op, x, both) }
+            false
+        }
+        .ShiftLeft | .ShiftRight | .ShiftRightSigned => {
+            if op == .ShiftRight && c == w.to_u64() - 1 && with_const(f, a, .ShiftRightSigned) is .Some((x, _)) {
+                // The top bit of x is the top bit of x shifted right with its sign.
+                return to_binary(mut f, mut s, id, .ShiftRight, x, b)
+            }
+            let Some((x, d)) = with_const(f, a, op) else { return false }
+            let width = w.to_u64()
+            let sum = std.num.min(c, width) + std.num.min(d, width)
+            if sum < width { return to_binary_const(mut f, mut s, id, op, x, sum) }
+            if op == .ShiftRightSigned { return to_binary_const(mut f, mut s, id, op, x, width - 1) }
+            to_constant(mut f, mut s, id, 0)
+        }
+        .DivideUnsigned | .DivideSigned | .RemainderUnsigned | .RemainderSigned | .RotateLeft
+            | .RotateRight => false
+    }
+}
+
+/// v as base * factor, at v's width: x << 3 is 8 times x.
+priv fn term(f: core.Func, v: core.OpId) -> (core.OpId, u64, bool) {
+    if with_const(f, v, .Multiply) is .Some((x, c)) { return (x, c, true) }
+    if with_const(f, v, .ShiftLeft) is .Some((x, c)) && c < width(f, v).to_u64() && c < 64 {
+        return (x, 1u64 << c, true)
+    }
+    (v, 1, false)
+}
+
+priv fn to_product(mut f: core.Func, mut s: State, id: core.OpId, base: core.OpId, factor: u64) -> bool {
+    let w = width(f, id)
+    let factor = factor & core.low_mask(w)
+    if factor == 0 { return to_constant(mut f, mut s, id, 0) }
+    if factor == 1 { return s.replace(mut f, id, base) }
+    to_binary_const(mut f, mut s, id, .Multiply, base, factor)
+}
+
+/// Multiplication by a constant that a compiler wrote as shifts and additions. x*a + x*b is x*(a+b) in the
+/// ring of numbers modulo 2 to the width, whatever x is.
+@overflow(wrap)
+pub fn multiply_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    if width(f, id) > 64 { return false }
+    // -(x * c) is x * -c.
+    if unary(f, id, .Negate) is .Some(product) {
+        let (x, k, scaled) = term(f, product)
+        return scaled && to_product(mut f, mut s, id, x, 0 - k)
+    }
+    let Some((op, a, b)) = binary(f, id) else { return false }
+    match op {
+        .Add | .Subtract => {
+            let (x, i, scaled_a) = term(f, a)
+            let (y, j, scaled_b) = term(f, b)
+            if !(scaled_a || scaled_b) || !same(f, x, y) { return false }
+            to_product(mut f, mut s, id, x, if op == .Add { i + j } else { i - j })
+        }
+        .ShiftLeft => {
+            let Some(c) = const_of(f, b) else { return false }
+            if c >= width(f, id).to_u64() { return false }
+            // (-x) << c is x * -(1 << c).
+            if unary(f, a, .Negate) is .Some(x) { return to_product(mut f, mut s, id, x, 0 - (1u64 << c)) }
+            let Some((x, k)) = with_const(f, a, .Multiply) else { return false }
+            to_product(mut f, mut s, id, x, k << c)
+        }
+        .Multiply => {
+            let Some(k) = const_of(f, b) else { return false }
+            if unary(f, a, .Negate) is .Some(x) { return to_product(mut f, mut s, id, x, 0 - k) }
+            let Some((x, c)) = with_const(f, a, .ShiftLeft) else { return false }
+            if c >= width(f, id).to_u64() { return false }
+            to_product(mut f, mut s, id, x, k << c)
+        }
+        _ => false
+    }
+}

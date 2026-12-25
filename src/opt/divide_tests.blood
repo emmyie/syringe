@@ -1,0 +1,472 @@
+/// Division and remainder by constants, in the forms that compilers give them. The forms are built here from the
+/// divisor, run, held against the true quotient, and then simplified: what comes out must be the division again,
+/// and do the same.
+namespace opt
+
+fn hex_word(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..16u64 {
+        let d = (v >> (60 - 4 * i)) & 15
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+/// A number of up to 128 bits as the text form reads it.
+fn number(x: Big) -> str {
+    if x.words[1] == 0 { "${x.words[0]}" } else { "0x${hex_word(x.words[1])}${hex_word(x.words[0])}" }
+}
+
+/// The smallest n with 2^n at least d.
+fn log_up(d: u64) -> u64 {
+    let n: u64 = 0
+    while n < 64 && (1u64 << n) < d { n += 1 }
+    n
+}
+
+/// 2^shift / d, rounded up.
+fn over(shift: u64, d: u64) -> Big {
+    let (q, r) = Big.power(shift).divide(Big.of(d))
+    if r.is_zero() { q } else { q.add(Big.of(1)) }
+}
+
+/// The upper half of the product of x and a constant, both extended to twice the width, shifted right by k more.
+/// Compilers write it as two steps, or as one shift of the whole product.
+fn high_half(mut l: Lines, w: u16, x: view str, m: view str, signed: bool, k: u64, one_shift: bool) -> str {
+    let wide = 2 * w
+    let how = if signed { "sext" } else { "zext" }
+    let a = l.add(wide, "$how $x")
+    let b = l.add(wide, "const $m")
+    let p = l.add(wide, "mul $a $b")
+    let op = if signed { "sar" } else { "shr" }
+    if one_shift {
+        let c = l.add(wide, "const ${w.to_u64() + k}")
+        let down = l.add(wide, "$op $p $c")
+        return l.add(w, "extract $down 0")
+    }
+    let top = l.add(w, "extract $p $w")
+    shifted(mut l, w, top, k, op)
+}
+
+/// x shifted by k, as nothing if k is 0.
+fn shifted(mut l: Lines, w: u16, x: view str, k: u64, op: view str) -> str {
+    if k == 0 { return x.to_owned() }
+    let c = l.add(w, "const $k")
+    l.add(w, "$op $x $c")
+}
+
+/// The unsigned quotient x / d, for x of w bits that is below 2^known, d from 2 on.
+fn unsigned_quotient(mut l: Lines, w: u16, x: view str, d: u64, known: u64, one_shift: bool) -> str {
+    let n = w.to_u64()
+    let l_up = log_up(d)
+    // A multiplier that fits w bits, with the smallest shift that is exact for every dividend.
+    for k in 0..l_up {
+        let m = over(n + k, d)
+        if m.length() > n { break }
+        // m * d - 2^(n+k) of at most 2^(n+k-known) keeps the error under one step.
+        let error = m.times(d).sub(Big.power(n + k))
+        if error.less(Big.power(n + k - known).add(Big.of(1))) {
+            return high_half(mut l, w, x, number(m), false, k, one_shift)
+        }
+    }
+    if d % 2 == 0 && known == n {
+        let half = shifted(mut l, w, x, 1, "shr")
+        return unsigned_quotient(mut l, w, half, d / 2, n - 1, one_shift)
+    }
+    // The multiplier needs w + 1 bits: the top one is added by hand.
+    let m = over(n + l_up, d).sub(Big.power(n))
+    let t = high_half(mut l, w, x, number(m), false, 0, one_shift)
+    let diff = l.add(w, "sub $x $t")
+    let half = shifted(mut l, w, diff, 1, "shr")
+    let sum = l.add(w, "add $half $t")
+    shifted(mut l, w, sum, l_up - 1, "shr")
+}
+
+/// The signed quotient x / d, for d other than -1, 0 and 1. size is |d|.
+@overflow(wrap)
+fn signed_quotient(mut l: Lines, w: u16, x: view str, size: u64, negative: bool, style: u64) -> str {
+    let n = w.to_u64()
+    if size & (size - 1) == 0 {
+        let k = size.trailing_zeros()
+        let sign = shifted(mut l, w, x, n - 1, "sar")
+        let from = if k == 1 { x.to_owned() } else { sign }
+        let bias = shifted(mut l, w, from, n - k, "shr")
+        let sum = l.add(w, "add $x $bias")
+        let q = shifted(mut l, w, sum, k, "sar")
+        return if negative { l.add(w, "neg $q") } else { q }
+    }
+    let one_shift = style >= 2
+    let l_up = log_up(size)
+    let m = over(n + l_up - 1, size)
+    // floor + 1, which is the rounded-up value since size does not divide the power.
+    let big = !m.less(Big.power(n - 1))
+    let constant = if big { "-${Big.power(n).sub(m).words[0]}" } else { number(m) }
+    let q = if big {
+        let h = high_half(mut l, w, x, constant, true, 0, one_shift)
+        let high = l.add(w, "add $h $x")
+        shifted(mut l, w, high, l_up - 1, "sar")
+    } else {
+        high_half(mut l, w, x, constant, true, l_up - 1, one_shift)
+    }
+    let sign = shifted(mut l, w, x, n - 1, "sar")
+    if negative {
+        if style % 2 == 0 { return l.add(w, "sub $sign $q") }
+        let plain = l.add(w, "sub $q $sign")
+        return l.add(w, "neg $plain")
+    }
+    if style % 2 == 0 {
+        l.add(w, "sub $q $sign")
+    } else {
+        let top = shifted(mut l, w, q, n - 1, "shr")
+        l.add(w, "add $q $top")
+    }
+}
+
+/// x - q * d, written in one of the ways compilers write it.
+@overflow(wrap)
+fn remainder_of(mut l: Lines, w: u16, x: view str, q: view str, d: u64, style: u64) -> str {
+    if style % 2 == 0 {
+        let c = l.add(w, "const $d")
+        let back = l.add(w, "mul $q $c")
+        l.add(w, "sub $x $back")
+    } else {
+        let c = l.add(w, "const ${(0 - d) & core.low_mask(w)}")
+        let back = l.add(w, "mul $q $c")
+        l.add(w, "add $x $back")
+    }
+}
+
+/// Every value at 8 and 16 bits. At the larger widths those at which a wrong quotient would show, around
+/// multiples of d and the ends of the range, and some anywhere.
+@overflow(wrap)
+fn dividends(w: u16, d: u64, seed: u64, count: u64) -> Vec<u64> {
+    let m = core.low_mask(w)
+    if w <= 16 { return [i for i in 0..m + 1] }
+    let out: Vec<u64> = []
+    for q in [0u64, 1, 2, 3, m / d, m / d - 1, (m >> 1) / d, (m >> 1) / d + 1] {
+        for off in [0u64, 1, m] {
+            out.push((q * d + off) & m)
+            out.push((0 - (q * d + off)) & m)
+        }
+    }
+    for v in [0u64, 1, m, m - 1, m >> 1, (m >> 1) + 1, (m >> 1) + 2] { out.push(v) }
+    for i in 0..count { out.push(value_for(seed, i, w)) }
+    out
+}
+
+/// What a division gave: how often each version ran, or what was wrong.
+struct Division {
+    runs: u64
+    trouble: str
+}
+
+/// The function returns op(x, d) for every x, and is that after simplification too, as one operation of the
+/// parameter and the divisor.
+fn division_holds(text: view str, op: core.Binary, w: u16, d: u64, xs: Vec<u64>) -> Division {
+    let im = test_image(false)
+    let before = parsed(text)
+    let after = parsed(text)
+    let report = simplify_report(im, mut after, Rules.all(), true)
+    let out = Division { runs: 0, trouble: "" }
+    if report.broken.len() > 0 { out.trouble = "broken: ${report.broken[0]}\n$text" }
+    if report.stopped is .Some(why) { out.trouble = "$why\n$text" }
+    if out.trouble != "" { return out }
+    let m0 = core.Machine.new(before, core.x86_64())
+    let m1 = core.Machine.new(after, core.x86_64())
+    for x in xs {
+        let want = match core.small_binary(op, x, d, w) {
+            .Ok(v) => v
+            .Err(_) => 0
+        }
+        for version in 0..2u64 {
+            let t = if version == 0 { run(mut m0, before, 1, [x]) } else { run(mut m1, after, 1, [x]) }
+            if t.log.len() < 3 || t.log[0] != 2 || t.log[2] != want {
+                let which = if version == 0 { "the generated code" } else { "the simplified code" }
+                out.trouble = "$which is wrong for $x by $d at $w ($op): want $want\n${shown(before)}\n${shown(after)}"
+                return out
+            }
+        }
+        out.runs += 1
+    }
+    let r = returned(after)
+    let o = seen(after, r)
+    let good = o.kind == (core.Kind.Binary { op }) && after.ops[o.args[0].index()].kind == (core.Kind.Param { index: 0 })
+        && const_of(after, o.args[1]) is .Some(c) && c == d
+    if !good { out.trouble = "not recognised as $op by $d at $w\n${shown(before)}\n${shown(after)}" }
+    out
+}
+
+/// Divisors to try at a width, at most half the range if signed: all of them at 8 bits.
+@overflow(wrap)
+fn divisors(w: u16, signed: bool, count: u64) -> Vec<u64> {
+    let m = core.low_mask(w)
+    let most = if signed { m >> 1 } else { m }
+    if w == 8 { return [d for d in 2..most + 1] }
+    let out: Vec<u64> = [2u64, 3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 24, 25, 60, 100, 125, 641, 1000, 3600, most,
+        most - 1, most / 2 + 1, most / 2 + 2, most / 3, 1u64 << (w.to_u64() - 3), (1u64 << (w.to_u64() - 3)) + 1]
+    for i in 0..count {
+        let r = roll(w.to_u64(), i)
+        let d = if i % 2 == 0 { r % 100_000 } else { r >> (r % 40) }
+        let d = d % most
+        out.push(d)
+    }
+    out.retain { d => d >= 2 && d <= most }
+    out
+}
+
+/// How many divisors beyond the fixed ones: fewer at 16 bits, where each takes every input.
+fn extra(w: u16) -> u64 { if w == 16 { 6 } else { 40 } }
+
+@timeout(ms: 600000)
+test "unsigned division by every constant" {
+    for w in [8u16, 16, 32, 64] {
+        for d in divisors(w, false, extra(w)) {
+            // A power of two is a shift, which is no division to recover.
+            if d & (d - 1) == 0 { continue }
+            for one_shift in [false, true] {
+                let l = lines_of(w)
+                let q = unsigned_quotient(mut l, w, "v0", d, w.to_u64(), one_shift)
+                let done = division_holds(function_of(l, w, q), .DivideUnsigned, w, d, dividends(w, d, d, 100))
+                let said = done.trouble.clone()
+                assert said == ""
+            }
+        }
+    }
+}
+
+@timeout(ms: 600000)
+test "signed division by every constant" {
+    for w in [8u16, 16, 32, 64] {
+        for size in divisors(w, true, extra(w)) {
+            for negative in [false, true] {
+                // At 16 bits every input is tried: one way of writing it for each divisor and sign.
+                let styles: u64 = if w == 16 { 1 } else { 4 }
+                for turn in 0..styles {
+                    let style = if w == 16 { size % 4 } else { turn }
+                    let l = lines_of(w)
+                    let q = signed_quotient(mut l, w, "v0", size, negative, style)
+                    let d = if negative { 0u64.wrapping_sub(size) & core.low_mask(w) } else { size }
+                    let done = division_holds(function_of(l, w, q), .DivideSigned, w, d, dividends(w, size, size, 60))
+                    let said = done.trouble.clone()
+                    assert said == ""
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 600000)
+test "remainders by constants" {
+    for w in [8u16, 16, 32, 64] {
+        for d in divisors(w, false, 4) {
+            if d & (d - 1) == 0 || (w == 8 && d % 3 == 1) { continue }
+            let l = lines_of(w)
+            let q = unsigned_quotient(mut l, w, "v0", d, w.to_u64(), d % 2 == 0)
+            let r = remainder_of(mut l, w, "v0", q, d, d / 3)
+            let done = division_holds(function_of(l, w, r), .RemainderUnsigned, w, d, dividends(w, d, d, 60))
+            let said = done.trouble.clone()
+            assert said == ""
+        }
+        for size in divisors(w, true, 4) {
+            let l = lines_of(w)
+            let q = signed_quotient(mut l, w, "v0", size, false, size % 4)
+            let r = remainder_of(mut l, w, "v0", q, size, size / 3)
+            let done = division_holds(function_of(l, w, r), .RemainderSigned, w, size, dividends(w, size, size, 60))
+            let said = done.trouble.clone()
+            assert said == ""
+        }
+    }
+}
+
+@timeout(ms: 600000)
+test "remainders by powers of two, and the bias written as a choice" {
+    for w in [8u16, 16, 32, 64] {
+        let n = w.to_u64()
+        for k in [1u64, 2, 3, n - 3, n - 2] {
+            let d = 1u64 << k
+            let m = core.low_mask(w)
+            for style in 0..3u64 {
+                let l = lines_of(w)
+                let sign = shifted(mut l, w, "v0", n - 1, "sar")
+                let first: str = "v0"
+                let from = if k == 1 { first } else { sign }
+                let bias = shifted(mut l, w, from, n - k, "shr")
+                let sum = l.add(w, "add v0 $bias")
+                let r = if style == 0 {
+                    let mask = l.add(w, "const ${d - 1}")
+                    let low = l.add(w, "and $sum $mask")
+                    l.add(w, "sub $low $bias")
+                } else if style == 1 {
+                    let mask = l.add(w, "const ${(0u64.wrapping_sub(d)) & m}")
+                    let high = l.add(w, "and $sum $mask")
+                    l.add(w, "sub v0 $high")
+                } else {
+                    let zero = l.add(w, "const 0")
+                    let below = l.add(1, "lesss v0 $zero")
+                    let add = l.add(w, "const ${d - 1}")
+                    let more = l.add(w, "add v0 $add")
+                    let chosen = l.add(w, "select $below $more v0")
+                    let q = shifted(mut l, w, chosen, k, "sar")
+                    let back = shifted(mut l, w, q, k, "shl")
+                    l.add(w, "sub v0 $back")
+                }
+                let done = division_holds(function_of(l, w, r), .RemainderSigned, w, d, dividends(w, d, d, 60))
+                let said = done.trouble.clone()
+                assert said == ""
+            }
+        }
+    }
+}
+
+@timeout(ms: 600000)
+test "a division of a division is one" {
+    for w in [8u16, 16, 32] {
+        for pair in [(3u64, 5u64), (7, 9), (10, 10), (2, 3), (16, 17)] {
+            let d = pair.0 * pair.1
+            if d > core.low_mask(w) { continue }
+            let l = lines_of(w)
+            let a = l.add(w, "const ${pair.0}")
+            let b = l.add(w, "const ${pair.1}")
+            let q = l.add(w, "divu v0 $a")
+            let r = l.add(w, "divu $q $b")
+            let done = division_holds(function_of(l, w, r), .DivideUnsigned, w, d, dividends(w, d, d, 60))
+            let said = done.trouble.clone()
+            assert said == ""
+        }
+    }
+}
+
+/// A division of an extended value by the double-width instruction is a plain division, with the same faults.
+@timeout(ms: 600000)
+test "double-width division of an extended value" {
+    for w in [8u16, 32, 64] {
+        let wide = 2 * w
+        for signed in [false, true] {
+            for rem in [false, true] {
+                let how = if signed { "sext" } else { "zext" }
+                let op = if rem {
+                    if signed { "remwides" } else { "remwideu" }
+                } else {
+                    if signed { "divwides" } else { "divwideu" }
+                }
+                let lines = "  v2:$wide = $how v0\n  v3:$w = $op v2 v1\n"
+                let out = checked(two_params(w, w, lines, "v3"), .WideDivide, 20_000)
+                assert count_ops(out.f) { kind => kind is .DivideWide { .. } } == 0
+            }
+        }
+    }
+}
+
+/// A listing of gcc 14 -O2 for x86-64, transcribed: one operation a line, and what it must be.
+struct Emitted {
+    w: u16
+    signed: bool
+    remainder: bool
+    d: i64
+    /// (width of the result, operation). v0 is the argument, vN the N-th line.
+    code: Vec<(u16, str)>
+}
+
+fn emitted(w: u16, signed: bool, remainder: bool, d: i64, code: [(u16, str)]) -> Emitted {
+    let out: Vec<(u16, str)> = []
+    for line in code { out.push((line.0, line.1.clone())) }
+    Emitted { w, signed, remainder, d, code: move out }
+}
+
+fn gcc_listings() -> Vec<Emitted> {
+    [
+        // uint8 / 3: mul dl; shr ax, 9
+        emitted(8, false, false, 3, [(16, "zext v0"), (16, "const 171"), (16, "mul v1 v2"), (16, "const 9"),
+            (16, "shr v3 v4"), (8, "extract v5 0")]),
+        // uint8 / 7
+        emitted(8, false, false, 7, [(16, "zext v0"), (16, "const 37"), (16, "mul v1 v2"), (8, "extract v3 8"),
+            (8, "sub v0 v4"), (8, "const 1"), (8, "shr v5 v6"), (8, "add v7 v4"), (8, "const 2"), (8, "shr v8 v9")]),
+        // uint16 / 10: imul eax, eax, 52429; shr eax, 19
+        emitted(16, false, false, 10, [(32, "zext v0"), (32, "const 52429"), (32, "mul v1 v2"), (32, "const 19"),
+            (32, "shr v3 v4"), (16, "extract v5 0")]),
+        // uint16 / 7
+        emitted(16, false, false, 7, [(32, "zext v0"), (32, "const 9363"), (32, "mul v1 v2"), (16, "extract v3 16"),
+            (16, "sub v0 v4"), (16, "const 1"), (16, "shr v5 v6"), (16, "add v7 v4"), (16, "const 2"), (16, "shr v8 v9")]),
+        // uint32 / 3
+        emitted(32, false, false, 3, [(64, "zext v0"), (64, "const 2863311531"), (64, "mul v1 v2"), (64, "const 33"),
+            (64, "shr v3 v4"), (32, "extract v5 0")]),
+        // uint32 / 14: the dividend is halved first
+        emitted(32, false, false, 14, [(32, "const 1"), (32, "shr v0 v1"), (64, "zext v2"), (64, "const 2454267027"),
+            (64, "mul v3 v4"), (64, "const 34"), (64, "shr v5 v6"), (32, "extract v7 0")]),
+        // uint64 / 7: mul rdi
+        emitted(64, false, false, 7, [(128, "zext v0"), (128, "const 2635249153387078803"), (128, "mul v1 v2"),
+            (64, "extract v3 64"), (64, "sub v0 v4"), (64, "const 1"), (64, "shr v5 v6"), (64, "add v4 v7"), (64, "const 2"),
+            (64, "shr v8 v9")]),
+        // int8 / 3: imul dil; sar dil, 7; shr ax, 8
+        emitted(8, true, false, 3, [(16, "sext v0"), (16, "const 86"), (16, "mul v1 v2"), (8, "const 7"), (8, "sar v0 v4"),
+            (8, "extract v3 8"), (8, "sub v6 v5")]),
+        // int8 / -7
+        emitted(8, true, false, -7, [(16, "sext v0"), (16, "const -109"), (16, "mul v1 v2"), (8, "extract v3 8"),
+            (8, "add v0 v4"), (8, "const 2"), (8, "sar v5 v6"), (8, "const 7"), (8, "sar v0 v8"), (8, "sub v9 v7")]),
+        // int16 / 7
+        emitted(16, true, false, 7, [(32, "sext v0"), (16, "const 15"), (16, "sar v0 v2"), (32, "const 18725"),
+            (32, "mul v1 v4"), (32, "const 17"), (32, "sar v5 v6"), (16, "extract v7 0"), (16, "sub v8 v3")]),
+        // int32 / 3
+        emitted(32, true, false, 3, [(64, "sext v0"), (32, "const 31"), (32, "sar v0 v2"), (64, "const 1431655766"),
+            (64, "mul v1 v4"), (64, "const 32"), (64, "shr v5 v6"), (32, "extract v7 0"), (32, "sub v8 v3")]),
+        // int32 / 7
+        emitted(32, true, false, 7, [(64, "sext v0"), (64, "const -1840700269"), (64, "mul v1 v2"), (64, "const 32"),
+            (64, "shr v3 v4"), (32, "extract v5 0"), (32, "add v6 v0"), (32, "const 31"), (32, "sar v0 v8"), (32, "const 2"),
+            (32, "sar v7 v10"), (32, "sub v11 v9")]),
+        // int32 / -7
+        emitted(32, true, false, -7, [(64, "sext v0"), (64, "const -1840700269"), (64, "mul v1 v2"), (64, "const 32"),
+            (64, "shr v3 v4"), (32, "extract v5 0"), (32, "add v6 v0"), (32, "const 31"), (32, "sar v0 v8"), (32, "const 2"),
+            (32, "sar v7 v10"), (32, "sub v9 v11")]),
+        // int64 / 7
+        emitted(64, true, false, 7, [(128, "sext v0"), (128, "const 5270498306774157605"), (128, "mul v1 v2"),
+            (64, "const 63"), (64, "sar v0 v4"), (64, "extract v3 64"), (64, "const 1"), (64, "sar v6 v7"), (64, "sub v8 v5")]),
+        // int64 / -10
+        emitted(64, true, false, -10, [(128, "sext v0"), (128, "const 7378697629483820647"), (128, "mul v1 v2"),
+            (64, "const 63"), (64, "sar v0 v4"), (64, "extract v3 64"), (64, "const 2"), (64, "sar v6 v7"), (64, "sub v5 v8")]),
+        // int32 / 8: test; lea; cmovns
+        emitted(32, true, false, 8, [(32, "const 0"), (1, "lesss v0 v1"), (32, "const 7"), (32, "add v0 v3"),
+            (32, "select v2 v4 v0"), (32, "const 3"), (32, "sar v5 v6")]),
+        // int8 / 4
+        emitted(8, true, false, 4, [(8, "const 0"), (1, "lesss v0 v1"), (8, "const 3"), (8, "add v0 v3"),
+            (8, "select v2 v4 v0"), (8, "const 2"), (8, "sar v5 v6")]),
+        // uint32 % 10: q * 5 by address arithmetic, then added to itself
+        emitted(32, false, true, 10, [(64, "zext v0"), (64, "const 3435973837"), (64, "mul v1 v2"), (64, "const 35"),
+            (64, "shr v3 v4"), (32, "extract v5 0"), (32, "const 2"), (32, "shl v6 v7"), (32, "add v6 v8"),
+            (32, "add v9 v9"), (32, "sub v0 v10")]),
+        // int32 % 10
+        emitted(32, true, true, 10, [(64, "sext v0"), (64, "const 1717986919"), (64, "mul v1 v2"), (32, "const 31"),
+            (32, "sar v0 v4"), (64, "const 34"), (64, "sar v3 v6"), (32, "extract v7 0"), (32, "sub v8 v5"), (32, "const 2"),
+            (32, "shl v9 v10"), (32, "add v9 v11"), (32, "add v12 v12"), (32, "sub v0 v13")]),
+        // int32 % 8
+        emitted(32, true, true, 8, [(32, "const 31"), (32, "sar v0 v1"), (32, "const 29"), (32, "shr v2 v3"),
+            (32, "add v0 v4"), (32, "const 7"), (32, "and v5 v6"), (32, "sub v7 v4")]),
+        // uint16 % 10
+        emitted(16, false, true, 10, [(32, "zext v0"), (32, "const 52429"), (32, "mul v1 v2"), (32, "const 19"),
+            (32, "shr v3 v4"), (16, "extract v5 0"), (16, "const 2"), (16, "shl v6 v7"), (16, "add v6 v8"),
+            (16, "add v9 v9"), (16, "sub v0 v10")]),
+        // int8 % 7
+        emitted(8, true, true, 7, [(16, "sext v0"), (16, "const -109"), (16, "mul v1 v2"), (8, "extract v3 8"),
+            (8, "add v0 v4"), (8, "const 7"), (8, "sar v0 v6"), (8, "const 2"), (8, "sar v5 v8"), (8, "sub v9 v7"),
+            (8, "const 3"), (8, "shl v10 v11"), (8, "sub v12 v10"), (8, "sub v0 v13")]),
+    ]
+}
+
+@timeout(ms: 600000)
+test "divisions and remainders as gcc writes them" {
+    for one in gcc_listings() {
+        let l = lines_of(one.w)
+        let last = ""
+        for line in one.code { last = l.add(line.0, line.1.clone()) }
+        let size = if one.d < 0 { (0 - one.d).to_u64() } else { one.d.to_u64() }
+        let d = if one.d < 0 { 0u64.wrapping_sub(size) & core.low_mask(one.w) } else { size }
+        let op: core.Binary = if one.remainder {
+            if one.signed { .RemainderSigned } else { .RemainderUnsigned }
+        } else {
+            if one.signed { .DivideSigned } else { .DivideUnsigned }
+        }
+        let done = division_holds(function_of(l, one.w, last), op, one.w, d, dividends(one.w, size, size, 500))
+        let said = done.trouble.clone()
+        assert said == ""
+    }
+}
