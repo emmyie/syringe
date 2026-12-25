@@ -163,7 +163,7 @@ priv fn bare_divisions(mut f: core.Func, g: Graph) -> Vec<bool> {
     bare
 }
 
-priv fn touches_of(f: core.Func, g: Graph, k: Facts, p: Plan, text_of: Vec<u32>) -> Vec<Touch> {
+priv fn touches_of(f: core.Func, g: Graph, k: Facts, p: Plan, text_of: Vec<u32>, reads: Map<(u32, u32), u64>) -> Vec<Touch> {
     let out: Vec<Touch> = []
     // Those that a load or store takes as its address, by the operation that names the place.
     let direct: Vec<bool> = Vec.filled(f.ops.len(), false)
@@ -192,7 +192,7 @@ priv fn touches_of(f: core.Func, g: Graph, k: Facts, p: Plan, text_of: Vec<u32>)
             if text_of[id.index()] != NONE { continue }
             out.push(Touch {
                 op: id.raw, at, home: at, stack: f.ops[id.index()].kind is .Frame { .. }, size: 0, moving: false, even: true, write: false,
-                extent: extent_of_address(f, k, id.raw),
+                extent: extent_of_address(f, k, reads, id.raw),
             })
         }
     }
@@ -228,24 +228,25 @@ priv fn touch(f: core.Func, k: Facts, p: Plan, address: core.OpId, bits: u16, wr
 @derive(Copy)
 priv struct Spot { at: u64, start: u64, size: u64, symbol: u32 }
 
-priv fn is_shared(shared: Map<u64, str>, y: core.Symbol) -> bool {
-    match shared.lookup(y.at.offset) { .Some(n) => legal(n) == legal(y.name), .None => false }
-}
+/// Variables that the program holds for a library: stderr, environ. The loader copies them in when the program starts,
+/// and everybody uses the program's copy, so in C such a variable has to have exactly its name.
+priv struct Shared { places: Set<u64>, names: Set<str> }
 
-/// Names of variables that the program holds for a library, by address: stderr, environ. Everybody uses the program's
-/// copy, so in C it has to have exactly this name. The loader fills such a variable in from the import with its name.
-priv fn shared_names(im: core.Image, spots: Vec<Spot>) -> Map<u64, str> {
-    let out: Map<u64, str> = Map.new()
+priv fn shared_in(im: core.Image, spots: Vec<Spot>) -> Shared {
+    let out = Shared { places: Set.new(), names: Set.new() }
     for r in im.relocations {
-        let .Import { import, addend: 0 } = r.value else { continue }
+        if r.at.space != core.MEMORY || r.value is .Inside { .. } { continue }
         let i = first_spot(spots, r.at.offset)
         // Someone may point into the middle of it.
-        if i == spots.len() || spots[i].at - r.at.offset >= r.bytes || r.at.space != core.MEMORY { continue }
-        let n = im.imports[import.to_u64()]
-        if n.kind != .Function && n.slot != .Some(r.at) { let _ = out.insert(r.at.offset, n.name.clone()) }
+        if i < spots.len() && spots[i].at - r.at.offset < r.bytes { let _ = out.places.insert(r.at.offset) }
     }
+    if out.places.len() > 0 { for i in im.imports { if i.kind != .Function { let _ = out.names.insert(legal(i.name)) } } }
     out
 }
+
+/// Whether a symbol stands for such a variable: the loader fills in what lies there, and an import has its name. A place
+/// that only gets the address of an import has no symbol with that name.
+priv fn is_shared(s: Shared, y: core.Symbol) -> bool { s.places.contains(y.at.offset) && s.names.contains(legal(y.name)) }
 
 /// The first spot at or behind an address.
 priv fn first_spot(spots: Vec<Spot>, at: u64) -> u64 {
@@ -264,7 +265,7 @@ priv fn spots_of(im: core.Image, touches: Vec<Touch>) -> Vec<Spot> {
     spots.sort_by_key { s => s.at }
     spots.dedup_by { a, b => a.at == b.at }
     if spots.len() == 0 { return spots }
-    let shared = shared_names(im, spots)
+    let shared = shared_in(im, spots)
     for n in 0..im.symbols.len() {
         let y = im.symbols[n]
         if y.at.space != core.MEMORY || y.kind == .Other || y.name.len() == 0 { continue }
@@ -331,6 +332,8 @@ priv struct Group {
     write: bool
     /// Goes into the text with its values.
     data: Vec<u8>
+    /// If they are addresses of texts: the texts.
+    entries: Vec<Option<Vec<u8>>>
     /// What nobody could find out about them.
     why: str
     /// A list of open arguments.
@@ -340,7 +343,7 @@ priv struct Group {
 /// Find the globals and stack slots that the text names, and say how they are declared.
 priv fn find_objects(im: core.Image, known: core.Known, places: core.Places, mut m: Maker, mut n: Names) fails { core.Refused } {
     check_addresses(im, m)?
-    let touches = touches_of(m.f, m.g, m.k, m.p, m.text_of)
+    let touches = touches_of(m.f, m.g, m.k, m.p, m.text_of, m.reads)
     let ends = ends_of(m.f, m.g, m.p)
     let groups = group(im, m.f, touches, mut ends)?
     for g in mut groups {
@@ -350,7 +353,7 @@ priv fn find_objects(im: core.Image, known: core.Known, places: core.Places, mut
             g.loose = g.loose || touch.moving
             if touch.size != 0 { continue }
             // Constants cannot be written, whatever becomes of their address. As a number it must not change.
-            let constants = !g.stack && im.constant(core.Addr.at(g.start), 1).is_some()
+            let constants = !g.stack && stays_same(im, g.start)
             if constants && !im.executable(core.Addr.at(g.start)) && !stays_address(m.f, m.k, m.p, touch.op) { g.write = true }
             if becomes_pointer(m.f, m.k, m.p, touch.op) {
                 g.loose = true
@@ -369,6 +372,7 @@ priv fn find_objects(im: core.Image, known: core.Known, places: core.Places, mut
         m.objects.push(move object)
     }
     for (end, of) in ends { m.object[end.to_u64()] = m.object[of.to_u64()] }
+    check_entries(m)?
 }
 
 /// Whether the address goes on into something that is followed as a pointer here. A called function does not count: the
@@ -581,7 +585,7 @@ priv fn group(im: core.Image, f: core.Func, touches: Vec<Touch>, mut ends: Vec<(
             || (s.symbol == NONE && !t.stack && groups[last - 1].symbol == NONE && s.start < until))
         if !same {
             groups.push(Group {
-                start: s.start, stack: t.stack, size: s.size, symbol: s.symbol, touches: [], loose: false, write: false, data: [], why: "", list: false,
+                start: s.start, stack: t.stack, size: s.size, symbol: s.symbol, touches: [], loose: false, write: false, data: [], entries: [], why: "", list: false,
             })
             until = s.start
         }
@@ -673,6 +677,7 @@ priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: 
     let place = core.Addr { space: core.MEMORY, offset: g.start }
     let code = g.data.len() == 0 && !g.stack && size == 0 && im.executable(place)
     let aligned = size != 0 && g.start % size == 0 && (g.size == 0 || g.size % size == 0)
+    if g.entries.len() > 0 { size = 8; even = true; aligned = true }
     // C has no way to write a number of 128 bits.
     let own = g.stack || g.data.len() > 0
     // The most that the program itself can count on.
@@ -691,10 +696,13 @@ priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: 
     let name = if g.list { list_name(mut n, m.f.entry, g.start.to_i64()) } else if g.stack { stack_name(mut n, m.f.entry, g.start.to_i64(), array) } else {
         if code { function_name(im, known, mut n, place) } else if g.data.len() > 0 { table_name(mut n, place) } else { global_name(im, mut n, place, g.symbol) }
     }
+    let word = if g.symbol == NONE || kept || !plain || array { "" } else { shared_word(im, im.symbols[g.symbol.to_u64()]) }
+    if word.len > 0 && ty_bits(type_of_shared(word)) != elem.bits { word = "" }
+    if word.len > 0 { elem.loose = false; if type_of_shared(word) is .Int { signed: s, .. } { elem.signed = s } }
     Object {
-        start: g.start, stack: g.stack, size: g.size, elem, array, code, cleared: g.stack && read && !write && !passed, name,
+        word, start: g.start, stack: g.stack, size: g.size, elem, array, code, cleared: g.stack && read && !write && !passed, name,
         aligned: if own && (counts && (!plain || shown > size) || g.stack && !plain && size > 1) { shown } else { 0 },
-        list: g.list, data: g.data.clone(), only_read: !passed, why: g.why.clone(),
+        list: g.list, data: g.data.clone(), entries: g.entries.clone(), only_read: !passed, why: g.why.clone(),
     }
 }
 

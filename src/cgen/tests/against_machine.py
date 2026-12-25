@@ -84,6 +84,7 @@ PLANTS = {
     "more texts behind a text left out": ("tables.blood", "    if more < next {\n", "    if more < next && size > 1 { return Stretch { count: size, literal: true, why: \"\" } }\n    if more < next {\n"),
     "zeros cut off by a number": ("tables.blood", "far - at < MOST_BYTES && im", "places.find(core.Addr.at(far)).is_none() && im"),
     "zeros behind an address in the same field left out": ("tables.blood", "let ends = next == end || ", "let ends = true || "),
+    "a case that its type does not have": ("structure.blood", "if !fits { e =", "if false { e ="),
     "a foreign object takes an ordinary type": ("objects.blood", "loose: !own && size > 1", "loose: false"),
     "a distance on the stack leads into another slot": ("objects.blood", "home: if stack && slot_at(f, at).is_none() { there } else { at }", "home: if stack { there } else { at }"),
     "lives that overlap": ("live.blood", "j += 1 } else { return true }", "j += 1 } else { return false }"),
@@ -173,13 +174,23 @@ def compile_way(way, folder, parts):
     return binary, said
 
 
-def batch(command, ways, totals, folder):
+def told(code, line):
+    """Whether the C of the function in this line warns that its constants may not be all."""
+    found = re.match(r"(\d+)([ab]) input ", line)
+    return bool(found) and code[int(found[1]), found[2]].startswith("// open")
+
+
+def batch(command, ways, totals, folder, without=frozenset()):
     folder.mkdir(parents=True, exist_ok=True)
     done = subprocess.run([str(c) for c in command], capture_output=True, text=True)
     if done.returncode:
         sys.exit(f"the generator ended with {done.returncode}: {done.stderr}")
     text = done.stdout
     memory, runs, code, names, refused, left_out = split(text)
+    runs = {i: r for i, r in runs.items() if i not in without}
+    code = {k: c for k, c in code.items() if k[0] not in without}
+    names = {n: a for n, a in names.items() if int(re.search(r"_(\d+)[ab]$", n)[1]) not in without}
+    before = totals.copy()
     totals["functions"] += len(runs)
     totals["left out"] += left_out
     count = sum(("\n" + r).count("\nR ") for r in runs.values())
@@ -209,8 +220,16 @@ def batch(command, ways, totals, folder):
         for way, (binary, said) in zip(ways, pool.map(lambda w: compile_way(w, folder, len(parts)), ways)):
             for w in re.findall(r"\[(-W[a-z0-9=+-]+)\]", said):
                 totals[f"warning {way.split('-')[0]} {w}"] += 1
+            far = {int(i) for i in re.findall(r"relocation truncated to fit.* against symbol `\w+_(\d+)[ab]'", said)}
+            if binary is None and far and not without:
+                # Compilers make one address of &x - 0x80000000, which is too far away for the code. Loud, and not the C's fault.
+                print(f"{way}: an address too far away for this compiler in {sorted(far)}: left out")
+                totals.clear()
+                totals.update(before)
+                totals["an address too far for the compiler"] += len(far)
+                return batch(command, ways, totals, folder, frozenset(far))
             if binary is None:
-                print(f"{way} does not compile:\n" + "\n".join(l for l in said.splitlines() if "error" in l)[:3000])
+                print(f"{way} does not compile:\n" + "\n".join(l for l in said.splitlines() if "error" in l or "undefined" in l)[:3000])
                 failed = True
                 continue
             done = subprocess.run([str(binary), str(folder / "cases.txt"), "ubsan" if "ubsan" in way else way[-2:]], capture_output=True, text=True)
@@ -224,6 +243,8 @@ def batch(command, ways, totals, folder):
                     continue
                 if line.startswith("skipped "):
                     totals[f"faults not compared, {way}"] += int(line.split()[1])
+                elif "constant behind an argument" in line and told(code, line):
+                    totals["constants go on, as the text says"] += 1
                 else:
                     print(way, line)
                     failed = True

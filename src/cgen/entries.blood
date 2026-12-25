@@ -1,0 +1,168 @@
+namespace cgen
+
+// Tables of texts: static const char *const names[] = {"red", "green", 0}. Each entry is an address, in a program that can
+// move filled in by the loader, which leads to a constant text of its own or nowhere. As numbers such entries would lead
+// nowhere in the program that the C becomes part of, so the texts themselves are printed.
+
+/// A const char * that comes out of such a table. No other type is equal to it, so its uses get a cast.
+priv const TEXT: Elem = Elem { bits: 1, signed: false, loose: true, kept: false }
+
+/// Whether the byte here is the same whenever the program runs, except for where the program lies.
+priv fn stays_same(im: core.Image, at: u64) -> bool {
+    im.constant(core.Addr.at(at), 1).is_some() || im.pointer(core.Addr.at(at & 0xffff_ffff_ffff_fff8)).is_some()
+}
+
+/// The address that lies in memory here.
+priv fn address_at(im: core.Image, at: u64) -> Option<u64> {
+    if im.pointer(core.Addr.at(at)) is .Some(to) { return .Some(to.offset) }
+    if im.movable { return .None }
+    let v = im.constant(core.Addr.at(at), 8)?
+    if v != 0 && im.segment_of(core.Addr.at(v)).is_some() { .Some(v) } else { .None }
+}
+
+priv fn has_entries(im: core.Image, start: u64, count: u64) -> bool {
+    let at = (start + 7) & 0xffff_ffff_ffff_fff8
+    while at + 8 <= start + count {
+        if address_at(im, at).is_some() { return true }
+        at += 8
+    }
+    false
+}
+
+priv fn text_or_empty(im: core.Image, at: u64) -> Option<u64> {
+    if im.constant(core.Addr.at(at), 1) is .Some(0) { .Some(1) } else { text_size(im, at) }
+}
+
+/// How many bytes from here on are addresses of texts, or 0 between them. A table of texts goes no further than that,
+/// whatever an index into it could reach.
+priv fn entry_run(im: core.Image, start: u64, end: u64) -> u64 {
+    let at = start
+    if start % 8 != 0 { return 0 }
+    let any = false
+    while end - at >= 8 && at - start < MOST_TABLE {
+        if address_at(im, at) is .Some(to) {
+            if text_or_empty(im, to).is_none() { break }
+            any = any || text_size(im, to).is_some()
+        } else if !(im.constant(core.Addr.at(at), 8) is .Some(0)) { break }
+        at += 8
+    }
+    if any { at - start } else { 0 }
+}
+
+/// The texts of a table, None for 0, if it is one through and through. why: what remains open.
+priv struct Entries { texts: Vec<Option<Vec<u8>>>, why: str }
+
+priv fn entries_of(im: core.Image, places: core.Places, start: u64, count: u64) -> Option<Entries> {
+    if start % 8 != 0 || count % 8 != 0 { return .None }
+    let out: Vec<Option<Vec<u8>>> = []
+    let why = ""
+    // One text of the table ends where the next one begins.
+    let starts: Set<u64> = Set.new()
+    let any = false
+    for n in 0..count / 8 { if address_at(im, start + 8 * n) is .Some(to) { let _ = starts.insert(to) } }
+    for n in 0..count / 8 {
+        let at = start + 8 * n
+        let Some(to) = address_at(im, at) else {
+            if !(im.constant(core.Addr.at(at), 8) is .Some(0)) { return .None }
+            out.push(.None)
+            continue
+        }
+        let there = core.Addr.at(to)
+        if im.executable(there) { return .None }
+        let size = text_or_empty(im, to)?
+        // Numbers that happen to be addresses lead to a 0 easily, and not to a text.
+        any = any || size > 1
+        let end = section_end(im, there)?
+        let s = stretch_from(im, places, to, end)
+        if !s.literal && !starts.contains(to + size) {
+            why = if s.why.len > 0 { "more follows one of its texts, and is taken for something else" } else { "zeros follow one of its texts, and are taken for filling" }
+        }
+        out.push(.Some(text_at(im, there)?))
+    }
+    if any { .Some(Entries { texts: out, why }) } else { .None }
+}
+
+/// The texts are at other addresses than in the program. That is as good as long as they are read and handed on, and not
+/// if one is compared with an address from elsewhere or used as a number.
+priv fn check_entries(m: Maker) fails { core.Refused } {
+    for b in m.g.order {
+        for id in m.f.blocks[b.to_u64()].ops {
+            let op = m.f.ops[id.index()]
+            if !m.p.needed[id.index()] || !(op.kind is .Load { .. }) { continue }
+            let from: Option<u64> = .None
+            for o in origins(m.f, op.args[0]) {
+                let x = m.object[o.to_u64()]
+                if x != NONE { if m.objects[x.to_u64()].entries.len() > 0 { from = .Some(m.objects[x.to_u64()].start) } }
+            }
+            let Some(start) = from else { continue }
+            if op.bits != 64 || !only_reads(m, id.raw) {
+                fail refuse("not supported yet: constants without a name at 0x${hex(start)} with addresses in them, which are used as numbers")
+            }
+        }
+    }
+}
+
+/// Whether nothing depends on the address in a value itself, only on what lies there.
+priv fn only_reads(m: Maker, op: u32) -> bool {
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [op]
+    let compares: Vec<core.OpId> = []
+    while work.try_pop() is .Some(i) {
+        if !seen.insert(i) { continue }
+        if seen.len() > 200 { return false }
+        for u in users(m.k, i) {
+            if !m.p.needed[u.to_u64()] { continue }
+            let o = m.f.ops[u.to_u64()]
+            match o.kind {
+                .Load { .. } | .Store { .. } | .Call { .. } | .Return => {}
+                .FillMemory | .CopyMemory { .. } => if o.args[2].raw == i { return false }
+                .Compare { .. } => compares.push(core.OpId { raw: u })
+                .Phi | .Concat | .Binary { op: .Add } => work.push(u)
+                .Select => { if o.args[0].raw == i { return false }; work.push(u) }
+                .Binary { op: .Subtract } => if o.args[0].raw == i { work.push(u) } else { compares.push(core.OpId { raw: u }) }
+                _ => return false
+            }
+        }
+    }
+    // Compared with one another, or with 0, they say the same.
+    for c in compares {
+        for a in m.f.ops[c.index()].args {
+            if !seen.contains(a.raw) && !(constant(m.f, a.raw) is .Some(0)) { return false }
+        }
+    }
+    true
+}
+
+/// static const char *const names[2] = {"red", 0}; without the semicolon.
+priv fn entries_text(mut p: Page, m: Maker, o: Object) {
+    keyword(mut p, "static")
+    space(mut p)
+    keyword(mut p, "const")
+    space(mut p)
+    say(mut p, "char", .Type)
+    space(mut p)
+    mark(mut p, "*")
+    keyword(mut p, "const")
+    space(mut p)
+    name(mut p, m, o.name)
+    mark(mut p, "[")
+    say(mut p, "${o.entries.len()}", .Number)
+    mark(mut p, "]")
+    space(mut p)
+    mark(mut p, "=")
+    space(mut p)
+    mark(mut p, "{")
+    let words: Vec<str> = [match e { .Some(t) => string_text(t), .None => "0" } for e in o.entries]
+    let all: u64 = 0
+    for w in words { all += w.len() + 2 }
+    let wide = all > 80
+    let line: u64 = 200
+    for n in 0..words.len() {
+        if n > 0 { mark(mut p, ",") }
+        if wide && line + words[n].len() > 100 { new_line(mut p, 1); line = 0 } else if n > 0 { space(mut p) }
+        line += words[n].len() + 2
+        say(mut p, words[n], if o.entries[n].is_some() { .Text } else { .Number })
+    }
+    if wide { new_line(mut p, 0) }
+    mark(mut p, "}")
+}

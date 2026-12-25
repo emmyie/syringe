@@ -285,6 +285,7 @@ fn habits(mut f: core.Func, id: u64) {
         if given.len() > 0 && rng.below(3) == 0 {
             mixed_signs(mut f, b, given[rng.below(given.len())], given[rng.below(given.len())], rng.below(10000))
         }
+        if given.len() > 0 && rng.below(2) == 0 { past_the_width(mut f, b, given[rng.below(given.len())], rng.below(1000)) }
         read_behind_call(mut f, b)
         hand_constants(mut f, b, rng.below(1 << 20))
         if f.slots.len() > 0 && rng.below(2) == 0 { out_of_slot(mut f, b, rng.below(1000)) }
@@ -295,6 +296,26 @@ fn habits(mut f: core.Func, id: u64) {
         }
         if rng.below(4) == 0 { out_of_place(mut f, b, rng.below(1000)) }
     }
+}
+
+/// Let a switch look at a small number in a wide type, with a case that the small one never has, although its low bits are
+/// those of a likely value.
+fn past_the_width(mut f: core.Func, b: u64, v: core.OpId, dice: u64) {
+    let last = f.blocks[b].ops[f.blocks[b].ops.len() - 1]
+    let .Switch { index } = f.ops[last.index()].kind else { return }
+    let w = f.ops[f.ops[last.index()].args[0].index()].bits
+    if w != 32 && w != 64 { return }
+    let small: u16 = if w == 64 && dice % 3 != 0 { 32 } else { 16 }
+    let low: u64 = match dice / 3 % 3 { 0 => 0, 1 => 1, _ => core.low_mask(small) }
+    let high: u64 = if dice / 9 % 2 == 0 { 1 } else { core.low_mask(w - small) }
+    let value = low | (high << small.to_u64())
+    if f.switches[index.to_u64()].len() == 0 || f.switches[index.to_u64()].contains(value) { return }
+    f.switches[index.to_u64()][0] = value
+    let new: Vec<core.OpId> = []
+    let part = part_of(mut f, mut new, v, small)
+    let wide = push_op(mut f, mut new, if dice / 18 % 4 == 0 { .SignExtend } else { .ZeroExtend }, w, [part])
+    f.ops[last.index()].args[0] = wide
+    before_last(mut f, b, new)
 }
 
 /// Write to a slot of the stack from an address in front of it or behind it, where another slot may be: only the index leads
@@ -794,7 +815,10 @@ fn one(mut out: str, id: u64, f: core.Func, im: core.Image, inputs: u64) {
         match r {
             .Err(e) => { out.push("#N $id ${e.reason}\n"); return }
             .Ok(c) => {
-                made.push(renamed(c, tail))
+                // Where the text itself says that constants may go on, a difference there is no silent one.
+                let open = false
+                for w in c.warnings { open = open || std.text.contains(w.text, "nothing says how far") || std.text.contains(w.text, "more follows") || std.text.contains(w.text, "an index into it") }
+                made.push(if open { "// open\n${renamed(c, tail)}" } else { renamed(c, tail) })
                 for x in c.refs { names.push("S ${x.name}$tail ${hex(x.at.offset)}\n") }
             }
         }
