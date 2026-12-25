@@ -32,6 +32,10 @@ pub fn supported(op: u16) -> bool { action_of(op) is .Some(_) }
 pub fn lift(im: core.Image, insn: core.Insn, mut f: core.Func, block: core.BlockId) -> core.Lifted {
     let Some(act) = action_of(insn.op) else { return refusal(insn) }
     if insn.prefixes.lock || has_evex(im, insn) { return refusal(insn) }
+    if act is .Flow { f: way } && is_branch(way) && has_narrowing_prefix(im, insn) {
+        let name = x86.op.name(insn.op)
+        return .Unsupported { why: "$name with a 66 prefix, which Intel and AMD read differently" }
+    }
     let b = Build.new(f.ops.len(), f.calls.len())
     let answer = try {
         match act {
@@ -65,6 +69,28 @@ fn has_evex(im: core.Image, insn: core.Insn) -> bool {
         return byte == 0x62
     }
     false
+}
+
+/// A 66 prefix on a near jump, call or return makes AMD cut the target to 16 bits (and push 2 bytes), and Intel
+/// ignores it. REX.W overrides it on both, which is how calls are padded for thread-local storage.
+fn has_narrowing_prefix(im: core.Image, insn: core.Insn) -> bool {
+    let narrow = false
+    let rex: u8 = 0
+    for i in 0..insn.length.to_u64() {
+        let Some(at) = insn.at.plus(i) else { break }
+        let Some(byte) = im.byte(at) else { break }
+        if byte >= 0x40 && byte <= 0x4f {
+            rex = byte
+        } else if byte == 0x26 || byte == 0x2e || byte == 0x36 || byte == 0x3e || byte == 0x64 || byte == 0x65
+            || byte == 0x66 || byte == 0x67 || byte == 0xf0 || byte == 0xf2 || byte == 0xf3 {
+            if byte == 0x66 { narrow = true }
+            // A REX that is not right before the opcode does nothing.
+            rex = 0
+        } else {
+            break
+        }
+    }
+    narrow && (rex & 8) == 0
 }
 
 /// Put the operations into the function, all with the address of the instruction as their source.

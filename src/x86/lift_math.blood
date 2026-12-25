@@ -287,14 +287,14 @@ fn divide(mut b: Build, im: core.Image, insn: core.Insn, signed: bool) fails { U
     for flag in [CF, OF, SF, ZF, AF, PF] { put_undefined(mut b, flag) }
 }
 
-/// Without lock. The destination is written either way, with its old value if they differ, and rax only then.
-/// A 32-bit register destination is refused: the manual's account of the upper halves is not clear enough.
+/// Without lock. rax gets the old destination only if the two differ. Memory is written either way, with its old
+/// value if they differ. So is a register, except that a 32-bit one that differs is left as it is, upper half and
+/// all: the manual is silent on that half, this is what an AMD processor was seen to do.
 fn compare_exchange(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
     takes(insn, 2)?
     let d = general(mut b, im, insn, 0)?
     let s = general(mut b, im, insn, 1)?
     let w = d.width()?
-    if w == 32 && d is .Reg { .. } { fail Unlifted {} }
     if !(s is .Reg { .. }) { fail Unlifted {} }
     let old = read(mut b, d, w)?
     let new = read(mut b, s, w)?
@@ -310,8 +310,15 @@ fn compare_exchange(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlif
         set_gpr(mut b, AX, b.select(same, expected, old))
     }
     // After rax: if the destination is rax itself, the new value is what stays.
-    let stored = b.select(same, new, old)
-    write(mut b, d, stored)?
+    if d is .Reg { loc } && w == 32 {
+        let whole = core.Loc { offset: loc.offset, bits: 64 }
+        let kept = b.get(whole)
+        let replaced = b.zext(new, 64)
+        b.put(whole, b.select(same, replaced, kept))
+    } else {
+        let stored = b.select(same, new, old)
+        write(mut b, d, stored)?
+    }
     b.put(CF, difference.unsigned)
     sum_flags(mut b, expected, old, difference.result, difference.signed)
 }

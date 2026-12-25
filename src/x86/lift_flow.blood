@@ -37,6 +37,14 @@ fn flow_action(op: u16) -> Option<FlowAct> {
     .Some(act)
 }
 
+/// Whether it can send the processor elsewhere by a near jump, call or return.
+fn is_branch(act: FlowAct) -> bool {
+    match act {
+        .Jump | .Branch { .. } | .BranchCountZero { .. } | .Loop { .. } | .Call | .Return => true,
+        .Nothing | .Stop => false,
+    }
+}
+
 fn jump_code(op: u16) -> Option<u8> {
     let cc: u8 = match op {
         x86.op.JO => 0, x86.op.JNO => 1, x86.op.JB => 2, x86.op.JNB => 3,
@@ -133,28 +141,9 @@ fn jump(mut b: Build, im: core.Image, insn: core.Insn) -> core.Lifted fails { Un
     core.Lifted.JumpTo { address }
 }
 
-/// The import that a stub at this address jumps to.
-fn import_of_stub(im: core.Image, at: core.Addr) -> Option<u32> {
-    for i in 0..im.imports.len() {
-        for s in im.imports[i].stubs { if s == at { return .Some(i.to_u32()) } }
-    }
-    .None
-}
-
-/// The import whose address the loader writes to the slot that this operand reads.
-fn import_of_slot(im: core.Image, insn: core.Insn) -> Option<u32> {
-    if insn.operands.len() == 0 || insn.operands[0].bits != 64 { return .None }
-    let .Memory { address } = insn.operands[0].value else { return .None }
-    if !address.fixed || address.space != core.MEMORY { return .None }
-    let slot = core.Addr.at(address.displacement)
-    for i in 0..im.imports.len() {
-        if im.imports[i].kind != .Object && im.imports[i].slot == .Some(slot) { return .Some(i.to_u32()) }
-    }
-    .None
-}
-
 /// Pushing the return address and taking it off again are both part of the call: the stack pointer is not moved
-/// here.
+/// here. A direct call is of the function at its target and a call through a register or memory is of a value;
+/// which of them are calls of imports is for later passes to find.
 fn call(mut b: Build, im: core.Image, insn: core.Insn) -> core.Lifted fails { Unlifted } {
     near(insn)?
     let args: Vec<core.OpId> = []
@@ -162,13 +151,7 @@ fn call(mut b: Build, im: core.Image, insn: core.Insn) -> core.Lifted fails { Un
         let target = branch_target(insn)?
         // A call to the next instruction is how position-independent code reads its own address: no call at all.
         if insn.at.plus(insn.length.to_u64()) == .Some(target) { fail Unlifted {} }
-        match import_of_stub(im, target) {
-            .Some(index) => .Import { index },
-            .None => .Function { at: target },
-        }
-    } else if import_of_slot(im, insn) is .Some(index) {
-        takes(insn, 1)?
-        core.Callee.Import { index }
+        core.Callee.Function { at: target }
     } else {
         args.push(indirect(mut b, im, insn)?)
         core.Callee.Value

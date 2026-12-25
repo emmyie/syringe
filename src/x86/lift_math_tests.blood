@@ -337,3 +337,47 @@ test "adcx and adox carry through one flag each" {
         assert s.flags() == "cpazs-"
     }
 }
+
+/// The values were taken from a processor: a 32-bit destination that differs keeps its upper half, rax does not.
+test "cmpxchg, xadd and xchg between registers, and what happens to the upper halves" {
+    provide { std.Unsafe, Zx } {
+        let A: u64 = 0x1111111100000005
+        let B: u64 = 0x2222222200000005
+        let D: u64 = 0x2222222200000006
+        let C: u64 = 0x3333333300000009
+        // Instruction, rbx before, then rax, rbx and ZF after. rax starts as A and rcx as C.
+        let cases = [
+            ("0f b1 cb", B, A, 9u64, 1u64),                                 // cmpxchg ebx, ecx: equal
+            ("0f b1 cb", D, 6u64, D, 0u64),                                 // ... differ
+            ("0f b1 c8", D, 9u64, D, 1u64),                                 // cmpxchg eax, ecx
+            ("0f b1 c3", D, 6u64, D, 0u64),                                 // cmpxchg ebx, eax
+            ("0f b1 db", D, 6u64, D, 0u64),                                 // cmpxchg ebx, ebx
+            ("66 0f b1 cb", D, 0x1111111100000006u64, D, 0u64),             // cmpxchg bx, cx
+            ("0f c1 cb", D, A, 0x000000000000000fu64, 0u64),                // xadd ebx, ecx
+            ("0f c1 db", D, A, 0x000000000000000cu64, 0u64),                // xadd ebx, ebx: the sum stays
+            ("87 db", D, A, 6u64, 0u64),                                    // xchg ebx, ebx
+            ("87 c0", D, 5u64, D, 0u64),                                    // xchg eax, eax: not a nop
+        ]
+        for c in cases {
+            let s = Sim.new()
+            s.set("rax", A)
+            s.set("rbx", c.1)
+            s.set("rcx", C)
+            assert s.run(c.0) == "next"
+            if s.get("rax") != c.2 || s.get("rbx") != c.3 {
+                std.test.fail_msg("${c.0}: rax ${s.get("rax")}, rbx ${s.get("rbx")}")
+            }
+            if c.0 != "87 db" && c.0 != "87 c0" && c.0 != "0f c1 cb" && c.0 != "0f c1 db" { assert s.get("zf") == c.4 }
+        }
+        // Bytes: al against ah, then al against bh.
+        let s = Sim.new()
+        s.set("rax", 0x1111111111113344)
+        s.set("rcx", C)
+        assert s.run("0f b0 cc") == "next"                                  // cmpxchg ah, cl: differ
+        assert s.get("rax") == 0x1111111111113333u64 && s.get("zf") == 0
+        s.set("rax", 0x1111111111111100)
+        s.set("rbx", D)
+        assert s.run("0f b0 cf") == "next"                                  // cmpxchg bh, cl: equal
+        assert s.get("rbx") == 0x2222222200000906u64 && s.get("zf") == 1
+    }
+}

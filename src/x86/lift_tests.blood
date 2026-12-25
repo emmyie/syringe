@@ -309,20 +309,82 @@ test "the count jumps" {
     }
 }
 
-test "calls of imports, through a stub and through the slot" {
+test "calls of stubs and slots are lifted like any other: no look-up of imports here" {
     provide { std.Unsafe, Zx } {
         let im = sim_image(sim_hex("e8 00 10 00 00"))
+        let stub = SIM_CODE + 5 + 0x1000
+        let slot = SIM_CODE + 6 + 0x200
         im.imports.push(core.Import {
-            name: "puts", version: "", kind: .Function, slot: .Some(core.Addr.at(SIM_CODE + 6 + 0x200)),
-            stubs: [core.Addr.at(SIM_CODE + 5 + 0x1000)],
+            name: "puts", version: "", kind: .Function, slot: .Some(core.Addr.at(slot)),
+            stubs: [core.Addr.at(stub)],
         })
         let s = Sim.new()
-        assert s.carry_out(lifting_in(im)) == "call import 0"
+        assert s.carry_out(lifting_in(im)) == "call $stub"
         let indirect_call = sim_image(sim_hex("ff 15 00 02 00 00"))      // call [rip+0x200]
         indirect_call.imports = im.imports.clone()
         let l = lifting_in(indirect_call)
-        assert s.carry_out(l) == "call import 0"
-        assert l.added() == 1 && l.f.ops[0].args.len() == 0
+        s.poke(slot, 64, 0x7000)
+        assert s.carry_out(l) == "call value 28672"
+        // The address is read from the slot, which stays visible to whoever looks for imports.
+        let call = l.f.ops[l.added() - 1]
+        assert call.kind is .Call { .. } && call.args.len() == 1
+        let load = l.f.ops[call.args[0].index()]
+        assert load.kind is .Load { .. } && load.bits == 64
+        let from = l.f.ops[load.args[0].index()]
+        assert from.kind == .Global { at: core.Addr.at(slot) }
+    }
+}
+
+test "a 66 prefix on a near branch is refused, unless REX.W overrides it" {
+    provide { std.Unsafe, Zx } {
+        let differs = " with a 66 prefix, which Intel and AMD read differently"
+        let refused = [
+            ("66 e9 00 01 00 00", "jmp"), ("66 eb 10", "jmp"), ("66 ff e0", "jmp"), ("66 74 10", "jz"),
+            ("66 0f 85 00 01 00 00", "jnz"), ("66 e8 00 01 00 00", "call"), ("66 ff d0", "call"), ("66 c3", "ret"),
+            ("66 e2 10", "loop"), ("66 e3 10", "jrcxz"),
+            ("48 66 e9 00 01 00 00", "jmp"),        // REX before 66 does nothing
+        ]
+        for r in refused {
+            let l = lifting(r.0)
+            let s = Sim.new()
+            let got = s.carry_out(l)
+            if got != "unsupported ${r.1}$differs" { std.test.fail_msg("${r.0}: $got") }
+            assert l.added() == 0
+        }
+        let s = Sim.new()
+        s.set("rax", 0x7000)
+        // data16 data16 rex.W call, as a call of __tls_get_addr is padded.
+        assert s.run("66 66 48 e8 00 10 00 00") == "call ${SIM_CODE + 8 + 0x1000}"
+        assert s.run("66 48 ff d0") == "call value 28672"
+        assert s.run("66 48 c3") == "return"
+        assert s.run("f2 c3") == "return"                       // bnd ret
+        assert s.run("f2 e9 00 10 00 00") == "jump ${SIM_CODE + 6 + 0x1000}"
+        assert s.run("66 90") == "next"                         // no branch: the prefix changes nothing
+    }
+}
+
+test "a shift by 0 of memory still reads and writes it" {
+    provide { std.Unsafe, Zx } {
+        // shl by 0 and 32, shl by cl = 0, rol, rcr, shld, shld of 64 bits by 64, shrd of a word by 32.
+        for hex in ["c1 20 00", "c1 20 20", "d3 20", "c1 00 00", "c0 18 00", "0f a4 10 00", "48 0f a4 10 40",
+            "66 0f ac 10 20"] {
+            let l = lifting(hex)
+            let s = Sim.new()
+            s.set("rax", 0x3000)
+            s.poke(0x3000, 64, HI)
+            s.set_flags("cpazso")
+            assert s.carry_out(l) == "next"
+            assert s.peek(0x3000, 64) == HI && s.flags() == "cpazso"
+            let loads: u64 = 0
+            let stores: u64 = 0
+            for op in l.f.ops {
+                if op.kind is .Load { .. } { loads = loads + 1 }
+                if op.kind is .Store { .. } { stores = stores + 1 }
+            }
+            if loads != 1 || stores != 1 { std.test.fail_msg("$hex: $loads loads, $stores stores") }
+            s.set("rax", 0x100000)                              // nothing is mapped there
+            assert s.carry_out(l) == "fault"
+        }
     }
 }
 
@@ -341,7 +403,6 @@ test "what has no exact meaning here is refused and adds nothing" {
             "ff 18",               // far call
             "e8 00 00 00 00",      // call to the next instruction
             "66 0f c8",            // bswap ax
-            "0f b1 d8",            // cmpxchg eax, ebx
             "8e d8",               // mov ds, ax
             "0f 05",               // syscall
             "cc",                  // int3
