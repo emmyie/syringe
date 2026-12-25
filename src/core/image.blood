@@ -1,0 +1,131 @@
+namespace core
+
+/// A program as it lies in memory, made by a loader. Loaders check everything: a user of an Image never has to
+/// ask whether an offset is inside the file.
+pub struct Image {
+    arch: Arch
+    /// The convention that functions of this program follow unless something says otherwise.
+    abi: Abi
+    /// How far the addresses here are from those written in the file. 0 unless the user moved the program.
+    moved_by: u64
+    /// True if the program may be loaded anywhere (PIE or a library): its addresses are then only offsets.
+    movable: bool
+    entry: Option<Addr>
+    segments: Vec<Segment>
+    sections: Vec<Section>
+    symbols: Vec<Symbol>
+    imports: Vec<Import>
+    relocations: Vec<Relocation>
+    /// Function starts that the file itself lists, such as those of the unwind tables. Sorted, without repeats.
+    listed_starts: Vec<Addr>
+    /// What was odd about the file. The user sees these.
+    notes: Vec<str>
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Access { read: bool = false, write: bool = false, execute: bool = false }
+
+/// Memory that is filled when the program is loaded. bytes may be shorter than size: the rest is zero.
+/// Segments do not overlap and are sorted by address.
+pub struct Segment {
+    start: Addr
+    size: u64
+    bytes: Vec<u8>
+    access: Access
+    /// Written by the loader and read-only afterwards (RELRO). Its bytes here are those after relocation.
+    settled: bool = false
+}
+
+pub struct Section { name: str, range: Range, access: Access }
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum SymbolKind { Function, Object, Other }
+
+pub struct Symbol {
+    name: str
+    at: Addr
+    /// 0 if the file does not say.
+    size: u64
+    kind: SymbolKind
+    /// Visible to other programs, as opposed to static in one source file.
+    global: bool
+}
+
+/// Something that another library supplies.
+pub struct Import {
+    name: str
+    /// Without the version: "GLIBC_2.34", or empty.
+    version: str
+    kind: SymbolKind
+    /// Where the loader writes its address (a GOT entry), if anywhere.
+    slot: Option<Addr>
+    /// Small pieces of code in this program that only jump to it (PLT entries).
+    stubs: Vec<Addr>
+}
+
+/// A value that is only known when the program is loaded. The bytes of the segment hold what it would be if the
+/// program lay where the image says.
+pub struct Relocation {
+    at: Addr
+    bytes: u8
+    value: RelocationValue
+}
+
+pub enum RelocationValue {
+    /// An address inside this program.
+    Inside { to: Addr }
+    /// The address of an import, plus addend. import is a position in Image.imports.
+    Import { import: u32, addend: i64 }
+    /// Something the loader understood no better than this, for the notes.
+    Other { kind: u32 }
+}
+
+pub fn Image.segment_of(im: Image, a: Addr) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = im.segments.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if im.segments[mid].start <= a { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    let s = im.segments[lo - 1]
+    if a.space == s.start.space && a.offset - s.start.offset < s.size { .Some(lo - 1) } else { .None }
+}
+
+/// One byte of memory as the program finds it when it starts, or nothing outside every segment.
+pub fn Image.byte(im: Image, a: Addr) -> Option<u8> {
+    let Some(n) = im.segment_of(a) else { return .None }
+    let at = a.offset - im.segments[n].start.offset
+    if at < im.segments[n].bytes.len() { .Some(im.segments[n].bytes[at]) } else { .Some(0) }
+}
+
+/// Up to count bytes from a on, fewer at the end of the segment.
+pub fn Image.read(im: Image, a: Addr, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let Some(n) = im.segment_of(a) else { return out }
+    let from = a.offset - im.segments[n].start.offset
+    let most = std.num.min(count, im.segments[n].size - from)
+    for i in 0..most {
+        out.push(if from + i < im.segments[n].bytes.len() { im.segments[n].bytes[from + i] } else { 0 })
+    }
+    out
+}
+
+/// A little-endian number of 1 to 8 bytes that no instruction of the program can change, or nothing if it may
+/// change or is not all inside one segment.
+pub fn Image.constant(im: Image, a: Addr, bytes: u64) -> Option<u64> requires bytes >= 1 && bytes <= 8 {
+    let Some(n) = im.segment_of(a) else { return .None }
+    if im.segments[n].access.write && !im.segments[n].settled { return .None }
+    let from = a.offset - im.segments[n].start.offset
+    if im.segments[n].size - from < bytes { return .None }
+    let v: u64 = 0
+    for i in 0..bytes {
+        let b = if from + i < im.segments[n].bytes.len() { im.segments[n].bytes[from + i] } else { 0 }
+        v = v | (b.to_u64() << (8 * i))
+    }
+    .Some(v)
+}
+
+pub fn Image.executable(im: Image, a: Addr) -> bool {
+    match im.segment_of(a) { .Some(n) => im.segments[n].access.execute, .None => false }
+}

@@ -1,0 +1,150 @@
+/// What the parts of Syringe say to each other: the window, the command line and the MCP server to the project host,
+/// and the host to its workers. Every message is one frame: its length as a 32-bit little-endian number, then the
+/// value packed with bind.Pack. The first frame each way is a Hello.
+namespace proto
+
+/// Grows by one with every change to a type that is sent.
+pub const VERSION: u32 = 1
+/// No frame is longer. The reader closes the connection instead of making room for more.
+pub const LONGEST: u32 = 64 * 1024 * 1024
+
+@derive(Eq, Show, bind.Pack)
+pub struct Hello { version: u32, who: Author }
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Author { User, Mcp, Script, Plugin, Engine }
+
+/// From a client to the host. Answers can come in another order than the questions; id says which is which.
+@derive(Eq, Show, bind.Pack)
+pub struct Request { id: u64, ask: Ask }
+
+@derive(Eq, Show, bind.Pack)
+pub enum Ask {
+    /// Make a project from a program, or open the project there already is for it.
+    Open { path: str }
+    Status
+    /// Functions in address order from position from on. filter keeps those whose name contains it, in any case.
+    Functions { filter: str, from: u64, count: u32 }
+    /// Lines of the listing. Position n is the n-th line of all code and data; At gives the one that shows an address.
+    Listing { from: u64, count: u32 }
+    At { at: core.Addr }
+    /// The C of the function at this address. Answered with what there is, and again as an Event when better is ready.
+    Decompile { at: core.Addr }
+    /// Who calls or uses this address.
+    Uses { of: core.Addr }
+    /// All of these or none. seen is the version the author was looking at: if one of the things to change has changed
+    /// since, nothing happens and the answer is Outdated.
+    Edit { edits: Vec<Edit>, seen: u64 }
+    /// The last group of edits that this author made and that is not undone yet, or the group with this number.
+    Undo { group: Option<u64> }
+    Redo
+    History { from: u64, count: u32 }
+    /// Tell this client about every change from now on.
+    Watch
+    Close
+}
+
+@derive(Eq, Show, bind.Pack)
+pub enum Edit {
+    /// An empty name takes the user's name away again.
+    Rename { what: core.Entity, name: str }
+    /// An empty text removes it.
+    Comment { at: core.Addr, text: str }
+}
+
+/// From the host to a client.
+@derive(Eq, Show, bind.Pack)
+pub enum Message {
+    Reply { id: u64, answer: Answer }
+    Event { event: Event }
+}
+
+@derive(Eq, Show, bind.Pack)
+pub enum Answer {
+    Status { status: Status }
+    Functions { total: u64, functions: Vec<FunctionRow> }
+    Listing { total: u64, lines: Vec<Line> }
+    Position { line: u64 }
+    Decompiled { at: core.Addr, version: u64, outcome: core.Outcome, comments: Vec<(core.Addr, str)> }
+    /// Being worked on. An Event follows.
+    Working
+    Uses { uses: Vec<Use> }
+    /// Applied and visible to everyone as this group. It is on disk when an OnDisk event says so.
+    Accepted { group: u64, version: u64 }
+    Outdated { version: u64 }
+    History { total: u64, groups: Vec<Group> }
+    Done
+    /// In words for the user.
+    Failed { why: str }
+}
+
+@derive(Eq, Show, bind.Pack)
+pub enum Event {
+    /// Everything up to this version is safely written.
+    OnDisk { version: u64 }
+    /// These things look different now.
+    Changed { version: u64, functions: Vec<core.Addr>, everything: bool }
+    Decompiled { at: core.Addr, version: u64 }
+    Progress { done: u64, of: u64 }
+}
+
+@derive(Eq, Show, bind.Pack)
+pub struct Status {
+    path: str
+    arch: str
+    version: u64
+    functions: u64
+    lines: u64
+    entry: Option<core.Addr>
+    notes: Vec<str>
+    /// Functions that brought a worker down and are left alone.
+    given_up: Vec<core.Addr>
+}
+
+@derive(Eq, Show, bind.Pack)
+pub struct FunctionRow {
+    at: core.Addr
+    name: str
+    size: u64
+    /// Where its name comes from, and whether the user gave it.
+    from: core.Origin
+    import: bool
+}
+
+@derive(Eq, Show, bind.Pack)
+pub struct Line { at: core.Addr, tokens: Vec<core.Token> }
+
+@derive(Eq, Show, bind.Pack)
+pub struct Use {
+    /// The instruction, and the function it is in.
+    at: core.Addr
+    function: Option<core.Addr>
+    name: str
+    how: UseKind
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum UseKind { Call, Jump, Read, Write, Address }
+
+@derive(Eq, Show, bind.Pack)
+pub struct Group { number: u64, author: Author, edits: Vec<Edit>, undone: bool }
+
+/// From the host to a worker. A worker does one job at a time and is told the program once, by its path.
+@derive(Eq, Show, bind.Pack)
+pub enum Job {
+    /// Read the program and answer with Loaded.
+    Load { path: str }
+    /// What a function takes and gives back, given what is known about the functions it calls.
+    Summarise { at: core.Addr, known: core.Known }
+    Decompile { at: core.Addr, known: core.Known }
+    Lines { from: u64, count: u32 }
+}
+
+@derive(Eq, Show, bind.Pack)
+pub enum Result {
+    Loaded { status: Status, functions: Vec<FunctionRow>, calls: Vec<(core.Addr, core.Addr)>, uses: Vec<(core.Addr, Use)> }
+    Summary { at: core.Addr, signature: Option<core.Signature> }
+    Decompiled { at: core.Addr, outcome: core.Outcome }
+    Lines { from: u64, lines: Vec<Line> }
+    Failed { why: str }
+}

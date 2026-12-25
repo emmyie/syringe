@@ -1,0 +1,63 @@
+namespace core
+
+// The processors and calling conventions we know, as tables. This is the only file here that names any.
+
+const GPR: [str; 16] = [
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+]
+const GPR32: [str; 16] = [
+    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d",
+]
+const GPR16: [str; 16] = [
+    "ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w",
+]
+const GPR8: [str; 16] = [
+    "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b",
+]
+const HIGH8: [str; 4] = ["ah", "ch", "dh", "bh"]
+/// Carry, parity, adjust, zero, sign, direction, overflow.
+const FLAGS: [str; 7] = ["cf", "pf", "af", "zf", "sf", "df", "of"]
+
+/// The register file of x86-64: register n of the processor's numbering is at byte 8 * n, flags follow at 128, the
+/// vector registers at 256 with 64 bytes each.
+pub fn x86_64() -> Arch {
+    let registers: Vec<Register> = []
+    for n in 0..16u64 {
+        let at = (8 * n).to_u32()
+        registers.push(Register { name: GPR[n].clone(), loc: Loc { offset: at, bits: 64 } })
+        registers.push(Register { name: GPR32[n].clone(), loc: Loc { offset: at, bits: 32 } })
+        registers.push(Register { name: GPR16[n].clone(), loc: Loc { offset: at, bits: 16 } })
+        registers.push(Register { name: GPR8[n].clone(), loc: Loc { offset: at, bits: 8 } })
+        if n < 4 { registers.push(Register { name: HIGH8[n].clone(), loc: Loc { offset: at + 1, bits: 8 } }) }
+    }
+    for n in 0..7u64 { registers.push(Register { name: FLAGS[n].clone(), loc: Loc { offset: 128 + n.to_u32(), bits: 1 } }) }
+    for n in 0..32u64 {
+        let at = (256 + 64 * n).to_u32()
+        registers.push(Register { name: "zmm$n", loc: Loc { offset: at, bits: 512 } })
+        registers.push(Register { name: "ymm$n", loc: Loc { offset: at, bits: 256 } })
+        registers.push(Register { name: "xmm$n", loc: Loc { offset: at, bits: 128 } })
+    }
+    Arch {
+        name: "x86-64", pointer_bits: 64, big_endian: false, register_bytes: 256 + 64 * 32, registers,
+        stack: gpr64(4), link: .None, call_pushes: 8, longest: 15, code_align: 1,
+    }
+}
+
+priv fn gpr64(n: u32) -> Loc { Loc { offset: 8 * n, bits: 64 } }
+
+/// System V, as Linux uses it.
+pub fn sysv_x86_64() -> Abi {
+    Abi {
+        name: "sysv-x86-64"
+        integer_args: [gpr64(7), gpr64(6), gpr64(2), gpr64(1), gpr64(8), gpr64(9)]
+        float_args: [Loc { offset: 256 + 64 * n, bits: 128 } for n in 0..8u32]
+        args_share_places: false
+        stack_args_at: 8
+        stack_arg_step: 8
+        integer_results: [gpr64(0), gpr64(2)]
+        float_results: [Loc { offset: 256, bits: 128 }, Loc { offset: 320, bits: 128 }]
+        preserved: [gpr64(3), gpr64(4), gpr64(5), gpr64(12), gpr64(13), gpr64(14), gpr64(15)]
+        variadic_count: .Some(Loc { offset: 0, bits: 8 })
+        red_zone: 128
+    }
+}
