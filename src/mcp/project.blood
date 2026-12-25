@@ -1,0 +1,87 @@
+namespace mcp_server
+
+/// Names longer than this are cut in lists.
+priv const NAME_LIMIT: u64 = 200
+priv const LIST_LIMIT: u64 = 32_000
+
+pub fn origin_word(o: core.Origin) -> str {
+    match o {
+        .User => "user",
+        .Debug => "debug info",
+        .Library => "library",
+        .Inferred => "analysis",
+    }
+}
+
+priv fn status_answer(status: proto.Status) -> Answer {
+    let a = Answer {}
+    a.line("version: ${status.version}")
+    a.line("functions: ${status.functions}")
+    a.data("architecture: ${status.arch}")
+    a.data("path: ${status.path}")
+    a.member("version", "${status.version}")
+    a.member("functions", "${status.functions}")
+    a.member("architecture", quoted(clean(status.arch)))
+    a.member("path", quoted(clean(status.path)))
+    if status.entry is .Some(e) {
+        a.data("entry point: ${show_addr(e)}")
+        a.member("entry", quoted(show_addr(e)))
+    }
+    let notes: Vec<str> = []
+    for note in status.notes {
+        a.data("note: ${clean(note)}")
+        notes.push(quoted(clean(note)))
+    }
+    a.member("notes", list(notes))
+    if status.given_up.len() > 0 {
+        let given: Vec<str> = []
+        for f in status.given_up {
+            if given.len() >= 50 { break }
+            given.push(quoted(show_addr(f)))
+            a.data("could not be analysed: ${show_addr(f)}")
+        }
+        a.line("${status.given_up.len()} function(s) crashed the analysis and are left alone.")
+        a.member("given_up", list(given))
+    }
+    a
+}
+
+priv fn function_list(mut io: Io, v: std.json.Value) -> Answer needs { proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Problem, LinkLost } {
+    let filter = text(v, "filter")? ?? ""
+    let from = number(v, "from", 0, 1_000_000_000)? ?? 0
+    let count = number(v, "count", 1, 500)? ?? 100
+    let version = status_of(mut io)?.version
+    let (total, rows) = functions_of(mut io, filter, from, count.to_u32())?
+    let a = Answer {}
+    a.line("version: ${version}")
+    let json: Vec<str> = []
+    for f in rows {
+        if a.text.len() >= LIST_LIMIT { break }
+        let marks = "${if f.import { ", import" } else { "" }}${if f.from == core.Origin.User { ", named by the user" } else { "" }}"
+        a.data("${show_addr(f.at)}  ${clean(f.name, NAME_LIMIT)}  (${f.size} bytes${marks})")
+        json.push("{\"at\":${quoted(show_addr(f.at))},\"name\":${quoted(clean(f.name, NAME_LIMIT))},\"size\":${f.size},\"origin\":${quoted(origin_word(f.from))},\"import\":${f.import}}")
+    }
+    let next = from + json.len()
+    a.line("${json.len()} of ${total} matching functions, from ${from}.")
+    a.member("version", "${version}")
+    a.member("total", "${total}")
+    a.member("functions", list(json))
+    if next < total {
+        a.line("There is more: ask again with \"from\": ${next} and the same filter.")
+        a.member("next_from", "${next}")
+    }
+    a
+}
+
+pub fn project_tool(mut io: Io, v: std.json.Value) -> Answer needs { proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Problem, LinkLost } {
+    only(v, ["program", "action", "filter", "from", "count"], "The arguments of project")?
+    let action = text(v, "action")? ?? "status"
+    if action == "functions" { return function_list(mut io, v)? }
+    if action != "open" && action != "status" {
+        fail problem("\"action\" must be \"open\", \"status\" or \"functions\".")
+    }
+    for name in ["filter", "from", "count"] {
+        if v.get_view(name) is .Some(_) { fail problem("\"${name}\" goes only with action \"functions\".") }
+    }
+    status_answer(status_of(mut io)?)
+}

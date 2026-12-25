@@ -1,0 +1,70 @@
+/// Reading a tool's arguments, with errors that say what to send instead.
+namespace mcp_server
+
+/// Why a call did nothing. why is ours, data is from the program or project and is shown marked.
+pub struct Problem {
+    pub why: str
+    pub data: Vec<str> = []
+}
+
+pub fn problem(move why: str) -> Problem { Problem { why } }
+
+/// Every member of the object is one of names.
+pub fn only(v: std.json.Value, names: [str], where_: str) fails { Problem } {
+    match v {
+        .Object { keys, values } => {
+            for k in 0..keys.len() {
+                let key = keys.get(k)
+                let known = false
+                for name in names {
+                    if key == name { known = true }
+                }
+                if !known {
+                    let listed = ""
+                    for name in names {
+                        if !listed.is_empty() { listed.push(", ") }
+                        listed.push(name)
+                    }
+                    fail Problem {
+                        why: "${where_} has a member that does not exist. The members are: ${listed}.",
+                        data: [clean(key, 60)],
+                    }
+                }
+            }
+        }
+        _ => fail problem("${where_} must be a JSON object."),
+    }
+}
+
+pub fn text(v: std.json.Value, name: str) -> Option<str> fails { Problem } {
+    let .Some(member) = v.get_view(name) else { return .None }
+    let .Some(s) = member.as_str() else { fail problem("\"${name}\" must be a string.") }
+    .Some(s)
+}
+
+pub fn need_text(v: std.json.Value, name: str) -> str fails { Problem } {
+    let .Some(s) = text(v, name)? else { fail problem("\"${name}\" is missing. Send it as a string.") }
+    s
+}
+
+pub fn number(v: std.json.Value, name: str, low: u64, high: u64) -> Option<u64> fails { Problem } {
+    let .Some(member) = v.get_view(name) else { return .None }
+    let .Some(n) = member.as_u64() else {
+        fail problem("\"${name}\" must be a whole number from ${low} to ${high}, not a string.")
+    }
+    if n < low || n > high { fail problem("\"${name}\" must be from ${low} to ${high}.") }
+    .Some(n)
+}
+
+pub fn need_addr(v: std.json.Value, name: str) -> core.Addr fails { Problem } {
+    let .Some(member) = v.get_view(name) else {
+        fail problem("\"${name}\" is missing. Send an address as a string, such as \"0x401136\".")
+    }
+    let .Some(s) = member.as_str() else {
+        fail problem("\"${name}\" must be a string such as \"0x401136\", not a number.")
+    }
+    let .Some(a) = read_addr(s) else {
+        fail problem("\"${name}\" is not an address. Write it as \"0x\" and hex digits, such as \"0x401136\". To find the address of a name, call project with action \"functions\" and a filter.")
+    }
+    a
+}
