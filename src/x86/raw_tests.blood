@@ -1,13 +1,118 @@
 namespace x86
 
-test "an instruction comes back from the decoder library whole" {
-    provide { std.Unsafe } {
-        provide { Zx } {
-            let code: [u8; 7] = [0x48, 0x8b, 0x05, 0x10, 0x00, 0x00, 0x00]   // mov rax, [rip + 0x10]
-            let r = Insn.zero()
-            assert Zx.decode(64, code, 0x401000, mut r) == 0
-            assert r.op == x86.op.MOV
-            assert r.length == 7
+// Nothing checks a C binding: a wrong width or order builds without a word. So every field of the record crosses
+// in both directions with a value that a wrong width would damage, in an array, so that the stride is tested too.
+
+@overflow(wrap)
+fn pattern(seed: u64, field: u64) -> u64 {
+    let x = seed * 0x9E3779B97F4A7C15 + field * 0xBF58476D1CE4E5B9
+    x ^ (x >> 31)
+}
+
+const FIELDS: u64 = 137
+/// How many bits each header field and each operand field has, in the order of zx.h.
+const HEADER_BITS: [u64; 17] = [64, 64, 32, 32, 32, 32, 32, 16, 8, 8, 8, 8, 8, 8, 8, 8, 16]
+const OPERAND_BITS: [u64; 12] = [8, 8, 8, 8, 16, 16, 16, 16, 16, 8, 8, 64]
+
+fn narrowed(seed: u64, field: u64) -> u64 {
+    let bits = if field < 17 { HEADER_BITS[field] } else { OPERAND_BITS[(field - 17) % 12] }
+    let x = pattern(seed, field)
+    if bits == 64 { x } else { x & ((1u64 << bits) - 1) }
+}
+
+/// Every field as a u64, the value's bits unchanged.
+@overflow(wrap)
+fn fields_of(insn: Insn) -> Vec<u64> {
+    let v: Vec<u64> = [
+        insn.address, insn.target, insn.flags_read.to_u64(), insn.flags_written.to_u64(),
+        insn.flags_zero.to_u64(), insn.flags_one.to_u64(), insn.flags_undefined.to_u64(),
+        insn.op.to_u64(), insn.length.to_u64(), insn.status.to_u64(), insn.flow.to_u64(),
+        insn.noperands.to_u64(), insn.has_target.to_u64(), insn.address_bits.to_u64(),
+        insn.operand_bits.to_u64(), insn.evex.to_u64(), insn.attributes.to_u64(),
+    ]
+    for k in 0..10u64 {
+        let o = insn.operands[k]
+        v.push(o.kind.to_u64())
+        v.push(o.access.to_u64())
+        v.push(o.visibility.to_u64())
+        v.push(o.flags.to_u64())
+        v.push(o.size_bits.to_u64())
+        v.push(o.reg.to_u64())
+        v.push(o.base.to_u64())
+        v.push(o.index.to_u64())
+        v.push(o.segment.to_u64())
+        v.push(o.scale.to_u64())
+        v.push(o.mem_type.to_u64())
+        v.push(o.value.to_u64())
+    }
+    v
+}
+
+@overflow(wrap)
+fn signed(v: u64) -> i64 { v.to_i64() }
+
+fn filled(seed: u64) -> Insn {
+    let f = Vec.filled(FIELDS, 0u64)
+    for i in 0..FIELDS { f[i] = narrowed(seed, i) }
+    let ops = [Operand.zero(); 10]
+    for k in 0..10u64 {
+        let b = 17 + k * 12
+        ops[k] = Operand {
+            kind: f[b].to_u8(), access: f[b + 1].to_u8(), visibility: f[b + 2].to_u8(),
+            flags: f[b + 3].to_u8(), size_bits: f[b + 4].to_u16(), reg: f[b + 5].to_u16(),
+            base: f[b + 6].to_u16(), index: f[b + 7].to_u16(), segment: f[b + 8].to_u16(),
+            scale: f[b + 9].to_u8(), mem_type: f[b + 10].to_u8(), value: signed(f[b + 11]),
         }
+    }
+    Insn {
+        address: f[0], target: f[1], flags_read: f[2].to_u32(), flags_written: f[3].to_u32(),
+        flags_zero: f[4].to_u32(), flags_one: f[5].to_u32(), flags_undefined: f[6].to_u32(),
+        op: f[7].to_u16(), length: f[8].to_u8(), status: f[9].to_u8(), flow: f[10].to_u8(),
+        noperands: f[11].to_u8(), has_target: f[12].to_u8(), address_bits: f[13].to_u8(),
+        operand_bits: f[14].to_u8(), evex: f[15].to_u8(), attributes: f[16].to_u16(),
+        operands: ops,
+    }
+}
+
+test "every field of the record crosses in both directions" {
+    provide { std.Unsafe, Zx } {
+        for round in 0..64u64 {
+            let seed = 1 + round * 1000
+            // C fills, Blood reads.
+            let v = Vec.filled(3, Insn.zero())
+            Zx.test_fill(mut v.slice_mut(0, 3), seed)
+            for i in 0..3u64 {
+                let got = fields_of(v[i])
+                for f in 0..FIELDS { assert got[f] == narrowed(seed + i, f) }
+            }
+            // Blood fills, C reads: 0, or 1 + the first field that does not hold its value.
+            assert Zx.test_check(filled(seed), seed) == 0
+        }
+        // And C does see a wrong value.
+        assert Zx.test_check(filled(1), 2) != 0
+    }
+}
+
+test "the arguments of decode and the record of a real instruction arrive whole" {
+    provide { std.Unsafe, Zx } {
+        // mov rax, [rip-0x10] at an address above 4 GiB, with a displacement below zero.
+        let code: [u8; 7] = [0x48, 0x8b, 0x05, 0xf0, 0xff, 0xff, 0xff]
+        let r = Insn.zero()
+        let high: u64 = 0x7abcdef000001000
+        assert Zx.decode(64, code, high, mut r) == 0
+        assert r.address == high && r.op == x86.op.MOV && r.length == 7
+        assert r.operands[1].value == -16
+        assert Zx.hash(r) == hash(r)
+        // The length that C gets is that of the slice.
+        assert Zx.decode(64, code[0..6], high, mut r) == 1
+        assert r.length == 0
+        // The mode is the first argument: 06 is an instruction in 32-bit code only.
+        let push_es: [u8; 1] = [0x06]
+        assert Zx.decode(32, push_es, high, mut r) == 0
+        assert Zx.decode(64, push_es, high, mut r) == 2
+        // jz far above 4 GiB: the target is computed there.
+        let jz: [u8; 2] = [0x74, 0xfe]
+        assert Zx.decode(64, jz, high, mut r) == 0
+        assert r.has_target == 1 && r.target == high
     }
 }
