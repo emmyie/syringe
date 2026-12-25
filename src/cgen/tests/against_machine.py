@@ -49,7 +49,17 @@ CHUNKS = 2
 # Mistakes to put into cgen: what kind, then file, old text and new text. Each has to be noticed.
 PLANTS = {
     "a part of an address taken for all of it": ("conditions.blood", "if w == 64 && is_pointer(x.ty)", "if is_pointer(x.ty)"),
-    "constants copied whose address counts": ("tables.blood", "if g.write && only_address(f, k, p, g, touches) {", "g.write = false\n    if false {"),
+    "constants copied whose address counts": ("tables.blood", "    if g.write {\n        for t in g.touches", "    g.write = false\n    if g.write {\n        for t in g.touches"),
+    "a table of structures ends at its first text": ("tables.blood", "list = list && touches[t.to_u64()].listed", "list = list || touches[t.to_u64()].listed"),
+    "the end of one list taken for the end of the next": ("tables.blood", ">= g.start + run { run = 0 } }", ">= g.start + run { run = run + 0 } }",
+        # Else such a function is refused.
+        "tables.blood", "&& (x.at >= end || x.home >= end)", "&& false"),
+    "a list of texts ends where the program refers to one of them": ("tables.blood", "                if all > MOST_BYTES {\n", "                if all > MOST_BYTES || (run > 0 && next_place(places, x.home, end) < end) {\n"),
+    "a table with texts of its own though their address counts": ("cells.blood", "let free = !address_counts(m, of, groups, n, texts)", "let free = true"),
+    "copied and declared at once": ("tables.blood", "if at.wrapping_sub(g.start) <= g.data.len() { return true }", "if at.wrapping_sub(g.start) <= g.data.len() { return false }"),
+    "a text in a table that is declared somewhere else": ("tables.blood", "if at.wrapping_sub(to) <= size { return true }", "if at.wrapping_sub(to) <= size { return false }"),
+    "a word of a table leads to the start of its object": ("cells.blood", "off: to.wrapping_sub(groups[object].start).to_i64() }", "off: 0 }"),
+    "a table leads to the copy of a constant": ("cells.blood", "{ fail refuse(\"$where, which is copied here too\") }\n        if groups[n].start", "{ return n }\n        if groups[n].start"),
     "signed comparison without a sign": ("conditions.blood", "let sign = op == .LessSigned || op == .LessEqualSigned", "let sign = false"),
     "cast to a signed type dropped": ("maker.blood", "if natural(w) { return cast(mut m, e, signed(w)) }", "if natural(w) { return e }"),
     "cast to an unsigned type dropped": ("maker.blood", "if natural(w) { return cast(mut m, e, unsigned(w)) }", "if natural(w) { return e }"),
@@ -102,12 +112,12 @@ def build(plant=None):
     listed = workspace.read_text()
     if plant:
         # The workspace is made anew from src/ every time.
-        name, old, new = PLANTS[plant]
-        source = WORKSPACE / "cgen" / name
-        text = source.read_text()
-        if text.count(old) != 1:
-            sys.exit(f"{plant}: the text to replace is there {text.count(old)} times")
-        source.write_text(text.replace(old, new))
+        for name, old, new in zip(*[iter(PLANTS[plant])] * 3):
+            source = WORKSPACE / "cgen" / name
+            text = source.read_text()
+            if text.count(old) != 1:
+                sys.exit(f"{plant}: the text to replace is there {text.count(old)} times")
+            source.write_text(text.replace(old, new))
         binary = OUT / "generate-broken"
     try:
         package.mkdir(exist_ok=True)

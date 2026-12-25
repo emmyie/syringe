@@ -303,28 +303,50 @@ priv fn next_foreign(places: core.Places, at: u64, step: u64, end: u64) -> u64 {
     next
 }
 
-/// Constants are either copied into the text or declared. With both, the same place would have two addresses.
-priv fn one_or_the_other(im: core.Image, groups: Vec<Group>, touches: Vec<Touch>) fails { core.Refused } {
-    for a in groups {
-        if !a.outside { continue }
-        for b in groups {
-            if b.data.len() == 0 { continue }
-            for t in a.touches {
-                let at = touches[t.to_u64()].at
-                let copied = at.wrapping_sub(b.start) <= b.data.len()
-                for n in 0..b.entries.len() {
-                    let .Some(bytes) = b.entries[n] else { continue }
-                    let Some(to) = address_at(im, b.start + 8 * n) else { continue }
-                    copied = copied || at.wrapping_sub(to) <= bytes.len()
-                }
-                if copied {
-                    fail refuse("not supported yet: constants without a name at 0x${hex(at)} whose address is used as a number")
-                }
-            }
+/// Constants are either copied into the text or declared. With both, the same place would have two addresses, so what is
+/// declared takes with it whatever has a copy of the same place.
+priv fn one_or_the_other(im: core.Image, mut groups: Vec<Group>, touches: Vec<Touch>) {
+    let work: Vec<u64> = []
+    for n in 0..groups.len() { if groups[n].outside { work.push(n) } }
+    while work.try_pop() is .Some(a) {
+        for b in 0..groups.len() {
+            if groups[b].data.len() == 0 { continue }
+            let both = false
+            for t in groups[a].touches { both = both || has_copy(im, groups[b], touches[t.to_u64()].at) }
+            if !both { continue }
+            only_declare(mut groups[b], "the program calculates with an address in it, and a copy would have another")
+            work.push(b)
         }
     }
 }
 
+/// Whether the place at this address is in the text with g: in its bytes, or in a text that it leads to.
+priv fn has_copy(im: core.Image, g: Group, at: u64) -> bool {
+    if at.wrapping_sub(g.start) <= g.data.len() { return true }
+    for n in 0..std.num.max(g.entries.len(), g.words.len()) {
+        let size: u64 = 0
+        if n < g.entries.len() {
+            let .Some(bytes) = g.entries[n] else { continue }
+            size = bytes.len()
+        } else {
+            let .Text { bytes } = g.words[n] else { continue }
+            size = bytes.len()
+        }
+        let Some(to) = address_at(im, g.start + 8 * n) else { continue }
+        if at.wrapping_sub(to) <= size { return true }
+    }
+    false
+}
+
+/// The program's own constants are always right, and whoever builds the text has to find them.
+priv fn only_declare(mut g: Group, why: str) {
+    g.write = false
+    g.data = []
+    g.entries = []
+    g.words = []
+    g.outside = true
+    g.why = "is only declared: $why"
+}
 
 /// Give g the bytes that stand for it in the text, if it is a constant without a name. Nobody could find it under a name
 /// made from its address, so what cannot stand in the text is refused.
@@ -333,13 +355,12 @@ priv fn fill_table(im: core.Image, places: core.Places, f: core.Func, k: Facts, 
     let start = core.Addr { space: core.MEMORY, offset: g.start }
     if !stays_same(im, g.start) || im.executable(start) { return }
     let where = "constants without a name at 0x${hex(g.start)}"
-    if g.write && only_address(f, k, p, g, touches) {
-        g.write = false
-        g.outside = true
-        g.why = "is only declared: the program compares its address, and a copy would have another"
+    if g.write {
+        for t in g.touches { if touches[t.to_u64()].write { fail refuse("not supported yet: $where that are written to") } }
+        let what = if only_address(f, k, p, g, touches) { "compares" } else { "calculates with" }
+        only_declare(mut g, "the program $what its address, and a copy would have another")
         return
     }
-    if g.write { fail refuse("not supported yet: $where whose address is used as a number") }
     let Some(end) = section_end(im, start) else { return }
     // A list of texts goes no further than its texts, if every word is met on the way.
     let run: u64 = 0

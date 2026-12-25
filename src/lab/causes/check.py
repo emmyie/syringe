@@ -103,6 +103,25 @@ def parameters(code, function):
 QUICK = ['-fuse-ld=gold'] if shutil.which('ld.gold') else []
 
 
+# Keep the names that compilers give to texts and drop again, like .LC3.
+LABELS = ['-Wa,-L']
+
+
+def labels(obj):
+    """{label: (section, its bytes)} of the local data of an object. A text has no size and goes up to its 0."""
+    sections = {m[1]: (int(m[2], 16), int(m[3], 16)) for m in
+                re.finditer(r'^ *\d+ (\S+) +([0-9a-f]+) +\S+ +\S+ +([0-9a-f]+) ', must('objdump', '-h', '-w', obj), re.M)}
+    whole, found = obj.read_bytes(), {}
+    for line in must('objdump', '-t', obj).splitlines():
+        m = re.match(r'([0-9a-f]+) l.{6} (\S+)\t([0-9a-f]+) (\S+)$', line)
+        if m and m[2].startswith(('.rodata', '.data')) and m[2] in sections and m[4] != m[2]:
+            size, start = sections[m[2]]
+            at, count = int(m[1], 16), int(m[3], 16)
+            data = whole[start + at:start + size]
+            found[m[4]] = data[:count] if count else data[:data.find(0) + 1]
+    return found
+
+
 class Build:
     """One program, built one way."""
 
@@ -115,15 +134,23 @@ class Build:
         self.pie = '-pie' in self.flags
         self.use = entry.get('use', []) + [['gcc', '-O2'], ['clang', '-O2']]
         sources = [here / 'programs' / f for f in entry.get('files', [name + '.c'])]
-        exact, self.objects = [], []
+        exact, self.objects, self.labelled = [], [], []
         for n, source in enumerate(sources):
-            for kind, more, into in (('exact', [], exact), ('part', ['-fdata-sections'], self.objects)):
+            for kind, more, into in (('exact', [], exact), ('labels', LABELS, self.labelled), ('part', ['-fdata-sections', *LABELS], self.objects)):
                 if kind == 'part' and self.compiler == 'gcc':
                     more = more + ['-fno-ipa-ra']  # a caller must not count on what the replaced callee leaves alone
                 into.append(work / f'{kind}{n}.o')
                 must(*COMPILERS[self.compiler], self.level, '-w', *self.flags, *more, '-c', source, '-o', into[-1])
         self.program = work / 'first'
         self.link(exact, [], self.program)
+        # The same program with those names, only to look them up.
+        self.link(self.labelled, ['-Wl,--discard-none'], work / 'labelled')
+        self.places = {}
+        if must('nm', '-n', '--defined-only', '-g', work / 'labelled') == must('nm', '-n', '--defined-only', '-g', self.program):
+            for line in must('nm', '--defined-only', work / 'labelled').splitlines():
+                at, type_, name = line.split(maxsplit=2)
+                if type_ in 'rd':
+                    self.places.setdefault(int(at, 16), []).append(name)
         self.stripped = None
         if strip:
             self.stripped = work / 'stripped'
@@ -178,6 +205,41 @@ class Build:
                     told.append(f'-Wl,--defsym={made}={name}+{address - start}')
         return got, code, told
 
+    def counts(self, function):
+        """Whether the program calls the function at all: a compiler may have put its body into the caller."""
+        source, stop = self.work / f'stop_{function}.c', self.work / f'stop_{function}.o'
+        source.write_text(f'void {function}(void) {{ __builtin_trap(); }}\n')
+        must('gcc', '-w', '-fPIE' if self.pie else '-fno-pie', '-c', source, '-o', stop)
+        weak = [self.work / f'stop_{function}_{obj.name}' for obj in self.objects]
+        for obj, out in zip(self.objects, weak):
+            must('objcopy', f'--weaken-symbol={function}', obj, out)
+        self.link([stop, *weak], [], self.work / 'stopped', QUICK)
+        return outcome(self.work / 'stopped') != self.wanted
+
+    def declared(self, syringe, function, obj):
+        """{name: label} for the constants that the C only declares: which data of the original stands at their address."""
+        known = {line.split()[-1] for o in self.objects for line in must('nm', '-g', o).splitlines()}
+        missing = {line.split()[-1] for line in must('nm', '-u', obj).splitlines()} - known
+        if not missing or not self.places:
+            return {}
+        at = next(int(l.split()[0], 16) for l in must('nm', self.program).splitlines() if l.split()[-1] == function)
+        request = self.work / 'request.json'
+        request.write_text(json.dumps({'protocol': 1, 'program': str(self.stripped or self.program), 'functions': [hex(at)]}))
+        try:
+            refs = json.loads(run(syringe, 'answer', request, timeout=30).stdout)['results'][0].get('refs', {})
+        except (ValueError, LookupError, subprocess.TimeoutExpired):
+            return {}
+        before, after = [labels(o) for o in self.labelled], [labels(o) for o in self.objects]
+        found = {}
+        for name in sorted(missing & set(refs)):
+            for label in self.places.get(int(refs[name], 16), []):
+                # The same data under the same name in one object, or it is not known to be the same.
+                owners = [n for n in range(len(after)) if label in after[n]]
+                if len(owners) == 1 and before[owners[0]].get(label) == after[owners[0]][label]:
+                    found[name] = label
+                    break
+        return found
+
     def check(self, syringe, function):
         """(kind, reason, warnings, detail)"""
         try:
@@ -210,6 +272,11 @@ class Build:
             if built.returncode != 0:
                 said_first = next((l for l in built.stderr.splitlines() if 'error' in l), built.stderr.strip())
                 return 'no build', '', warnings, f'{compiler} {level}: {said_first}'
+            found = self.declared(syringe, function, new)
+            for layout in self.layouts if found else ():
+                for weak in weakened[layout]:
+                    must('objcopy', *(f'--globalize-symbol={label}' for label in found.values()), weak)
+            names = names + [f'-Wl,--defsym={name}={label}' for name, label in found.items()]
             for layout, (_, told) in self.layouts.items():
                 second = self.work / 'second'
                 second.unlink(missing_ok=True)
@@ -236,6 +303,9 @@ def one(syringe, root, name, entry, build):
     lost = [f for f in entry['functions'] if f not in symbols]
     if lost:
         raise Broken(f'{name} {build}: the compiler left no function {", ".join(lost)}')
+    idle = [f for f in entry['functions'] if not built.counts(f)]
+    if idle:
+        raise Broken(f'{name} {build}: nothing calls {", ".join(idle)}, so any answer would be right (noinline?)')
     return [(f, build, built.check(syringe, f)) for f in entry['functions']]
 
 

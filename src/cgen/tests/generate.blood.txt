@@ -384,6 +384,7 @@ fn habits(mut f: core.Func, id: u64) {
         read_behind_call(mut f, b)
         hand_constants(mut f, b, rng.below(1 << 20))
         if rng.below(2) == 0 { read_table(mut f, b, rng.below(1 << 30)) }
+        if rng.below(4) == 0 { compare_table(mut f, b, rng.below(1 << 30)) }
         if rng.below(4) == 0 { hand_table(mut f, b, rng.below(1 << 20)) }
         if rng.below(4) == 0 { part_of_address(mut f, b, rng.below(1000)) }
         if rng.below(4) == 0 { meet_constants(mut f, b, rng.below(1 << 20)) }
@@ -557,6 +558,53 @@ fn hand_table(mut f: core.Func, b: u64, dice: u64) {
             return
         }
     }
+}
+
+/// Compare the address of an element of a table: with another place in the table, with a number that may be its address, or
+/// what an element leads to with the address of that. Each is sometimes equal.
+fn compare_table(mut f: core.Func, b: u64, dice: u64) {
+    let all = tables()
+    let which = dice % all.len()
+    let at = core.RANDOM_CONSTANTS + TABLES_AT
+    for n in 0..which { at += 8 * all[n].words.len() }
+    let size = 8 * all[which].fields.len()
+    let new: Vec<core.OpId> = []
+    let place = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + 0x38) }, 64, [])
+    let any = push_op(mut f, mut new, .Load { space: core.MEMORY }, 64, [place])
+    let mask = push_op(mut f, mut new, .Const { value: ELEMENTS - 1 }, 64, [])
+    let index = push_op(mut f, mut new, .Binary { op: .And }, 64, [any, mask])
+    let by = push_op(mut f, mut new, .Const { value: size }, 64, [])
+    let far = push_op(mut f, mut new, .Binary { op: .Multiply }, 64, [index, by])
+    let base = push_op(mut f, mut new, .Global { at: core.Addr.at(at) }, 64, [])
+    let other = dice / 64 % ELEMENTS
+    let x = base
+    let y = base
+    match dice / 16 % 3 {
+        0 => {
+            // The end counts too: that is how loops over a table stop.
+            x = push_op(mut f, mut new, .Binary { op: .Add }, 64, [base, far])
+            y = push_op(mut f, mut new, .Global { at: core.Addr.at(at + size * (1 + other)) }, 64, [])
+        }
+        1 => {
+            let number = push_op(mut f, mut new, .Const { value: at }, 64, [])
+            x = push_op(mut f, mut new, .Binary { op: .Add }, 64, [number, far])
+            if dice / 256 % 2 == 0 {
+                let home = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + 0xc00 + 8 * 26) }, 64, [])
+                let _ = push_op(mut f, mut new, .Store { space: core.MEMORY }, 0, [home, x])
+                x = push_op(mut f, mut new, .Load { space: core.MEMORY }, 64, [home])
+            }
+        }
+        _ => {
+            let there = push_op(mut f, mut new, .Binary { op: .Add }, 64, [base, far])
+            x = push_op(mut f, mut new, .Load { space: core.MEMORY }, 64, [there])
+            let to = all[which].words[other * all[which].fields.len()]
+            y = if all[which].fields[0] == .Number { push_op(mut f, mut new, .Const { value: to }, 64, []) } else { push_op(mut f, mut new, .Global { at: core.Addr.at(to) }, 64, []) }
+        }
+    }
+    let bit = push_op(mut f, mut new, .Compare { op: if dice / 512 % 3 == 0 { .LessUnsigned } else { .Equal } }, 1, [x, y])
+    let word = part_of(mut f, mut new, bit, 64)
+    keep(mut f, mut new, word, 28)
+    before_last(mut f, b, new)
 }
 
 /// Read one or two words of an element of a table with addresses in it, by an index that is known to be small or not.

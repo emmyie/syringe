@@ -45,7 +45,7 @@ priv fn own_text(im: core.Image, places: core.Places, to: u64, starts: Set<u64>)
 }
 
 /// Find what the tables lead to. Every function and variable among it becomes an object with a declaration.
-priv fn follow_tables(im: core.Image, known: core.Known, places: core.Places, m: Maker, mut groups: Vec<Group>, touches: Vec<Touch>) fails { core.Refused } {
+priv fn follow_tables(im: core.Image, known: core.Known, places: core.Places, m: Maker, mut groups: Vec<Group>, touches: Vec<Touch>) {
     let of: Map<u32, u64> = Map.new()
     for n in 0..groups.len() { for t in groups[n].touches { let _ = of.insert(touches[t.to_u64()].op, n) } }
     for n in 0..groups.len() {
@@ -56,15 +56,25 @@ priv fn follow_tables(im: core.Image, known: core.Known, places: core.Places, m:
             let Some(all) = table_words(im, groups[n].start, size) else { continue }
             groups[n].entries = []
             groups[n].words = all
-            open_words(im, known, places, m, mut groups, n, false)?
+            words_or_declared(im, known, places, m, mut groups, n, false)
         } else if groups[n].words.len() > 0 {
             let starts: Set<u64> = Set.new()
             for w in groups[n].words { if w is .Open { to } { let _ = starts.insert(to) } }
             let texts: Vec<bool> = [match w { .Open { to } => own_text(im, places, to, starts).is_some(), _ => false } for w in groups[n].words]
             let free = !address_counts(m, of, groups, n, texts)
-            open_words(im, known, places, m, mut groups, n, free)?
+            words_or_declared(im, known, places, m, mut groups, n, free)
         }
     }
+}
+
+/// A table that leads to something that is copied here would lead to the other one of the two. The program's own table is
+/// always right, so then it is only declared.
+priv fn words_or_declared(im: core.Image, known: core.Known, places: core.Places, m: Maker, mut groups: Vec<Group>, n: u64, free: bool) {
+    let before = groups.len()
+    let failed = try { open_words(im, known, places, m, mut groups, n, free)?; "" } catch { e => e.reason.clone() }
+    if failed.len == 0 { return }
+    while groups.len() > before { let _ = groups.pop() catch { _ => break } }
+    only_declare(mut groups[n], failed)
 }
 
 priv fn open_words(im: core.Image, known: core.Known, places: core.Places, m: Maker, mut groups: Vec<Group>, n: u64, free: bool) fails { core.Refused } {
@@ -88,7 +98,7 @@ priv fn open_words(im: core.Image, known: core.Known, places: core.Places, m: Ma
 /// The object at an address that a table holds. Not one of the copies in the text: that lies somewhere else.
 priv fn target(im: core.Image, known: core.Known, m: Maker, mut groups: Vec<Group>, to: u64) -> u64 fails { core.Refused } {
     let there = core.Addr.at(to)
-    let where = "not supported yet: constants with the address 0x${hex(to)} in them"
+    let where = "it holds the address 0x${hex(to)}"
     for r in m.f.ranges { if r.holds(there) { fail refuse("$where, which is in this function") } }
     if there == m.f.entry { fail refuse("$where, which is in this function") }
     let one: Vec<Touch> = [Touch { op: 0, at: to, home: to, stack: false, size: 0, moving: false, even: true, write: false, extent: .Passed, listed: false, step: 0 }]
