@@ -1,0 +1,184 @@
+/// Rotations, byte swaps, absolute values and the smaller or larger of a number and 0, as compilers write them.
+/// At 8 bits every input is tried.
+namespace opt
+
+priv fn rotations(f: core.Func) -> u64 {
+    count_ops(f) { kind => kind is .Binary { op: .RotateLeft } | .Binary { op: .RotateRight } }
+}
+
+priv fn shifts_left_over(f: core.Func) -> u64 {
+    count_ops(f) { kind =>
+        kind is .Binary { op: .ShiftLeft } | .Binary { op: .ShiftRight } | .Binary { op: .ShiftRightSigned }
+    }
+}
+
+/// The rule alone and all rules must give a rotation and no shift.
+priv fn expect_rotation(text: str) -> str {
+    let out = checked(text.clone(), .Rotate, 3000)
+    if rotations(out.f) == 1 && shifts_left_over(out.f) == 0 { "" } else { "not a rotation:\n$text\n${shown(out.f)}" }
+}
+
+@timeout(ms: 600000)
+test "two shifts by constants that add to the width are a rotation" {
+    for w in [8u16, 16, 32, 64] {
+        for join in ["or", "add", "xor"] {
+            for k in [1u64, 3, w.to_u64() - 1] {
+                let lines = "  v2:$w = const $k\n  v3:$w = const ${w.to_u64() - k}\n  v4:$w = shl v0 v2\n  v5:$w = shr v0 v3\n  v6:$w = $join v4 v5\n"
+                let said = expect_rotation(two_params(w, w, lines, "v6"))
+                assert said == ""
+            }
+        }
+    }
+}
+
+/// Amounts that do not add to the width lose bits or overlap: that is no rotation.
+@timeout(ms: 600000)
+test "shifts that do not add to the width stay" {
+    for w in [8u16, 32] {
+        let lines = "  v2:$w = const 3\n  v3:$w = const 4\n  v4:$w = shl v0 v2\n  v5:$w = shr v0 v3\n  v6:$w = or v4 v5\n"
+        let out = checked_with(two_params(w, w, lines, "v6"), Rules.all(), test_image(false), 3000)
+        assert rotations(out.f) == 0
+    }
+}
+
+@timeout(ms: 600000)
+test "shifts by an amount and by the width minus it, both cut off, are a rotation" {
+    for w in [8u16, 16, 32, 64] {
+        let top = w.to_u64() - 1
+        // x << (s & 31) | x >> (-s & 31), and the other way round; -s may be written as 32 - s.
+        for negated in ["  v3:$w = neg v1\n", "  v9:$w = const $w\n  v3:$w = sub v9 v1\n"] {
+            for up in [true, false] {
+                let (first, second) = if up { ("shl", "shr") } else { ("shr", "shl") }
+                let lines = "$negated  v2:$w = const $top\n  v4:$w = and v1 v2\n  v5:$w = and v3 v2\n  v6:$w = $first v0 v4\n  v7:$w = $second v0 v5\n  v8:$w = or v6 v7\n"
+                let said = expect_rotation(two_params(w, w, lines, "v8"))
+                assert said == ""
+            }
+        }
+        // With add instead of or, an amount of 0 gives twice x: it is no rotation.
+        let lines = "  v3:$w = neg v1\n  v2:$w = const $top\n  v4:$w = and v1 v2\n  v5:$w = and v3 v2\n  v6:$w = shl v0 v4\n  v7:$w = shr v0 v5\n  v8:$w = add v6 v7\n"
+        let out = checked_with(two_params(w, w, lines, "v8"), Rules.all(), test_image(false), 3000)
+        assert rotations(out.f) == 0
+    }
+}
+
+@timeout(ms: 600000)
+test "the two parts of a value joined the other way round are a rotation" {
+    for w in [8u16, 16, 32, 64] {
+        let k = w / 8 + 2
+        let rest = w - k
+        let lines = "  v2:$rest = extract v0 0\n  v3:$k = extract v0 $rest\n  v4:$w = concat v2 v3\n"
+        let said = expect_rotation(two_params(w, w, lines, "v4"))
+        assert said == ""
+    }
+}
+
+priv fn swaps(f: core.Func) -> u64 { count_ops(f) { kind => kind is .Unary { op: .ReverseBytes } } }
+
+/// Byte i of x moved to byte n - 1 - i with a shift and a mask, all joined.
+priv fn swapped_by_shifts(w: u16, join: view str) -> str {
+    let count = w.to_u64() / 8
+    let lines = ""
+    let last = ""
+    let next: u64 = 2
+    for i in 0..count {
+        let to = count - 1 - i
+        let (op, by) = if to > i { ("shl", (to - i) * 8) } else { ("shr", (i - to) * 8) }
+        let mask = 0xffu64 << (to * 8)
+        lines.push("  v$next:$w = const $by\n  v${next + 1}:$w = $op v0 v$next\n  v${next + 2}:$w = const $mask\n  v${next + 3}:$w = and v${next + 1} v${next + 2}\n")
+        let part = "v${next + 3}"
+        next += 4
+        if i == 0 {
+            last = part
+        } else {
+            lines.push("  v$next:$w = $join $last $part\n")
+            last = "v$next"
+            next += 1
+        }
+    }
+    two_params(w, w, lines, last)
+}
+
+@timeout(ms: 600000)
+test "bytes moved one by one to the opposite place are a byte swap" {
+    for w in [16u16, 32, 64] {
+        for join in ["or", "add", "xor"] {
+            let text = swapped_by_shifts(w, join)
+            let out = checked(text.clone(), .ByteSwap, 3000)
+            let said = if swaps(out.f) == 1 { "" } else { "no swap:\n$text\n${shown(out.f)}" }
+            assert said == ""
+        }
+    }
+    // rol ax, 8
+    let lines = "  v2:16 = const 8\n  v3:16 = rol v0 v2\n"
+    let out = checked(two_params(16, 16, lines, "v3"), .ByteSwap, 3000)
+    assert swaps(out.f) == 1
+}
+
+/// One byte left where it was, or one missing, is no swap.
+@timeout(ms: 600000)
+test "bytes that are not all turned round stay" {
+    let good = swapped_by_shifts(32, "or")
+    let parts = [
+        std.text.replace(good.clone(), "const 4278190080", "const 0"),
+        std.text.replace(good.clone(), "const 65280", "const 255"),
+    ]
+    for text in parts {
+        let out = checked_with(text.clone(), Rules.all(), test_image(false), 3000)
+        let said = if swaps(out.f) == 0 { "" } else { "a swap from:\n$text\n${shown(out.f)}" }
+        assert said == ""
+    }
+}
+
+priv fn selects(f: core.Func) -> u64 { count_ops(f) { kind => kind is .Select } }
+
+priv fn masks(w: u16) -> str { "  v2:$w = const ${w.to_u64() - 1}\n  v3:$w = sar v0 v2\n" }
+
+/// The masked form becomes a choice, and neither the shift nor the mask is left.
+priv fn expect_choice(w: u16, lines: str, result: view str) -> str {
+    let text = two_params(w, w, "${masks(w)}$lines", result)
+    let out = checked(text.clone(), .Abs, 3000)
+    if selects(out.f) == 1 && shifts_left_over(out.f) == 0 { "" } else { "not a choice at $w:\n$text\n${shown(out.f)}" }
+}
+
+@timeout(ms: 600000)
+test "an absolute value and a limit at zero written with the sign mask are choices" {
+    for w in [8u16, 16, 32, 64] {
+        let forms = [
+            // |x| twice, -|x|, min(x, 0), max(x, 0)
+            ("  v4:$w = xor v0 v3\n  v5:$w = sub v4 v3\n", "v5"),
+            ("  v4:$w = add v0 v3\n  v5:$w = xor v4 v3\n", "v5"),
+            ("  v4:$w = xor v0 v3\n  v5:$w = sub v3 v4\n", "v5"),
+            ("  v4:$w = and v0 v3\n", "v4"),
+            ("  v4:$w = not v3\n  v5:$w = and v0 v4\n", "v5"),
+        ]
+        for form in forms {
+            let said = expect_choice(w, form.0.clone(), form.1.clone())
+            assert said == ""
+        }
+    }
+}
+
+/// A choice between x and -x decided by a test against a number next to 0, in every way round.
+@timeout(ms: 600000)
+test "choices between a number and its negation" {
+    let changed: u64 = 0
+    for w in [8u16, 32] {
+        let m = core.low_mask(w)
+        for bound in [0u64, 1, m, 2] {
+            for op in ["lesss", "lesseqs"] {
+                for tested in ["v0", "v3"] {
+                    for value_first in [true, false] {
+                        for arms in ["v3 v0", "v0 v3"] {
+                            let order = if value_first { "$tested v2" } else { "v2 $tested" }
+                            let lines = "  v2:$w = const $bound\n  v3:$w = neg v0\n  v4:1 = $op $order\n  v5:$w = select v4 $arms\n"
+                            // Every form is compared with the original at every input of 8 bits.
+                            let out = checked_with(two_params(w, w, lines, "v5"), Rules.all(), test_image(false), 3000)
+                            if out.fired[Rule.Abs.index()] > 0 { changed += 1 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert changed > 20
+}

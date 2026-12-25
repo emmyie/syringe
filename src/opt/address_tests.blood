@@ -286,3 +286,119 @@ test "what the program refers to for certain needs no warning, a number that onl
         assert f.warnings.len() == warnings
     }
 }
+
+/// Where the objects of the tests are put when "the program is compiled anew".
+const ELSEWHERE: u64 = 0x70_0000
+
+/// The function and its memory as they would be if the two objects, as (start, size), lay somewhere else: every
+/// Global moves with the object it lies in, and the old places hold something else.
+priv fn elsewhere(mut f: core.Func, move moved: core.Image, objects: [(u64, u64); 2]) -> core.Image {
+    let bytes: Vec<u8> = Vec.filled(0x400, 0x5au8)
+    for n in 0..2u64 {
+        let (start, size) = objects[n]
+        for k in 0..size { bytes[n * 0x200 + k] = moved.segments[1].bytes[start - GLOBALS + k] }
+        for i in 0..f.ops.len() {
+            if f.ops[i].kind is .Global { at } && at.offset >= start && at.offset - start < size {
+                f.ops[i].kind = .Global { at: core.Addr.at(ELSEWHERE + n * 0x200 + at.offset - start) }
+            }
+        }
+    }
+    for k in 0..DATA_SIZE { moved.segments[1].bytes[k] = 0xaa }
+    moved.segments.push(core.Segment {
+        start: core.Addr.at(ELSEWHERE), size: 0x400, bytes: move bytes, access: core.Access { read: true, write: true },
+    })
+    moved
+}
+
+priv fn two_objects(symbols: bool, objects: [(u64, u64); 2]) -> core.Image {
+    let im = test_image(false)
+    if symbols {
+        for n in 0..2u64 {
+            let (start, size) = objects[n]
+            let name = if n == 0 { "one" } else { "two" }
+            im.symbols.push(core.Symbol { name, at: core.Addr.at(start), size, kind: .Object, global: true })
+        }
+    }
+    im
+}
+
+/// Simplifies, moves the objects and runs both: "" if the results agree. For functions that only read.
+priv fn alike_elsewhere(text: str, symbols: bool, objects: [(u64, u64); 2]) -> (str, core.Func) {
+    let im = two_objects(symbols, objects)
+    let before = parsed(text.clone())
+    let after = parsed(text.clone())
+    let report = simplify_report(im, mut after, Rules.all(), true)
+    assert report.broken.len() == 0 && problems_of(after) == ""
+    let simplified = shown(after)
+    let fresh = two_objects(symbols, objects)
+    let new_im = elsewhere(mut after, move fresh, objects)
+    let m0 = core.Machine.new(before, core.x86_64())
+    let m1 = core.Machine.new(after, core.x86_64())
+    m0.load_image(im)
+    m1.load_image(new_im)
+    for n in 0..16u64 {
+        let inputs: Vec<u64> = [n % 2]
+        let a = run(mut m0, before, n % 7, inputs)
+        let b = run(mut m1, after, n % 7, inputs)
+        if !equal_logs(a.log, b.log) { return ("differs elsewhere:\n$text\n$simplified", after) }
+    }
+    ("", after)
+}
+
+/// A loop from start up to zero in steps of 8 that adds up what lies at the number plus it: (bytes, number) each.
+priv fn up_to_zero(start: view str, loads: view str) -> str {
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n$start  v2:64 = const 0\n  v3:64 = const 8\n  jump b1\nb1: preds b0 b1\n  v5:64 = phi v1 v8\n  v6:64 = phi v2 v40\n$loads  v8:64 = add v5 v3\n  v11:1 = eq v8 v2\n  branch v11 b2 b1\nb2: preds b1\n  return v40\n"
+}
+
+/// Loads of 8 bytes, or two of 4 bytes as an unrolled loop has them.
+priv fn loads_at(end: u64, halves: bool) -> str {
+    if !halves { return "  v20:64 = const $end\n  v21:64 = add v5 v20\n  v22:64 = load v21\n  v40:64 = add v6 v22\n" }
+    "  v20:64 = const $end\n  v21:64 = add v5 v20\n  v22:32 = load v21\n  v23:64 = zext v22\n  v24:64 = add v6 v23\n  v30:64 = const ${end + 4}\n  v31:64 = add v5 v30\n  v32:32 = load v31\n  v33:64 = zext v32\n  v40:64 = add v24 v33\n"
+}
+
+@timeout(ms: 600000)
+test "a loop that counts up to zero walks the array in front of its number, wherever the arrays lie" {
+    let minus_16 = "  v1:64 = const 0xfffffffffffffff0\n"
+    // The other object begins where the array ends; or nothing lies behind it, not even memory.
+    let cases: [([(u64, u64); 2], u64); 2] = [
+        ([(GLOBALS, 16), (GLOBALS + 16, 32)], GLOBALS + 16),
+        ([(GLOBALS + 48, 16), (GLOBALS, 32)], GLOBALS + 64),
+    ]
+    for (objects, end) in cases {
+        for symbols in [true, false] {
+            for halves in [false, true] {
+                let (said, f) = alike_elsewhere(up_to_zero(minus_16, loads_at(end, halves)), symbols, objects)
+                assert said == ""
+                assert f.warnings.len() == 0
+            }
+        }
+    }
+    // The start is not a constant: only the loop's own test says that it is below zero. With symbols that is enough,
+    // without them it is said.
+    let some = "  v12:64 = const 1\n  v13:64 = and v0 v12\n  v14:64 = add v13 v12\n  v15:64 = const 0xfffffffffffffff8\n  v1:64 = mul v14 v15\n"
+    let objects: [(u64, u64); 2] = [(GLOBALS, 16), (GLOBALS + 16, 32)]
+    let (said, f) = alike_elsewhere(up_to_zero(some, loads_at(GLOBALS + 16, false)), true, objects)
+    assert said == "" && f.warnings.len() == 0
+    let out = checked_with(up_to_zero(some, loads_at(GLOBALS + 16, false)), Rules.all(), two_objects(false, objects), 100)
+    assert warned(out.f, "may stand for")
+}
+
+@timeout(ms: 600000)
+test "the same number may serve two arrays: only the use that is about the other one is renamed" {
+    // v4 is the start of the second object, and the end of the first.
+    let objects: [(u64, u64); 2] = [(GLOBALS, 16), (GLOBALS + 16, 32)]
+    let loads = "  v21:64 = add v5 v4\n  v22:64 = load v21\n  v25:64 = load v4\n  v26:64 = add v22 v25\n  v40:64 = add v6 v26\n"
+    let start = "  v1:64 = const 0xfffffffffffffff0\n  v4:64 = const ${GLOBALS + 16}\n"
+    for symbols in [true, false] {
+        let (said, f) = alike_elsewhere(up_to_zero(start, loads), symbols, objects)
+        assert said == ""
+        assert naming(f, ELSEWHERE) == 1 && naming(f, ELSEWHERE + 0x200) == 1
+    }
+}
+
+test "an index of unknown sign on the border of two objects is said" {
+    let objects: [(u64, u64); 2] = [(GLOBALS, 16), (GLOBALS + 16, 32)]
+    let text = address_function("  v1:64 = const 8\n  v2:64 = mul v0 v1\n  v3:64 = global ${GLOBALS + 16}\n  v4:64 = add v3 v2\n  v5:64 = load v4\n", "v5")
+    let out = checked_with(text, Rules.all(), two_objects(true, objects), 100)
+    assert naming(out.f, GLOBALS + 16) == 1 && warned(out.f, "may stand for")
+}
