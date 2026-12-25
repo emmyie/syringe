@@ -157,34 +157,20 @@ priv fn height_of(f: core.Func, height: Vec<u16>, id: core.OpId) -> u16 {
     }
 }
 
-/// Where one side of an And has only zeros above some bit, take from the other side only what is below it. Code that puts
-/// a byte into a register whose rest was never set masks the rest away like this. Returns whether anything changed.
-priv fn mask_less(mut f: core.Func, height: Vec<u16>) -> bool {
+/// Code that puts a byte into a register whose rest was never set masks the rest away, or only ever looks at the byte.
+/// Where nobody looks, any value will do: a 0 instead of whatever was there. Returns whether anything changed.
+priv fn forget_unseen(mut f: core.Func, need: Vec<u16>) -> bool {
     let any = false
     for b in 0..f.blocks.len() {
-        let old = std.mem.take(mut f.blocks[b].ops)
-        let at = Spot { block: core.BlockId.of(b), source: core.NO_SOURCE, out: [] }
-        for id in old {
-            if f.ops[id.index()].kind == (core.Kind.Binary { op: .And }) {
-                at.source = f.ops[id.index()].source
-                for k in 0..2u64 {
-                    let a = f.ops[id.index()].args[k]
-                    let other = f.ops[id.index()].args[1 - k].index()
-                    // What was made right here for the first side has no height.
-                    if other >= height.len() { continue }
-                    let h = height[other]
-                    // The register may be read narrower than it was put together.
-                    let whole = if f.ops[a.index()].kind == (core.Kind.Extract { from: 0 }) { f.ops[a.index()].args[0] } else { a }
-                    if f.ops[whole.index()].kind != core.Kind.Concat || h == 0 || h >= f.ops[a.index()].bits { continue }
-                    if f.ops[f.ops[whole.index()].args[1].index()].bits < h { continue }
-                    let low = part(mut f, mut at, a, 0, h)
-                    f.ops[id.index()].args[k] = widen(mut f, mut at, low, f.ops[a.index()].bits)
-                    any = true
-                }
-            }
-            at.out.push(id)
+        for k in 0..f.blocks[b].ops.len() {
+            let op = f.blocks[b].ops[k].index()
+            if f.ops[op].kind != core.Kind.Concat { continue }
+            let low = f.ops[op].args[1]
+            if need[op] == 0 || need[op] > f.ops[low.index()].bits { continue }
+            f.ops[op].kind = .ZeroExtend
+            f.ops[op].args = [low]
+            any = true
         }
-        f.blocks[b].ops = std.mem.take(mut at.out)
     }
     any
 }
@@ -193,7 +179,7 @@ priv fn mask_less(mut f: core.Func, height: Vec<u16>) -> bool {
 priv fn narrow(im: core.Image, mut f: core.Func, tree: Tree) {
     let height = heights(f, tree)
     let need = needs(f, [], height)
-    let masked = mask_less(mut f, height)
+    let masked = forget_unseen(mut f, need)
     let changed: Vec<(core.OpId, core.OpId)> = []
     for b in 0..f.blocks.len() {
         let any = false

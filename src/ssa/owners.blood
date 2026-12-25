@@ -1,0 +1,129 @@
+namespace ssa
+
+// Which variable an address in the frame belongs to. Code writes the end of an array as the place behind it, where
+// another variable can begin, and reaches a[i - 1] from the place in front of it. In C the two variables have nothing to
+// do with each other, so at the end each Frame has to lie in the variable that is meant. What leads out of it stays a sum.
+
+/// Values that are computed from each other, as sets: the one with next[x] == x stands for its set.
+priv struct Kin { next: Vec<u32> }
+
+priv fn Kin.find(mut k: Kin, x: u32) -> u32 {
+    let at = x
+    while k.next[at.to_u64()] != at {
+        k.next[at.to_u64()] = k.next[k.next[at.to_u64()].to_u64()]
+        at = k.next[at.to_u64()]
+    }
+    at
+}
+
+/// The slot that has the byte at an offset.
+priv fn slot_with(slots: [core.Slot], offset: i64) -> Option<core.Slot> {
+    let lo: u64 = 0
+    let hi = slots.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if slots[mid].offset + slots[mid].size.to_i64() <= offset { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < slots.len() && slots[lo].offset <= offset { .Some(slots[lo]) } else { .None }
+}
+
+/// The slot that a use of memory is about. An address that nothing is loaded from says nothing.
+priv fn slot_of_reach(im: core.Image, frame: Frame, r: Reach) -> Option<core.Slot> {
+    if r.way == Way.Open {
+        let (low, _) = object_around(im, frame, r.low, r.high)?
+        return slot_with(frame.slots, low)
+    }
+    if r.low < r.high { slot_with(frame.slots, r.low) } else { .None }
+}
+
+/// Rewrite every Frame that lies outside the slot it is used for. frame.slots are in order. If one address leads into two
+/// slots, by adding a number that is larger than the first, C needs both in one variable: then they are merged.
+priv fn name_owners(im: core.Image, mut f: core.Func, mut frame: Frame) {
+    if frame.slots.len() == 0 { return }
+    let s = shapes_of(im, f)
+    let kin = Kin { next: Vec.from_fn(f.ops.len()) { n => n.to_u32() } }
+    // A Frame can serve several variables, so it is no member of any set. Its users are.
+    for b in f.blocks {
+        for id in b.ops {
+            if f.ops[id.index()].bits == 0 || origin(s.of[id.index()]).is_none() { continue }
+            for a in f.ops[id.index()].args {
+                if f.ops[a.index()].kind is .Frame { .. } || origin(s.of[a.index()]).is_none() { continue }
+                let (x, y) = (kin.find(id.raw), kin.find(a.raw))
+                kin.next[x.to_u64()] = y
+            }
+        }
+    }
+    let found = reaches_from(im, f, s)
+    // The slot of each set, and of each use of a Frame right where memory is used, by the use and its operand.
+    let of_set: Map<u32, core.Slot> = Map.new<u32, core.Slot>()
+    let of_use: Map<(u32, u32), core.Slot> = Map.new<(u32, u32), core.Slot>()
+    while true {
+        let together: Vec<(i64, i64)> = []
+        for r in found {
+            let Some(slot) = slot_of_reach(im, frame, r) else { continue }
+            for k in r.first..r.last {
+                let a = f.ops[r.op.index()].args[k]
+                if f.ops[a.index()].kind is .Frame { .. } { of_use.insert((r.op.raw, k.to_u32()), slot) } else if origin(s.of[a.index()]).is_some() {
+                    let set = kin.find(a.raw)
+                    let had = of_set.lookup(set) ?? slot
+                    if had.offset != slot.offset {
+                        together.push((std.num.min(had.offset, slot.offset), std.num.max(had.offset + had.size.to_i64(), slot.offset + slot.size.to_i64())))
+                    }
+                    of_set.insert(set, slot)
+                }
+            }
+        }
+        if together.len() == 0 { break }
+        // Each time there are fewer slots.
+        for x in frame.slots { together.push((x.offset, x.offset + x.size.to_i64())) }
+        frame.slots = [core.Slot { offset: x.0, size: (x.1 - x.0).to_u64() } for x in united(move together)]
+        of_set.clear()
+        of_use.clear()
+    }
+    let changes: Vec<(core.OpId, u64, core.Slot)> = []
+    for b in f.blocks {
+        for id in b.ops {
+            for k in 0..f.ops[id.index()].args.len() {
+                let .Frame { offset } = f.ops[f.ops[id.index()].args[k].index()].kind else { continue }
+                let by_use = of_use.lookup((id.raw, k.to_u32()))
+                let known = by_use
+                if known.is_none() && f.ops[id.index()].bits > 0 { known = of_set.lookup(kin.find(id.raw)) }
+                let Some(slot) = known else { continue }
+                if offset < slot.offset || offset >= slot.offset + slot.size.to_i64() { changes.push((id, k, slot)) }
+            }
+        }
+    }
+    lead_out(im, mut f, changes)
+}
+
+/// Write these operands as the start of the slot plus a number.
+priv fn lead_out(im: core.Image, mut f: core.Func, changes: Vec<(core.OpId, u64, core.Slot)>) {
+    if changes.len() == 0 { return }
+    let before: Map<u32, Vec<core.OpId>> = Map.new<u32, Vec<core.OpId>>()
+    let at_end: Map<u32, Vec<core.OpId>> = Map.new<u32, Vec<core.OpId>>()
+    let bits = im.arch.pointer_bits
+    for (id, k, slot) in changes {
+        let .Frame { offset } = f.ops[f.ops[id.index()].args[k].index()].kind else { continue }
+        let phi = f.ops[id.index()].kind == core.Kind.Phi
+        let home = f.ops[id.index()].block
+        let block = if phi { f.blocks[home.index()].preds[k] } else { home }
+        let source = f.ops[id.index()].source
+        let start = loose(mut f, block, source, .Frame { offset: slot.offset }, bits, [])
+        let away = loose(mut f, block, source, core.Kind.Const { value: core.Bits.from_u64((offset - slot.offset).to_u64(), bits).low() }, bits, [])
+        let sum = loose(mut f, block, source, .Binary { op: .Add }, bits, [start, away])
+        let list = (if phi { at_end.remove(block.raw) } else { before.remove(id.raw) }) ?? []
+        for x in [start, away, sum] { list.push(x) }
+        if phi { at_end.insert(block.raw, move list) } else { before.insert(id.raw, move list) }
+        f.ops[id.index()].args[k] = sum
+    }
+    for b in 0..f.blocks.len() {
+        let old = std.mem.take(mut f.blocks[b].ops)
+        let out: Vec<core.OpId> = Vec.with_capacity(old.len())
+        for n in 0..old.len() {
+            if n + 1 == old.len() { for x in at_end.lookup(b.to_u32()) ?? [] { out.push(x) } }
+            for x in before.lookup(old[n].raw) ?? [] { out.push(x) }
+            out.push(old[n])
+        }
+        f.blocks[b].ops = move out
+    }
+}

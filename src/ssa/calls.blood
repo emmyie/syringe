@@ -262,8 +262,8 @@ priv fn decide_arguments(im: core.Image, mut f: core.Func, mut plans: Vec<Plan>,
             if s.variadic {
                 let extra: Vec<core.Carrier> = []
                 let said = vectors_said(im, f, plans[n], id)
-                let wanted = format_of(im, f, plans[n], id)
-                if plans[n].format == Format.None && wanted is .Some(list) { if !format_fits(im, f, plans[n], offered, id, list, said) { wanted = .None } }
+                let wanted = extras_told(im, f, plans, n, id)
+                if f.calls[n].to is .Function { .. } && wanted is .Some(list) { if !format_fits(im, f, plans[n], offered, id, list, said) { wanted = .None } }
                 if wanted is .Some(list) { extra = by_format(im, s, plans[n], list) } else {
                     extra = guess_extras(im, f, plans[n], offered, id, sp[n], stored, said)
                     plans[n].guessed = true
@@ -408,32 +408,6 @@ priv fn by_format(im: core.Image, s: core.Signature, plan: Plan, wanted: [Wanted
         }
     }
     out
-}
-
-/// What the constant format string of a call asks for, if its callee takes one and it can be read. A function of the
-/// program has it where C's own functions have it, if at all: as the last of the fixed arguments.
-priv fn format_of(im: core.Image, f: core.Func, plan: Plan, id: core.OpId) -> Option<Vec<Wanted>> {
-    let (position, scans) = match plan.format {
-        .Prints { position } => (position, false)
-        .Scans { position } => (position, true)
-        .None => {
-            let .Call { index } = f.ops[id.index()].kind else { return .None }
-            if !(f.calls[index.to_u64()].to is .Function { .. }) { return .None }
-            let Some(s) = plan.signature else { return .None }
-            if s.params.len() == 0 || s.params.len() != plan.certain || s.params[s.params.len() - 1].bits != im.arch.pointer_bits { return .None }
-            (s.params.len() - 1, false)
-        }
-    }
-    // In front of the arguments stands the stack pointer. A callee with a name is no operand.
-    let v = f.ops[id.index()].args.get_cloned(1 + position)?
-    let at = match f.ops[v.index()].kind {
-        .Global { at } => at
-        // In a program that is loaded at a fixed place an address is a plain number.
-        .Const { value } => core.Addr.at(value)
-        _ => return .None
-    }
-    let text = constant_string(im, at)?
-    if scans { scanned(text, im.arch.pointer_bits) } else { printed(text, im.arch.pointer_bits) }
 }
 
 /// Give each call exactly the operands that takes names, in that order. Returns the loads that fetch arguments from the

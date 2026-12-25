@@ -200,6 +200,11 @@ fn trouble_between(im: core.Image, f: core.Func, g: core.Func, objects: Vec<(i64
     }
     let c = core.compare(f, g, im.arch, seeds, 1)
     if c.difference != "" { return c.difference }
+    for turned in [false, true] {
+        let Some(moved) = apart(g, turned) else { break }
+        let d = core.compare(f, moved, im.arch, seeds, 1)
+        if d.difference != "" { return "with the variables apart: ${d.difference}" }
+    }
     if c.compared < least { return "only ${c.compared} of $seeds inputs say anything" }
     ""
 }
@@ -237,4 +242,41 @@ fn must_convert(im: core.Image, f: core.Func, known: core.Known) -> core.Func ne
             f.clone()
         }
     }
+}
+
+/// The same function with its slots far away from each other, as C may lay them out, in the same order or the other way
+/// round: a pointer that runs on would meet the next one some day. None if an address in the frame gets out of sight:
+/// then the outside sees other numbers.
+fn apart(g: core.Func, turned: bool) -> Option<core.Func> {
+    let out = g.clone()
+    let leads: Vec<bool> = Vec.filled(g.ops.len(), false)
+    let changed = true
+    while changed {
+        changed = false
+        for b in g.blocks {
+            for id in b.ops {
+                let op = g.ops[id.index()]
+                let from = op.kind is .Frame { .. } || op.args.any({ a => leads[a.index()] })
+                if !from || leads[id.index()] { continue }
+                match op.kind {
+                    .Load { .. } | .Compare { .. } => continue
+                    .Store { .. } => if leads[op.args[1].index()] { return .None } else { continue }
+                    .Frame { .. } | .Phi | .Select | .Binary { .. } | .Unary { .. } | .Extract { .. } | .Concat | .ZeroExtend | .SignExtend => {}
+                    _ => return .None
+                }
+                leads[id.index()] = true
+                changed = true
+            }
+        }
+    }
+    let count = g.slots.len()
+    for n in 0..count { out.slots[n].offset = g.slots[n].offset - (if turned { n + 1 } else { count - n }).to_i64() * 4096 }
+    for op in mut out.ops {
+        let .Frame { offset } = op.kind else { continue }
+        for n in 0..count {
+            let s = g.slots[n]
+            if offset >= s.offset && offset < s.offset + s.size.to_i64() { op.kind = .Frame { offset: offset + out.slots[n].offset - s.offset } }
+        }
+    }
+    .Some(move out)
 }

@@ -118,3 +118,135 @@ b0:
     assert core.show(g, core.x86_64()).contains("store v5 v6")
     assert g.slots.any({ x => x.offset <= -16 && x.offset + x.size.to_i64() >= -8 })
 }
+
+/// A frame of 0x5010 bytes, touched page by page, with one variable at its start.
+fn probed(end: str, touch: str) -> str {
+    let text = r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const END
+  v2:64 = add v0 v1
+  put r11 v2
+  jump b1
+b1: preds b0 b1
+  v5:64 = get rsp
+  v6:64 = const 0x1000
+  v7:64 = sub v5 v6
+  put rsp v7
+  v9:64 = load v7
+  v10:64 = const 0
+  v11:64 = or v9 v10
+  store v7 TOUCH
+  v13:64 = get r11
+  v14:1 = eq v7 v13
+  branch v14 b2 b1
+b2:
+  v16:64 = get rsp
+  v17:64 = get rdi
+  store v16 v17
+  v19:64 = load v16
+  put rax v19
+  v21:64 = const END
+  v22:64 = sub v16 v21
+  put rsp v22
+  return
+"#
+    text.replace("END", end).replace("TOUCH", touch)
+}
+
+test "a large frame that is touched page by page is an ordinary frame" {
+    for touch in ["v11", "v10"] {
+        let g = check_text(probed("-0x5000", touch), 30)
+        assert g.slots.len() == 0
+        assert g.warnings.len() == 0
+        assert body(g).contains("return v")
+        assert count_ops(g, { k => k is .Store { .. } }) == 0
+    }
+}
+
+test "a loop that never meets its end, or that writes something, is not taken for touching pages" {
+    // The steps miss the end; and what is written is the end of the stack.
+    for text in [probed("-0x5008", "v11"), probed("-0x5000", "v13"), probed("0x5000", "v11")] {
+        let reason = try { let f = read_func(text); ssa.convert(test_image(), mut f, core.Known.none(), .None)?; "converted" } catch { core.Refused { reason } => reason }
+        assert reason.contains("the stack pointer moves by an amount")
+    }
+}
+
+/// Two arrays, one behind the other: fill the first with the argument from its start to its end, and add up both.
+priv const NEIGHBOURS: str = r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const -64
+  v2:64 = add v0 v1
+  v3:64 = const -32
+  v4:64 = add v0 v3
+  v5:64 = get rdi
+  v6:64 = get rsi
+  v7:64 = const 24
+  v8:64 = and v6 v7
+  v9:64 = add v4 v8
+  v10:64 = const 0
+  store v4 v10
+  store v9 v5
+  put rax v2
+  jump b1
+b1: preds b0 b1
+  v14:64 = get rax
+  store v14 v5
+  v16:64 = const 8
+  v17:64 = add v14 v16
+  put rax v17
+  v19:1 = eq v17 v4
+  branch v19 b2 b1
+b2:
+  v21:64 = add v2 v8
+  v22:64 = load v21
+  v23:64 = load v4
+  v24:64 = add v22 v23
+  put rax v24
+  return
+"#
+
+test "the end of an array is not the start of the next variable" {
+    let g = check_text(NEIGHBOURS, 30)
+    assert g.slots.len() == 2
+}
+
+test "two arrays under one pointer are one variable" {
+    let g = check_text(r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const -64
+  v2:64 = add v0 v1
+  v3:64 = get rdi
+  v4:64 = const 0
+  put rax v2
+  put rcx v4
+  jump b1
+b1: preds b0 b1
+  v8:64 = get rax
+  v9:64 = const 32
+  v10:64 = add v8 v9
+  store v8 v3
+  store v10 v9
+  v13:64 = load v10
+  v14:64 = sub v13 v3
+  v15:64 = get rcx
+  v16:64 = add v15 v14
+  v17:64 = load v8
+  v18:64 = add v16 v17
+  put rcx v18
+  v20:64 = const 8
+  v21:64 = add v8 v20
+  put rax v21
+  v23:64 = const -40
+  v24:64 = add v0 v23
+  v25:1 = eq v21 v24
+  branch v25 b2 b1
+b2:
+  v27:64 = get rcx
+  put rax v27
+  return
+"#, 30)
+    assert g.slots.len() == 1
+}

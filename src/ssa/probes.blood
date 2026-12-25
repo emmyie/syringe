@@ -1,0 +1,111 @@
+namespace ssa
+
+// Compilers touch every page of a large frame in order, so that the end of the stack is noticed: with a loop that moves
+// the stack pointer down page by page, or by hand for a few of them. The touch writes back what is there, or a 0 where
+// nothing is yet. For what the function does that means nothing, and the loop has a fixed number of rounds.
+
+/// Replace such loops by their last round, and drop the touches. Returns whether a loop was replaced: then more places
+/// have become constant.
+priv fn drop_probes(im: core.Image, mut f: core.Func, r: Renamer) -> bool {
+    let any = false
+    for b in 0..f.blocks.len() { if last_round(im, mut f, r, b) { any = true } }
+    for b in 0..f.blocks.len() {
+        let last: Option<core.OpId> = .None
+        let idle = Set.new<u32>()
+        for id in f.blocks[b].ops {
+            if f.ops[id.index()].kind == (core.Kind.Store { space: core.MEMORY }) {
+                let (to, v) = (f.ops[id.index()].args[0], f.ops[id.index()].args[1])
+                // Nothing may have happened since the load.
+                if f.ops[to.index()].kind is .Frame { .. } && written_back(f, v, to) is .Some(from) { if last == .Some(from) { let _ = idle.insert(id.raw) } }
+            }
+            if has_effect(f, id) || can_fault(f, id) { last = .Some(id) }
+        }
+        if idle.len() == 0 { continue }
+        for id in idle.items_view() { kill(mut f, core.OpId { raw: id }) }
+        f.blocks[b].ops.retain { id => !idle.contains(id.raw) }
+    }
+    any
+}
+
+/// The load at this address, if v is what it loaded, unchanged.
+priv fn written_back(f: core.Func, v: core.OpId, at: core.OpId) -> Option<core.OpId> {
+    let from = v
+    if f.ops[v.index()].kind is .Binary { op: .Or } {
+        let args: [core.OpId] = f.ops[v.index()].args
+        if number_of(f, args[1]) == .Some(0) { from = args[0] } else if number_of(f, args[0]) == .Some(0) { from = args[1] } else { return .None }
+    }
+    if f.ops[from.index()].kind == (core.Kind.Load { space: core.MEMORY }) && same(f, f.ops[from.index()].args[0], at) { .Some(from) } else { .None }
+}
+
+/// If block b only moves the stack pointer to a fixed place, step by step, and touches the memory there, leave only the
+/// round after which it is there.
+priv fn last_round(im: core.Image, mut f: core.Func, r: Renamer, b: u64) -> bool {
+    let me = core.BlockId.of(b)
+    if f.blocks[b].succs.len() != 2 || f.blocks[b].preds.len() != 2 { return false }
+    let Some(back) = f.blocks[b].preds.find_index({ p => p == me }) else { return false }
+    let Some(on) = f.blocks[b].succs.find_index({ s => s != me }) else { return false }
+    if f.blocks[b].succs[1 - on] != me { return false }
+    let moves = r.moves.filter { m => f.ops[m.after.index()].block == me }
+    if moves.len() != 1 { return false }
+    let new = moves[0].after
+    let step: i64 = match f.ops[new.index()].kind {
+        .Binary { op: .Subtract } => -(signed_number(f, f.ops[new.index()].args[1]) ?? 0)
+        .Binary { op: .Add } => signed_number(f, f.ops[new.index()].args[1]) ?? 0
+        _ => 0
+    }
+    if step == 0 || step < -FAR || step > FAR { return false }
+    let old = f.ops[new.index()].args[0]
+    if f.ops[old.index()].kind != core.Kind.Phi || f.ops[old.index()].block != me || f.ops[old.index()].args[back] != new { return false }
+    let .Frame { offset: start } = f.ops[f.ops[old.index()].args[1 - back].index()].kind else { return false }
+    // It is left when the stack pointer is at the end, and only then.
+    let end: Option<i64> = .None
+    for fact in facts_of_way(f, me, f.blocks[b].succs[on]) {
+        if fact.value != new || fact.relation != (Relation { signed: 2, unsigned: 2 }) { continue }
+        if f.ops[fact.limit.index()].kind is .Frame { offset } { end = .Some(offset) }
+    }
+    let Some(end) = end else { return false }
+    if (end - start) % step != 0 || (end - start) / step <= 0 { return false }
+    for id in f.blocks[b].ops {
+        let kind = f.ops[id.index()].kind
+        // Something else that changes from round to round.
+        if kind == core.Kind.Phi && id != old { return false }
+        if kind is .Load { .. } | .Store { .. } {
+            if !same(f, f.ops[id.index()].args[0], new) { return false }
+            if kind == (core.Kind.Store { space: core.MEMORY }) {
+                let v = f.ops[id.index()].args[1]
+                if step > 0 || (number_of(f, v) != .Some(0) && written_back(f, v, new).is_none()) { return false }
+            } else if kind != (core.Kind.Load { space: core.MEMORY }) { return false }
+            continue
+        }
+        if kind is .Branch { continue }
+        if has_effect(f, id) || can_fault(f, id) { return false }
+    }
+    // In the last round the operations stay what they are, with the numbers of that round.
+    for id in [old, new] {
+        f.ops[id.index()].kind = .Frame { offset: if id == old { end - step } else { end } }
+        f.ops[id.index()].args.clear()
+    }
+    let gone = Set.new<u32>()
+    let touches = f.blocks[b].ops.filter { id => f.ops[id.index()].kind is .Load { .. } | .Store { .. } }
+    for id in touches {
+        if f.ops[id.index()].kind is .Store { .. } {
+            kill(mut f, id)
+            let _ = gone.insert(id.raw)
+        } else {
+            f.ops[id.index()].kind = .Undefined
+            f.ops[id.index()].args.clear()
+        }
+    }
+    let last = f.blocks[b].ops[f.blocks[b].ops.len() - 1]
+    f.ops[last.index()].kind = .Jump
+    f.ops[last.index()].args.clear()
+    f.blocks[b].ops.retain { id => !gone.contains(id.raw) }
+    f.blocks[b].succs = [f.blocks[b].succs[on]]
+    f.blocks[b].preds = [f.blocks[b].preds[1 - back]]
+    true
+}
+
+/// A constant as a signed number.
+priv fn signed_number(f: core.Func, id: core.OpId) -> Option<i64> {
+    match f.ops[id.index()].kind { .Const { value } => .Some(core.small_signed(value, f.ops[id.index()].bits)), _ => .None }
+}

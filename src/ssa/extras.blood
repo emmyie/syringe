@@ -1,0 +1,97 @@
+namespace ssa
+
+// What a call of a function with a variable number of arguments hands over beyond the fixed ones, where the program says
+// it: in a format string, or in a number that decides whether there is one more.
+
+/// Functions that give back a translation of a string, and which argument that is. A translation has to ask for the same
+/// arguments as the original. Of a singular and a plural the plural counts: it asks for the number too.
+priv const TRANSLATING: [(str, u64); 6] = [("gettext", 0), ("dgettext", 1), ("dcgettext", 1), ("ngettext", 1), ("dngettext", 2), ("dcngettext", 2)]
+
+/// Which argument is a format string, and whether it is one of scanf's. A function of the program has it where C's own
+/// functions have it, if at all: as the last of the fixed arguments.
+priv fn format_place(im: core.Image, f: core.Func, plan: Plan, id: core.OpId) -> Option<(u64, bool)> {
+    match plan.format {
+        .Prints { position } => .Some((position, false))
+        .Scans { position } => .Some((position, true))
+        .None => {
+            let .Call { index } = f.ops[id.index()].kind else { return .None }
+            if !(f.calls[index.to_u64()].to is .Function { .. }) { return .None }
+            let s = plan.signature?
+            if s.params.len() == 0 || s.params.len() != plan.certain || s.params[s.params.len() - 1].bits != im.arch.pointer_bits { return .None }
+            .Some((s.params.len() - 1, false))
+        }
+    }
+}
+
+/// The value a call hands over in the n-th of its places, before it is decided what it takes. In front of the arguments
+/// stand the callee, if it is a value, and the stack pointer.
+priv fn handed(f: core.Func, call: core.OpId, n: u64) -> Option<core.OpId> {
+    let .Call { index } = f.ops[call.index()].kind else { return .None }
+    let front: u64 = if f.calls[index.to_u64()].to is .Value { 2 } else { 1 }
+    f.ops[call.index()].args.get_cloned(front + n)
+}
+
+/// The arguments beyond the fixed ones, if the program tells them.
+priv fn extras_told(im: core.Image, f: core.Func, plans: Vec<Plan>, n: u64, id: core.OpId) -> Option<Vec<Wanted>> {
+    if format_place(im, f, plans[n], id) is .Some((place, scans)) { return by_strings(im, f, plans, handed(f, id, place)?, scans) }
+    let .Call { index } = f.ops[id.index()].kind else { return .None }
+    if !(f.calls[index.to_u64()].to is .Import { .. }) { return .None }
+    let long = Wanted.Integer { bits: im.arch.pointer_bits }
+    let short = Wanted.Integer { bits: 32 }
+    let name = plans[n].name
+    if name == "ioctl" { return .Some([long]) }
+    if name == "open" || name == "open64" || name == "openat" || name == "openat64" {
+        let flags = number_of(f, handed(f, id, if name.contains("at") { 2 } else { 1 })?)?
+        // Only a file that may have to be made needs its rights: O_CREAT or O_TMPFILE, as Linux numbers them.
+        return .Some(if flags & 0x40 != 0 || flags & 0x41_0000 == 0x41_0000 { [short] } else { [] })
+    }
+    if name == "fcntl" || name == "fcntl64" {
+        return match number_of(f, handed(f, id, 1)?)? {
+            // Those that ask, then those that set a number, then those about locks.
+            1 | 3 | 9 | 11 | 1025 | 1032 | 1034 => .Some([])
+            0 | 2 | 4 | 8 | 10 | 1024 | 1026 | 1030 | 1031 | 1033 => .Some([short])
+            5 | 6 | 7 | 36 | 37 | 38 => .Some([long])
+            _ => .None
+        }
+    }
+    .None
+}
+
+/// What the format asks for if v is a constant string, a translation of one, or one of several that ask for the same.
+priv fn by_strings(im: core.Image, f: core.Func, plans: Vec<Plan>, v: core.OpId, scans: bool) -> Option<Vec<Wanted>> {
+    let found: Option<Vec<Wanted>> = .None
+    let work: Vec<core.OpId> = [v]
+    let seen = Set.new<u32>()
+    while work.try_pop() is .Some(x) {
+        if !seen.insert(x.raw) { continue }
+        if seen.len() > 64 { return .None }
+        let at = match f.ops[x.index()].kind {
+            .Global { at } => at
+            // In a program that is loaded at a fixed place an address is a plain number.
+            .Const { value } => core.Addr.at(value)
+            .Phi => {
+                for a in f.ops[x.index()].args { work.push(a) }
+                continue
+            }
+            .Select => {
+                work.push(f.ops[x.index()].args[1])
+                work.push(f.ops[x.index()].args[2])
+                continue
+            }
+            .After { loc } => {
+                let call = f.ops[x.index()].args[0]
+                let .Call { index } = f.ops[call.index()].kind else { return .None }
+                if im.abi.integer_results.len() == 0 || loc != im.abi.integer_results[0] || !(f.calls[index.to_u64()].to is .Import { .. }) { return .None }
+                let k = TRANSLATING.find_index({ t => t.0 == plans[index.to_u64()].name })?
+                work.push(handed(f, call, TRANSLATING[k].1)?)
+                continue
+            }
+            _ => return .None
+        }
+        let text = constant_string(im, at)?
+        let wanted = if scans { scanned(text, im.arch.pointer_bits)? } else { printed(text, im.arch.pointer_bits)? }
+        if found is .Some(had) { if had != wanted { return .None } }
+        found = .Some(move wanted)
+    }
+    found
+}

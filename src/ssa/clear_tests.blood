@@ -108,3 +108,35 @@ b0:
     assert g.warnings.len() == 0
     assert !body(g).contains("entry")
 }
+
+/// A structure is cleared through a vector register after a call, or the register is only set for whoever called.
+priv const LEFT_OVER: str = r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const 8
+  v2:64 = sub v0 v1
+  put rsp v2
+  v4:64 = get rdi
+  store v2 v4
+  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)
+  v7:64 = load v2
+  v8:128 = const 0
+  put xmm0 v8
+  STORE
+  put rsp v0
+  return
+"#
+
+test "what clears memory is not the result, but it is told" {
+    let im = test_image()
+    let known = core.Known.none()
+    known.functions.push(core.KnownFunction { at: core.Addr.at(0x9000), name: "gives_nothing", signature: .Some(core.Signature {
+        params: [core.Carrier { place: .Register { loc: reg("rdi") }, bits: 64 }], result: .None, variadic: false, stops: false, kept: [], origin: .Inferred }) })
+    let g = must_convert(im, read_func(LEFT_OVER.replace("STORE", "v10:128 = get xmm0\n  store v7 v10")), known)
+    let Some(s) = g.signature else { std.test.fail_msg("no signature"); return }
+    assert s.result.is_none()
+    assert g.warnings.any({ w => w.text == "the function may return the number that it leaves in the register for floating-point results" })
+    let h = must_convert(im, read_func(LEFT_OVER.replace("  STORE\n", "")), known)
+    let Some(t) = h.signature else { std.test.fail_msg("no signature"); return }
+    assert t.result.is_some()
+}
