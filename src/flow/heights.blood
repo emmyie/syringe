@@ -7,6 +7,7 @@ namespace flow
 
 /// Larger bounds are of no use to a jump table.
 priv const MOST_BOUND: u64 = 65_535
+priv const LOWER_HALF: u64 = 0xffff_ffff
 
 /// Lists of (register offset, value), for whole registers only. What a called function changes is forgotten: only
 /// what its convention preserves is still known after a call.
@@ -57,7 +58,7 @@ priv fn bound_of(f: core.Func, o: core.Op, most: Map<u32, u64>) -> Option<u64> {
         .ZeroExtend => {
             let from = f.ops[o.args[0].index()].bits
             if known(most, o.args[0]) is .Some(v) { .Some(v) }
-            else if from <= 16 { .Some((1u64 << from.to_u64()) - 1) }
+            else if from <= 32 { .Some((1u64 << from.to_u64()) - 1) }
             else { .None }
         }
         .Extract { from } => if from == 0 { known(most, o.args[0]) } else { .None },
@@ -88,7 +89,12 @@ priv fn bound_of(f: core.Func, o: core.Op, most: Map<u32, u64>) -> Option<u64> {
         (.Some(x), .None) => .Some(x),
         (.None, n) => n
     }
-    match found { .Some(x) => if x <= MOST_BOUND { .Some(x) } else { .None }, .None => .None }
+    // Above that only one thing is of use: that the upper half is zero, so that a check of the lower half says
+    // everything about the register.
+    match found {
+        .Some(x) => if x <= MOST_BOUND { .Some(x) } else if x <= LOWER_HALF { .Some(LOWER_HALF) } else { .None },
+        .None => .None
+    }
 }
 
 /// Run the operations of a block. values receives the distance of each value that has one. Returns true if the block

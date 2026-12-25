@@ -14,10 +14,12 @@ priv const MOST_DEPENDENT: u64 = 64
 priv const MOST_VALUES: u64 = 65_536
 priv const MOST_CANDIDATES: u64 = 8
 
-/// Where the switch finds its value: an operation made on the way to the jump, or a register at the jump.
+/// Where the switch finds its value: an operation made on the way to the jump, a register at the jump, or a register
+/// as the block of the jump begins, where that block uses it up.
 enum Source_ {
     Made { op: u32 }
     Held { loc: core.Loc }
+    Early { loc: core.Loc }
 }
 
 enum Solution {
@@ -33,11 +35,13 @@ enum Solution {
 }
 
 /// One thing the switch could be on: the index, or a value it was computed from, with the numbers that stand for the
-/// table's entries there. made is the operation that produced it and held the registers that have it at the jump.
+/// table's entries there. made is the operation that produced it, held the registers that have it at the jump and early
+/// those that have it as the jump's block begins.
 struct Choice {
     values: Vec<u64>
     made: Option<u32>
     held: Vec<core.Loc>
+    early: Vec<core.Loc>
 }
 
 /// A table as one way to the jump shows it.
@@ -117,14 +121,25 @@ fn Solver.solve(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Hei
             }
             continue
         }
-        // A pointer that is only there when the way begins, somewhere in the middle, may be a computed one.
-        if end is .Pointer { seen } && !seen && !preds.is_empty() {
+        // A pointer that is only there when the way begins, somewhere in the middle, may be a computed one. Not after
+        // the function has given its frame back: there is nothing inside it to go on with then.
+        if end is .Pointer { seen } && !seen && !preds.is_empty() && !gave_back(im, g.f, h, path) {
             ends.push(.Fail { why: "where its target comes from is out of sight" })
         } else {
             ends.push(move end)
         }
     }
     combine(move ends)
+}
+
+/// Whether the stack is at the jump as at the start of the function, and was not somewhere on the way back.
+priv fn gave_back(im: core.Image, f: core.Func, h: Heights, path: Vec<u64>) -> bool {
+    if h.end(im, f, path[0]).0 != .Some(0i64) { return false }
+    for b in path {
+        let Some(k) = h.at[b] else { continue }
+        if k.find(im.arch.stack.offset) is .Some(height) && height != 0 { return true }
+    }
+    false
 }
 
 /// A value can only be used at the jump if its operation is passed on every way there.
@@ -179,6 +194,7 @@ fn Solver.walk(s: Solver, p: Program, im: core.Image, g: Graph, h: Heights, path
     while i > 0 {
         i -= 1
         let b = path[i]
+        if i == 0 { m.before = m.regs.clone() }
         for op in g.f.blocks[b].ops { m.step(p, im, s.layout, g.f, op) }
         let count = g.f.blocks[b].ops.len()
         if i == 0 || count == 0 || g.f.blocks[b].succs.len() != 2 { continue }
@@ -442,12 +458,21 @@ priv fn holders(s: Solver, im: core.Image, mut m: Run, node: u32) -> Vec<core.Lo
     out
 }
 
+/// The same as the block of the jump began.
+priv fn early_holders(s: Solver, im: core.Image, mut m: Run, node: u32) -> Vec<core.Loc> {
+    let after = m.regs.clone()
+    m.regs = m.before.clone()
+    let out = holders(s, im, mut m, node)
+    m.regs = move after
+    out
+}
+
 fn Solver.table(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, mut m: Run,
     constraints: Vec<Constraint>, target: u32) -> Result<End, str> needs { core.Cpu } {
     let Some(parts) = parts_of(m.values, target) else { return .Err("its target is too long a calculation") }
     let at_hand: Map<u32, u8> = Map.new()
     for n in parts {
-        if !holders(s, im, mut m, n).is_empty() {
+        if !holders(s, im, mut m, n).is_empty() || !early_holders(s, im, mut m, n).is_empty() {
             at_hand.insert(n, 2)
         } else if m.origin.contains(n) {
             at_hand.insert(n, 1)
@@ -496,9 +521,10 @@ fn Solver.shown(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, mut m:
     for level in move peeled(m.values, x, values) {
         let made: Option<u32> = match m.origin.get_view(level.0) { .Some(o) => .Some(o.to_owned()), .None => .None }
         let held = holders(s, im, mut m, level.0)
-        choices.push(Choice { values: level.1.clone(), made, held })
+        let early = early_holders(s, im, mut m, level.0)
+        choices.push(Choice { values: level.1.clone(), made, held, early })
     }
-    if !(choices.any { k => k.made is .Some(_) || !k.held.is_empty() }) {
+    if !(choices.any { k => k.made is .Some(_) || !k.held.is_empty() || !k.early.is_empty() }) {
         return .Err("the table index is nowhere to be found at the jump")
     }
     .Ok(.Table { shown: Shown { choices, targets, other, checked, words } })
@@ -599,29 +625,32 @@ priv fn combine(move ends: Vec<End>) -> Solution {
 
 /// The position of the choice of a table that a register holds, the furthest down, and how much of the register:
 /// all of it in one way and its lower half in another may hold the same number.
-priv fn holding(t: Shown, loc: core.Loc) -> Option<(u64, u16)> {
+priv fn holding(t: Shown, loc: core.Loc, early: bool) -> Option<(u64, u16)> {
     let k = t.choices.len()
     while k > 0 {
         k -= 1
-        for held in t.choices[k].held { if held.offset == loc.offset { return .Some((k, held.bits)) } }
+        let holders = if early { t.choices[k].early.clone() } else { t.choices[k].held.clone() }
+        for held in holders { if held.offset == loc.offset { return .Some((k, held.bits)) } }
     }
     .None
 }
 
 /// The same register, as much of it as holds the index on every way. Every value fits in that part, so a way where
 /// more of the register holds it reads the same number there.
-priv fn in_register(tables: Vec<Shown>, loc: core.Loc) -> Option<(Source_, Vec<u64>)> {
+priv fn in_register(tables: Vec<Shown>, loc: core.Loc, early: bool) -> Option<(Source_, Vec<u64>)> {
     let chosen: Vec<u64> = []
     let bits = loc.bits
     for t in 0..tables.len() {
-        let Some(found) = holding(tables[t], loc) else { return .None }
+        let Some(found) = holding(tables[t], loc, early) else { return .None }
         chosen.push(found.0)
         bits = std.num.min(bits, found.1)
     }
     for t in 0..tables.len() {
         if !(tables[t].choices[chosen[t]].values.all { v => v <= mask(bits) }) { return .None }
     }
-    .Some((Source_.Held { loc: core.Loc { offset: loc.offset, bits } }, move chosen))
+    let loc = core.Loc { offset: loc.offset, bits }
+    let source: Source_ = if early { .Early { loc } } else { .Held { loc } }
+    .Some((source, move chosen))
 }
 
 /// The position of the choice of a table that the operation made.
@@ -647,10 +676,13 @@ priv fn agree(tables: Vec<Shown>) -> Option<(Source_, Vec<u64>)> {
             if !tables[0].choices[k].held.is_empty() {
                 return .Some((Source_.Held { loc: tables[0].choices[k].held[0] }, [k]))
             }
+            if !tables[0].choices[k].early.is_empty() {
+                return .Some((Source_.Early { loc: tables[0].choices[k].early[0] }, [k]))
+            }
             continue
         }
         for loc in tables[0].choices[k].held {
-            if in_register(tables, loc) is .Some(found) { return .Some(move found) }
+            if in_register(tables, loc, false) is .Some(found) { return .Some(move found) }
         }
         if tables[0].choices[k].made is .Some(op) {
             let chosen: Vec<u64> = []
@@ -658,6 +690,9 @@ priv fn agree(tables: Vec<Shown>) -> Option<(Source_, Vec<u64>)> {
                 if made_by(tables[t], op) is .Some(c) { chosen.push(c) }
             }
             if chosen.len() == tables.len() { return .Some((Source_.Made { op }, move chosen)) }
+        }
+        for loc in tables[0].choices[k].early {
+            if in_register(tables, loc, true) is .Some(found) { return .Some(move found) }
         }
     }
     .None
