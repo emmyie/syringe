@@ -4,14 +4,16 @@ Little-endian. A case is a u16 length and then that many bytes:
 
     u32 form            number of the form the case belongs to
     u8  n, n bytes      the instruction
-    u8  window          0: the window above 4 GiB, 1: the window below
-    u8  options         1: a repeated string instruction, 2: gs starts at the window, 4: fs starts at the window
+    u8  window          0: the window above 4 GiB, 1: the window below, 2: one that can only be read
+    u8  options         1: a repeated string instruction, 2: gs starts at the window, 4: fs starts at the window,
+                        8: the bytes are a sequence of instructions
     u32 seed            of the base state: splitmix64 gives rax..r15, then eight words for each of zmm0..zmm15;
                         rsp is the window + 0x800
     u8  flags           bit 0 to 6: cf pf af zf sf df of
     u8  n, n * (u8 register, u64 value)
     u8  n, n * (u8 register, 16 bytes)          the low half of a zmm register
     u8  n, n * (u16 offset, u8 length, bytes)   bytes of the window that differ from the background
+    u8  n, n * u8       only of a sequence: the length of each instruction; bit 7: a planted fault applies to it
 
 A result is a u32 length and then that many bytes:
 
@@ -28,10 +30,11 @@ The Blood side writes the same, followed within the same length by what only it 
 import struct
 
 CODE_AT = 0x500000000
-WINDOWS = (0x510000000, 0x30000000)
+WINDOWS = (0x510000000, 0x30000000, 0x520000000)
+READONLY = 2
 WINDOW_SIZE = 4096
 STACK_START = 0x800
-OPT_REP, OPT_GS, OPT_FS = 1, 2, 4
+OPT_REP, OPT_GS, OPT_FS, OPT_SEQ = 1, 2, 4, 8
 M64 = (1 << 64) - 1
 
 STATUS = ["done", "SIGSEGV", "SIGFPE", "SIGILL", "SIGBUS", "int3", "not run", "too many steps",
@@ -62,7 +65,7 @@ def background():
 BACKGROUND = background()
 
 
-def pack_case(form, code, window, options, seed, flags, regs, xmm, patches):
+def pack_case(form, code, window, options, seed, flags, regs, xmm, patches, parts=b""):
     body = [struct.pack("<IB", form, len(code)), code, struct.pack("<BBIB", window, options, seed, flags),
             bytes([len(regs)])]
     body += [struct.pack("<BQ", r, v & M64) for r, v in regs.items()]
@@ -70,6 +73,8 @@ def pack_case(form, code, window, options, seed, flags, regs, xmm, patches):
     body += [bytes([r]) + v for r, v in xmm.items()]
     body.append(bytes([len(patches)]))
     body += [struct.pack("<HB", off, len(data)) + data for off, data in patches]
+    if options & OPT_SEQ:
+        body.append(bytes([len(parts)]) + parts)
     body = b"".join(body)
     return struct.pack("<H", len(body)) + body
 
@@ -117,6 +122,7 @@ class Case:
             image[off:off + length] = raw[at:at + length]
             self.patches.append((off, raw[at:at + length]))
             at += length
+        self.parts = raw[at + 1:at + 1 + raw[at]] if self.options & OPT_SEQ else b""
         self.image = bytes(image)
 
     @property

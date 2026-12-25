@@ -6,11 +6,15 @@ namespace lab
 pub const CODE_AT: u64 = 0x500000000
 pub const WINDOW_HIGH: u64 = 0x510000000
 pub const WINDOW_LOW: u64 = 0x30000000
+pub const WINDOW_READONLY: u64 = 0x520000000
+/// Case.window of the one that can only be read.
+pub const READONLY: u8 = 2
 pub const WINDOW_SIZE: u64 = 4096
 pub const STACK_START: u64 = 0x800
 pub const OPT_REP: u8 = 1
 pub const OPT_GS: u8 = 2
 pub const OPT_FS: u8 = 4
+pub const OPT_SEQ: u8 = 8
 
 @derive(Copy)
 pub struct Patch { at: u64, from: u64, length: u64 }
@@ -28,9 +32,13 @@ pub struct Case {
     /// Bytes of the window that differ from the background: at, length, and where their bytes are in data.
     patches: Vec<Patch>
     data: Vec<u8>
+    /// Of a sequence: the length of each instruction in the low 7 bits; bit 7: a planted fault applies to it.
+    parts: Vec<u8>
 }
 
-pub fn Case.base(c: Case) -> u64 { if c.window == 0 { WINDOW_HIGH } else { WINDOW_LOW } }
+pub fn Case.base(c: Case) -> u64 {
+    if c.window == READONLY { WINDOW_READONLY } else if c.window == 0 { WINDOW_HIGH } else { WINDOW_LOW }
+}
 
 pub fn splitmix(mut state: u64) -> u64 {
     state = state.wrapping_add(0x9E3779B97F4A7C15)
@@ -66,7 +74,7 @@ pub fn parse(bytes: [u8]) -> Option<Case> {
     for i in 0..16u64 { regs[i] = splitmix(mut state) }
     let zmm: [u64; 128] = [0; 128]
     for i in 0..128u64 { zmm[i] = splitmix(mut state) }
-    let c = Case { code, window, options, flags, regs, zmm, patches: [], data: [] }
+    let c = Case { code, window, options, flags, regs, zmm, patches: [], data: [], parts: [] }
     c.regs[4] = c.base() + STACK_START
     let n = r.u8()?
     for _ in 0..n {
@@ -87,6 +95,10 @@ pub fn parse(bytes: [u8]) -> Option<Case> {
         let patch = r.take(length)?
         for b in patch { c.data.push(b) }
         c.patches.push(Patch { at, from, length })
+    }
+    if (options & OPT_SEQ) != 0 {
+        let count = r.u8()?
+        for _ in 0..count { c.parts.push(r.u8()?) }
     }
     .Some(c)
 }

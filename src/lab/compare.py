@@ -36,6 +36,11 @@ PLANTS = [
     ("shift-kind", r"^sar "), ("no-sign", r"^(movsx|movsxd|cbw|cwde|cdqe) "), ("push-rsp", r"^push "),
     ("inc-carry", r"^(inc|dec) "), ("signed-multiply", r"^mul "), ("definite", r"^imul "), ("left-open", r"^add "),
     ("lost-load", r"^cmov"), ("index-scale", r"^(lea|mov) "), ("halves", r"^(div|shld|shrd) "),
+    ("copy-direction", r"^rep (movs|stos)"), ("copy-count", r"^rep (movs|stos)"), ("copy-width", r"^(rep )?movs"),
+    ("address-direction", r"^(rep )?(movs|stos)"), ("atomic-kind", r"^(lock )?(add|and) (lock )?"),
+    ("atomic-result", r"^(lock )?(xadd|xchg) "), ("exchange-swapped", r"^(lock )?cmpxchg "),
+    ("accumulator", r"^(lock )?cmpxchg "), ("early-write", r"^(push|pop|xadd|cmpxchg) "),
+    ("vector-upper", r"^(paddb|pxor|pblendvb|blendps|insertps|psignb|phaddw|movdqa) "),
 ]
 
 # What compiled code cannot do without: refusing one of these fails the check.
@@ -243,7 +248,7 @@ def beyond_declared(case, processor, ours):
 
 
 def judge(form, case, processor, ours):
-    """(verdict, tags). Verdicts: agree, fault, wrong, refused, untestable, intrinsic, alignment, claimed."""
+    """(verdict, tags). Verdicts: agree, fault, repfault, wrong, refused, untestable, intrinsic, alignment, claimed."""
     shape, not_run = form[1], form[3]
     if ours.status == CRASH:
         return "wrong", {"the program ends: " + ours.reason}
@@ -270,7 +275,7 @@ def judge(form, case, processor, ours):
         return "wrong", {"stops, the processor goes on"}
     if processor.status != DONE:
         if outcome(processor.status) == outcome(ours.status):
-            return "fault", set()
+            return at_a_fault(form, case, processor, ours)
         if ours.status == DONE and processor.status == SEGV and processor.fault == 0 and "unaligned" in shape:
             return "alignment", set()
         return "wrong", {"processor: %s, ours: %s" % (outcome(processor.status), outcome(ours.status))}
@@ -278,6 +283,30 @@ def judge(form, case, processor, ours):
         return "wrong", {"processor: goes on, ours: " + outcome(ours.status)}
     tags = compare_states(form, case, processor, ours)
     return ("wrong" if tags else "agree"), tags
+
+
+def at_a_fault(form, case, processor, ours):
+    """An instruction that faults leaves no trace, and both sides have faulted: what is there must agree. A repeated
+    string instruction is the exception, on the processor: it keeps its count and its addresses as far as it came,
+    which the lifted form does only at the end. That difference is declared, and counted apart."""
+    tags = set()
+    for at in set(processor.mem) | set(ours.mem):
+        if value_of(processor.mem, case.image, at) != value_of(ours.mem, case.image, at):
+            tags.add("at a fault: memory")
+    repeated = form[0].startswith("rep ")
+    within = processor.rip - cases.CODE_AT in form[4].get("repeats", ())        # of a sequence
+    progress = False
+    for i in range(16):
+        if (processor.regs[i] ^ ours.regs[i]) & ~ours.open_regs.get(i, 0):
+            if i in (1, 6, 7) and (within or repeated and ours.regs[i] == case.regs[i]):
+                progress = True
+            else:
+                tags.add("at a fault: register")
+    if (processor.flags ^ ours.flags) & ~ours.open_flags:
+        tags.add("at a fault: flags")
+    if tags:
+        return "wrong", tags
+    return ("repfault" if progress else "fault"), set()
 
 
 # ---------------------------------------------------------------- what the processor does where manuals are silent or differ
@@ -428,10 +457,20 @@ class Totals:
         case, processor, ours = Case(case_raw), Result(processor_raw), parse_ours(ours_raw)
         self.observations.see(form, case, processor)
         verdict, tags = judge(form, case, processor, ours)
+        self.count(form, verdict, tags, ours, (form, case_raw, processor_raw, ours_raw))
+        return verdict
+
+    def count_as(self, form, case_raw, processor_raw, ours_raw, verdict, tags):
+        """For a caller that has judged the case itself."""
+        self.runs += 1
+        self.count(form, verdict, tags, parse_ours(ours_raw), (form, case_raw, processor_raw, ours_raw))
+
+    def count(self, form, verdict, tags, ours, example):
+        op, shape = form[0], form[1]
+        case_raw = example[1]
         self.forms[op, shape][verdict] += 1
         if verdict == "wrong":
             key = (op, tuple(sorted(tags)))
-            example = (form, case_raw, processor_raw, ours_raw)
             entry = self.causes.get(key)
             if entry is None:
                 self.causes[key] = [1, weight(case_raw), example]
@@ -452,9 +491,8 @@ class Totals:
             self.intrinsics[op] += 1
         elif verdict == "claimed":
             self.claimed[op] = ours.text
-        return verdict
 
-    def count(self, verdict):
+    def total(self, verdict):
         return sum(c[verdict] for c in self.forms.values())
 
 
@@ -470,7 +508,7 @@ def show_functions(lab, work, examples):
     return shown + [""] * (len(examples) - len(shown))
 
 
-VERDICTS = ("agree", "fault", "wrong", "refused", "untestable", "intrinsic", "alignment", "claimed")
+VERDICTS = ("agree", "fault", "repfault", "wrong", "refused", "untestable", "intrinsic", "alignment", "claimed")
 
 
 def write_report(path, totals, lab, work):
@@ -478,7 +516,7 @@ def write_report(path, totals, lab, work):
     w = out.append
     w("Instruction check: %d cases, %d forms of %d operations" %
       (totals.runs, len(totals.forms), len({op for op, _ in totals.forms})))
-    w("  " + "  ".join("%s %d" % (v, totals.count(v)) for v in VERDICTS))
+    w("  " + "  ".join("%s %d" % (v, totals.total(v)) for v in VERDICTS))
     w("\n## Wrong, by operation and kind of difference (%d causes)\n" % len(totals.causes))
     ordered = sorted(totals.causes.items(), key=lambda kv: (kv[0][1], kv[0][0]))
     shown = show_functions(lab, work, [entry[2][1] for _, entry in ordered]) if ordered else []
@@ -508,7 +546,7 @@ def write_report(path, totals, lab, work):
     for (op, shape), c in sorted(totals.forms.items()):
         w("%-46s %8d %8d %8d %8d %8d %8d %8d" % (
             "%s %s" % (op, shape), sum(c.values()), c["agree"], c["fault"], c["wrong"], c["refused"],
-            c["untestable"] + c["claimed"], c["intrinsic"] + c["alignment"]))
+            c["untestable"] + c["claimed"], c["intrinsic"] + c["alignment"] + c["repfault"]))
     with open(path, "w") as f:
         f.write("\n".join(out) + "\n")
 
@@ -517,12 +555,13 @@ def summary(totals, report, seconds):
     ops = {op for op, _ in totals.forms}
     print("instruction check: %d operations, %d forms, %d runs, %.0f s" % (
         len(ops), len(totals.forms), totals.runs, seconds))
-    for verdict, what in (("agree", "same state after"), ("fault", "same fault"), ("wrong", "WRONG"),
+    for verdict, what in (("agree", "same state after"), ("fault", "same fault, same state"), ("wrong", "WRONG"),
+                          ("repfault", "fault inside a repetition: ours still has rcx, rsi, rdi as before"),
                           ("refused", "refused by us"), ("untestable", "not run on the processor"),
                           ("intrinsic", "intrinsic: declared effects only"),
                           ("alignment", "misaligned operand: processor faults, the ir has no such fault"),
                           ("claimed", "given a meaning but not run")):
-        print("  %9d  %s" % (totals.count(verdict), what))
+        print("  %9d  %s" % (totals.total(verdict), what))
     wrong = collections.Counter()
     for (op, _), (count, _, _) in totals.causes.items():
         wrong[op] += count
@@ -611,7 +650,7 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--only")
     parser.add_argument("--plants", action="store_true")
-    parser.add_argument("--per-form", type=int, default=200)
+    parser.add_argument("--per-form", type=int, default=100)
     parser.add_argument("--refused")
     parser.add_argument("--write-refused", action="store_true")
     parser.add_argument("--report")

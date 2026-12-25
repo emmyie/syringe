@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import zlib
 
-from cases import (AF, CF, CODE_AT, DF, GPR16, GPR32, GPR64, GPR8, HIGH8, M64, OF, OPT_FS, OPT_GS, OPT_REP, PF, SF,
+from cases import (AF, CF, CODE_AT, DF, GPR16, GPR32, GPR64, GPR8, HIGH8, M64, OF, OPT_FS, OPT_GS, OPT_REP, PF, READONLY, SF,
                    STACK_START, WINDOWS, ZF, pack_case)
 
 # ---------------------------------------------------------------- registers, operands
@@ -289,6 +289,8 @@ def integer_forms(f):
     lea_forms(f)
     move_forms(f)
     string_forms(f)
+    moving_forms(f)
+    atomic_forms(f)
     other_forms(f)
 
 
@@ -743,6 +745,90 @@ def string_forms(f):
                       options=OPT_REP if word else 0, note=word + op + letter[size])
 
 
+def moving_forms(f):
+    """Repeated moves and stores, where it matters in which order the elements go: stretches that overlap, stretches
+    that run out of the window on the way, a count of nothing with addresses of nothing."""
+    letter = {1: "b", 2: "w", 4: "d", 8: "q"}
+    for op, byte, full in (("movs", 0xA4, 0xA5), ("stos", 0xAA, 0xAB)):
+        for size in (1, 2, 4, 8):
+            body = {1: bytes([byte]), 2: b"\x66" + bytes([full]), 4: bytes([full]), 8: b"\x48" + bytes([full])}[size]
+            name = "rep " + op + letter[size]
+
+            def overlapping(rng, size=size):
+                si = 0x600 + rng.randrange(-8, 9)
+                di = si + rng.choice([-2 * size, -size - 1, -size, -1, 0, 1, size, size + 1, 2 * size, 3 * size])
+                return STACK_START, [], {1: rng.randrange(0, 40), 6: WINDOWS[0] + si, 7: WINDOWS[0] + di}
+
+            def running_out(rng, size=size):
+                # the window's end with the direction flag clear, or its start with it set, a few elements away
+                def near():
+                    k = rng.randrange(0, 4)
+                    return rng.choice([4096 - k * size - rng.choice([0, 0, 1]), k * size - rng.choice([0, 0, 1])])
+                si, di = near(), near()
+                which = rng.randrange(3)
+                if which == 0:
+                    si = 0x600
+                elif which == 1:
+                    di = 0x600
+                return STACK_START, [], {1: rng.randrange(0, 12), 6: WINDOWS[0] + si, 7: WINDOWS[0] + di}
+
+            def nothing(rng):
+                return STACK_START, [], {1: 0, 6: 0, 7: rng.choice([0, 0x1000])}
+
+            for shape, setup, count in (("(overlapping)", overlapping, 120), ("(runs out)", running_out, 120),
+                                        ("(count 0, nothing there)", nothing, 8)):
+                f.add(name, shape, code=b"\xf3" + body, stack=setup, count=count, flags="df", options=OPT_REP,
+                      note=name)
+            f.add(op + letter[size], "(nothing there)", code=body, count=8, flags="df",
+                  stack=lambda rng: (STACK_START, [], {6: rng.choice([0, WINDOWS[0]]), 7: 0}), note=op + letter[size])
+    # forms that are refused today, to see that they still are
+    for code, note, options, source in (("65f348a5", "rep movsq from gs", OPT_REP | OPT_GS, 0x400),
+                                        ("67f3a4", "rep movsb a32", OPT_REP, WINDOWS[0] + 0x400),
+                                        ("f2a4", "repne movsb", OPT_REP, WINDOWS[0] + 0x400),
+                                        ("f2aa", "repne stosb", OPT_REP, WINDOWS[0] + 0x400)):
+        def setup(rng, source=source):
+            return STACK_START, [], {1: 3, 6: source, 7: WINDOWS[0] + 0x500}
+        f.add(note.split()[1], "(%s)" % note, code=bytes.fromhex(code), stack=setup, count=4, options=options,
+              note=note)
+
+
+ATOMIC_PLACES = [0x400, 0x408, 0x401, 0x43F, 0x7FD, 0xFF8, 0x400, 0xFFD, 0x1000]
+
+
+def atomic_forms(f):
+    """Instructions that read and write memory in one step, with and without lock."""
+    for w in (8, 16, 32, 64):
+        mem, data = Mem(w, "rbx"), R(DATA[w])
+        values = few(w)
+        for op in ("add", "sub", "and", "or", "xor", "adc", "sbb"):
+            f.asm(op, [mem, data], inputs=[In(mem, values), In(data, values)], prefix="lock ", count=60,
+                  offsets=ATOMIC_PLACES)
+            for imm in (1, -1 if w > 8 else 0xFF, 0x7F if w > 8 else 0x80):
+                f.asm(op, [mem, imm], inputs=[In(mem, values)], prefix="lock ", count=16, shape="m%d, imm" % w)
+        for op in ("inc", "dec", "neg", "not"):
+            f.asm(op, [mem], inputs=[In(mem, values)], prefix="lock ", count=40, offsets=ATOMIC_PLACES)
+        acc = R(FIRST[w])
+        for prefix in ("", "lock "):
+            f.asm("xchg", [mem, data], inputs=[In(mem, values), In(data, values)], prefix=prefix, count=40,
+                  offsets=ATOMIC_PLACES, shape="m%d, r%d" % (w, w))
+        f.asm("xadd", [mem, data], inputs=[In(mem, values), In(data, values)], prefix="lock ", count=90,
+              offsets=ATOMIC_PLACES)
+        f.asm("cmpxchg", [mem, data], inputs=[In(mem, values), In(acc, values), In(data, values)], prefix="lock ",
+              full=True, offsets=ATOMIC_PLACES)
+        # the address comes from a register that the instruction also reads or writes
+        for op, prefix in (("xchg", ""), ("xadd", "lock "), ("add", "lock ")):
+            if w > 8:
+                through = Mem(w, "rax")
+                f.asm(op, [through, acc], inputs=[through, acc], prefix=prefix, count=20,
+                      shape="m%d, r%d (address)" % (w, w))
+        f.asm("cmpxchg", [Mem(w, "rax"), data], inputs=[Mem(w, "rax"), data], prefix="lock ", count=40,
+              shape="m%d, r%d (address in the accumulator)" % (w, w))
+        for where, mem in (("rsp", Mem(w, "rsp", disp=8)), ("rip", Mem(w, rip=True)), ("sib", Mem(w, "rax", "rcx", 4, 8)),
+                           ("fs", Mem(w, "rbx", seg="fs")), ("gs", Mem(w, "rax", "rcx", 2, seg="gs"))):
+            for op, prefix in (("xchg", ""), ("add", "lock "), ("xadd", "lock "), ("cmpxchg", "lock ")):
+                f.asm(op, [mem, data], inputs=[mem, data], prefix=prefix, count=10, shape="m%d[%s], r%d" % (w, where, w))
+
+
 def other_forms(f):
     for code, note in (("90", "nop"), ("6690", "xchg ax, ax"), ("4890", "rex.W nop"), ("4190", "xchg r8d, eax"),
                        ("664190", "xchg r8w, ax"), ("4990", "xchg r8, rax"), ("87c0", "xchg eax, eax"),
@@ -912,6 +998,7 @@ def vector_forms(f):
     vector_moves(f)
     vector_float(f)
     vex_forms(f)
+    sse4_forms(f)
 
 
 def vector_moves(f):
@@ -996,6 +1083,57 @@ def vector_float(f):
             f.asm(op, [a, b, n], inputs=[V(b), V(a)], count=10)
 
 
+def sse4_forms(f):
+    """Blends by a register and by an immediate, inserting and taking out a lane, stores past the cache, crc32."""
+    a, b, mask_, high_a, high_b = X(1), X(2), X(0), X(9), X(14)
+    mem = Mem(128, "rbx")
+    for op in ("pblendvb", "blendvps", "blendvpd"):
+        for d, s in ((a, b), (high_a, high_b), (a, a), (mask_, b), (b, mask_), (mask_, mask_)):
+            seen = []
+            for x in (d, s, mask_):
+                if x.n not in [y.n for y in seen]:
+                    seen.append(x)
+            shape = "xmm%d, xmm%d, xmm0" % (d.n, s.n)
+            f.asm(op, [d, s, mask_], inputs=[V(x) for x in seen], count=40, shape=shape)
+        f.asm(op, [a, mem, mask_], inputs=[V(a), V(mem), V(mask_)], count=40, offsets=[0x400, 0x410, 0x7F0])
+        f.asm(op, [a, mem, mask_], inputs=[V(a), V(mem), V(mask_)], count=6, offsets=[0x401, 0x408],
+              shape="xmm, m128, xmm0 (unaligned)")
+    for op, imms in (("blendps", list(range(16)) + [0xF0, 0xFF]), ("blendpd", [0, 1, 2, 3, 0xFC, 0xFF])):
+        for n in imms:
+            f.asm(op, [high_a, high_b, n], inputs=[V(high_a), V(high_b)], count=4, shape="xmm, xmm, every imm")
+            f.asm(op, [a, mem, n], inputs=[V(a), V(mem)], count=3, offsets=[0x400, 0x410], shape="xmm, m128, every imm")
+        f.asm(op, [a, a, 5 & (15 if op == "blendps" else 3)], inputs=[V(a)], count=12, shape="xmm, xmm (same), imm")
+    word = Mem(32, "rbx")
+    for n in range(256):
+        f.asm("insertps", [a, b, n], inputs=[V(a), V(b)], count=3, shape="xmm, xmm, every imm")
+        if n % 5 == 0:
+            f.asm("insertps", [a, word, n], inputs=[V(a), In(word)], count=3, offsets=[0x400, 0x401, 0xFFC],
+                  shape="xmm, m32, imm")
+    for n in (0, 0x10, 0x4E, 0x9D, 0xE4):
+        f.asm("insertps", [a, a, n], inputs=[V(a)], count=8, shape="xmm, xmm (same), imm")
+    for n in (0, 1, 2, 3, 4, 7, 0xFE):
+        f.asm("extractps", [R("r10d"), high_a, n], inputs=[V(high_a), R("r10d")], count=8, shape="r32, xmm, every imm")
+        f.asm("extractps", [word, a, n], inputs=[V(a), word], count=8, offsets=[0x400, 0x401, 0xFFC, 0xFFE],
+              shape="m32, xmm, every imm")
+    for op in ("movsldup", "movshdup"):
+        f.asm(op, [a, mem], inputs=[V(mem), V(a)], count=20, offsets=[0x400, 0x410, 0x7F0])
+        f.asm(op, [a, mem], inputs=[V(mem), V(a)], count=4, offsets=[0x408], shape="xmm, m128 (unaligned)")
+        f.asm(op, [a, a], inputs=[V(a)], count=12, shape="xmm, xmm (same)")
+    f.asm("movntpd", [mem, a], inputs=[V(a), V(mem)], count=16, offsets=[0x400, 0x410, 0xFF0])
+    f.asm("movntpd", [mem, a], inputs=[V(a), V(mem)], count=4, offsets=[0x408], shape="m128, xmm (unaligned)")
+    for w, name in ((32, "ecx"), (64, "rcx"), (32, "r9d"), (64, "r15")):
+        m = Mem(w, "rbx")
+        f.asm("movnti", [m, R(name)], inputs=[In(R(name)), In(m)], count=30, offsets=[0x400, 0x401, 0xFF8, 0xFFE, 0x1000])
+    for src in (R("sil"), R("r9b"), R("bh"), R("r9w"), R("r9d"), R("r9"), Mem(8, "rsp"), Mem(16, "rbx"),
+                Mem(64, "rbx"), Mem(32, "rax", "rcx", 4)):
+        d = R("r10" if src.w == 64 else "r10d")
+        if isinstance(src, R) and src.low:
+            d = R("edx")
+        f.asm("crc32", [d, src], inputs=[In(R("edx" if d.name == "edx" else "r10d")), In(src)], count=60)
+    for d, src in (("eax", "al"), ("eax", "ah"), ("eax", "ax"), ("eax", "eax"), ("rax", "rax"), ("rax", "al")):
+        f.asm("crc32", [R(d), R(src)], inputs=[In(R(d))], count=60, shape="%s, %s (same register)" % (d, src))
+
+
 def vex_forms(f):
     """The three-operand encodings: they zero what legacy encodings leave alone."""
     a, b, c = X(1), X(2), X(3)
@@ -1072,13 +1210,15 @@ def assemble(texts, work):
 OFFSETS = [0x400, 0x400, 0x408, 0x401, 0x7FD, 0x400, 0x403, 0xFF8, 0x400, 0, 0x400, 0xFFD]
 
 
-def place(mem, rng, offset):
+def place(mem, rng, offset, readonly=False):
     """Chooses the registers of a memory operand so that it names the window at offset.
 
     Returns (window, {register number: value}, address for a rip-relative operand or None, options, the offset the
     operand really got)."""
     options = OPT_FS if mem.seg == "fs" else OPT_GS if mem.seg == "gs" else 0
     window = 1 if mem.a32 or (not mem.base and not mem.rip and not options) else 0
+    if readonly and window == 0:
+        window = READONLY
     start = 0 if options else WINDOWS[window]
     target = start + offset
     if mem.rip:
@@ -1117,6 +1257,7 @@ class Builder:
     def __init__(self, seed, scale):
         self.seed, self.scale = seed, scale
         self.cases, self.forms = [], []
+        self.readonly = False       # whether the tests being made are on memory that can only be read
 
     def tests(self, form, rng):
         """The values of the inputs of each test of a form."""
@@ -1167,8 +1308,17 @@ class Builder:
         rng = random.Random((self.seed << 32) ^ zlib.crc32(("%s|%s|%s" % (form.op, form.shape, text)).encode()))
         self.forms.append((form.op, form.shape, text, bool(form.options & NOT_RUN), form.meta))
         rip_at = code.find(struct.pack("<I", RIP_MARK)) if form.mem is not None and form.mem.rip else -1
-        for k, values in enumerate(self.tests(form, rng)):
+        tests = self.tests(form, rng)
+        for k, values in enumerate(tests):
             self.add_test(number, form, code, rip_at, rng, k, values)
+        if form.mem is None and form.stack is None:
+            return
+        # Some of them again, on memory that can only be read: whatever writes there has to fault and leave no trace,
+        # and it is the only way to see a write of what was there already, or a check that it could be written.
+        self.readonly = True
+        for k, values in list(enumerate(tests))[::max(1, len(tests) // 12)][:12]:
+            self.add_test(number, form, code, rip_at, rng, k, values)
+        self.readonly = False
 
     def add_test(self, number, form, code, rip_at, rng, k, values):
         regs, xmm, patches = {}, {}, []
@@ -1188,11 +1338,18 @@ class Builder:
             offset = choices[k % len(choices)]
             if (mem.w or 64) > 64 and not form.offsets:
                 offset = [0x400, 0x410, 0x7F0][k % 3]
-            window, address, rip_target, more, offset = place(mem, rng, offset)
+            window, address, rip_target, more, offset = place(mem, rng, offset, self.readonly)
             options |= more
             if rip_target is not None:
                 disp = (rip_target - (CODE_AT + len(code))) & 0xFFFFFFFF
                 code = code[:rip_at] + struct.pack("<I", disp) + code[rip_at + 4:]
+        if self.readonly:
+            if window not in (0, READONLY):
+                return
+            window = READONLY
+            # what a setup made to point into or near the first window points into this one
+            stack_regs = {n: v + WINDOWS[READONLY] - WINDOWS[0] if -0x10000 <= v - WINDOWS[0] < 0x11000 else v
+                          for n, v in stack_regs.items()}
         regs[4] = WINDOWS[window] + rsp
         regs.update(stack_regs)
         for inp, value in zip(form.inputs, values):
