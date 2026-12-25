@@ -160,7 +160,7 @@ class Cli(unittest.TestCase):
                 self.assertTrue(done.stderr.startswith("syringe: "), done.stderr)
             done = self.run_it(command, "/nowhere/at/all")
             self.assertEqual(done.returncode, 2)
-            self.assertIn("cannot read", done.stderr)
+            self.assertIn("cannot be read", done.stderr)
         for arguments in (("decompile",), ("functions",), ("functions", self.program, "x"), ("compile", self.program)):
             done = self.run_it(*arguments)
             self.assertEqual((done.returncode, done.stdout), (2, ""), arguments)
