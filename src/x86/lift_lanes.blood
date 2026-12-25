@@ -259,7 +259,9 @@ fn order_action(op: u16) -> Option<VectorAct> {
         x86.op.PACKSSDW => .Pack { w: 32, signed: true },
         x86.op.PACKUSWB => .Pack { w: 16, signed: false },
         x86.op.PACKUSDW => .Pack { w: 32, signed: false },
-        x86.op.PBLENDW => .BlendWords,
+        x86.op.PBLENDW => .Blend { w: 16 },
+        x86.op.BLENDPS => .Blend { w: 32 },
+        x86.op.BLENDPD => .Blend { w: 64 },
         _ => return .None,
     }
     .Some(act)
@@ -269,7 +271,7 @@ fn order_action(op: u16) -> Option<VectorAct> {
 fn reorder(mut b: Build, im: core.Image, insn: core.Insn, act: VectorAct) fails { Unlifted } {
     let operands: u64 = match act {
         .ShuffleDwords | .ShuffleWords { .. } | .ShuffleSingles | .ShuffleDoubles => 3,
-        .AlignRight | .BlendWords => 3,
+        .AlignRight | .Blend { .. } => 3,
         _ => 2,
     }
     let (d, x, y) = two_vectors(mut b, im, insn, operands)?
@@ -302,18 +304,22 @@ fn reorder(mut b: Build, im: core.Image, insn: core.Insn, act: VectorAct) fails 
         .MultiplyAddWords => multiply_add(mut b, x, y),
         .SumDifferences => sum_differences(mut b, x, y),
         .Pack { w, signed } => pack(mut b, x, y, w, signed),
-        .BlendWords => blend_words(mut b, x, y, n),
+        .Blend { w } => blend(mut b, x, y, n, w),
+        .MultiplyAddBytes => multiply_add_bytes(mut b, x, y),
+        .MultiplyRounded => multiply_rounded(mut b, x, y),
+        .Sign { w } => sign_of(mut b, x, y, w),
+        .Horizontal { w, subtract, saturate } => horizontal(mut b, x, y, w, subtract, saturate),
         _ => fail Unlifted {},
     }
     write(mut b, d, r)?
 }
 
-/// pblendw: word i from the source if bit i of the number is set.
-fn blend_words(mut b: Build, x: core.OpId, y: core.OpId, n: u64) -> core.OpId {
+/// Lane i from the source if bit i of the number is set.
+fn blend(mut b: Build, x: core.OpId, y: core.OpId, n: u64, w: u16) -> core.OpId {
     let parts: Vec<core.OpId> = []
-    for i in 0..8u64 {
-        let from = if ((n >> i) & 1) == 1 { y } else { x }
-        parts.push(b.extract(from, i.to_u32().to_u16() * 16, 16))
+    for i in 0..(128 / w) {
+        let from = if ((n >> i.to_u64()) & 1) == 1 { y } else { x }
+        parts.push(b.extract(from, i * w, w))
     }
     b.join(parts)
 }

@@ -1,0 +1,93 @@
+namespace x86
+
+// SSE3, SSSE3, SSE4.1 and crc32. The expected values are what a processor gave for the same inputs: two sets, the
+// second with lanes at the ends of their ranges.
+
+/// Destination in xmm2, source in xmm1, mask in xmm0.
+fn check_later(hex: view str, a: (u64, u64), b: (u64, u64), m: (u64, u64), want: (u64, u64))
+    needs { Zx, std.test.Asserts } {
+    let s = Sim.new()
+    s.set_wide("xmm2", a.0, a.1)
+    s.set_wide("xmm1", b.0, b.1)
+    s.set_wide("xmm0", m.0, m.1)
+    s.set("rbx", 0x2000)
+    s.poke(0x2000, 64, b.0)
+    s.poke(0x2008, 64, b.1)
+    s.set_flags("cpazso")
+    assert s.run(hex) == "next"
+    assert s.flags() == "cpazso"
+    let got = s.wide("xmm2")
+    if got.0 != want.0 || got.1 != want.1 { std.test.fail_msg("$hex: ${got.0} ${got.1}, not ${want.0} ${want.1}") }
+}
+
+test "SSSE3 and SSE4.1 lane operations give what the processor gives" {
+    provide { std.Unsafe, Zx } {
+        let a = (0x80007fff00ff0180u64, 0x7fffffff80000000u64)
+        let b = (0xff007ffe81007f7fu64, 0x0000000180000001u64)
+        let m = (0x8000000000800080u64, 0x0080000080000000u64)
+        check_later("66 0f 38 10 d1", a, b, m, (0xff007fff0000017fu64, 0x7f00ffff80000000u64))       // pblendvb
+        check_later("66 0f 38 14 d1", a, b, m, (0xff007ffe00ff0180u64, 0x7fffffff80000001u64))       // blendvps
+        check_later("66 0f 38 15 d1", a, b, m, (0xff007ffe81007f7fu64, 0x7fffffff80000000u64))       // blendvpd
+        check_later("66 0f 3a 0c d1 05", a, b, m, (0x80007fff81007f7fu64, 0x7fffffff80000001u64))    // blendps
+        check_later("66 0f 3a 0d d1 02", a, b, m, (0x80007fff00ff0180u64, 0x0000000180000001u64))    // blendpd
+        check_later("66 0f 38 04 d1", a, b, m, (0xff803d0300003fffu64, 0x000000ffc0000000u64))       // pmaddubsw
+        check_later("66 0f 38 0b d1", a, b, m, (0x01007ffdff03017eu64, 0x0000000080000000u64))       // pmulhrsw
+        check_later("66 0f 38 08 d1", a, b, m, (0x80007f0100000180u64, 0x000000ff80000000u64))       // psignb
+        check_later("66 0f 38 09 d1", a, b, m, (0x80007fffff010180u64, 0x0000ffff80000000u64))       // psignw
+        check_later("66 0f 38 0a d1", a, b, m, (0x7fff8001ff00fe80u64, 0x7fffffff80000000u64))       // psignd
+        check_later("66 0f 38 01 d1", a, b, m, (0x7ffe8000ffff027fu64, 0x000180017efe007fu64))       // phaddw
+        check_later("66 0f 38 02 d1", a, b, m, (0xffffffff80ff817fu64, 0x800000028000ff7du64))       // phaddd
+        check_later("66 0f 38 05 d1", a, b, m, (0x80008000ffff0081u64, 0x0001800180fefe7fu64))       // phsubw
+        check_later("66 0f 38 06 d1", a, b, m, (0x0000000180fe8181u64, 0x8000000081ffff81u64))       // phsubd
+        check_later("f3 0f 12 d1", a, b, m, (0x81007f7f81007f7fu64, 0x8000000180000001u64))          // movsldup
+        check_later("f3 0f 16 d1", a, b, m, (0xff007ffeff007ffeu64, 0x0000000100000001u64))          // movshdup
+        check_later("66 0f 3a 21 d1 d9", a, b, m, (0x0000000100000000u64, 0x0000000080000000u64))    // insertps
+        check_later("66 0f 3a 21 13 62", a, b, m, (0x0000000000ff0180u64, 0x7fffffff81007f7fu64))    // from memory
+    }
+}
+
+test "the same at the ends of the ranges, where the saturating forms hold their results" {
+    provide { std.Unsafe, Zx } {
+        let a = (0x80007fff80007fffu64, 0x7fff7fff80008000u64)
+        let b = (0x80007fff7fff8000u64, 0x7fff7fffffff0000u64)
+        let m = (0x0080800000008000u64, 0x8000000000000080u64)
+        check_later("66 0f 38 10 d1", a, b, m, (0x80007fff800080ffu64, 0x7fff7fff80008000u64))
+        check_later("66 0f 38 04 d1", a, b, m, (0xc0003e023f80c080u64, 0x3e023e02ff800000u64))
+        check_later("66 0f 38 0b d1", a, b, m, (0x80007ffe80018001u64, 0x7ffe7ffe00010000u64))
+        check_later("66 0f 38 09 d1", a, b, m, (0x80007fff80008001u64, 0x7fff7fff80000000u64))
+        check_later("66 0f 38 01 d1", a, b, m, (0xfffe0000ffffffffu64, 0xfffeffffffffffffu64))
+        check_later("66 0f 38 03 d1", a, b, m, (0x7fff8000ffffffffu64, 0x7fffffffffffffffu64))       // phaddsw
+        check_later("66 0f 38 07 d1", a, b, m, (0x000000007fff7fffu64, 0x000000017fff8000u64))       // phsubsw
+        check_later("66 0f 38 05 d1", a, b, m, (0x00000000ffffffffu64, 0x00000001ffff0001u64))
+        check_later("66 0f 38 06 d1", a, b, m, (0x0001000100000000u64, 0x7fff8001ffff0001u64))
+    }
+}
+
+test "crc32 of each width, extractps and the non-temporal stores" {
+    provide { std.Unsafe, Zx } {
+        for case in [("f2 0f 38 f0 c3", 0x79a503ecu64), ("66 f2 0f 38 f1 c3", 0x5c6141cau64),
+            ("f2 0f 38 f1 c3", 0xae7629f6u64), ("f2 48 0f 38 f1 c3", 0x17247656u64)] {
+            let s = Sim.new()
+            // The upper half of the destination plays no part and is cleared.
+            s.set("rax", if case.0 == "f2 48 0f 38 f1 c3" { 0xffffffff12345678u64 } else { 0xeeeeeeee12345678u64 })
+            s.set("rbx", 0x80007fff00ff0180u64)
+            s.set_flags("cpazso")
+            assert s.run(case.0) == "next"
+            assert s.get("rax") == case.1 && s.flags() == "cpazso"
+        }
+        let s = Sim.new()
+        s.set_wide("xmm1", 0x80007fff00ff0180u64, 0x7fffffff80000000u64)
+        s.set("rax", u64.MAX)
+        assert s.run("66 0f 3a 17 c8 06") == "next"         // extractps eax, xmm1, 6: lane 2
+        assert s.get("rax") == 0x80000000u64
+        s.set("rbx", 0x3000)
+        assert s.run("48 0f c3 03") == "next"               // movnti [rbx], rax
+        assert s.peek(0x3000, 64) == 0x80000000u64
+        s.set_wide("xmm0", 1, 2)
+        for hex in ["66 0f e7 03", "0f 2b 03", "66 0f 2b 03"] {
+            s.poke(0x3000, 64, 0)
+            assert s.run(hex.clone()) == "next"
+            assert s.peek(0x3000, 64) == 1 && s.peek(0x3008, 64) == 2
+        }
+    }
+}
