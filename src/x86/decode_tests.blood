@@ -1,0 +1,338 @@
+namespace x86
+
+// Every expected line below was written from the encoding tables of the processor's manual, not from what the
+// decoder said.
+
+fn image(start: u64, move code: Vec<u8>, size: u64) -> core.Image {
+    core.Image {
+        arch: core.x86_64(), abi: core.sysv_x86_64(), moved_by: 0, movable: false, entry: .None,
+        segments: [core.Segment {
+            start: core.Addr.at(start), size, bytes: code, access: core.Access { read: true, execute: true },
+        }],
+        sections: [], symbols: [], imports: [], relocations: [], listed_starts: [], notes: [],
+    }
+}
+
+fn of_hex(text: view str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let digits: Vec<u8> = []
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == ' ' { continue }
+        digits.push(if c >= 'a' { c - 'a' + 10 } else { c - '0' })
+    }
+    for i in 0..digits.len() / 2 { out.push(digits[2 * i] * 16 + digits[2 * i + 1]) }
+    out
+}
+
+fn loc_name(arch: core.Arch, l: core.Loc) -> str {
+    arch.register_name(l) ?? "?"
+}
+
+/// One operand: h for hidden, how it is used (r w, and R W for "may"), its bits and what it is.
+fn show_operand(arch: core.Arch, o: core.Operand) -> str {
+    let s = ""
+    if o.hidden { s.push("h ") }
+    if o.use.read { s.push("r") }
+    if o.use.write { s.push("w") }
+    if o.use.maybe_read { s.push("R") }
+    if o.use.maybe_write { s.push("W") }
+    s.push("${o.bits} ")
+    match o.value {
+        .Register { loc } => s.push(loc_name(arch, loc)),
+        .Immediate { value } => s.push("#$value"),
+        .Relative { to } => s.push("@${to.offset}"),
+        .Memory { address } => {
+            if address.address_only { s.push("&") }
+            if address.space == core.FS { s.push("fs:") }
+            if address.space == core.GS { s.push("gs:") }
+            if address.fixed { s.push("=") }
+            s.push("[")
+            if address.base is .Some(b) { s.push(loc_name(arch, b)) }
+            if address.index is .Some(i) { s.push(" ${loc_name(arch, i)}*${address.scale}") }
+            s.push(" ${address.displacement}]")
+        }
+        .Other { code } => s.push("?$code"),
+    }
+    s
+}
+
+fn show(arch: core.Arch, i: core.Insn) -> str {
+    let s = "${x86.op.name(i.op)} ${i.length} ${i.flow}"
+    if i.target is .Some(t) { s.push(" to ${t.offset}") }
+    if i.prefixes.lock { s.push(" lock") }
+    if i.prefixes.rep { s.push(" rep") }
+    if i.prefixes.repe { s.push(" repe") }
+    if i.prefixes.repne { s.push(" repne") }
+    s.push(" ${i.operand_bits}/${i.address_bits}")
+    for o in i.operands { s.push(" | ${show_operand(arch, o)}") }
+    s
+}
+
+struct Case { at: u64, code: str, want: str }
+
+fn case(code: view str, want: view str) -> Case { Case { at: 4096, code: code.to_owned(), want: want.to_owned() } }
+
+fn case_at(at: u64, code: view str, want: view str) -> Case { Case { at, code: code.to_owned(), want: want.to_owned() } }
+
+fn run(cases: [Case]) needs { Zx, std.test.Asserts } {
+    let arch = core.x86_64()
+    let wrong = ""
+    for c in cases {
+        let code = of_hex(c.code)
+        let size = code.len()
+        let im = image(c.at, move code, size)
+        let got = match decode(im, core.Addr.at(c.at)) {
+            .Ok(i) => show(arch, i),
+            .Err(e) => "$e",
+        }
+        if got != c.want { wrong.push("\n${c.code}\n    got  $got\n    want ${c.want}") }
+    }
+    if wrong.len() != 0 { std.test.fail_msg(wrong) }
+}
+
+test "registers" {
+    provide { std.Unsafe, Zx } {
+        run([
+            // mov ah, bh
+            case("88 fc", "mov 2 Flow.Next 8/64 | w8 ah | r8 bh"),
+            // mov sil, r9b
+            case("44 88 ce", "mov 3 Flow.Next 8/64 | w8 sil | r8 r9b"),
+            // mov ax, r15w
+            case("66 44 89 f8", "mov 4 Flow.Next 16/64 | w16 ax | r16 r15w"),
+            // mov r12d, esp
+            case("41 89 e4", "mov 3 Flow.Next 32/64 | w32 r12d | r32 esp"),
+            // pxor xmm1, xmm9
+            case("66 41 0f ef c9", "pxor 5 Flow.Next 32/64 | rw128 xmm1 | r128 xmm9"),
+            // vaddps ymm15, ymm0, ymm1
+            case("c5 7c 58 f9", "vaddps 4 Flow.Next 32/64 | w256 ymm15 | r256 ymm0 | r256 ymm1"),
+        ])
+    }
+}
+
+test "registers that core does not list" {
+    provide { std.Unsafe, Zx } {
+        run([
+            // mov eax, fs
+            case("8c e0", "mov 2 Flow.Next 32/64 | w32 eax | r16 ?${x86.code.SEGMENT + 4}"),
+            // movq mm1, rax
+            case("48 0f 6e c8", "movq 4 Flow.Next 64/64 | w64 ?${x86.code.MMX + 1} | r64 rax"),
+            // mov rax, cr3
+            case("0f 20 d8", "mov 3 Flow.Next 64/64 | w64 rax | r64 ?${x86.code.CONTROL + 3}"),
+            // kmovw k2, eax
+            case("c5 f8 92 d0", "kmovw 4 Flow.Next 32/64 | w64 ?${x86.code.MASK + 2} | r32 eax"),
+        ])
+    }
+}
+
+test "memory operands" {
+    provide { std.Unsafe, Zx } {
+        run([
+            // mov rax, [rip+0x10]: the address is the end of the instruction plus 16
+            case("48 8b 05 10 00 00 00", "mov 7 Flow.Next 64/64 | w64 rax | r64 =[ 4119]"),
+            // mov eax, [rbp-8]
+            case("8b 45 f8", "mov 3 Flow.Next 32/64 | w32 eax | r32 [rbp 18446744073709551608]"),
+            // mov [rsp+rbx*4+0x100], dx
+            case("66 89 94 9c 00 01 00 00", "mov 8 Flow.Next 16/64 | w16 [rsp rbx*4 256] | r16 dx"),
+            // mov eax, [rcx*8+0x20]
+            case("8b 04 cd 20 00 00 00", "mov 7 Flow.Next 32/64 | w32 eax | r32 [ rcx*8 32]"),
+            // mov eax, [rax+rcx]
+            case("8b 04 08", "mov 3 Flow.Next 32/64 | w32 eax | r32 [rax rcx*1 0]"),
+            // mov eax, [-4], an absolute address
+            case("8b 04 25 fc ff ff ff", "mov 7 Flow.Next 32/64 | w32 eax | r32 [ 18446744073709551612]"),
+            // the same with 32-bit addresses
+            case("67 8b 04 25 fc ff ff ff", "mov 8 Flow.Next 32/32 | w32 eax | r32 [ 4294967292]"),
+            // mov eax, fs:[0x28]
+            case("64 8b 04 25 28 00 00 00", "mov 8 Flow.Next 32/64 | w32 eax | r32 fs:[ 40]"),
+            // mov rax, gs:[rbx+rcx*8]
+            case("65 48 8b 04 cb", "mov 5 Flow.Next 64/64 | w64 rax | r64 gs:[rbx rcx*8 0]"),
+            // a cs prefix does nothing
+            case("2e 8b 00", "mov 3 Flow.Next 32/64 | w32 eax | r32 [rax 0]"),
+            // lea rax, fs:[rbx]: the segment base is not added
+            case("64 48 8d 03", "lea 4 Flow.Next 64/64 | w64 rax | 64 &[rbx 0]"),
+            // mov eax, [eax]
+            case("67 8b 00", "mov 3 Flow.Next 32/32 | w32 eax | r32 [eax 0]"),
+            // mov al, [0x1122334455667788]
+            case("a0 88 77 66 55 44 33 22 11", "mov 9 Flow.Next 8/64 | w8 al | r8 [ 1234605616436508552]"),
+            // vpgatherdd ymm0, [rax+ymm1*4], ymm2: a vector as index
+            case("c4 e2 6d 90 04 88", "vpgatherdd 6 Flow.Next 32/64 | wR256 ymm0 | r32 [rax ymm1*4 0] | rw256 ymm2"),
+        ])
+    }
+}
+
+test "relative to the instruction pointer" {
+    provide { std.Unsafe, Zx } {
+        run([
+            // With 32-bit addresses the sum is cut to 32 bits: 0x1_0000_0000 + 7 - 4.
+            case_at(4294967296, "67 8b 05 fc ff ff ff", "mov 7 Flow.Next 32/32 | w32 eax | r32 =[ 3]"),
+            // Above 4 GiB it arrives whole: 0x7abcdef000001000 + 7 + 16.
+            case_at(8843418774606122 * 1000 + 368, "48 8b 05 10 00 00 00", "mov 7 Flow.Next 64/64 | w64 rax | r64 =[ ${8843418774606122u64 * 1000 + 368 + 23}]"),
+        ])
+    }
+}
+
+test "immediates are extended as the processor does it" {
+    provide { std.Unsafe, Zx } {
+        let ones: u64 = std.u64.MAX
+        run([
+            // add dword ptr [rbp-8], -1 (8 bits in the instruction)
+            case("83 45 f8 ff", "add 4 Flow.Next 32/64 | rw32 [rbp 18446744073709551608] | r8 #4294967295"),
+            // mov rax, imm64
+            case("48 b8 88 77 66 55 44 33 22 f1", "mov 10 Flow.Next 64/64 | w64 rax | r64 #17375506680932366216"),
+            // mov rax, -1 written with 32 bits
+            case("48 c7 c0 ff ff ff ff", "mov 7 Flow.Next 64/64 | w64 rax | r32 #$ones"),
+            // mov eax, 0xffffffff
+            case("b8 ff ff ff ff", "mov 5 Flow.Next 32/64 | w32 eax | r32 #4294967295"),
+            // add eax, -1: extended to the 32 bits the instruction works in, not beyond
+            case("83 c0 ff", "add 3 Flow.Next 32/64 | rw32 eax | r8 #4294967295"),
+            // push -128 with a 16-bit operand
+            case("66 6a 80", "push 3 Flow.Next 16/64 | r8 #65408 | h rw64 rsp | h w16 [rsp 0]"),
+            // and rax, 0x80000000: sign-extended
+            case("48 25 00 00 00 80", "and 6 Flow.Next 64/64 | rw64 rax | r32 #18446744071562067968"),
+            // test rdi, -2
+            case("48 f7 c7 fe ff ff ff", "test 7 Flow.Next 64/64 | r64 rdi | r32 #18446744073709551614"),
+            // shl eax, 1 is written with its 1
+            case("d1 e0", "shl 2 Flow.Next 32/64 | rw32 eax | r8 #1"),
+            // pshufd xmm0, xmm1, 0xff: a selector, not a signed number
+            case("66 0f 70 c1 ff", "pshufd 5 Flow.Next 32/64 | w128 xmm0 | r128 xmm1 | r8 #255"),
+        ])
+    }
+}
+
+test "hidden operands and what is read and written" {
+    provide { std.Unsafe, Zx } {
+        run([
+            // mul rcx
+            case("48 f7 e1", "mul 3 Flow.Next 64/64 | r64 rcx | h rw64 rax | h w64 rdx"),
+            // push rbx
+            case("53", "push 1 Flow.Next 64/64 | r64 rbx | h rw64 rsp | h w64 [rsp 0]"),
+            // push -1
+            case("6a ff", "push 2 Flow.Next 64/64 | r8 #${std.u64.MAX} | h rw64 rsp | h w64 [rsp 0]"),
+            // cmovz eax, ecx
+            case("0f 44 c1", "cmovz 3 Flow.Next 32/64 | W32 eax | r32 ecx"),
+            // lock add [rax], ecx
+            case("f0 01 08", "add 3 Flow.Next lock 32/64 | rw32 [rax 0] | r32 ecx"),
+            // rep movsb
+            case("f3 a4", "movsb 2 Flow.Next rep 8/64 | h W8 [rdi 0] | h R8 [rsi 0] | h rW64 rcx | h rW64 rsi | h rW64 rdi"),
+            // repe cmpsb
+            case("f3 a6", "cmpsb 2 Flow.Next repe 8/64 | h R8 [rsi 0] | h R8 [rdi 0] | h rW64 rcx | h rW64 rsi | h rW64 rdi"),
+            // repne scasb
+            case("f2 ae", "scasb 2 Flow.Next repne 8/64 | h r8 al | h R8 [rdi 0] | h rW64 rcx | h rW64 rdi"),
+            // lodsq with fs
+            case("64 48 ad", "lodsq 3 Flow.Next 64/64 | h w64 rax | h r64 fs:[rsi 0] | h rw64 rsi"),
+            // movsb alone always moves both pointers
+            case("a4", "movsb 1 Flow.Next 8/64 | h w8 [rdi 0] | h r8 [rsi 0] | h rw64 rsi | h rw64 rdi"),
+            // nop with a memory operand touches nothing
+            case("0f 1f 00", "nop 3 Flow.Next 32/64 | 32 [rax 0] | h 32 eax"),
+            // prefetcht0
+            case("0f 18 08", "prefetcht0 3 Flow.Next 32/64 | 8 [rax 0]"),
+            // xlat reads rbx plus al
+            case("d7", "xlat 1 Flow.Next 32/64 | h r8 [rbx al*1 0] | h w8 al"),
+        ])
+    }
+}
+
+test "where the processor goes next" {
+    provide { std.Unsafe, Zx } {
+        run([
+            // call to itself
+            case("e8 fb ff ff ff", "call 5 Flow.Call to 4096 64/64 | r32 @4096 | h rw64 rsp | h w64 [rsp 0]"),
+            // jnz back to itself
+            case("75 fe", "jnz 2 Flow.Branch to 4096 64/64 | r8 @4096"),
+            case("e9 00 01 00 00", "jmp 5 Flow.Jump to 4357 64/64 | r32 @4357"),
+            // jmp rax
+            case("ff e0", "jmp 2 Flow.Jump 64/64 | r64 rax"),
+            // call qword ptr [rax]
+            case("ff 10", "call 2 Flow.Call 64/64 | r64 [rax 0] | h rw64 rsp | h w64 [rsp 0]"),
+            case("c3", "ret 1 Flow.Return 64/64 | h rw64 rsp | h r64 [rsp 0]"),
+            case("c2 08 00", "ret 3 Flow.Return 64/64 | r16 #8 | h rw64 rsp | h r64 [rsp 0]"),
+            case("0f 0b", "ud2 2 Flow.Stop 32/64"),
+            case("f4", "hlt 1 Flow.Stop 32/64"),
+            case("0f 05", "syscall 2 Flow.System 64/64 | h w64 rcx | h w64 r11 | h w16 ?${x86.code.SEGMENT + 1} | h w16 ?${x86.code.SEGMENT + 2}"),
+            case("cc", "int3 1 Flow.System 32/64"),
+            case("0f 01 d5", "xend 3 Flow.Next 32/64"),
+            case("48 cf", "iretq 2 Flow.System 64/64 | h rw64 rsp | h r320 [rsp 0]"),
+        ])
+    }
+}
+
+test "what an EVEX prefix adds is listed" {
+    provide { std.Unsafe, Zx } {
+        let k1 = x86.code.WRITE_MASK + 1
+        run([
+            // vaddps zmm0, zmm1, zmm2: no mask, no k0
+            case("62 f1 74 48 58 c2", "vaddps 6 Flow.Next 32/64 | w512 zmm0 | r512 zmm1 | r512 zmm2"),
+            // vaddps zmm0{k1}, zmm1, zmm2
+            case("62 f1 74 49 58 c2", "vaddps 6 Flow.Next 32/64 | rW512 zmm0 | r64 ?$k1 | r512 zmm1 | r512 zmm2"),
+            // vaddps zmm0{k1}{z}, zmm1, zmm2
+            case("62 f1 74 c9 58 c2", "vaddps 6 Flow.Next 32/64 | w512 zmm0 | r64 ?$k1 | 0 ?${x86.code.ZEROING} | r512 zmm1 | r512 zmm2"),
+            // vaddps zmm0, zmm1, dword ptr [rax]{1to16}
+            case("62 f1 74 58 58 00", "vaddps 6 Flow.Next 32/64 | w512 zmm0 | r512 zmm1 | r32 [rax 0] | 0 ?${x86.code.BROADCAST + 4}"),
+            // vaddps zmm0, zmm1, zmm2, {rz-sae}
+            case("62 f1 74 78 58 c2", "vaddps 6 Flow.Next 32/64 | w512 zmm0 | r512 zmm1 | r512 zmm2 | 0 ?${x86.code.ROUNDING + 4}"),
+            // vmaxps zmm0, zmm1, zmm2, {sae}
+            case("62 f1 74 18 5f c2", "vmaxps 6 Flow.Next 32/64 | w512 zmm0 | r512 zmm1 | r512 zmm2 | 0 ?${x86.code.SAE}"),
+            // vbroadcastss repeats by its nature: nothing to add
+            case("c4 e2 7d 18 00", "vbroadcastss 5 Flow.Next 32/64 | w256 ymm0 | r32 [rax 0]"),
+        ])
+    }
+}
+
+test "bytes that are no instruction" {
+    provide { std.Unsafe, Zx } {
+        run([
+            case("06", "DecodeError.Invalid"),
+            case("f0 90", "DecodeError.Invalid"),
+            // sixteen bytes would be one too many
+            case("66 66 66 66 66 66 66 66 66 66 66 66 66 66 66 90", "DecodeError.Invalid"),
+        ])
+    }
+}
+
+// The longest forms, one of each shape: prefixes, opcode maps, ModRM, SIB, displacement, immediate, VEX, EVEX.
+const WHOLE: [str; 8] = [
+    "90", "0f 0b", "48 b8 88 77 66 55 44 33 22 f1", "81 84 88 44 33 22 11 88 77 66 55",
+    "f0 64 67 66 81 84 88 44 33 22 11 88 77", "c4 e3 75 0c 84 88 44 33 22 11 05",
+    "62 f3 75 48 25 84 88 44 33 22 11 05", "66 66 66 66 66 66 2e 0f 1f 84 00 00 00 00 00",
+]
+
+test "an instruction cut off by the end of a segment is truncated at every length" {
+    provide { std.Unsafe, Zx } {
+        for w in 0..8u64 {
+            let whole = of_hex(WHOLE[w])
+            let length = whole.len()
+            // Whole, it decodes, and nothing behind it is needed.
+            let im = image(4096, whole.clone(), length)
+            let Result.Ok(i) = decode(im, core.Addr.at(4096)) else { std.test.fail_msg(WHOLE[w]); return }
+            assert i.length.to_u64() == length
+            for n in 0..length {
+                // The segment ends after n bytes, though the file holds more.
+                let cut = image(4096, whole.clone(), n)
+                assert decode(cut, core.Addr.at(4096)) is .Err(.Truncated)
+                // And the same with no more in the file either.
+                let short: Vec<u8> = []
+                for k in 0..n { short.push(whole[k]) }
+                let cut = image(4096, move short, n)
+                assert decode(cut, core.Addr.at(4096)) is .Err(.Truncated)
+            }
+        }
+    }
+}
+
+test "the zeros behind the bytes of a segment are part of it" {
+    provide { std.Unsafe, Zx } {
+        // add eax, imm32 of which the file holds two bytes: the rest is zero.
+        let im = image(4096, of_hex("05 01"), 8)
+        let arch = core.x86_64()
+        let Result.Ok(i) = decode(im, core.Addr.at(4096)) else { std.test.fail_msg("add"); return }
+        std.test.assert_eq("half stored: ${show(arch, i)}", show(arch, i), "add 5 Flow.Next 32/64 | rw32 eax | r32 #1")
+        // Wholly behind the stored bytes: 00 00 is add [rax], al.
+        let Result.Ok(j) = decode(im, core.Addr.at(4101)) else { std.test.fail_msg("zeros"); return }
+        std.test.assert_eq("zeros: ${show(arch, j)}", show(arch, j), "add 2 Flow.Next 8/64 | rw8 [rax 0] | r8 al")
+        // The last byte of the segment alone, and outside of it.
+        assert decode(im, core.Addr.at(4103)) is .Err(.Truncated)
+        assert decode(im, core.Addr.at(4104)) is .Err(.Truncated)
+        assert decode(im, core.Addr.at(4095)) is .Err(.Truncated)
+        assert decode(im, core.Addr { space: core.FS, offset: 4096 }) is .Err(.Truncated)
+    }
+}

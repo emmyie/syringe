@@ -125,8 +125,17 @@ uint32_t zx_decode(uint32_t mode, const uint8_t *code, size_t len, uint64_t addr
     }
     unsigned n = in.operand_count < ZX_OPERANDS ? in.operand_count : ZX_OPERANDS;
     out->noperands = (uint8_t)n;
+    if (!in.avx.broadcast.is_static)
+        out->evex = (uint8_t)(in.avx.broadcast.mode & ZX_BROADCAST);
+    out->evex |= (uint8_t)((in.avx.rounding.mode << ZX_ROUNDING_SHIFT) & ZX_ROUNDING);
+    if (in.avx.has_sae) out->evex |= ZX_SAE;
     for (unsigned i = 0; i < n; i++) {
         convert_operand(&operands[i], &out->operands[i]);
+        if (operands[i].encoding == ZYDIS_OPERAND_ENCODING_MASK) {
+            out->operands[i].flags |= ZX_MASK_OPERAND;
+            if (in.avx.mask.mode == ZYDIS_MASK_MODE_ZEROING || in.avx.mask.mode == ZYDIS_MASK_MODE_CONTROL_ZEROING)
+                out->operands[i].flags |= ZX_ZEROING;
+        }
         if (operands[i].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && operands[i].imm.is_relative) {
             ZyanU64 target;
             if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&in, &operands[i], address, &target))) {
@@ -164,7 +173,7 @@ size_t zx_op_name(uint32_t op, uint8_t *out, size_t cap)
 /* Every field, in the order both test sides number them. */
 #define HEADER_FIELDS(F) F(address) F(target) F(flags_read) F(flags_written) F(flags_zero) \
     F(flags_one) F(flags_undefined) F(op) F(length) F(status) F(flow) F(noperands) \
-    F(has_target) F(address_bits) F(operand_bits) F(reserved) F(attributes)
+    F(has_target) F(address_bits) F(operand_bits) F(evex) F(attributes)
 #define OPERAND_FIELDS(F) F(kind) F(access) F(visibility) F(flags) F(size_bits) F(reg) F(base) \
     F(index) F(segment) F(scale) F(mem_type) F(value)
 

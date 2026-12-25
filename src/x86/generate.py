@@ -25,6 +25,10 @@ table = ["static const uint16_t zx_opmap[ZYDIS_MNEMONIC_MAX_VALUE + 1] = {",
          *[f"    [ZYDIS_MNEMONIC_{n}] = {ids[n.lower()]}," for n in names], "};",
          f"static const char *const zx_names[{len(known) + 1}] = {{", '    "",', *[f'    "{n}",' for n in known], "};"]
 constants = [f"pub const {n.upper()}: u16 = {i}" for n, i in ids.items()]
+lookup = [f"const NAMES: [str; {len(known) + 1}] = [", '    "",', *[f'    "{n}",' for n in known], "]", "",
+          "/// The decoder library's name of an operation, or nothing for a number that is none.",
+          "pub fn name(op: u16) -> str {",
+          f"    if op.to_u64() > {len(known)} {{ NAMES[0].clone() }} else {{ NAMES[op.to_u64()].clone() }}", "}"]
 print(json.dumps({"opmap.inc": "\n".join(table) + "\n", "ops.blood":
                   "/// The operations by name, as in Insn.op. Made by generate.py from ops.txt.\nnamespace x86.op\n\n"
-                  + "\n".join(constants) + "\n"}))
+                  + "\n".join(constants) + "\n\n" + "\n".join(lookup) + "\n"}))

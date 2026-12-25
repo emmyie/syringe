@@ -1,0 +1,285 @@
+namespace x86
+
+// From the decoder library's flat record (raw.blood) to core's types. Numbers below are those of zx.h.
+
+// Register classes: a register is class * 256 + number.
+const GPR8: u16 = 1
+const GPR8H: u16 = 2
+const GPR16: u16 = 3
+const GPR32: u16 = 4
+const GPR64: u16 = 5
+const XMM: u16 = 8
+const YMM: u16 = 9
+const ZMM: u16 = 10
+
+const KIND_REGISTER: u8 = 1
+const KIND_MEMORY: u8 = 2
+const KIND_IMMEDIATE: u8 = 4
+
+const HIDDEN: u8 = 2
+
+const FLAG_RELATIVE: u8 = 2
+const FLAG_HAS_DISPLACEMENT: u8 = 4
+const FLAG_MASK: u8 = 8
+const FLAG_ZEROING: u8 = 16
+
+const MEM_ADDRESS_ONLY: u8 = 2
+
+const STATUS_TRUNCATED: u32 = 1
+
+/// The longest instruction, in bytes.
+const LONGEST: u64 = 15
+
+/// Where a register of the record lies in core.x86_64(), if it lists it.
+fn loc_of(reg: u16) -> Option<core.Loc> {
+    let class = reg >> 8
+    let n = (reg & 0xff).to_u32()
+    if class >= GPR8 && class <= GPR64 {
+        // APX registers (16 and up) are not in the register file.
+        if n >= 16 { return .None }
+        if class == GPR8H {
+            return if n < 4 { .Some(core.Loc { offset: 8 * n + 1, bits: 8 }) } else { .None }
+        }
+        let bits: u16 = if class == GPR8 { 8 } else if class == GPR16 { 16 } else if class == GPR32 { 32 } else { 64 }
+        return .Some(core.Loc { offset: 8 * n, bits })
+    }
+    if class >= XMM && class <= ZMM && n < 32 {
+        let bits: u16 = if class == XMM { 128 } else if class == YMM { 256 } else { 512 }
+        return .Some(core.Loc { offset: 256 + 64 * n, bits })
+    }
+    .None
+}
+
+/// A number cut to its low bits bits.
+fn low(value: u64, bits: u16) -> u64 {
+    if bits >= 64 || bits == 0 { value } else { value & ((1u64 << bits.to_u64()) - 1) }
+}
+
+/// The bits of a signed number, unchanged.
+@overflow(wrap)
+fn wrapped(v: i64) -> u64 { v.to_u64() }
+
+/// The memory operand, or nothing if it uses a register that has no place in the register file.
+fn memory_of(r: Insn, o: Operand, at: core.Addr) -> Option<core.MemoryOperand> {
+    let address_only = o.mem_type == MEM_ADDRESS_ONLY
+    // lea computes the offset alone: a segment prefix does nothing there. In 64-bit mode the bases of
+    // cs, ds, es and ss are zero.
+    let space = if address_only { core.MEMORY }
+        else if o.segment == x86.code.SEGMENT + 4 { core.FS }
+        else if o.segment == x86.code.SEGMENT + 5 { core.GS }
+        else { core.MEMORY }
+    let displacement = if (o.flags & FLAG_HAS_DISPLACEMENT) != 0 { wrapped(o.value) } else { 0 }
+    if o.base >> 8 == x86.code.IP >> 8 {
+        // Relative to the end of the instruction.
+        let sum = at.offset.wrapping_add(r.length.to_u64()).wrapping_add(displacement)
+        return .Some(core.MemoryOperand {
+            space, base: .None, index: .None, scale: 0, displacement: low(sum, r.address_bits.to_u16()),
+            fixed: true, address_only,
+        })
+    }
+    let base: Option<core.Loc> = .None
+    if o.base != 0 {
+        let Some(l) = loc_of(o.base) else { return .None }
+        base = .Some(l)
+    }
+    let index: Option<core.Loc> = .None
+    if o.index != 0 {
+        let Some(l) = loc_of(o.index) else { return .None }
+        index = .Some(l)
+    }
+    let scale: u8 = if index is .None { 0 } else if o.scale == 0 { 1 } else { o.scale }
+    // An absolute address is as wide as the addresses of the instruction.
+    let kept = if base is .None && index is .None { low(displacement, r.address_bits.to_u16()) } else { displacement }
+    .Some(core.MemoryOperand { space, base, index, scale, displacement: kept, fixed: false, address_only })
+}
+
+fn use_of(access: u8) -> core.Use {
+    core.Use {
+        read: (access & 1) != 0, write: (access & 2) != 0,
+        maybe_read: (access & 4) != 0, maybe_write: (access & 8) != 0,
+    }
+}
+
+fn operand_of(r: Insn, o: Operand, at: core.Addr, target: Option<core.Addr>) -> core.Operand {
+    let value: core.OperandValue = if o.kind == KIND_REGISTER {
+        match loc_of(o.reg) {
+            .Some(loc) => .Register { loc },
+            .None => if (o.flags & FLAG_MASK) != 0 {
+                .Other { code: x86.code.WRITE_MASK + (o.reg & 7) }
+            } else {
+                .Other { code: o.reg }
+            },
+        }
+    } else if o.kind == KIND_MEMORY {
+        match memory_of(r, o, at) {
+            .Some(address) => .Memory { address },
+            .None => .Other { code: x86.code.UNKNOWN },
+        }
+    } else if o.kind == KIND_IMMEDIATE {
+        match target {
+            .Some(to) if (o.flags & FLAG_RELATIVE) != 0 => .Relative { to },
+            // The library extends it to 64 bits. The processor extends it to the width it works in.
+            _ => .Immediate { value: low(wrapped(o.value), r.operand_bits.to_u16()) },
+        }
+    } else {
+        .Other { code: x86.code.UNKNOWN }
+    }
+    core.Operand { value, bits: o.size_bits, use: use_of(o.access), hidden: o.visibility == HIDDEN }
+}
+
+/// True for operands that core's list leaves out: what an instruction does to the flags and the instruction
+/// pointer is part of the operation, and mask register k0 in an EVEX prefix means "no mask".
+fn left_out(o: Operand) -> bool {
+    if o.kind != KIND_REGISTER { return false }
+    if o.visibility == HIDDEN && (o.reg >> 8 == x86.code.FLAGS >> 8 || o.reg >> 8 == x86.code.IP >> 8) { return true }
+    (o.flags & FLAG_MASK) != 0 && o.reg == x86.code.MASK
+}
+
+fn decoration(code: u16) -> core.Operand {
+    core.Operand { value: .Other { code }, bits: 0, use: .{}, hidden: false }
+}
+
+/// Instructions that name an operand and do not touch it.
+fn touches_nothing(op: u16) -> bool {
+    op == x86.op.NOP || op == x86.op.PREFETCH || op == x86.op.PREFETCHNTA || op == x86.op.PREFETCHT0
+        || op == x86.op.PREFETCHT1 || op == x86.op.PREFETCHT2 || op == x86.op.PREFETCHW
+        || op == x86.op.PREFETCHWT1 || op == x86.op.PREFETCHIT0 || op == x86.op.PREFETCHIT1
+}
+
+fn is_one_of(op: u16, ops: [u16]) -> bool {
+    for k in 0..ops.len() { if ops[k] == op { return true } }
+    false
+}
+
+/// The pointer a string operation moves on, hidden: rsi or rdi, or esi or edi with 32-bit addresses.
+fn pointer(r: Insn, n: u32) -> core.Operand {
+    let repeated = (r.attributes & 0x0e) != 0
+    core.Operand {
+        value: .Register { loc: core.Loc { offset: 8 * n, bits: r.address_bits.to_u16() } },
+        bits: r.address_bits.to_u16(), use: core.Use { read: true, write: !repeated, maybe_write: repeated },
+        hidden: true,
+    }
+}
+
+/// The library lists the pointers that move for some string operations and not for others (cmps and scas), and
+/// calls some writes conditional that are not. So they are made here.
+fn moved_pointers(r: Insn, mut operands: Vec<core.Operand>) {
+    let source = is_one_of(r.op, [
+        x86.op.MOVSB, x86.op.MOVSW, x86.op.MOVSD, x86.op.MOVSQ, x86.op.CMPSB, x86.op.CMPSW, x86.op.CMPSD,
+        x86.op.CMPSQ, x86.op.LODSB, x86.op.LODSW, x86.op.LODSD, x86.op.LODSQ, x86.op.OUTSB, x86.op.OUTSW,
+        x86.op.OUTSD,
+    ])
+    let destination = is_one_of(r.op, [
+        x86.op.MOVSB, x86.op.MOVSW, x86.op.MOVSD, x86.op.MOVSQ, x86.op.CMPSB, x86.op.CMPSW, x86.op.CMPSD,
+        x86.op.CMPSQ, x86.op.STOSB, x86.op.STOSW, x86.op.STOSD, x86.op.STOSQ, x86.op.SCASB, x86.op.SCASW,
+        x86.op.SCASD, x86.op.SCASQ, x86.op.INSB, x86.op.INSW, x86.op.INSD,
+    ])
+    // movsd and cmpsd are also SSE instructions: those have no hidden memory operand.
+    let string_form = operands.any { o => o.hidden && o.value is .Memory { .. } }
+    if !string_form || !(source || destination) { return }
+    let kept: Vec<core.Operand> = []
+    for o in operands {
+        let is_pointer = o.hidden && match o.value {
+            .Register { loc } => loc.offset == 8 * 6 || loc.offset == 8 * 7,
+            _ => false,
+        }
+        if !is_pointer { kept.push(o) }
+    }
+    operands = kept
+    if source { operands.push(pointer(r, 6)) }
+    if destination { operands.push(pointer(r, 7)) }
+}
+
+/// Where the library says less or more than the processor does.
+fn correct(r: Insn, mut operands: Vec<core.Operand>) {
+    moved_pointers(r, mut operands)
+    for k in 0..operands.len() {
+        if touches_nothing(r.op) { operands[k].use = .{} }
+        // A nop is written with one operand, whatever else its encoding names.
+        if r.op == x86.op.NOP && k > 0 { operands[k].hidden = true }
+        // xlat reads the byte at rbx plus al; the library leaves al out of the address.
+        if r.op == x86.op.XLAT {
+            if operands[k].value is .Memory { address } {
+                let with_al = core.MemoryOperand { index: .Some(core.Loc { offset: 0, bits: 8 }), scale: 1, ..address }
+                operands[k].value = .Memory { address: with_al }
+            }
+        }
+    }
+}
+
+fn operands_of(r: Insn, at: core.Addr, target: Option<core.Addr>) -> Vec<core.Operand> {
+    let out: Vec<core.Operand> = []
+    for k in 0..std.num.min(r.noperands.to_u64(), 10u64) {
+        let o = r.operands[k]
+        if left_out(o) { continue }
+        out.push(operand_of(r, o, at, target))
+        // What the EVEX prefix adds is listed as operands of its own, so that an instruction that has it is
+        // never given a meaning by code that does not know it.
+        if (o.flags & FLAG_MASK) != 0 && (o.flags & FLAG_ZEROING) != 0 { out.push(decoration(x86.code.ZEROING)) }
+        if o.kind == KIND_MEMORY && (r.evex & 0x0f) != 0 {
+            out.push(decoration(x86.code.BROADCAST + (r.evex & 0x0f).to_u16()))
+        }
+    }
+    let rounding = (r.evex >> 4) & 7
+    if rounding != 0 {
+        out.push(decoration(x86.code.ROUNDING + rounding.to_u16()))
+    } else if (r.evex & 0x80) != 0 {
+        out.push(decoration(x86.code.SAE))
+    }
+    correct(r, mut out)
+    out
+}
+
+fn flow_of(r: Insn) -> core.Flow {
+    // Instructions that always fault or halt: nothing comes after them.
+    if r.op == x86.op.UD0 || r.op == x86.op.UD1 || r.op == x86.op.UD2 || r.op == x86.op.HLT { return .Stop }
+    // xend and xabort stand among the branches in the library: xend goes on, and xabort goes on outside a
+    // transaction. An interrupt return does not return to a caller in the ordinary way.
+    if r.op == x86.op.XEND || r.op == x86.op.XABORT { return .Next }
+    if r.op == x86.op.IRET || r.op == x86.op.IRETD || r.op == x86.op.IRETQ { return .System }
+    if r.flow == 1 { .Jump }
+    else if r.flow == 2 { .Branch }
+    else if r.flow == 3 { .Call }
+    else if r.flow == 4 { .Return }
+    else if r.flow == 5 { .System }
+    else { .Next }
+}
+
+/// Ask the library about the bytes at this address. Never reads outside the segment that holds it.
+fn record_at(im: core.Image, at: core.Addr, mut r: Insn) -> u32 needs { Zx } {
+    let Some(n) = im.segment_of(at) else { return STATUS_TRUNCATED }
+    let from = at.offset - im.segments[n].start.offset
+    let left = std.num.min(LONGEST, im.segments[n].size - from)
+    let stored = im.segments[n].bytes.len()
+    if from <= stored && left <= stored - from {
+        return Zx.decode(64, im.segments[n].bytes[from..from + left], at.offset, mut r)
+    }
+    // Part of it lies in the zeros behind the bytes of the file.
+    let code: [u8; 15] = [0; 15]
+    for i in 0..left {
+        if from < stored && i < stored - from { code[i] = im.segments[n].bytes[from + i] }
+    }
+    Zx.decode(64, code[0..left], at.offset, mut r)
+}
+
+/// The instruction at this address. Never reads outside the image, whatever the bytes are. The memory ends where
+/// the segment ends: an instruction that would go on past it is Truncated, and so is an address in no segment.
+pub fn decode(im: core.Image, at: core.Addr) -> Result<core.Insn, core.DecodeError> needs { Zx } {
+    let r = Insn.zero()
+    let status = record_at(im, at, mut r)
+    if status == STATUS_TRUNCATED { return .Err(.Truncated) }
+    if status != 0 { return .Err(.Invalid) }
+    let target: Option<core.Addr> = if r.has_target != 0 {
+        .Some(core.Addr { space: at.space, offset: r.target })
+    } else {
+        .None
+    }
+    .Ok(core.Insn {
+        at, length: r.length, op: r.op, operands: operands_of(r, at, target), flow: flow_of(r), target,
+        operand_bits: r.operand_bits.to_u16(), address_bits: r.address_bits.to_u16(),
+        prefixes: core.Prefixes {
+            lock: (r.attributes & 1) != 0, rep: (r.attributes & 2) != 0,
+            repe: (r.attributes & 4) != 0, repne: (r.attributes & 8) != 0,
+        },
+    })
+}
