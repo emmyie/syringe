@@ -31,7 +31,7 @@ class Elf:
         self.has_dynamic = any(h[0] == "DYNAMIC" for h in self.headers)
         self.needed = "(NEEDED)" in dynamic
         self.loader = self.has_dynamic and (self.needed or any(h[0] == "INTERP" for h in self.headers))
-        self.tags = re.findall(r"^\s*0x[0-9a-f]+ \((\S+)\)\s+(.*)$", dynamic, re.M)
+        self.tags = re.findall(r"^[ \t]*0x[0-9a-f]+ \((\S+)\)[ \t]*(.*)$", dynamic, re.M)
         self.init_fini = [int(m, 16) for m in re.findall(r"\((?:INIT|FINI)\)\s+0x([0-9a-f]+)", dynamic)]
         self._sections()
         self._symbols()
