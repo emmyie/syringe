@@ -5,6 +5,27 @@ priv fn group_key(g: Groups, group: u64, arms: u64) -> (u64, bool) {
     (g.arms[group][0], g.arms[group][g.arms[group].len() - 1] == arms - 1)
 }
 
+priv fn holds_block(list: Vec<u64>, v: u64) -> bool {
+    for x in list {
+        if x == v { return true }
+    }
+    false
+}
+
+/// The one arm that goes on, if every other one ends where it is written: its code can follow the switch. None if it
+/// is so small that it reads better in its case.
+priv fn the_way_on(p: Plan, g: Groups, v: u64) -> Option<u64> {
+    let found = UNSET
+    for t in g.to {
+        if !inside(p, t) || p.dom.tree.up[t] != v { return .None }
+        if p.dom.closed[t] && g.to.len() > 1 { continue }
+        if found != UNSET { return .None }
+        found = t
+    }
+    if found == UNSET || (g.to.len() > 1 && subtree_size(p.dom, found) <= 4) { return .None }
+    .Some(found)
+}
+
 /// The units in the order in which they stand in the text: by their first position, the default's unit last.
 priv fn units(p: Plan, o: Out, v: u64, g: Groups, l: Layout, c: Chains) -> Vec<Unit> {
     let arms = p.f.succs[v].len()
@@ -31,7 +52,8 @@ priv fn units(p: Plan, o: Out, v: u64, g: Groups, l: Layout, c: Chains) -> Vec<U
         if o.seen[g.to[j]] != UNSET { continue }
         let (first, last) = group_key(g, j, arms)
         // Without a default, values that no case names go past the switch, to the block where it ends.
-        if last && g.to[j] == l.end { continue }
+        // One group of labels stays, so that the switch has a case.
+        if last && g.to[j] == l.end && g.to.len() > 1 { continue }
         keys.push(first + if last { arms + 1 } else { 0 })
         found.push(Unit { segment: UNSET, group: j })
     }
@@ -44,8 +66,12 @@ priv fn units(p: Plan, o: Out, v: u64, g: Groups, l: Layout, c: Chains) -> Vec<U
 priv fn put_switch(p: Plan, mut o: Out, v: u64, ctx: Ctx, list: u64, depth: u64) {
     let g = groups(p, mut o, v)
     let joins = joins_of(p, v)
+    if joins.len() == 0 {
+        // The rest of the function is not indented for cases that only return: it follows the switch.
+        if the_way_on(p, g, v) is .Some(on) { joins.push(on) }
+    }
     let outer = outer_end(p, g, v, ctx)
-    let l = layout(p, mut o, v, joins, outer, depth >= MAX_DEPTH)
+    let l = layout(p, mut o, v, joins, outer, ctx, depth >= MAX_DEPTH)
     let c = link_segments(p, o, v, l.segments)
     let ordered = units(p, o, v, g, l, c)
     let inner = Ctx { next: UNSET, brk: l.end, cont: ctx.cont }
@@ -83,6 +109,9 @@ priv fn put_switch(p: Plan, mut o: Out, v: u64, ctx: Ctx, list: u64, depth: u64)
     // The tasks of one chain share lists, so they must run in their order: the stack takes them backwards.
     while (try tasks.pop()) is .Ok(task) { o.stack.push(move task) }
     for i in 0..jumps.len() / 2 {
-        edge(p, mut o, v, g.to[jumps[2 * i]], inner, jumps[2 * i + 1], depth + 1)
+        let t = g.to[jumps[2 * i]]
+        // A target that follows the switch is jumped to, not written here.
+        let from = if holds_block(l.follows, t) { UNSET } else { v }
+        edge(p, mut o, from, t, inner, jumps[2 * i + 1], depth + 1)
     }
 }
