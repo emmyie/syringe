@@ -1,0 +1,385 @@
+namespace core
+
+fn options_for(seed: u64) -> RandomOptions {
+    // Most of them as they come, some bigger, some with things left out.
+    let o = RandomOptions.default()
+    if seed % 7 == 1 { o.items = 25 }
+    if seed % 7 == 2 { o.faults = false }
+    if seed % 7 == 3 { o.wide = false; o.odd_widths = false; o.undefined = false }
+    if seed % 7 == 4 { o.calls = false; o.intrinsics = false }
+    if seed % 7 == 5 { o.memory = false; o.depth = 4 }
+    if seed % 7 == 6 { o.items = 3; o.depth = 1 }
+    o
+}
+
+test "every random function keeps the rules and is written and read" {
+    let arch = x86_64()
+    for seed in 0..3000u64 {
+        let f = random_func(seed, options_for(seed))
+        let list = verify(f, arch)
+        let problem = if list.is_empty() { "" } else { "seed $seed: ${list[0]}" }
+        assert problem == ""
+        if seed % 10 == 0 {
+            let text = show(f, arch)
+            let what = try {
+                let g = parse(text, arch)?
+                difference(f, g)
+            } catch {
+                e => "line ${e.line}: ${e.message}"
+            }
+            let wrong = if what == "" { "" } else { "seed $seed: $what" }
+            assert wrong == ""
+        }
+    }
+}
+
+test "the same seed gives the same function" {
+    for seed in 0..50u64 {
+        let a = random_func(seed, options_for(seed))
+        let b = random_func(seed, options_for(seed))
+        assert difference(a, b) == ""
+    }
+    assert show(random_func(1, .{}), x86_64()) != show(random_func(2, .{}), x86_64())
+}
+
+test "every run ends, and a function does what it did" {
+    let arch = x86_64()
+    let compared: u64 = 0
+    let skipped: u64 = 0
+    let ends = [0u64; 5]
+    let calls: u64 = 0
+    for seed in 0..600u64 {
+        let f = random_func(seed, options_for(seed))
+        let m = Machine.new(f, arch)
+        let who = Observer.of(f)
+        for n in 0..5u64 {
+            let t = trace(mut m, f, arch, who, noise(seed, n, 1), 1, 20000)
+            let last = t.events[t.events.len() - 1]
+            match last {
+                .Returned { .. } => ends[0] += 1,
+                .Stopped { .. } => ends[1] += 1,
+                .Fault { .. } => ends[2] += 1,
+                .OutOfFuel => ends[3] += 1,
+                _ => ends[4] += 1,
+            }
+            calls += t.events.len() - 1
+        }
+        let c = compare(f, f, arch, 5, seed)
+        assert c.difference == ""
+        compared += c.compared
+        skipped += c.skipped
+    }
+    let summary = "returned ${ends[0]} stopped ${ends[1]} faulted ${ends[2]} fuel ${ends[3]} other ${ends[4]}; calls $calls; compared $compared skipped $skipped"
+    dbg(summary)
+    assert ends[3] == 0 && ends[4] == 0
+    assert ends[0] > 2000
+    assert ends[2] > 20 && ends[2] < 900
+    assert compared > 1800
+}
+
+fn pair(before: view str, after: view str) -> Comparison {
+    compare(made(before), made(after), x86_64(), 40, 1)
+}
+
+/// The two differ in something that can be seen.
+fn differ(before: view str, after: view str) {
+    let c = pair(before, after)
+    let missed = if c.difference != "" { "" } else { "no difference seen to:\n$after" }
+    assert missed == ""
+}
+
+fn same(before: view str, after: view str) {
+    let c = pair(before, after)
+    let found = if c.difference == "" { "" } else { "${c.difference}:\n$after" }
+    assert found == ""
+    assert c.compared > 10
+}
+
+fn lines_of(lines: view str) -> str {
+    "func 0x10 ssa\n  signature (rdi:64, rsi:32) -> eax:32\n  slot -16 8\nb0:\n  v0:64 = param 0\n  v1:32 = param 1\n${lines}\n"
+}
+
+test "the comparison sees what the outside can see" {
+    let two_stores = "  v2:64 = global 0x600000\n  v3:64 = global 0x600008\n  store v2 v1\n  store v3 v1\n  return v1"
+    let swapped = "  v2:64 = global 0x600000\n  v3:64 = global 0x600008\n  store v3 v1\n  store v2 v1\n  return v1"
+    let one = "  v2:64 = global 0x600000\n  store v2 v1\n  return v1"
+    // Two stores that nobody looks between may swap; one may not go.
+    same(lines_of(two_stores), lines_of(swapped))
+    differ(lines_of(two_stores), lines_of(one))
+    differ(lines_of("  return v1"), lines_of("  v2:32 = const 1\n  v3:32 = add v1 v2\n  return v3"))
+    same(lines_of("  v2:32 = add v1 v1\n  return v2"), lines_of("  v2:32 = const 1\n  v3:32 = shl v1 v2\n  return v3"))
+
+    // A variable of the frame nobody else sees may go, one that a callee is handed may not.
+    let private = "  v2:64 = frame -16\n  store v2 v1\n  v3:32 = load v2\n  return v3"
+    same(lines_of(private), lines_of("  return v1"))
+    let handed = "  v2:64 = frame -16\n  store v2 v1\n  v3 = call 0x20 (rdi:64) -> eax:32 [v2]\n  return v1"
+    differ(lines_of(handed), lines_of("  v2:64 = frame -16\n  v3 = call 0x20 (rdi:64) -> eax:32 [v2]\n  return v1"))
+    // Where nothing was written, anything may be: a version may write there.
+    let bare = "  v2:64 = frame -16\n  v3 = call 0x20 (rdi:64) -> eax:32 [v2]\n  return v1"
+    same(lines_of(bare), lines_of(handed))
+    // What the callee writes there must be read again.
+    let reread = "  v2:64 = frame -16\n  store v2 v1\n  v3 = call 0x20 (rdi:64) [v2]\n  v4:32 = load v2\n  return v4"
+    differ(lines_of(reread), lines_of("  v2:64 = frame -16\n  store v2 v1\n  v3 = call 0x20 (rdi:64) [v2]\n  return v1"))
+
+    // Calls: their arguments, their number, their order.
+    let call = "  v3 = call 0x20 (rdi:32) -> eax:32 [v1]\n  v4:32 = after v3 eax\n"
+    differ(lines_of("${call}  return v4"), lines_of("  return v1"))
+    differ(lines_of("${call}  return v4"), lines_of("  v2:32 = const 5\n  v3 = call 0x20 (rdi:32) -> eax:32 [v2]\n  v4:32 = after v3 eax\n  return v4"))
+    differ(lines_of("${call}  return v4"), lines_of("${call}  return v1"))
+    // A load may not move across a call.
+    let early = "  v2:64 = global 0x600000\n  v5:32 = load v2\n  v3 = call 0x20 ()\n  return v5"
+    let late = "  v2:64 = global 0x600000\n  v3 = call 0x20 ()\n  v5:32 = load v2\n  return v5"
+    let many = compare(made(lines_of(early)), made(lines_of(late)), x86_64(), 400, 1)
+    assert many.difference != ""
+
+    // A fault is seen, and so is losing it.
+    differ(lines_of("  v2:32 = divu v1 v1\n  return v1"), lines_of("  return v1"))
+    // Faults in another order are another run.
+    differ(lines_of("  v2:8 = load v0\n  return v1"), lines_of("  return v1"))
+}
+
+test "what nobody has said is not compared, and may not be brought in" {
+    let c = pair(lines_of("  v2:32 = undefined\n  return v2"), lines_of("  return v1"))
+    assert c.difference == "" && c.compared == 0 && c.skipped == 40
+    differ(lines_of("  return v1"), lines_of("  v2:32 = undefined\n  return v2"))
+    differ(lines_of("  return v1"), lines_of("  v2:64 = frame -16\n  v3:32 = load v2\n  return v3"))
+}
+
+test "the same function in both stages" {
+    let machine = r#"func 0x10 machine
+b0:
+  v0:32 = get edi
+  v1:32 = get esi
+  v2:32 = add v0 v1
+  put edi v2
+  call 0x20 keeps(rbx, rbp, r12, r13, r14, r15)
+  v3:32 = get eax
+  v4:64 = get rbx
+  v5:32 = extract v4 0
+  v6:32 = add v3 v5
+  put eax v6
+  return
+"#
+    let ssa = r#"func 0x10 ssa
+  signature (rdi:32, rsi:32) -> eax:32
+b0:
+  v0:32 = param 0
+  v1:32 = param 1
+  v7:64 = entry rbx
+  v2:32 = add v0 v1
+  v8 = call 0x20 (rdi:32) -> eax:32 [v2] keeps(rbx, rbp, r12, r13, r14, r15)
+  v3:32 = after v8 eax
+  v5:32 = extract v7 0
+  v6:32 = add v3 v5
+  return v6
+"#
+    let c = compare(made(machine), made(ssa), x86_64(), 100, 3)
+    assert c.difference == "" && c.compared == 100
+    // Where the arguments beyond a signature are, code in stage Machine does not say.
+    let listed = ssa.replace("(rdi:32) -> eax:32 [v2] keeps", "(rdi:32, ...) -> eax:32 [v2; v1] keeps")
+    let c = compare(made(machine), made(listed), x86_64(), 100, 3)
+    assert c.difference == "" && c.compared == 100
+    let wrong = ssa.replace("v2:32 = add v0 v1", "v2:32 = sub v0 v1")
+    assert compare(made(machine), made(wrong), x86_64(), 100, 3).difference != ""
+    let lost = ssa.replace("return v6", "return v3")
+    assert compare(made(machine), made(lost), x86_64(), 100, 3).difference != ""
+}
+
+/// Change one operation of the function into another of the same shape.
+fn damage(mut f: Func, pick: u64) -> bool {
+    let live: Vec<OpId> = []
+    for b in f.blocks {
+        for id in b.ops {
+            if f.ops[id.index()].kind is .Binary { .. } | .Compare { .. } | .Store { .. } { live.push(id) }
+        }
+    }
+    if live.is_empty() { return false }
+    let i = live[pick % live.len()].index()
+    match f.ops[i].kind {
+        // (With one bit add, subtract and xor are the same.)
+        .Binary { op } => {
+            let other: Binary = if f.ops[i].bits == 1 { if op == .And { .Or } else { .And } }
+            else if op == .Subtract { .Add } else { .Subtract }
+            f.ops[i].kind = .Binary { op: other }
+        },
+        .Compare { op } => f.ops[i].kind = .Compare { op: if op == .Equal { .LessUnsigned } else { .Equal } },
+        _ => {
+            // Store something else: the value turned over.
+            let value = f.ops[i].args[1]
+            let bits = f.ops[value.index()].bits
+            let block = f.ops[i].block
+            let not = f.push(block, .Unary { op: .Not }, bits, [value], NO_SOURCE)
+            // It was put at the end; it belongs right before the store.
+            let _ = f.blocks[block.index()].ops.try_pop()
+            let at: u64 = 0
+            while f.blocks[block.index()].ops[at].index() != i { at += 1 }
+            try { f.blocks[block.index()].ops.insert(at, not)? } catch { _ => {} }
+            f.ops[i].args[1] = not
+        },
+    }
+    true
+}
+
+test "most damage is noticed" {
+    let arch = x86_64()
+    let damaged: u64 = 0
+    let noticed: u64 = 0
+    for seed in 0..300u64 {
+        let f = random_func(seed, .{ undefined: false })
+        let g = random_func(seed, .{ undefined: false })
+        if !damage(mut g, noise(seed, 1, 2)) { continue }
+        assert verify(g, arch).is_empty()
+        damaged += 1
+        if compare(f, g, arch, 30, seed).difference != "" { noticed += 1 }
+    }
+    let summary = "noticed $noticed of $damaged"
+    dbg(summary)
+    // Much of what is changed is never used; what is left is mostly seen.
+    assert damaged > 250 && noticed * 100 > damaged * 45
+}
+
+test "without faults nothing faults, without undefined nothing is skipped" {
+    let arch = x86_64()
+    for seed in 0..600u64 {
+        let f = random_func(seed, .{ faults: false, undefined: false })
+        let m = Machine.new(f, arch)
+        let who = Observer.of(f)
+        for n in 0..4u64 {
+            let t = trace(mut m, f, arch, who, noise(seed, n, 1), n, 20000)
+            let last = t.events[t.events.len() - 1]
+            let wrong = if last is .Fault { .. } { "seed $seed input $n: $last" } else { "" }
+            assert wrong == ""
+        }
+        let c = compare(f, f, arch, 4, seed)
+        assert c.skipped == 0 && c.compared == 4
+    }
+}
+
+/// How often what occurs, over many functions: the operations by name and width, and the shapes.
+struct Census {
+    names: Vec<str>
+    counts: Vec<u64>
+}
+
+fn Census.count(mut c: Census, move name: str) {
+    for i in 0..c.names.len() {
+        if c.names[i] == name {
+            c.counts[i] += 1
+            return
+        }
+    }
+    c.names.push(move name)
+    c.counts.push(1)
+}
+
+fn Census.of(c: Census, name: view str) -> u64 {
+    for i in 0..c.names.len() { if c.names[i] == name { return c.counts[i] } }
+    0
+}
+
+fn op_name(kind: Kind) -> str {
+    match kind {
+        .Unary { op } => unary_name(op),
+        .Binary { op } => binary_name(op),
+        .Compare { op } => compare_name(op),
+        .DivideWide { op } => wide_division_name(op),
+        .Const { .. } => "const",
+        .Wide { .. } => "wide",
+        .Undefined => "undefined",
+        .Param { .. } => "param",
+        .Entry { .. } => "entry",
+        .Phi => "phi",
+        .Frame { .. } => "frame",
+        .Global { .. } => "global",
+        .Select => "select",
+        .ZeroExtend => "zext",
+        .SignExtend => "sext",
+        .Extract { .. } => "extract",
+        .Concat => "concat",
+        .Load { .. } => "load",
+        .Store { .. } => "store",
+        .Call { .. } => "call",
+        .After { .. } => "after",
+        .Intrinsic { .. } => "intrinsic",
+        .Jump => "jump",
+        .Branch => "branch",
+        .Switch { .. } => "switch",
+        .Return => "return",
+        .Stop => "stop",
+        _ => "other",
+    }
+}
+
+/// Whether control can get from to again.
+fn goes_around(f: Func, from: BlockId) -> bool {
+    let seen = [false for _ in 0..f.blocks.len()]
+    let todo = [s for s in f.blocks[from.index()].succs]
+    while todo.try_pop() is .Some(b) {
+        if b == from { return true }
+        if seen[b.index()] { continue }
+        seen[b.index()] = true
+        for s in f.blocks[b.index()].succs { todo.push(s) }
+    }
+    false
+}
+
+test "what random functions hold" {
+    let ops = Census { names: [], counts: [] }
+    let widths = Census { names: [], counts: [] }
+    let shapes = Census { names: [], counts: [] }
+    let total = 1000u64
+    for seed in 0..total {
+        let f = random_func(seed, .{})
+        let here: Vec<str> = []
+        let blocks: u64 = 0
+        for b in 0..f.blocks.len() {
+            blocks += 1
+            if goes_around(f, BlockId.of(b)) && f.blocks[b].preds.len() > 1 { here.push("loop") }
+            if f.blocks[b].preds.len() > 1 { here.push("join") }
+            if f.blocks[b].succs.len() > 2 { here.push("switch") }
+            if f.blocks[b].succs.len() == 2 { here.push("branch") }
+            for id in f.blocks[b].ops {
+                let i = id.index()
+                let name = op_name(f.ops[i].kind)
+                ops.count(name)
+                let w = f.ops[i].bits
+                if w > 0 { widths.count("$w") }
+                if f.ops[i].kind is .Phi { here.push("phi") }
+                if f.ops[i].kind is .Call { .. } { here.push("call") }
+                if f.ops[i].kind is .Load { .. } { here.push("load") }
+                if f.ops[i].kind is .Store { .. } { here.push("store") }
+                if f.ops[i].kind is .Frame { .. } { here.push("slot") }
+                if f.ops[i].kind is .Intrinsic { .. } { here.push("intrinsic") }
+                if f.ops[i].kind is .DivideWide { .. } { here.push("dividewide") }
+                if f.ops[i].kind is .Return && i + 1 < f.ops.len() { here.push("return") }
+                if w > 64 { here.push("over 64 bits") }
+            }
+        }
+        shapes.count("functions")
+        for name in ["loop", "join", "switch", "branch", "phi", "call", "load", "store", "slot", "intrinsic",
+            "dividewide", "over 64 bits"] {
+            let n: u64 = 0
+            for h in here { if h == name { n += 1 } }
+            if n > 0 { shapes.count(name.clone()) }
+        }
+        if blocks > 10 { shapes.count("over 10 blocks") }
+        if f.ops.len() > 200 { shapes.count("over 200 ops") }
+    }
+    let lines: str = "of $total functions:"
+    for i in 0..shapes.names.len() { lines.push(" ${shapes.names[i]} ${shapes.counts[i]};") }
+    lines.push("\noperations:")
+    for i in 0..ops.names.len() { lines.push(" ${ops.names[i]} ${ops.counts[i]};") }
+    lines.push("\nwidths:")
+    for i in 0..widths.names.len() { lines.push(" ${widths.names[i]} ${widths.counts[i]};") }
+    let _ = dbg(lines)
+    for op in all_unary() { assert ops.of(unary_name(op)) > 20 }
+    for op in all_binary() { assert ops.of(binary_name(op)) > 100 }
+    for op in all_compare() { assert ops.of(compare_name(op)) > 100 }
+    for op in all_wide_divisions() { assert ops.of(wide_division_name(op)) > 20 }
+    for name in ["const", "wide", "undefined", "param", "entry", "phi", "frame", "global", "select", "zext", "sext", "extract",
+        "concat", "load", "store", "call", "after", "intrinsic", "jump", "branch", "switch", "return", "stop"] {
+        assert ops.of(name) > 50
+    }
+    for w in ["1", "8", "16", "32", "64", "128"] { assert widths.of(w) > 1000 }
+    for name in ["loop", "switch", "branch", "call", "load", "store"] { assert shapes.of(name) * 3 > total }
+}
