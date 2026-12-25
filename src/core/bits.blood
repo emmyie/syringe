@@ -1,0 +1,631 @@
+namespace core
+
+// Values of the intermediate form and what every operation does with them. The interpreter computes with these
+// functions, and so can a pass that folds constants: there is one definition. Two implementations stand here, a
+// fast one on u64 for widths up to 64 and one on words for everything wider; the tests hold them against each
+// other and against C.
+
+/// A bit pattern of 1 to 512 bits, 64 to a word, the low word first. The bits above the width are always 0.
+@derive(Copy, Eq, Hash, Show)
+pub struct Bits {
+    width: u16
+    words: [u64; 8]
+}
+
+/// Why an operation could not go on.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    DivideByZero
+    /// The quotient does not fit: the smallest signed number by -1, or a double-width division.
+    DivideOverflow
+    /// Nothing can be read at that address.
+    Load { at: Addr }
+    /// Nothing can be written at that address.
+    Store { at: Addr }
+}
+
+/// The widest value there is.
+pub const WIDEST: u16 = 512
+
+/// The low width bits set. width may be 0 and anything from 64 on gives all bits.
+pub fn low_mask(width: u16) -> u64 {
+    if width >= 64 { u64.MAX } else { (1u64 << width.to_u64()) - 1 }
+}
+
+/// How many words a value of this width takes.
+pub fn words_for(width: u16) -> u64 { (width.to_u64() + 63) / 64 }
+
+pub fn Bits.zero(width: u16) -> Bits {
+    Bits { width: std.num.min(width, WIDEST), words: [0u64; 8] }
+}
+
+/// value cut to width bits (and zeros above it for widths over 64).
+pub fn Bits.from_u64(value: u64, width: u16) -> Bits {
+    let b = Bits.zero(width)
+    b.words[0] = value & low_mask(b.width)
+    b
+}
+
+/// value as a signed number, extended or cut to width bits.
+pub fn Bits.from_i64(value: i64, width: u16) -> Bits {
+    let b = Bits.zero(width)
+    let fill: u64 = if value < 0 { u64.MAX } else { 0 }
+    for i in 0..8u64 { b.words[i] = fill }
+    b.words[0] = value.to_u64()
+    b.trim()
+}
+
+/// From words, the low one first. Missing words are 0 and surplus bits are cut.
+pub fn Bits.from_words(words: [u64], width: u16) -> Bits {
+    let b = Bits.zero(width)
+    for i in 0..std.num.min(words.len(), 8) { b.words[i] = words[i] }
+    b.trim()
+}
+
+/// The same bits with those above the width cleared.
+pub fn Bits.trim(a: Bits) -> Bits {
+    let out = a
+    let full = a.width.to_u64() / 64
+    let rest = (a.width.to_u64() % 64).to_u16()
+    for i in full..8 {
+        out.words[i] = if i == full { out.words[i] & low_mask(rest) } else { 0 }
+    }
+    out
+}
+
+/// The low 64 bits.
+pub fn Bits.low(a: Bits) -> u64 { a.words[0] }
+
+pub fn Bits.is_zero(a: Bits) -> bool {
+    for i in 0..8u64 { if a.words[i] != 0 { return false } }
+    true
+}
+
+/// Bit i, counted from the low end. Bits at or above the width are 0.
+pub fn Bits.bit(a: Bits, i: u64) -> bool {
+    if i >= 512 { return false }
+    (a.words[i / 64] >> (i % 64)) & 1 == 1
+}
+
+/// The top bit: the sign of a value read as signed.
+pub fn Bits.sign(a: Bits) -> bool { a.width > 0 && a.bit(a.width.to_u64() - 1) }
+
+/// The same pattern at another width: cut, or zeros above.
+pub fn Bits.resize(a: Bits, width: u16) -> Bits {
+    let out = a
+    out.width = std.num.min(width, WIDEST)
+    out.trim()
+}
+
+/// The same number read as signed at another width: cut, or copies of the top bit above.
+pub fn Bits.resize_signed(a: Bits, width: u16) -> Bits {
+    let out = a.resize(width)
+    if a.sign() {
+        for i in a.width.to_u64()..out.width.to_u64() {
+            out.words[i / 64] = out.words[i / 64] | (1u64 << (i % 64))
+        }
+    }
+    out
+}
+
+/// Hexadecimal with 0x and no leading zeros.
+pub fn Bits.hex(a: Bits) -> str {
+    let out = "0x"
+    let started = false
+    for k in 0..128u64 {
+        let i = 127 - k
+        let digit = (a.words[i / 16] >> (4 * (i % 16))) & 15
+        if digit != 0 || i == 0 { started = true }
+        if started { out.push_byte(hex_digit(digit)) }
+    }
+    out
+}
+
+fn hex_digit(d: u64) -> u8 {
+    if d < 10 { 48u8 + d.to_u8() } else { 87u8 + d.to_u8() }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Widths up to 64: the operands and results are plain u64 with nothing above the width. width is 1 to 64.
+
+/// The value read as signed, as 64 bits.
+pub fn small_signed(a: u64, width: u16) -> i64 {
+    if width < 64 && width > 0 && (a >> (width.to_u64() - 1)) & 1 == 1 {
+        (a | (low_mask(width) ^ u64.MAX)).to_i64()
+    } else {
+        a.to_i64()
+    }
+}
+
+/// a Unary operation on a value of up to 64 bits.
+pub fn small_unary(op: Unary, a: u64, width: u16) -> u64 {
+    let mask = low_mask(width)
+    let w = width.to_u64()
+    match op {
+        .Not => (a ^ u64.MAX) & mask,
+        .Negate => 0u64.wrapping_sub(a) & mask,
+        .CountOnes => a.popcount() & mask,
+        .LeadingZeros => (if a == 0 { w } else { a.leading_zeros() - (64 - w) }) & mask,
+        .TrailingZeros => (if a == 0 { w } else { a.trailing_zeros() }) & mask,
+        .ReverseBytes => if w < 8 { a } else { a.swap_bytes() >> (64 - (w / 8) * 8) },
+    }
+}
+
+/// a Binary operation on values of up to 64 bits.
+pub fn small_binary(op: Binary, a: u64, b: u64, width: u16) -> Result<u64, Fault> {
+    let mask = low_mask(width)
+    let w = width.to_u64()
+    let out = match op {
+        .Add => a.wrapping_add(b) & mask,
+        .Subtract => a.wrapping_sub(b) & mask,
+        .Multiply => a.wrapping_mul(b) & mask,
+        .And => a & b,
+        .Or => a | b,
+        .Xor => a ^ b,
+        .ShiftLeft => if b >= w { 0 } else { (a << b) & mask },
+        .ShiftRight => if b >= w { 0 } else { a >> b },
+        .ShiftRightSigned => small_shift_signed(a, b, width),
+        .RotateLeft => small_rotate(a, b % std.num.max(w, 1), width),
+        .RotateRight => small_rotate(a, (w - b % std.num.max(w, 1)) % std.num.max(w, 1), width),
+        .DivideUnsigned => { if b == 0 { return .Err(.DivideByZero) }; a / b },
+        .RemainderUnsigned => { if b == 0 { return .Err(.DivideByZero) }; a % b },
+        .DivideSigned | .RemainderSigned => return small_divide_signed(op, a, b, width),
+    }
+    .Ok(out)
+}
+
+fn small_shift_signed(a: u64, b: u64, width: u16) -> u64 {
+    let s = small_signed(a, width)
+    let by = if b >= width.to_u64() { 63 } else { b }
+    (s >> by.to_i64()).to_u64() & low_mask(width)
+}
+
+/// Rotate left by r, which is below the width.
+fn small_rotate(a: u64, r: u64, width: u16) -> u64 {
+    if r == 0 { return a }
+    ((a << r) | (a >> (width.to_u64() - r))) & low_mask(width)
+}
+
+fn small_divide_signed(op: Binary, a: u64, b: u64, width: u16) -> Result<u64, Fault> {
+    if b == 0 { return .Err(.DivideByZero) }
+    let mask = low_mask(width)
+    let sa = small_signed(a, width)
+    let sb = small_signed(b, width)
+    if sb == -1 {
+        let smallest = 1u64 << (width.to_u64() - 1)
+        if a == smallest { return .Err(.DivideOverflow) }
+    }
+    let r = match op { .DivideSigned => sa / sb, _ => sa % sb }
+    .Ok(r.to_u64() & mask)
+}
+
+/// a Compare operation on values of up to 64 bits.
+pub fn small_compare(op: Compare, a: u64, b: u64, width: u16) -> bool {
+    let mask = low_mask(width)
+    let top = if width == 0 { 0 } else { width.to_u64() - 1 }
+    match op {
+        .Equal => a == b,
+        .NotEqual => a != b,
+        .LessUnsigned => a < b,
+        .LessEqualUnsigned => a <= b,
+        .LessSigned => small_signed(a, width) < small_signed(b, width),
+        .LessEqualSigned => small_signed(a, width) <= small_signed(b, width),
+        .AddOverflowsUnsigned => (a.wrapping_add(b) & mask) < a,
+        .AddOverflowsSigned => {
+            let r = a.wrapping_add(b) & mask
+            (((a ^ r) & (b ^ r)) >> top) & 1 == 1
+        },
+        .SubtractOverflowsSigned => {
+            let r = a.wrapping_sub(b) & mask
+            (((a ^ b) & (a ^ r)) >> top) & 1 == 1
+        },
+        .MultiplyOverflowsUnsigned => {
+            let p = std.u64.mul_wide(a, b)
+            p.hi != 0 || p.lo > mask
+        },
+        .MultiplyOverflowsSigned => small_multiply_overflows_signed(a, b, width),
+    }
+}
+
+fn small_multiply_overflows_signed(a: u64, b: u64, width: u16) -> bool {
+    let x = small_signed(a, width)
+    let y = small_signed(b, width)
+    // The exact signed product as 128 bits: the unsigned product, corrected for the signs.
+    let p = std.u64.mul_wide(x.to_u64(), y.to_u64())
+    let hi = p.hi
+    if x < 0 { hi = hi.wrapping_sub(y.to_u64()) }
+    if y < 0 { hi = hi.wrapping_sub(x.to_u64()) }
+    // It fits if it is the sign extension of its own low width bits.
+    let fits = small_signed(p.lo & low_mask(width), width)
+    let fits_hi: u64 = if fits < 0 { u64.MAX } else { 0 }
+    p.lo != fits.to_u64() || hi != fits_hi
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Any width.
+
+fn words_add(a: Bits, b: Bits, carry_in: u64) -> (Bits, u64) {
+    let out = Bits.zero(a.width)
+    let carry = carry_in
+    for i in 0..8u64 {
+        let (sum, c) = std.u64.add_carry(a.words[i], b.words[i], carry)
+        out.words[i] = sum
+        carry = c
+    }
+    (out, carry)
+}
+
+fn words_not(a: Bits) -> Bits {
+    let out = a
+    for i in 0..8u64 { out.words[i] = a.words[i] ^ u64.MAX }
+    out.trim()
+}
+
+fn words_subtract(a: Bits, b: Bits) -> Bits {
+    let inverse = b
+    for i in 0..8u64 { inverse.words[i] = b.words[i] ^ u64.MAX }
+    let (out, _) = words_add(a, inverse, 1)
+    out.trim()
+}
+
+fn words_negate(a: Bits) -> Bits { words_subtract(Bits.zero(a.width), a) }
+
+/// Unsigned comparison of all 512 bits: whether a is below b.
+fn words_below(a: Bits, b: Bits) -> bool {
+    for k in 0..8u64 {
+        let i = 7 - k
+        if a.words[i] != b.words[i] { return a.words[i] < b.words[i] }
+    }
+    false
+}
+
+fn words_shift_left(a: Bits, by: u64) -> Bits {
+    let out = Bits.zero(a.width)
+    if by >= a.width.to_u64() { return out }
+    let (skip, rest) = (by / 64, by % 64)
+    for i in skip..8 {
+        let v = a.words[i - skip] << rest
+        let carried = if rest != 0 && i > skip { a.words[i - skip - 1] >> (64 - rest) } else { 0 }
+        out.words[i] = v | carried
+    }
+    out.trim()
+}
+
+fn words_shift_right(a: Bits, by: u64) -> Bits {
+    let out = Bits.zero(a.width)
+    if by >= a.width.to_u64() { return out }
+    let (skip, rest) = (by / 64, by % 64)
+    for i in 0..8 - skip {
+        let v = a.words[i + skip] >> rest
+        let carried = if rest != 0 && i + skip + 1 < 8 { a.words[i + skip + 1] << (64 - rest) } else { 0 }
+        out.words[i] = v | carried
+    }
+    out
+}
+
+/// The full product of two values, 1024 bits.
+fn words_product(a: Bits, b: Bits) -> [u64; 16] {
+    let out = [0u64; 16]
+    for i in 0..words_for(a.width) {
+        let carry: u64 = 0
+        for j in 0..8u64 {
+            let p = std.u64.mul_wide(a.words[i], b.words[j])
+            let (s1, c1) = std.u64.add_carry(out[i + j], p.lo, 0)
+            let (s2, c2) = std.u64.add_carry(s1, carry, 0)
+            out[i + j] = s2
+            carry = p.hi.wrapping_add(c1).wrapping_add(c2)
+        }
+        out[i + 8] = carry
+    }
+    out
+}
+
+/// Quotient and remainder of a by d, both unsigned and at the width of a. d is not 0.
+fn words_divide(a: Bits, d: Bits) -> (Bits, Bits) {
+    if a.words[1] == 0 && d.words[1] == 0 && a.width <= 64 {
+        return (Bits.from_u64(a.words[0] / d.words[0], a.width), Bits.from_u64(a.words[0] % d.words[0], a.width))
+    }
+    let q = Bits.zero(a.width)
+    let r = Bits.zero(512)
+    let divisor = d.resize(512)
+    for k in 0..a.width.to_u64() {
+        let i = a.width.to_u64() - 1 - k
+        // r can be one bit wider than 512 for a moment: then it is certainly not below d.
+        let over = r.words[7] >> 63 == 1
+        r = words_shift_left(r, 1)
+        if a.bit(i) { r.words[0] = r.words[0] | 1 }
+        if over || !words_below(r, divisor) {
+            r = words_subtract(r, divisor)
+            q.words[i / 64] = q.words[i / 64] | (1u64 << (i % 64))
+        }
+    }
+    (q, r.resize(a.width))
+}
+
+fn words_magnitude(a: Bits) -> Bits { if a.sign() { words_negate(a) } else { a } }
+
+fn words_is_smallest_signed(a: Bits) -> bool {
+    a.sign() && words_negate(a) == a
+}
+
+fn words_divide_op(op: Binary, a: Bits, b: Bits) -> Result<Bits, Fault> {
+    if b.is_zero() { return .Err(.DivideByZero) }
+    match op {
+        .DivideUnsigned | .RemainderUnsigned => {
+            let (q, r) = words_divide(a, b)
+            .Ok(if op == .DivideUnsigned { q } else { r })
+        },
+        _ => {
+            let minus_one = b == words_not(Bits.zero(b.width))
+            if minus_one && words_is_smallest_signed(a) { return .Err(.DivideOverflow) }
+            let (q, r) = words_divide(words_magnitude(a), words_magnitude(b))
+            if op == .DivideSigned {
+                .Ok(if a.sign() != b.sign() { words_negate(q) } else { q })
+            } else {
+                .Ok(if a.sign() { words_negate(r) } else { r })
+            }
+        },
+    }
+}
+
+fn words_count_ones(a: Bits) -> u64 {
+    let n: u64 = 0
+    for i in 0..8u64 { n += a.words[i].popcount() }
+    n
+}
+
+fn words_leading_zeros(a: Bits) -> u64 {
+    for k in 0..8u64 {
+        let i = 7 - k
+        if a.words[i] != 0 {
+            return a.width.to_u64() - (i * 64 + 64 - a.words[i].leading_zeros())
+        }
+    }
+    a.width.to_u64()
+}
+
+fn words_trailing_zeros(a: Bits) -> u64 {
+    for i in 0..8u64 {
+        if a.words[i] != 0 { return i * 64 + a.words[i].trailing_zeros() }
+    }
+    a.width.to_u64()
+}
+
+fn words_reverse_bytes(a: Bits) -> Bits {
+    let out = Bits.zero(a.width)
+    let n = a.width.to_u64() / 8
+    for i in 0..n {
+        let byte = (a.words[i / 8] >> (8 * (i % 8))) & 255
+        let j = n - 1 - i
+        out.words[j / 8] = out.words[j / 8] | (byte << (8 * (j % 8)))
+    }
+    out
+}
+
+/// What a Unary operation gives. The result has the width of a.
+pub fn eval_unary(op: Unary, a: Bits) -> Bits {
+    if a.width <= 64 { return Bits.from_u64(small_unary(op, a.words[0], a.width), a.width) }
+    match op {
+        .Not => words_not(a),
+        .Negate => words_negate(a),
+        .CountOnes => Bits.from_u64(words_count_ones(a), a.width),
+        .LeadingZeros => Bits.from_u64(words_leading_zeros(a), a.width),
+        .TrailingZeros => Bits.from_u64(words_trailing_zeros(a), a.width),
+        .ReverseBytes => words_reverse_bytes(a),
+    }
+}
+
+/// What a Binary operation gives. The result has the width of a; b is read at that width.
+pub fn eval_binary(op: Binary, a: Bits, b: Bits) -> Result<Bits, Fault> {
+    let width = a.width
+    let other = b.resize(width)
+    if width <= 64 {
+        return match small_binary(op, a.words[0], other.words[0], width) {
+            .Ok(v) => .Ok(Bits.from_u64(v, width)),
+            .Err(e) => .Err(e),
+        }
+    }
+    eval_binary_wide(op, a, other)
+}
+
+/// eval_binary by words, for widths over 64. It works for the others too, which the tests use.
+pub fn eval_binary_wide(op: Binary, a: Bits, b: Bits) -> Result<Bits, Fault> {
+    let w = a.width.to_u64()
+    // A shift amount that does not fit a word is as good as the largest one.
+    let far = b.words[1] != 0 || b.words[2] != 0 || b.words[3] != 0 || b.words[4] != 0 || b.words[5] != 0
+        || b.words[6] != 0 || b.words[7] != 0
+    let by = if far { u64.MAX } else { b.words[0] }
+    let out = match op {
+        .Add => { let (sum, _) = words_add(a, b, 0); sum.trim() },
+        .Subtract => words_subtract(a, b),
+        .Multiply => {
+            let p = words_product(a, b)
+            let out = Bits.zero(a.width)
+            for i in 0..8u64 { out.words[i] = p[i] }
+            out.trim()
+        },
+        .And => { let out = a; for i in 0..8u64 { out.words[i] = a.words[i] & b.words[i] }; out },
+        .Or => { let out = a; for i in 0..8u64 { out.words[i] = a.words[i] | b.words[i] }; out },
+        .Xor => { let out = a; for i in 0..8u64 { out.words[i] = a.words[i] ^ b.words[i] }; out },
+        .ShiftLeft => words_shift_left(a, by),
+        .ShiftRight => words_shift_right(a, by),
+        .ShiftRightSigned => {
+            let far_by = std.num.min(by, w)
+            let out = words_shift_right(a, far_by)
+            if a.sign() {
+                for i in w - far_by..w { out.words[i / 64] = out.words[i / 64] | (1u64 << (i % 64)) }
+            }
+            out
+        },
+        .RotateLeft | .RotateRight => {
+            // The whole of b modulo the width.
+            let (_, rest) = words_divide(b.resize(512), Bits.from_u64(w, 512))
+            let r = if op == .RotateLeft { rest.words[0] } else { (w - rest.words[0]) % w }
+            if r == 0 {
+                a
+            } else {
+                let (up, down) = (words_shift_left(a, r), words_shift_right(a, w - r))
+                let out = up
+                for i in 0..8u64 { out.words[i] = up.words[i] | down.words[i] }
+                out
+            }
+        },
+        .DivideUnsigned | .DivideSigned | .RemainderUnsigned | .RemainderSigned => return words_divide_op(op, a, b),
+    }
+    .Ok(out)
+}
+
+/// What a Compare operation gives, as 1 bit. b is read at the width of a.
+pub fn eval_compare(op: Compare, a: Bits, b: Bits) -> Bits {
+    let other = b.resize(a.width)
+    let yes = if a.width <= 64 {
+        small_compare(op, a.words[0], other.words[0], a.width)
+    } else {
+        compare_wide(op, a, other)
+    }
+    Bits.from_u64(if yes { 1 } else { 0 }, 1)
+}
+
+/// Comparisons by words. The result of eval_compare for widths over 64; it works for the others too.
+pub fn compare_wide(op: Compare, a: Bits, b: Bits) -> bool {
+    let less_signed = if a.sign() != b.sign() { a.sign() } else { words_below(a, b) }
+    match op {
+        .Equal => a == b,
+        .NotEqual => a != b,
+        .LessUnsigned => words_below(a, b),
+        .LessEqualUnsigned => !words_below(b, a),
+        .LessSigned => less_signed,
+        .LessEqualSigned => less_signed || a == b,
+        .AddOverflowsUnsigned => {
+            let (sum, carry) = words_add(a, b, 0)
+            carry != 0 || sum.trim() != sum
+        },
+        .AddOverflowsSigned => {
+            let (sum, _) = words_add(a, b, 0)
+            a.sign() == b.sign() && sum.trim().sign() != a.sign()
+        },
+        .SubtractOverflowsSigned => a.sign() != b.sign() && words_subtract(a, b).sign() != a.sign(),
+        .MultiplyOverflowsUnsigned => {
+            let p = words_product(a, b)
+            product_reaches(p, a.width.to_u64())
+        },
+        .MultiplyOverflowsSigned => {
+            let p = words_product(words_magnitude(a), words_magnitude(b))
+            let top = a.width.to_u64() - 1
+            // A positive product must be below 2^top; a negative one may be exactly that.
+            if a.sign() == b.sign() {
+                product_reaches(p, top)
+            } else {
+                product_reaches(p, top + 1) || (product_reaches(p, top) && !product_is_power(p, top))
+            }
+        },
+    }
+}
+
+/// Whether a product is at least 2^bit.
+fn product_reaches(p: [u64; 16], bit: u64) -> bool {
+    for i in 0..16u64 {
+        if i * 64 >= bit {
+            if p[i] != 0 { return true }
+        } else if bit - i * 64 < 64 && p[i] >> (bit - i * 64) != 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a product is exactly 2^bit.
+fn product_is_power(p: [u64; 16], bit: u64) -> bool {
+    for i in 0..16u64 {
+        let want: u64 = if i == bit / 64 { 1u64 << (bit % 64) } else { 0 }
+        if p[i] != want { return false }
+    }
+    true
+}
+
+/// What a DivideWide operation gives. a is read at twice the width of b, and the result has the width of b.
+pub fn eval_divide_wide(op: WideDivision, a: Bits, b: Bits) -> Result<Bits, Fault> {
+    let narrow = std.num.min(b.width, WIDEST / 2)
+    let wide = narrow * 2
+    let x = a.resize(wide)
+    let y = b.resize(narrow)
+    if y.is_zero() { return .Err(.DivideByZero) }
+    match op {
+        .QuotientUnsigned | .RemainderUnsigned => {
+            let (q, r) = words_divide(x, y.resize(wide))
+            if q.resize(narrow).resize(wide) != q { return .Err(.DivideOverflow) }
+            .Ok(if op == .QuotientUnsigned { q.resize(narrow) } else { r.resize(narrow) })
+        },
+        .QuotientSigned | .RemainderSigned => {
+            let (q, r) = words_divide(words_magnitude(x), words_magnitude(y.resize_signed(wide)))
+            let negative = x.sign() != y.sign()
+            // The largest magnitude that fits: 2^(narrow-1) if negative, one less if positive.
+            let limit = words_shift_left(Bits.from_u64(1, wide), narrow.to_u64() - 1)
+            if words_below(limit, q) || (!negative && q == limit) { return .Err(.DivideOverflow) }
+            if op == .QuotientSigned {
+                .Ok((if negative { words_negate(q) } else { q }).resize(narrow))
+            } else {
+                .Ok((if x.sign() { words_negate(r) } else { r }).resize(narrow))
+            }
+        },
+    }
+}
+
+/// The bits of a from bit from on, width of them.
+pub fn eval_extract(a: Bits, from: u16, width: u16) -> Bits {
+    words_shift_right(a, from.to_u64()).resize(width)
+}
+
+/// high above low. The width is the sum, at most 512.
+pub fn eval_concat(high: Bits, low: Bits) -> Bits {
+    let width = (std.num.min(high.width.to_u32() + low.width.to_u32(), 512)).to_u16()
+    let upper = words_shift_left(high.resize(width), low.width.to_u64())
+    let lower = low.resize(width)
+    let out = upper
+    for i in 0..8u64 { out.words[i] = upper.words[i] | lower.words[i] }
+    out
+}
+
+/// The value of an operation that only computes: Unary, Binary, Compare, DivideWide, the extensions, Extract,
+/// Concat and Select, given the values of its operands and the width of its result. .None for every other kind,
+/// and if the number of operands is wrong.
+pub fn evaluate(kind: Kind, width: u16, args: [Bits]) -> Option<Result<Bits, Fault>> {
+    let n = args.len()
+    match kind {
+        .Unary { op } => if n == 1 { .Some(.Ok(eval_unary(op, args[0]))) } else { .None },
+        .Binary { op } => if n == 2 { .Some(eval_binary(op, args[0], args[1])) } else { .None },
+        .Compare { op } => if n == 2 { .Some(.Ok(eval_compare(op, args[0], args[1]))) } else { .None },
+        .DivideWide { op } => if n == 2 { .Some(eval_divide_wide(op, args[0], args[1])) } else { .None },
+        .ZeroExtend => if n == 1 { .Some(.Ok(args[0].resize(width))) } else { .None },
+        .SignExtend => if n == 1 { .Some(.Ok(args[0].resize_signed(width))) } else { .None },
+        .Extract { from } => if n == 1 { .Some(.Ok(eval_extract(args[0], from, width))) } else { .None },
+        .Concat => if n == 2 { .Some(.Ok(eval_concat(args[0], args[1]))) } else { .None },
+        .Select => if n == 3 { .Some(.Ok(if args[0].is_zero() { args[2] } else { args[1] })) } else { .None },
+        .Dead | .Undefined | .Const { .. } | .Wide { .. } | .Global { .. } | .Frame { .. } | .Param { .. }
+        | .Entry { .. } | .Get { .. } | .Put { .. } | .Load { .. } | .Store { .. } | .Phi | .Call { .. }
+        | .After { .. } | .Intrinsic { .. } | .Jump | .Branch | .Switch { .. } | .JumpTo | .Return | .Stop => .None,
+    }
+}
+
+/// The value of a Const or Wide operation, or .None for anything else.
+pub fn Func.constant_value(f: Func, op: OpId) -> Option<Bits> {
+    let i = op.raw.to_u64()
+    if i >= f.ops.len() { return .None }
+    match f.ops[i].kind {
+        .Const { value } => .Some(Bits.from_u64(value, f.ops[i].bits)),
+        .Wide { index } => {
+            if index.to_u64() >= f.wide.len() { return .None }
+            .Some(Bits.from_words(f.wide[index.to_u64()], f.ops[i].bits))
+        },
+        _ => .None,
+    }
+}
+
+/// The kind that stands for this value: Const, or Wide with its words added to the function. The operation that
+/// gets it has value.width bits.
+pub fn Func.constant_kind(mut f: Func, value: Bits) -> Kind {
+    if value.width <= 64 { return .Const { value: value.words[0] } }
+    let words = [value.words[i] for i in 0..words_for(value.width)]
+    f.wide.push(move words)
+    .Wide { index: (f.wide.len() - 1).to_u32() }
+}

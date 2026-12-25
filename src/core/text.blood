@@ -1,0 +1,727 @@
+namespace core
+
+// A readable form of a Func, for tests and for looking at what a pass did. core.show writes it and core.parse
+// reads it; everything a Func holds can be written.
+//
+// One thing to a line. "//" starts a comment that runs to the end of the line. Blank lines and indentation mean
+// nothing. [x] is optional, x... is any number of x.
+//
+//   func ADDR ssa|machine                      first
+//     signature SIG
+//     slot OFFSET SIZE                         a Slot; OFFSET is signed, as in frame
+//     range ADDR SIZE
+//     warning ADDR "TEXT"                      \" \\ \n \t \xHH
+//     source N = ADDR...                       the set that @N names; set 0 is empty and needs no line
+//     spare call#N CALL                        an entry of a side table that no operation uses
+//     spare intrinsic#N INTRINSIC
+//     spare switch#N VALUE...
+//     spare wide#N WORD...
+//   bN: [start=ADDR] [preds bM...] [succs bM...] [handler bM]
+//     [vN[:BITS] =] OP [@N]
+//
+// Blocks are numbered 0 to n - 1 and may be named before they appear; b0 is the first. preds is only needed when the
+// order differs from "for each block in order, for each of its targets", and succs when it differs from the targets
+// written on the block's ending.
+//
+// vN is the operation with OpId N. An operation that makes a value is written vN:BITS = ..., one that makes none
+// needs no name, unless something uses it (after) or its id is not the next free one. An operation without a name
+// gets the smallest id above the one of the line before that no line names.
+//
+//   ADDR      0x401136, fs:0x28, gs:0x28, s5:0x10
+//   LOC       a register name (rax, edi, zf, xmm0), or loc(OFFSET, BITS)
+//   CARRIER   LOC:BITS, or stack+OFFSET:BITS
+//   SIG       (CARRIER, ... [, ...]) [-> CARRIER] [noreturn] [library|debug|user] [kept(LOC...)]
+//             "..." means variadic; kept is Signature.kept, while keeps on a call is Call.preserved
+//   NUMBER    12, 0xff, or -1 (at the width of the operation)
+//
+// OP is one of:
+//   undefined
+//   const NUMBER                  at more than 64 bits it is a Wide
+//   global ADDR
+//   frame OFFSET
+//   param INDEX
+//   entry LOC
+//   get LOC
+//   put LOC vA
+//   not|neg|popcount|clz|ctz|bswap vA
+//   add|sub|mul|divu|divs|remu|rems|and|or|xor|shl|shr|sar|rol|ror vA vB
+//   divwideu|divwides|remwideu|remwides vA vB
+//   eq|ne|lessu|lessequ|lesss|lesseqs|uaddo|saddo|ssubo|umulo|smulo vA vB
+//   zext vA        sext vA        extract vA FROM        concat vHIGH vLOW        select vC vA vB
+//   load[.SPACE] vADDR            store[.SPACE] vADDR vVALUE          SPACE is fs, gs or s5
+//   phi vA vB...                  one for each pred, in order
+//   call TARGET [SIG] [[vA... [; vEXTRA...]]] [keeps(LOC...)]         TARGET is ADDR, import N, or vN (a value)
+//   after vCALL LOC
+//   intrinsic "NAME" [[vA...]] [reads(LOC...)] [writes(LOC...)] [reads_memory] [writes_memory] [may_not_return]
+//   jump bN
+//   branch vC bIFTRUE bIFFALSE
+//   switch vA [NUMBER bN, ...] bDEFAULT
+//   jumpto vA
+//   return [vA]
+//   stop
+//   dead
+//
+// call, intrinsic, switch and a wide const take the next free index of their side table in the order of the lines;
+// "call#3" names one.
+
+const UNARY_NAMES: [str; 6] = ["not", "neg", "popcount", "clz", "ctz", "bswap"]
+const BINARY_NAMES: [str; 15] = [
+    "add", "sub", "mul", "divu", "divs", "remu", "rems", "and", "or", "xor", "shl", "shr", "sar", "rol", "ror",
+]
+const COMPARE_NAMES: [str; 11] = [
+    "eq", "ne", "lessu", "lessequ", "lesss", "lesseqs", "uaddo", "saddo", "ssubo", "umulo", "smulo",
+]
+const WIDE_NAMES: [str; 4] = ["divwideu", "divwides", "remwideu", "remwides"]
+
+pub fn all_unary() -> [Unary; 6] {
+    [.Not, .Negate, .CountOnes, .LeadingZeros, .TrailingZeros, .ReverseBytes]
+}
+
+pub fn all_binary() -> [Binary; 15] {
+    [.Add, .Subtract, .Multiply, .DivideUnsigned, .DivideSigned, .RemainderUnsigned, .RemainderSigned,
+        .And, .Or, .Xor, .ShiftLeft, .ShiftRight, .ShiftRightSigned, .RotateLeft, .RotateRight]
+}
+
+pub fn all_compare() -> [Compare; 11] {
+    [.Equal, .NotEqual, .LessUnsigned, .LessEqualUnsigned, .LessSigned, .LessEqualSigned,
+        .AddOverflowsUnsigned, .AddOverflowsSigned, .SubtractOverflowsSigned,
+        .MultiplyOverflowsUnsigned, .MultiplyOverflowsSigned]
+}
+
+pub fn all_wide_divisions() -> [WideDivision; 4] {
+    [.QuotientUnsigned, .QuotientSigned, .RemainderUnsigned, .RemainderSigned]
+}
+
+pub fn unary_name(op: Unary) -> str {
+    let all = all_unary()
+    for i in 0..6u64 { if all[i] == op { return UNARY_NAMES[i].clone() } }
+    "?"
+}
+
+pub fn binary_name(op: Binary) -> str {
+    let all = all_binary()
+    for i in 0..15u64 { if all[i] == op { return BINARY_NAMES[i].clone() } }
+    "?"
+}
+
+pub fn compare_name(op: Compare) -> str {
+    let all = all_compare()
+    for i in 0..11u64 { if all[i] == op { return COMPARE_NAMES[i].clone() } }
+    "?"
+}
+
+pub fn wide_division_name(op: WideDivision) -> str {
+    let all = all_wide_divisions()
+    for i in 0..4u64 { if all[i] == op { return WIDE_NAMES[i].clone() } }
+    "?"
+}
+
+/// The kind that a name without operands of its own stands for: the arithmetic ones.
+fn arithmetic_named(name: view str) -> Option<Kind> {
+    for i in 0..6u64 { if UNARY_NAMES[i] == name { return .Some(.Unary { op: all_unary()[i] }) } }
+    for i in 0..15u64 { if BINARY_NAMES[i] == name { return .Some(.Binary { op: all_binary()[i] }) } }
+    for i in 0..11u64 { if COMPARE_NAMES[i] == name { return .Some(.Compare { op: all_compare()[i] }) } }
+    for i in 0..4u64 { if WIDE_NAMES[i] == name { return .Some(.DivideWide { op: all_wide_divisions()[i] }) } }
+    .None
+}
+
+/// Which numbers a reader takes without being told: those that no line names. `next(k)` is the first free number
+/// at or above k.
+struct FreeNumbers {
+    /// taken[k]: k is named. jump[k]: a number at or above k to look at next.
+    taken: Vec<bool>
+    jump: Vec<u64>
+}
+
+fn FreeNumbers.new(size: u64) -> FreeNumbers {
+    FreeNumbers { taken: Vec.filled(size, false), jump: [i + 1 for i in 0..size] }
+}
+
+fn FreeNumbers.take(mut n: FreeNumbers, k: u64) {
+    if k < n.taken.len() { n.taken[k] = true }
+}
+
+fn FreeNumbers.next(mut n: FreeNumbers, k: u64) -> u64 {
+    let at = k
+    while at < n.taken.len() && n.taken[at] { at = n.jump[at] }
+    // Shorten the way for the next time.
+    let back = k
+    while back < n.taken.len() && n.taken[back] && n.jump[back] < at {
+        let further = n.jump[back]
+        n.jump[back] = at
+        back = further
+    }
+    at
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Writing.
+
+/// The names and indexes that have to be written, worked out before the text is.
+struct Naming {
+    /// Operation i is written with its name.
+    op: Vec<bool>
+    /// For each side table, whether entry i is written with its index, and whether an operation uses it.
+    calls: Marks
+    switches: Marks
+    wide: Marks
+    intrinsics: Marks
+}
+
+struct Marks { named: Vec<bool>, used: Vec<bool> }
+
+fn Marks.new(n: u64) -> Marks { Marks { named: Vec.filled(n, false), used: Vec.filled(n, false) } }
+
+fn Marks.use_once(mut m: Marks, i: u64) {
+    if i < m.used.len() {
+        if m.used[i] { m.named[i] = true }
+        m.used[i] = true
+    }
+}
+
+/// Which table an operation refers to, and where.
+fn side_entry(kind: Kind) -> Option<(u64, u64)> {
+    match kind {
+        .Call { index } => .Some((0, index.to_u64())),
+        .Switch { index } => .Some((1, index.to_u64())),
+        .Wide { index } => .Some((2, index.to_u64())),
+        .Intrinsic { index } => .Some((3, index.to_u64())),
+        _ => .None,
+    }
+}
+
+fn naming(f: Func) -> Naming {
+    let n = f.ops.len()
+    let out = Naming {
+        op: Vec.filled(n, false),
+        calls: Marks.new(f.calls.len()), switches: Marks.new(f.switches.len()),
+        wide: Marks.new(f.wide.len()), intrinsics: Marks.new(f.intrinsics.len()),
+    }
+    for b in f.blocks {
+        for id in b.ops {
+            let i = id.raw.to_u64()
+            if i >= n { continue }
+            if f.ops[i].bits > 0 { out.op[i] = true }
+            for a in f.ops[i].args {
+                if a.raw.to_u64() < n { out.op[a.raw.to_u64()] = true }
+            }
+            if side_entry(f.ops[i].kind) is .Some(entry) {
+                match entry.0 {
+                    0 => out.calls.use_once(entry.1),
+                    1 => out.switches.use_once(entry.1),
+                    2 => out.wide.use_once(entry.1),
+                    _ => out.intrinsics.use_once(entry.1),
+                }
+            }
+        }
+    }
+    name_what_is_not_implied(f, mut out)
+    out
+}
+
+/// Add a name wherever a reader would not arrive at the right number on its own.
+fn name_what_is_not_implied(f: Func, mut out: Naming) {
+    let free = FreeNumbers.new(f.ops.len())
+    for i in 0..f.ops.len() { if out.op[i] { free.take(i) } }
+    let next: u64 = 0
+    let tables = [FreeNumbers.new(f.calls.len()), FreeNumbers.new(f.switches.len()), FreeNumbers.new(f.wide.len()),
+        FreeNumbers.new(f.intrinsics.len())]
+    let lasts = [0u64; 4]
+    mark_explicit(mut tables[0], out.calls)
+    mark_explicit(mut tables[1], out.switches)
+    mark_explicit(mut tables[2], out.wide)
+    mark_explicit(mut tables[3], out.intrinsics)
+    for b in f.blocks {
+        for id in b.ops {
+            let i = id.raw.to_u64()
+            if i >= f.ops.len() { continue }
+            if !out.op[i] && free.next(next) != i { out.op[i] = true }
+            free.take(i)
+            next = i + 1
+            if side_entry(f.ops[i].kind) is .Some(entry) {
+                let (t, k) = entry
+                let named = match t {
+                    0 => k < out.calls.named.len() && out.calls.named[k],
+                    1 => k < out.switches.named.len() && out.switches.named[k],
+                    2 => k < out.wide.named.len() && out.wide.named[k],
+                    _ => k < out.intrinsics.named.len() && out.intrinsics.named[k],
+                }
+                if !named && tables[t].next(lasts[t]) != k {
+                    match t {
+                        0 => if k < out.calls.named.len() { out.calls.named[k] = true },
+                        1 => if k < out.switches.named.len() { out.switches.named[k] = true },
+                        2 => if k < out.wide.named.len() { out.wide.named[k] = true },
+                        _ => if k < out.intrinsics.named.len() { out.intrinsics.named[k] = true },
+                    }
+                }
+                tables[t].take(k)
+                lasts[t] = k + 1
+            }
+        }
+    }
+}
+
+/// The entries that are named whatever the order: unused ones (spare lines) and those used twice.
+fn mark_explicit(mut free: FreeNumbers, m: Marks) {
+    for i in 0..m.used.len() {
+        if m.named[i] || !m.used[i] { free.take(i) }
+    }
+}
+
+/// The text of a function. A broken one is written as far as it can be, but then core.parse may refuse the text.
+pub fn show(f: Func, arch: Arch) -> str {
+    let names = naming(f)
+    let out = "func "
+    push_addr(mut out, f.entry)
+    out.push(if f.stage is .Ssa { " ssa\n" } else { " machine\n" })
+    show_header(mut out, f, arch, names)
+    let derived_preds = preds_from(f, [f.blocks[b].succs.clone() for b in 0..f.blocks.len()])
+    for b in 0..f.blocks.len() {
+        show_block_line(mut out, f, b, derived_preds[b])
+        for id in f.blocks[b].ops { show_op(mut out, f, arch, names, b, id) }
+    }
+    out
+}
+
+/// For each block, the blocks that name it as a target, in the order of the blocks and of their targets.
+fn preds_from(f: Func, succs: Vec<Vec<BlockId>>) -> Vec<Vec<BlockId>> {
+    let preds: Vec<Vec<BlockId>> = [[] for _ in 0..f.blocks.len()]
+    for b in 0..succs.len() {
+        for s in succs[b] {
+            if s.raw.to_u64() < preds.len() { preds[s.raw.to_u64()].push(BlockId.of(b)) }
+        }
+    }
+    preds
+}
+
+fn show_header(mut out: str, f: Func, arch: Arch, names: Naming) {
+    if f.signature is .Some(sig) {
+        out.push("  signature ")
+        push_signature(mut out, sig, arch)
+        out.push("\n")
+    }
+    for s in f.slots {
+        out.push("  slot ${s.offset} ${s.size}\n")
+    }
+    for r in f.ranges {
+        out.push("  range ")
+        push_addr(mut out, r.start)
+        out.push(" ${r.size}\n")
+    }
+    for w in f.warnings {
+        out.push("  warning ")
+        push_addr(mut out, w.at)
+        out.push(" ")
+        push_quoted(mut out, w.text)
+        out.push("\n")
+    }
+    for i in 0..f.sources.len() {
+        if i == 0 && f.sources[0].is_empty() { continue }
+        out.push("  source $i =")
+        for a in f.sources[i] {
+            out.push(" ")
+            push_addr(mut out, a)
+        }
+        out.push("\n")
+    }
+    show_spares(mut out, f, arch, names)
+}
+
+fn show_spares(mut out: str, f: Func, arch: Arch, names: Naming) {
+    for i in 0..f.calls.len() {
+        if names.calls.used[i] { continue }
+        out.push("  spare call#$i ")
+        push_call(mut out, f.calls[i], arch, [])
+        out.push("\n")
+    }
+    for i in 0..f.intrinsics.len() {
+        if names.intrinsics.used[i] { continue }
+        out.push("  spare intrinsic#$i ")
+        push_intrinsic(mut out, f.intrinsics[i], arch, [])
+        out.push("\n")
+    }
+    for i in 0..f.switches.len() {
+        if names.switches.used[i] { continue }
+        out.push("  spare switch#$i")
+        for v in f.switches[i] {
+            out.push(" ")
+            push_number(mut out, v)
+        }
+        out.push("\n")
+    }
+    for i in 0..f.wide.len() {
+        if names.wide.used[i] { continue }
+        out.push("  spare wide#$i")
+        for v in f.wide[i] {
+            out.push(" ")
+            push_number(mut out, v)
+        }
+        out.push("\n")
+    }
+}
+
+/// The targets that the ending of a block is written with.
+fn written_targets(f: Func, b: u64) -> Vec<BlockId> {
+    let ops = f.blocks[b].ops.len()
+    for k in 0..ops {
+        let id = f.blocks[b].ops[ops - 1 - k].raw.to_u64()
+        if id >= f.ops.len() || !ends_block(f.ops[id].kind) { continue }
+        let n = f.blocks[b].succs.len()
+        match f.ops[id].kind {
+            .Jump | .Branch => return f.blocks[b].succs.clone(),
+            .Switch { index } => {
+                if index.to_u64() >= f.switches.len() || n < f.switches[index.to_u64()].len() { return [] }
+                return f.blocks[b].succs.clone()
+            },
+            _ => return [],
+        }
+    }
+    []
+}
+
+/// Whether an operation ends a block.
+pub fn ends_block(kind: Kind) -> bool {
+    match kind {
+        .Jump | .Branch | .Switch { .. } | .JumpTo | .Return | .Stop => true,
+        .Dead | .Undefined | .Const { .. } | .Wide { .. } | .Global { .. } | .Frame { .. } | .Param { .. }
+        | .Entry { .. } | .Get { .. } | .Put { .. } | .Unary { .. } | .Binary { .. } | .DivideWide { .. }
+        | .Compare { .. } | .ZeroExtend | .SignExtend | .Extract { .. } | .Concat | .Select | .Load { .. }
+        | .Store { .. } | .Phi | .Call { .. } | .After { .. } | .Intrinsic { .. } => false,
+    }
+}
+
+fn show_block_line(mut out: str, f: Func, b: u64, derived: Vec<BlockId>) {
+    out.push("b$b:")
+    if f.blocks[b].start is .Some(a) {
+        out.push(" start=")
+        push_addr(mut out, a)
+    }
+    let preds = f.blocks[b].preds
+    // Written where phis depend on the order, so that a reader sees it, and where a reader could not work it out.
+    if preds.len() >= 2 || preds != derived {
+        out.push(" preds")
+        for p in preds { out.push(" b${p.raw}") }
+    }
+    if f.blocks[b].succs != written_targets(f, b) {
+        out.push(" succs")
+        for s in f.blocks[b].succs { out.push(" b${s.raw}") }
+    }
+    if f.blocks[b].handler is .Some(h) { out.push(" handler b${h.raw}") }
+    out.push("\n")
+}
+
+fn show_op(mut out: str, f: Func, arch: Arch, names: Naming, b: u64, id: OpId) {
+    let i = id.raw.to_u64()
+    if i >= f.ops.len() {
+        out.push("  // there is no operation v$i\n")
+        return
+    }
+    out.push("  ")
+    let op = f.ops[i]
+    if names.op[i] {
+        out.push("v$i")
+        if op.bits > 0 { out.push(":${op.bits}") }
+        out.push(" = ")
+    }
+    show_kind(mut out, f, arch, names, b, i)
+    if op.source.raw != 0 { out.push(" @${op.source.raw}") }
+    out.push("\n")
+}
+
+fn show_kind(mut out: str, f: Func, arch: Arch, names: Naming, b: u64, i: u64) {
+    let op = f.ops[i]
+    let args = op.args
+    match op.kind {
+        .Dead => out.push("dead"),
+        .Undefined => out.push("undefined"),
+        .Const { value } => {
+            out.push("const ")
+            push_number(mut out, value)
+        },
+        .Wide { index } => show_wide(mut out, f, names, index.to_u64()),
+        .Global { at } => {
+            out.push("global ")
+            push_addr(mut out, at)
+        },
+        .Frame { offset } => out.push("frame $offset"),
+        .Param { index } => out.push("param $index"),
+        .Entry { loc } => {
+            out.push("entry ")
+            push_loc(mut out, loc, arch)
+        },
+        .Get { loc } => {
+            out.push("get ")
+            push_loc(mut out, loc, arch)
+        },
+        .Put { loc } => {
+            out.push("put ")
+            push_loc(mut out, loc, arch)
+        },
+        .Unary { op: u } => out.push(unary_name(u)),
+        .Binary { op: o } => out.push(binary_name(o)),
+        .DivideWide { op: o } => out.push(wide_division_name(o)),
+        .Compare { op: c } => out.push(compare_name(c)),
+        .ZeroExtend => out.push("zext"),
+        .SignExtend => out.push("sext"),
+        .Extract { .. } => out.push("extract"),
+        .Concat => out.push("concat"),
+        .Select => out.push("select"),
+        .Load { space } => {
+            out.push("load")
+            push_space_suffix(mut out, space)
+        },
+        .Store { space } => {
+            out.push("store")
+            push_space_suffix(mut out, space)
+        },
+        .Phi => out.push("phi"),
+        .Call { index } => return show_call(mut out, f, arch, names, index.to_u64(), args),
+        .After { loc } => {
+            out.push("after")
+            push_values(mut out, args)
+            out.push(" ")
+            push_loc(mut out, loc, arch)
+            return
+        },
+        .Intrinsic { index } => {
+            let k = index.to_u64()
+            out.push("intrinsic")
+            if k >= f.intrinsics.len() {
+                out.push("#$k ?")
+                return
+            }
+            if names.intrinsics.named[k] { out.push("#$k") }
+            out.push(" ")
+            push_intrinsic(mut out, f.intrinsics[k], arch, args)
+            return
+        },
+        .Switch { index } => return show_switch(mut out, f, names, b, index.to_u64(), args),
+        .Jump => out.push("jump"),
+        .Branch => out.push("branch"),
+        .JumpTo => out.push("jumpto"),
+        .Return => out.push("return"),
+        .Stop => out.push("stop"),
+    }
+    push_values(mut out, args)
+    if op.kind is .Extract { from } { out.push(" $from") }
+    if op.kind is .Jump | .Branch {
+        for s in f.blocks[b].succs { out.push(" b${s.raw}") }
+    }
+}
+
+fn show_wide(mut out: str, f: Func, names: Naming, k: u64) {
+    out.push("const")
+    if k >= f.wide.len() {
+        out.push("#$k ?")
+        return
+    }
+    if names.wide.named[k] { out.push("#$k") }
+    out.push(" ")
+    push_words(mut out, f.wide[k])
+}
+
+fn show_call(mut out: str, f: Func, arch: Arch, names: Naming, k: u64, args: [OpId]) {
+    out.push("call")
+    if k >= f.calls.len() {
+        out.push("#$k ?")
+        return
+    }
+    if names.calls.named[k] { out.push("#$k") }
+    out.push(" ")
+    push_call(mut out, f.calls[k], arch, args)
+}
+
+fn show_switch(mut out: str, f: Func, names: Naming, b: u64, k: u64, args: [OpId]) {
+    out.push("switch")
+    if k >= f.switches.len() {
+        out.push("#$k ?")
+        return
+    }
+    if names.switches.named[k] { out.push("#$k") }
+    push_values(mut out, args)
+    let values = f.switches[k]
+    let succs = f.blocks[b].succs
+    let targets = succs.len() >= values.len()
+    out.push(" [")
+    for n in 0..values.len() {
+        if n > 0 { out.push(", ") }
+        push_number(mut out, values[n])
+        if targets { out.push(" b${succs[n].raw}") }
+    }
+    out.push("]")
+    if targets {
+        for n in values.len()..succs.len() { out.push(" b${succs[n].raw}") }
+    }
+}
+
+fn push_values(mut out: str, args: [OpId]) {
+    for a in args { out.push(" v${a.raw}") }
+}
+
+/// The part of a call after "call": the target, the signature, the operands and what is kept.
+fn push_call(mut out: str, c: Call, arch: Arch, args: [OpId]) {
+    let first: u64 = 0
+    match c.to {
+        .Function { at } => push_addr(mut out, at),
+        .Import { index } => out.push("import $index"),
+        .Value => {
+            if args.is_empty() { out.push("?") } else { out.push("v${args[0].raw}") }
+            first = 1
+        },
+    }
+    if c.signature is .Some(sig) {
+        out.push(" ")
+        push_signature(mut out, sig, arch)
+    }
+    if args.len() > first || c.extra > 0 {
+        out.push(" [")
+        let rest = args.len() - std.num.min(first, args.len())
+        let fixed = rest - std.num.min(c.extra.to_u64(), rest)
+        for n in 0..rest {
+            if n == fixed { out.push(if n > 0 { "; " } else { ";" }) } else if n > 0 { out.push(" ") }
+            out.push("v${args[first + n].raw}")
+        }
+        out.push("]")
+        // Only a broken function claims more extra operands than it has.
+        if c.extra.to_u64() > rest { out.push(" extra ${c.extra}") }
+    }
+    if !c.preserved.is_empty() {
+        out.push(" ")
+        push_locs(mut out, "keeps", c.preserved, arch)
+    }
+}
+
+fn push_intrinsic(mut out: str, n: Intrinsic, arch: Arch, args: [OpId]) {
+    push_quoted(mut out, n.name)
+    if !args.is_empty() {
+        out.push(" [")
+        for i in 0..args.len() {
+            if i > 0 { out.push(" ") }
+            out.push("v${args[i].raw}")
+        }
+        out.push("]")
+    }
+    if !n.reads.is_empty() {
+        out.push(" ")
+        push_locs(mut out, "reads", n.reads, arch)
+    }
+    if !n.writes.is_empty() {
+        out.push(" ")
+        push_locs(mut out, "writes", n.writes, arch)
+    }
+    if n.reads_memory { out.push(" reads_memory") }
+    if n.writes_memory { out.push(" writes_memory") }
+    if n.may_not_return { out.push(" may_not_return") }
+}
+
+fn push_locs(mut out: str, word: view str, locs: Vec<Loc>, arch: Arch) {
+    out.push(word)
+    out.push("(")
+    for i in 0..locs.len() {
+        if i > 0 { out.push(", ") }
+        push_loc(mut out, locs[i], arch)
+    }
+    out.push(")")
+}
+
+fn push_loc(mut out: str, l: Loc, arch: Arch) {
+    match arch.register_name(l) {
+        .Some(name) => out.push(name),
+        .None => out.push("loc(${l.offset}, ${l.bits})"),
+    }
+}
+
+fn push_carrier(mut out: str, c: Carrier, arch: Arch) {
+    match c.place {
+        .Register { loc } => push_loc(mut out, loc, arch),
+        .Stack { offset } => out.push("stack+$offset"),
+    }
+    out.push(":${c.bits}")
+}
+
+fn push_signature(mut out: str, s: Signature, arch: Arch) {
+    out.push("(")
+    for i in 0..s.params.len() {
+        if i > 0 { out.push(", ") }
+        push_carrier(mut out, s.params[i], arch)
+    }
+    if s.variadic { out.push(if s.params.is_empty() { "..." } else { ", ..." }) }
+    out.push(")")
+    if s.result is .Some(c) {
+        out.push(" -> ")
+        push_carrier(mut out, c, arch)
+    }
+    if s.stops { out.push(" noreturn") }
+    match s.origin {
+        .Inferred => {},
+        .Library => out.push(" library"),
+        .Debug => out.push(" debug"),
+        .User => out.push(" user"),
+    }
+    if !s.kept.is_empty() {
+        out.push(" ")
+        push_locs(mut out, "kept", s.kept, arch)
+    }
+}
+
+fn push_space_suffix(mut out: str, space: u16) {
+    if space == MEMORY { return }
+    out.push(".")
+    push_space(mut out, space)
+}
+
+fn push_space(mut out: str, space: u16) {
+    if space == FS { out.push("fs") } else if space == GS { out.push("gs") } else { out.push("s$space") }
+}
+
+pub fn push_addr(mut out: str, a: Addr) {
+    if a.space != MEMORY {
+        push_space(mut out, a.space)
+        out.push(":")
+    }
+    out.push(Bits.from_u64(a.offset, 64).hex())
+}
+
+/// Small numbers in decimal, others in hexadecimal.
+fn push_number(mut out: str, v: u64) {
+    if v < 4096 { out.push("$v") } else { out.push(Bits.from_u64(v, 64).hex()) }
+}
+
+/// The words of a wide constant as one hexadecimal number.
+fn push_words(mut out: str, words: Vec<u64>) {
+    let n = words.len()
+    while n > 1 && words[n - 1] == 0 { n -= 1 }
+    if n == 0 {
+        out.push("0x0")
+        return
+    }
+    out.push(Bits.from_u64(words[n - 1], 64).hex())
+    for k in 1..n {
+        let w = words[n - 1 - k]
+        for d in 0..16u64 {
+            out.push_byte(hex_digit((w >> (60 - 4 * d)) & 15))
+        }
+    }
+}
+
+fn push_quoted(mut out: str, text: str) {
+    out.push("\"")
+    for v: u32 in text.chars() {
+        if v == 34 {
+            out.push("\\\"")
+        } else if v == 92 {
+            out.push("\\\\")
+        } else if v == 10 {
+            out.push("\\n")
+        } else if v == 9 {
+            out.push("\\t")
+        } else if v < 32 || v == 127 {
+            out.push("\\x")
+            out.push_byte(hex_digit((v.to_u64() >> 4) & 15))
+            out.push_byte(hex_digit(v.to_u64() & 15))
+        } else {
+            out.push_scalar(v)
+        }
+    }
+    out.push("\"")
+}

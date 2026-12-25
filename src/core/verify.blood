@@ -1,0 +1,718 @@
+namespace core
+
+// Every rule of the IR, as written in ir.blood. Nothing here may trap however broken the function is: an index is
+// looked at before it is used, and no sum of two numbers from the function can overflow.
+
+/// Enough to find the fault; a broken function must not make a report without end.
+const MOST_PROBLEMS: u64 = 100
+
+struct Checker {
+    out: Vec<str>
+    /// Operation i stands in a block, at this position in its list.
+    placed: Vec<bool>
+    position: Vec<u64>
+    pointer_bits: u16
+    register_bytes: u64
+}
+
+fn Checker.report(mut c: Checker, move message: str) {
+    if c.out.len() < MOST_PROBLEMS { c.out.push(message) }
+}
+
+/// What is wrong with a function, one message for each fault. Empty: the function keeps every rule.
+pub fn verify(f: Func, arch: Arch) -> Vec<str> {
+    let n = f.ops.len()
+    let c = Checker {
+        out: [], placed: Vec.filled(n, false), position: Vec.filled(n, 0),
+        pointer_bits: arch.pointer_bits, register_bytes: arch.register_bytes.to_u64(),
+    }
+    if f.blocks.is_empty() {
+        c.report("the function has no block")
+        return c.out.clone()
+    }
+    check_tables(mut c, f)
+    check_placement(mut c, f)
+    check_edges(mut c, f)
+    for b in 0..f.blocks.len() { check_block(mut c, f, b) }
+    check_order(mut c, f)
+    c.out.clone()
+}
+
+fn loc_is_valid(c: Checker, l: Loc) -> bool {
+    let bits = l.bits.to_u64()
+    let sized = bits == 1 || (bits > 0 && bits <= 512 && bits % 8 == 0)
+    sized && l.offset.to_u64() + (bits + 7) / 8 <= c.register_bytes
+}
+
+fn check_signature(mut c: Checker, s: Signature, where_: view str) {
+    for i in 0..s.params.len() { check_carrier(mut c, s.params[i], where_) }
+    for l in s.kept {
+        if !loc_is_valid(c, l) { c.report("$where_: keeps no register at ${l.offset} with ${l.bits} bits") }
+    }
+    if s.result is .Some(r) {
+        check_carrier(mut c, r, where_)
+        if s.stops { c.report("$where_: a function that never returns has no result") }
+    }
+}
+
+fn check_carrier(mut c: Checker, carrier: Carrier, where_: view str) {
+    if carrier.bits == 0 || carrier.bits > WIDEST { c.report("$where_: an argument of ${carrier.bits} bits") }
+    if carrier.place is .Register { loc } {
+        if !loc_is_valid(c, loc) {
+            c.report("$where_: no register at ${loc.offset} with ${loc.bits} bits")
+        } else if carrier.bits > loc.bits {
+            c.report("$where_: ${carrier.bits} bits in a register of ${loc.bits}")
+        }
+    }
+}
+
+/// Everything beside the operations: the signature, slots, ranges and sources.
+fn check_tables(mut c: Checker, f: Func) {
+    if f.signature is .Some(s) { check_signature(mut c, s, "signature") }
+    if f.sources.is_empty() {
+        c.report("sources has no set 0")
+    } else if !f.sources[0].is_empty() {
+        c.report("source set 0 is not empty")
+    }
+    for i in 0..f.sources.len() {
+        for k in 1..std.num.max(f.sources[i].len(), 1) {
+            if k < f.sources[i].len() && !(f.sources[i][k - 1] < f.sources[i][k]) {
+                c.report("source set $i is not sorted or repeats an address")
+                break
+            }
+        }
+    }
+    for r in f.ranges {
+        if r.size != 0 && r.start.offset.wrapping_add(r.size - 1) < r.start.offset {
+            c.report("a range wraps around the end of its space")
+        }
+    }
+    check_slots(mut c, f)
+}
+
+fn check_slots(mut c: Checker, f: Func) {
+    // Offsets with the sign bit turned over sort as the signed numbers do.
+    let spans: Vec<(u64, u64)> = []
+    for s in f.slots {
+        let start = s.offset.to_u64() ^ (1u64 << 63)
+        if s.size == 0 || start.wrapping_add(s.size - 1) < start {
+            c.report("the slot at ${s.offset} has no size or wraps")
+            continue
+        }
+        spans.push((start, start + (s.size - 1)))
+    }
+    spans.sort_unstable_by { a, b => a.0.cmp(b.0) }
+    for i in 1..std.num.max(spans.len(), 1) {
+        if i < spans.len() && spans[i].0 <= spans[i - 1].1 { c.report("two slots overlap") }
+    }
+}
+
+/// Every operation is in one block once, or is Dead and in none.
+fn check_placement(mut c: Checker, f: Func) {
+    let n = f.ops.len()
+    for b in 0..f.blocks.len() {
+        for k in 0..f.blocks[b].ops.len() {
+            let i = f.blocks[b].ops[k].raw.to_u64()
+            if i >= n {
+                c.report("b$b: there is no operation v$i")
+                continue
+            }
+            if c.placed[i] {
+                c.report("b$b: v$i is in a block twice")
+                continue
+            }
+            c.placed[i] = true
+            c.position[i] = k
+            if f.ops[i].block.raw.to_u64() != b { c.report("b$b: v$i says it is in b${f.ops[i].block.raw}") }
+            if f.ops[i].kind is .Dead { c.report("b$b: v$i is dead and still in a block") }
+        }
+    }
+    for i in 0..n {
+        if !c.placed[i] && !(f.ops[i].kind is .Dead) { c.report("v$i is in no block and not dead") }
+    }
+}
+
+/// Whether succs and preds say the same, and whether the ending of each block fits them.
+fn check_edges(mut c: Checker, f: Func) {
+    let n = f.blocks.len()
+    // Each edge as one number, from both sides: sorted, the two lists must be the same.
+    let forward: Vec<u64> = []
+    let backward: Vec<u64> = []
+    for b in 0..n {
+        for s in f.blocks[b].succs {
+            if s.raw.to_u64() >= n {
+                c.report("b$b: there is no block b${s.raw}")
+            } else {
+                forward.push((b << 32) | s.raw.to_u64())
+            }
+        }
+        for p in f.blocks[b].preds {
+            if p.raw.to_u64() >= n {
+                c.report("b$b: there is no block b${p.raw}")
+            } else {
+                backward.push((p.raw.to_u64() << 32) | b)
+            }
+        }
+    }
+    forward.sort_unstable()
+    backward.sort_unstable()
+    if forward != backward { report_mismatch(mut c, forward, backward) }
+    if !f.blocks[0].preds.is_empty() { c.report("b0: something jumps to the first block") }
+    for b in 0..n {
+        if f.blocks[b].handler is .Some(h) { check_handler(mut c, f, b, h) }
+    }
+}
+
+fn report_mismatch(mut c: Checker, forward: Vec<u64>, backward: Vec<u64>) {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < forward.len() || j < backward.len() {
+        if i < forward.len() && j < backward.len() && forward[i] == backward[j] {
+            i += 1
+            j += 1
+        } else if j >= backward.len() || (i < forward.len() && forward[i] < backward[j]) {
+            c.report("b${forward[i] >> 32} goes to b${forward[i] & 0xffff_ffff}, which does not list it in preds")
+            i += 1
+        } else {
+            c.report("b${backward[j] & 0xffff_ffff} lists b${backward[j] >> 32} in preds, which does not go there")
+            j += 1
+        }
+    }
+}
+
+fn check_handler(mut c: Checker, f: Func, b: u64, h: BlockId) {
+    if h.raw.to_u64() >= f.blocks.len() {
+        c.report("b$b: there is no block b${h.raw}")
+        return
+    }
+    if f.blocks[b].succs.contains(h) { c.report("b$b: the handler is also a successor") }
+    if h.raw == 0 { c.report("b$b: the handler is the first block") }
+    let calls = false
+    for id in f.blocks[b].ops {
+        if id.raw.to_u64() < f.ops.len() && f.ops[id.raw.to_u64()].kind is .Call { .. } { calls = true }
+    }
+    if !calls { c.report("b$b: a handler, but no call that could throw") }
+    if f.warnings.is_empty() { c.report("b$b: a handler, but the function has no warning") }
+}
+
+/// The order of the operations inside a block, and each operation by itself.
+fn check_block(mut c: Checker, f: Func, b: u64) {
+    let count = f.blocks[b].ops.len()
+    if count == 0 {
+        c.report("b$b: the block is empty")
+        return
+    }
+    let past_phis = false
+    // The call that an After may follow.
+    let call: Option<u64> = .None
+    for k in 0..count {
+        let i = f.blocks[b].ops[k].raw.to_u64()
+        if i >= f.ops.len() { continue }
+        let kind = f.ops[i].kind
+        let ends = ends_block(kind)
+        if k + 1 == count && !ends { c.report("b$b: the block does not end in a jump, return or stop") }
+        if k + 1 < count && ends { c.report("b$b: v$i ends the block but is not last") }
+        if kind is .Phi {
+            if past_phis { c.report("b$b: v$i: a phi after other operations") }
+        } else {
+            past_phis = true
+        }
+        if kind is .Param { .. } | .Entry { .. } {
+            if b != 0 { c.report("b$b: v$i: only the first block has param and entry") }
+        }
+        if kind is .After { .. } {
+            check_after_place(mut c, f, b, i, call)
+        } else if kind is .Call { .. } | .Intrinsic { .. } {
+            call = .Some(i)
+        } else {
+            call = .None
+        }
+        if ends { check_successors(mut c, f, b, i) }
+        check_op(mut c, f, b, i)
+    }
+}
+
+fn check_after_place(mut c: Checker, f: Func, b: u64, i: u64, call: Option<u64>) {
+    let follows = match call {
+        .Some(at) => f.ops[i].args.len() == 1 && f.ops[i].args[0].raw.to_u64() == at,
+        .None => false,
+    }
+    if !follows { c.report("b$b: v$i: after does not stand directly after its call") }
+}
+
+fn check_successors(mut c: Checker, f: Func, b: u64, i: u64) {
+    let want: Option<u64> = match f.ops[i].kind {
+        .Jump => .Some(1),
+        .Branch => .Some(2),
+        .Switch { index } => if index.to_u64() < f.switches.len() {
+            .Some(f.switches[index.to_u64()].len() + 1)
+        } else {
+            .None
+        },
+        _ => .Some(0),
+    }
+    let have = f.blocks[b].succs.len()
+    if want is .Some(w) {
+        if w != have { c.report("b$b: v$i needs $w successors, the block has $have") }
+    }
+}
+
+/// The width of the value that operand k of operation i is. .None if there is none to be had, which is reported.
+fn operand(mut c: Checker, f: Func, b: u64, i: u64, k: u64) -> Option<u16> {
+    let a = f.ops[i].args[k].raw.to_u64()
+    if a >= f.ops.len() || !c.placed[a] {
+        c.report("b$b: v$i: operand v$a is no operation of the function")
+        return .None
+    }
+    if f.ops[a].bits == 0 {
+        c.report("b$b: v$i: operand v$a has no value")
+        return .None
+    }
+    .Some(f.ops[a].bits)
+}
+
+fn count_is(mut c: Checker, f: Func, b: u64, i: u64, want: u64) -> bool {
+    let have = f.ops[i].args.len()
+    if have != want { c.report("b$b: v$i: $have operands where $want belong") }
+    have == want
+}
+
+fn operand_is(mut c: Checker, f: Func, b: u64, i: u64, k: u64, bits: u16) {
+    if operand(mut c, f, b, i, k) is .Some(w) {
+        if w != bits { c.report("b$b: v$i: operand v${f.ops[i].args[k].raw} is $w bits wide, not $bits") }
+    }
+}
+
+/// The operands: exactly these widths.
+fn operands_are(mut c: Checker, f: Func, b: u64, i: u64, widths: [u16]) {
+    if !count_is(mut c, f, b, i, widths.len()) { return }
+    for k in 0..widths.len() { operand_is(mut c, f, b, i, k, widths[k]) }
+}
+
+fn makes(mut c: Checker, f: Func, b: u64, i: u64, bits: u16) {
+    if f.ops[i].bits != bits { c.report("b$b: v$i: ${f.ops[i].bits} bits wide, not $bits") }
+}
+
+fn makes_value(mut c: Checker, f: Func, b: u64, i: u64) {
+    let bits = f.ops[i].bits
+    if bits == 0 || bits > WIDEST { c.report("b$b: v$i: a value of $bits bits") }
+}
+
+fn check_op(mut c: Checker, f: Func, b: u64, i: u64) {
+    let bits = f.ops[i].bits
+    let pointer = c.pointer_bits
+    if f.ops[i].source.raw.to_u64() >= f.sources.len() { c.report("b$b: v$i: there is no source set") }
+    match f.ops[i].kind {
+        .Dead => {},
+        .Undefined => { makes_value(mut c, f, b, i); operands_are(mut c, f, b, i, []) },
+        .Const { value } => {
+            makes_value(mut c, f, b, i)
+            operands_are(mut c, f, b, i, [])
+            if bits > 64 {
+                c.report("b$b: v$i: a constant of more than 64 bits is a Wide")
+            } else if value & low_mask(bits) != value {
+                c.report("b$b: v$i: the constant $value does not fit $bits bits")
+            }
+        },
+        .Wide { index } => check_wide(mut c, f, b, i, index.to_u64()),
+        .Global { .. } | .Frame { .. } => { makes(mut c, f, b, i, pointer); operands_are(mut c, f, b, i, []) },
+        .Param { index } => check_param(mut c, f, b, i, index.to_u64()),
+        .Entry { loc } => check_register(mut c, f, b, i, loc, .Ssa),
+        .Get { loc } => check_register(mut c, f, b, i, loc, .Machine),
+        .Put { loc } => check_put(mut c, f, b, i, loc),
+        .Unary { op } => {
+            makes_value(mut c, f, b, i)
+            operands_are(mut c, f, b, i, [bits])
+            if op == .ReverseBytes && bits % 16 != 0 { c.report("b$b: v$i: bytes of a value of $bits bits") }
+        },
+        .Binary { .. } => { makes_value(mut c, f, b, i); operands_are(mut c, f, b, i, [bits, bits]) },
+        .DivideWide { .. } => {
+            makes_value(mut c, f, b, i)
+            if bits > WIDEST / 2 {
+                c.report("b$b: v$i: a double-width division of more than 256 bits")
+            } else {
+                operands_are(mut c, f, b, i, [bits * 2, bits])
+            }
+        },
+        .Compare { .. } => { makes(mut c, f, b, i, 1); check_compared(mut c, f, b, i) },
+        .ZeroExtend | .SignExtend => check_extension(mut c, f, b, i),
+        .Extract { from } => check_extract(mut c, f, b, i, from),
+        .Concat => check_concat(mut c, f, b, i),
+        .Select => { makes_value(mut c, f, b, i); operands_are(mut c, f, b, i, [1, bits, bits]) },
+        .Load { .. } => {
+            makes_value(mut c, f, b, i)
+            if bits % 8 != 0 { c.report("b$b: v$i: a load of $bits bits") }
+            operands_are(mut c, f, b, i, [pointer])
+        },
+        .Store { .. } => check_store(mut c, f, b, i),
+        .Phi => check_phi(mut c, f, b, i),
+        .Call { index } => check_call(mut c, f, b, i, index.to_u64()),
+        .After { loc } => check_after(mut c, f, b, i, loc),
+        .Intrinsic { index } => check_intrinsic(mut c, f, b, i, index.to_u64()),
+        .Jump | .Stop => { makes(mut c, f, b, i, 0); operands_are(mut c, f, b, i, []) },
+        .Branch => { makes(mut c, f, b, i, 0); operands_are(mut c, f, b, i, [1]) },
+        .Switch { index } => check_switch(mut c, f, b, i, index.to_u64()),
+        .JumpTo => { makes(mut c, f, b, i, 0); operands_are(mut c, f, b, i, [pointer]) },
+        .Return => check_return(mut c, f, b, i),
+    }
+}
+
+fn check_wide(mut c: Checker, f: Func, b: u64, i: u64, k: u64) {
+    let bits = f.ops[i].bits
+    operands_are(mut c, f, b, i, [])
+    if bits <= 64 || bits > WIDEST { c.report("b$b: v$i: a wide constant of $bits bits") }
+    if k >= f.wide.len() {
+        c.report("b$b: v$i: there is no wide constant $k")
+        return
+    }
+    let count = f.wide[k].len()
+    if count != words_for(std.num.min(bits, WIDEST)) {
+        c.report("b$b: v$i: $count words for $bits bits")
+    } else if bits % 64 != 0 && count > 0 && f.wide[k][count - 1] & low_mask(bits % 64) != f.wide[k][count - 1] {
+        c.report("b$b: v$i: the constant does not fit $bits bits")
+    }
+}
+
+fn check_stage(mut c: Checker, f: Func, b: u64, i: u64, only: Stage) {
+    let fits = match only {
+        .Ssa => f.stage is .Ssa,
+        .Machine => f.stage is .Machine,
+    }
+    if !fits {
+        let name = if f.stage is .Ssa { "ssa" } else { "machine" }
+        c.report("b$b: v$i: no such operation in stage $name")
+    }
+}
+
+fn check_param(mut c: Checker, f: Func, b: u64, i: u64, k: u64) {
+    check_stage(mut c, f, b, i, .Ssa)
+    operands_are(mut c, f, b, i, [])
+    let found: Option<u16> = .None
+    if f.signature is .Some(s) {
+        if k < s.params.len() { found = .Some(s.params[k].bits) }
+    }
+    match found {
+        .Some(w) => makes(mut c, f, b, i, w),
+        .None => c.report("b$b: v$i: the signature has no parameter $k"),
+    }
+}
+
+/// Entry and Get: a value of a register's width.
+fn check_register(mut c: Checker, f: Func, b: u64, i: u64, loc: Loc, only: Stage) {
+    check_stage(mut c, f, b, i, only)
+    operands_are(mut c, f, b, i, [])
+    if !loc_is_valid(c, loc) { c.report("b$b: v$i: no register at ${loc.offset} with ${loc.bits} bits") }
+    makes(mut c, f, b, i, loc.bits)
+}
+
+fn check_put(mut c: Checker, f: Func, b: u64, i: u64, loc: Loc) {
+    check_stage(mut c, f, b, i, .Machine)
+    makes(mut c, f, b, i, 0)
+    if !loc_is_valid(c, loc) { c.report("b$b: v$i: no register at ${loc.offset} with ${loc.bits} bits") }
+    operands_are(mut c, f, b, i, [loc.bits])
+}
+
+/// The two operands of a comparison: the same width, whatever it is.
+fn check_compared(mut c: Checker, f: Func, b: u64, i: u64) {
+    if !count_is(mut c, f, b, i, 2) { return }
+    if operand(mut c, f, b, i, 0) is .Some(w) { operand_is(mut c, f, b, i, 1, w) }
+}
+
+fn check_extension(mut c: Checker, f: Func, b: u64, i: u64) {
+    makes_value(mut c, f, b, i)
+    if !count_is(mut c, f, b, i, 1) { return }
+    if operand(mut c, f, b, i, 0) is .Some(w) {
+        if w >= f.ops[i].bits { c.report("b$b: v$i: an extension from $w to ${f.ops[i].bits} bits") }
+    }
+}
+
+fn check_extract(mut c: Checker, f: Func, b: u64, i: u64, from: u16) {
+    makes_value(mut c, f, b, i)
+    if !count_is(mut c, f, b, i, 1) { return }
+    if operand(mut c, f, b, i, 0) is .Some(w) {
+        if from.to_u32() + f.ops[i].bits.to_u32() > w.to_u32() {
+            c.report("b$b: v$i: ${f.ops[i].bits} bits from bit $from do not lie in $w bits")
+        }
+    }
+}
+
+fn check_concat(mut c: Checker, f: Func, b: u64, i: u64) {
+    makes_value(mut c, f, b, i)
+    if !count_is(mut c, f, b, i, 2) { return }
+    if operand(mut c, f, b, i, 0) is .Some(high) {
+        if operand(mut c, f, b, i, 1) is .Some(low) {
+            let sum = high.to_u32() + low.to_u32()
+            if sum != f.ops[i].bits.to_u32() { c.report("b$b: v$i: $high and $low bits make $sum") }
+        }
+    }
+}
+
+fn check_store(mut c: Checker, f: Func, b: u64, i: u64) {
+    makes(mut c, f, b, i, 0)
+    if !count_is(mut c, f, b, i, 2) { return }
+    operand_is(mut c, f, b, i, 0, c.pointer_bits)
+    if operand(mut c, f, b, i, 1) is .Some(w) {
+        if w % 8 != 0 { c.report("b$b: v$i: a store of $w bits") }
+    }
+}
+
+fn check_phi(mut c: Checker, f: Func, b: u64, i: u64) {
+    makes_value(mut c, f, b, i)
+    let preds = f.blocks[b].preds.len()
+    if preds == 0 { c.report("b$b: v$i: a phi in a block that nothing jumps to") }
+    if !count_is(mut c, f, b, i, preds) { return }
+    for k in 0..preds { operand_is(mut c, f, b, i, k, f.ops[i].bits) }
+}
+
+fn check_call(mut c: Checker, f: Func, b: u64, i: u64, k: u64) {
+    makes(mut c, f, b, i, 0)
+    if k >= f.calls.len() {
+        c.report("b$b: v$i: there is no call $k")
+        return
+    }
+    let target: u64 = if f.calls[k].to is .Value { 1 } else { 0 }
+    for l in f.calls[k].preserved {
+        if !loc_is_valid(c, l) { c.report("b$b: v$i: keeps no register at ${l.offset} with ${l.bits} bits") }
+    }
+    if target == 1 && !f.ops[i].args.is_empty() { operand_is(mut c, f, b, i, 0, c.pointer_bits) }
+    if f.stage is .Machine {
+        if !(f.calls[k].signature is .None) { c.report("b$b: v$i: a call has no signature in stage machine") }
+        if f.calls[k].extra != 0 { c.report("b$b: v$i: a call has no extra operands in stage machine") }
+        let _ = count_is(mut c, f, b, i, target)
+        return
+    }
+    if f.calls[k].signature is .Some(s) {
+        check_signature(mut c, s, "call")
+        if f.calls[k].extra != 0 && !s.variadic { c.report("b$b: v$i: extra operands, but not variadic") }
+        let fixed = s.params.len()
+        if !count_is(mut c, f, b, i, target + fixed + f.calls[k].extra.to_u64()) { return }
+        for n in 0..fixed { operand_is(mut c, f, b, i, target + n, s.params[n].bits) }
+        for n in target + fixed..f.ops[i].args.len() { let _ = operand(mut c, f, b, i, n) }
+    } else {
+        c.report("b$b: v$i: a call without a signature in stage ssa")
+    }
+}
+
+fn check_after(mut c: Checker, f: Func, b: u64, i: u64, loc: Loc) {
+    check_stage(mut c, f, b, i, .Ssa)
+    if !loc_is_valid(c, loc) { c.report("b$b: v$i: no register at ${loc.offset} with ${loc.bits} bits") }
+    makes(mut c, f, b, i, loc.bits)
+    if !count_is(mut c, f, b, i, 1) { return }
+    let a = f.ops[i].args[0].raw.to_u64()
+    if a >= f.ops.len() || !(f.ops[a].kind is .Call { .. } | .Intrinsic { .. }) {
+        c.report("b$b: v$i: after needs a call or an intrinsic, not v$a")
+    }
+}
+
+fn check_intrinsic(mut c: Checker, f: Func, b: u64, i: u64, k: u64) {
+    makes(mut c, f, b, i, 0)
+    if k >= f.intrinsics.len() {
+        c.report("b$b: v$i: there is no intrinsic $k")
+        return
+    }
+    for l in f.intrinsics[k].reads {
+        if !loc_is_valid(c, l) { c.report("b$b: v$i: reads no register") }
+    }
+    for l in f.intrinsics[k].writes {
+        if !loc_is_valid(c, l) { c.report("b$b: v$i: writes no register") }
+    }
+    if f.stage is .Machine {
+        let _ = count_is(mut c, f, b, i, 0)
+        return
+    }
+    let reads = f.intrinsics[k].reads.len()
+    if !count_is(mut c, f, b, i, reads) { return }
+    for n in 0..reads { operand_is(mut c, f, b, i, n, f.intrinsics[k].reads[n].bits) }
+}
+
+fn check_switch(mut c: Checker, f: Func, b: u64, i: u64, k: u64) {
+    makes(mut c, f, b, i, 0)
+    if k >= f.switches.len() {
+        c.report("b$b: v$i: there is no switch $k")
+        return
+    }
+    if !count_is(mut c, f, b, i, 1) { return }
+    if operand(mut c, f, b, i, 0) is .Some(w) {
+        if w > 64 {
+            c.report("b$b: v$i: a switch over $w bits")
+            return
+        }
+        let values = f.switches[k].clone()
+        values.sort_unstable()
+        for n in 0..values.len() {
+            if values[n] & low_mask(w) != values[n] { c.report("b$b: v$i: case ${values[n]} does not fit $w bits") }
+            if n > 0 && values[n] == values[n - 1] { c.report("b$b: v$i: case ${values[n]} stands twice") }
+        }
+    }
+}
+
+fn check_return(mut c: Checker, f: Func, b: u64, i: u64) {
+    makes(mut c, f, b, i, 0)
+    let result: Option<u16> = match f.signature {
+        .Some(s) => match s.result { .Some(r) => .Some(r.bits), .None => .None },
+        .None => .None,
+    }
+    if f.stage is .Ssa {
+        match result {
+            .Some(w) => operands_are(mut c, f, b, i, [w]),
+            .None => operands_are(mut c, f, b, i, []),
+        }
+    } else {
+        operands_are(mut c, f, b, i, [])
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Definitions before uses.
+
+/// The dominator tree of the blocks that can be reached, numbered so that one look answers whether a block is
+/// above another.
+struct Dominators {
+    reached: Vec<bool>
+    enter: Vec<u64>
+    leave: Vec<u64>
+}
+
+/// Whether every path to b goes through a, both reached.
+fn Dominators.covers(d: Dominators, a: u64, b: u64) -> bool {
+    d.reached[a] && d.enter[a] <= d.enter[b] && d.leave[b] <= d.leave[a]
+}
+
+/// Where a block can go, the handler included: a value that reaches a call's block reaches its handler too.
+fn flow_successors(f: Func, b: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in f.blocks[b].succs {
+        if s.raw.to_u64() < f.blocks.len() { out.push(s.raw.to_u64()) }
+    }
+    if f.blocks[b].handler is .Some(h) {
+        if h.raw.to_u64() < f.blocks.len() { out.push(h.raw.to_u64()) }
+    }
+    out
+}
+
+/// The blocks that can be reached from the first, each before its successors except around loops.
+fn reverse_postorder(succs: Vec<Vec<u64>>) -> Vec<u64> {
+    let seen = Vec.filled(succs.len(), false)
+    let order: Vec<u64> = []
+    let stack: Vec<(u64, u64)> = [(0, 0)]
+    seen[0] = true
+    while !stack.is_empty() {
+        let top = stack.len() - 1
+        let (b, k) = stack[top]
+        if k < succs[b].len() {
+            stack[top] = (b, k + 1)
+            let s = succs[b][k]
+            if !seen[s] {
+                seen[s] = true
+                stack.push((s, 0))
+            }
+        } else {
+            order.push(b)
+            let _ = stack.try_pop()
+        }
+    }
+    order.reverse()
+    order
+}
+
+/// The immediate dominator of each reached block (Cooper, Harvey and Kennedy), by place in the order.
+fn immediate_dominators(order: Vec<u64>, preds: Vec<Vec<u64>>, place: Vec<u64>) -> Vec<u64> {
+    let idom = Vec.filled(order.len(), u64.MAX)
+    idom[0] = 0
+    let changed = true
+    while changed {
+        changed = false
+        for k in 1..order.len() {
+            let new = u64.MAX
+            for p in preds[order[k]] {
+                let at = place[p]
+                if at == u64.MAX || idom[at] == u64.MAX { continue }
+                if new == u64.MAX {
+                    new = at
+                    continue
+                }
+                let (x, y) = (at, new)
+                while x != y {
+                    while x > y { x = idom[x] }
+                    while y > x { y = idom[y] }
+                }
+                new = x
+            }
+            if new != idom[k] {
+                idom[k] = new
+                changed = true
+            }
+        }
+    }
+    idom
+}
+
+fn dominators(f: Func) -> Dominators {
+    let n = f.blocks.len()
+    let succs = [flow_successors(f, b) for b in 0..n]
+    let order = reverse_postorder(succs)
+    let place = Vec.filled(n, u64.MAX)
+    for k in 0..order.len() { place[order[k]] = k }
+    let preds: Vec<Vec<u64>> = [[] for _ in 0..n]
+    for b in order {
+        for s in succs[b] { preds[s].push(b) }
+    }
+    let idom = immediate_dominators(order, preds, place)
+    let children: Vec<Vec<u64>> = [[] for _ in 0..order.len()]
+    for k in 1..order.len() {
+        if idom[k] < order.len() { children[idom[k]].push(k) }
+    }
+    let out = Dominators { reached: Vec.filled(n, false), enter: Vec.filled(n, 0), leave: Vec.filled(n, 0) }
+    let clock: u64 = 1
+    let stack: Vec<(u64, u64)> = [(0, 0)]
+    out.enter[0] = 0
+    out.reached[0] = true
+    while !stack.is_empty() {
+        let top = stack.len() - 1
+        let (k, next) = stack[top]
+        if next < children[k].len() {
+            stack[top] = (k, next + 1)
+            let child = children[k][next]
+            out.reached[order[child]] = true
+            out.enter[order[child]] = clock
+            clock += 1
+            stack.push((child, 0))
+        } else {
+            out.leave[order[k]] = clock
+            clock += 1
+            let _ = stack.try_pop()
+        }
+    }
+    out
+}
+
+/// Every value is made before it is used, on every path there.
+fn check_order(mut c: Checker, f: Func) {
+    let d = dominators(f)
+    for b in 0..f.blocks.len() {
+        if !d.reached[b] { continue }
+        for id in f.blocks[b].ops {
+            let i = id.raw.to_u64()
+            if i >= f.ops.len() { continue }
+            let phi = f.ops[i].kind is .Phi
+            for k in 0..f.ops[i].args.len() {
+                let a = f.ops[i].args[k].raw.to_u64()
+                if a >= f.ops.len() || !c.placed[a] { continue }
+                let at = f.ops[a].block.raw.to_u64()
+                if at >= f.blocks.len() { continue }
+                let early = if phi {
+                    // Operand k must have its value at the end of predecessor k.
+                    if k >= f.blocks[b].preds.len() { continue }
+                    let p = f.blocks[b].preds[k].raw.to_u64()
+                    if p >= f.blocks.len() || !d.reached[p] { continue }
+                    d.covers(at, p)
+                } else if at == b {
+                    c.position[a] < c.position[i]
+                } else {
+                    d.covers(at, b)
+                }
+                if !early { c.report("b$b: v$i: v$a is not made on every path to this use") }
+            }
+        }
+    }
+}

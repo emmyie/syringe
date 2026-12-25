@@ -1,0 +1,214 @@
+namespace core
+
+fn problems(text: view str) -> Vec<str> {
+    try { verify(parse(text, x86_64())?, x86_64()) } catch {
+        e => {
+            let message = "the test's text: line ${e.line}: ${e.message}"
+            assert message == ""
+            []
+        }
+    }
+}
+
+fn found(list: Vec<str>, needle: view str) -> bool {
+    for p in list { if std.text.contains(p, needle) { return true } }
+    false
+}
+
+/// The function has this fault (and whatever else follows from it).
+fn faulted(text: view str, needle: str) {
+    let list = problems(text)
+    let shown = ""
+    for p in list { shown.push("$p\n") }
+    let report = if found(list, needle) { "" } else { "no message with \"$needle\" in:\n$shown" }
+    assert report == ""
+}
+
+/// An ssa function whose one block is these lines and a return.
+fn one_block(lines: view str) -> str {
+    "func 0x10 ssa\n  signature (rdi:32, rsi:64) -> eax:32\nb0:\n  v0:32 = param 0\n  v1:64 = param 1\n${lines}\n  return v0\n"
+}
+
+fn clean(text: view str) {
+    let list = problems(text)
+    let shown = ""
+    for p in list { shown.push("$p\n") }
+    assert shown == ""
+}
+
+test "good functions have nothing to say" {
+    clean(one_block(""))
+    clean(one_block("  v2:64 = zext v0\n  v3:32 = extract v2 32\n  v4:64 = concat v0 v3\n  v5:1 = smulo v4 v2"))
+    clean(one_block("  v2:128 = concat v1 v1\n  v3:64 = divwides v2 v1\n  v4:8 = load v1\n  store v1 v2"))
+    clean(r#"func 0x10 machine
+b0:
+  v0:64 = get rax
+  v1:64 = load v0
+  put rbx v1
+  call 0x20 keeps(rbx)
+  intrinsic "cpuid" reads(rax) writes(rax, rbx)
+  v2:1 = get zf
+  branch v2 b1 b1
+b1: preds b0 b0
+  v3:64 = phi v1 v0
+  put rax v3
+  return
+"#)
+    clean(r#"func 0x10 ssa
+  signature (rdi:64) -> rax:64
+  slot -16 8
+b0:
+  v0:64 = param 0
+  v1:64 = entry rbx
+  jump b1
+b1: preds b0 b2
+  v2:64 = phi v0 v5
+  v3:64 = const 0
+  v4:1 = eq v2 v3
+  branch v4 b3 b2
+b2:
+  v5:64 = sub v2 v1
+  jump b1
+b3:
+  v6 = call 0x20 (rdi:64, ...) -> eax:32 [v2; v0 v4]
+  v7:32 = after v6 eax
+  v8:64 = after v6 rdx
+  v10 = intrinsic "syscall" [v8] reads(rax) writes(rax)
+  v9:64 = after v10 rax
+  return v9
+"#)
+}
+
+test "operands: their number and widths" {
+    faulted(one_block("  v2:32 = add v0"), "1 operands where 2 belong")
+    faulted(one_block("  v2:32 = add v0 v1"), "operand v1 is 64 bits wide, not 32")
+    faulted(one_block("  v2:64 = add v0 v0"), "not 64")
+    faulted(one_block("  v2:1 = eq v0 v1"), "operand v1 is 64 bits wide, not 32")
+    faulted(one_block("  v2:8 = eq v0 v0"), "8 bits wide, not 1")
+    faulted(one_block("  v2:32 = zext v0"), "an extension from 32 to 32 bits")
+    faulted(one_block("  v2:16 = sext v0"), "an extension from 32 to 16 bits")
+    faulted(one_block("  v2:32 = extract v1 33"), "do not lie in 64 bits")
+    faulted(one_block("  v2:64 = concat v0 v1"), "32 and 64 bits make 96")
+    faulted(one_block("  v2:32 = select v0 v0 v0"), "operand v0 is 32 bits wide, not 1")
+    faulted(one_block("  v2:12 = load v1"), "a load of 12 bits")
+    faulted(one_block("  v2:32 = load v0"), "operand v0 is 32 bits wide, not 64")
+    faulted(one_block("  v2:12 = const 1\n  store v1 v2"), "a store of 12 bits")
+    faulted(one_block("  v2:12 = const 1\n  v3:12 = bswap v2"), "bytes of a value of 12 bits")
+    faulted(one_block("  v2:4 = const 16"), "does not fit 4 bits")
+    faulted(one_block("  v2:128 = const#0 1\n  v3:8 = const#1 0x100"), "a wide constant of 8 bits")
+    faulted(one_block("  v2:100 = const 0x10000000000000000000000000"), "does not fit 100 bits")
+    faulted(one_block("  v2:64 = divwideu v1 v1"), "is 64 bits wide, not 128")
+    faulted(one_block("  v2:32 = frame -4"), "32 bits wide, not 64")
+    faulted(one_block("  v2:64 = param 0"), "64 bits wide, not 32")
+    faulted(one_block("  v2:32 = param 2"), "has no parameter 2")
+    faulted(one_block("  v2:32 = entry rax"), "32 bits wide, not 64")
+    faulted(one_block("  v2:12 = entry loc(0, 12)"), "no register")
+    faulted(one_block("  v2:64 = entry loc(99999, 64)"), "no register")
+    faulted(one_block("  v2:0 = const 1"), "a value of 0 bits")
+    faulted(one_block("  v2:600 = undefined"), "a value of 600 bits")
+    faulted(one_block("  v2:32 = add v0 v9"), "operand v9 is no operation")
+    faulted(one_block("  v2 = store v1 v0\n  v3:32 = add v0 v2"), "operand v2 has no value")
+}
+
+test "placement and endings" {
+    faulted("func 0x10 ssa\nb0:\n", "the block is empty")
+    faulted("func 0x10 ssa\nb0:\n  v0:8 = const 1\n", "does not end")
+    faulted("func 0x10 ssa\nb0:\n  stop\n  stop\n", "ends the block but is not last")
+    faulted("func 0x10 ssa\nb0:\n  jump b1\nb1:\n  v1:8 = const 1\n  v2:8 = phi v1\n  stop\n", "a phi after other operations")
+    faulted("func 0x10 ssa\n  signature (rdi:8)\nb0:\n  jump b1\nb1:\n  v0:8 = param 0\n  stop\n", "only the first block")
+    faulted("func 0x10 ssa\nb0:\n  v0:64 = phi\n  stop\n", "nothing jumps to")
+    faulted("func 0x10 ssa\nb0:\n  v0 = call 0x20 ()\n  v2:8 = const 1\n  v1:64 = after v0 rax\n  stop\n",
+        "does not stand directly after its call")
+    faulted("func 0x10 ssa\nb0:\n  v2:64 = const 1\n  v1:64 = after v2 rax\n  stop\n", "after needs a call")
+}
+
+test "stages" {
+    faulted("func 0x10 ssa\nb0:\n  v0:64 = get rax\n  stop\n", "no such operation in stage ssa")
+    faulted("func 0x10 ssa\nb0:\n  v0:64 = const 0\n  put rax v0\n  stop\n", "no such operation in stage ssa")
+    faulted("func 0x10 machine\nb0:\n  v0:64 = entry rax\n  stop\n", "no such operation in stage machine")
+    faulted("func 0x10 machine\nb0:\n  call 0x20 ()\n  stop\n", "no signature in stage machine")
+    faulted("func 0x10 machine\nb0:\n  v0:64 = const 0\n  call 0x20 [v0]\n  stop\n", "1 operands where 0 belong")
+    faulted("func 0x10 ssa\nb0:\n  call 0x20\n  stop\n", "without a signature in stage ssa")
+    faulted("func 0x10 ssa\nb0:\n  v0:64 = const 0\n  call 0x20 () [; v0]\n  stop\n", "not variadic")
+    faulted("func 0x10 ssa\nb0:\n  call 0x20 (rdi:8)\n  stop\n", "0 operands where 1 belong")
+    faulted("func 0x10 ssa\nb0:\n  v0:32 = const 0\n  v1 = call v0 ()\n  stop\n", "not 64")
+    faulted("func 0x10 ssa\n  signature () -> eax:32\nb0:\n  return\n", "0 operands where 1 belong")
+    faulted("func 0x10 ssa\nb0:\n  v0:32 = const 0\n  return v0\n", "1 operands where 0 belong")
+    faulted("func 0x10 machine\nb0:\n  v0:32 = const 0\n  return v0\n", "1 operands where 0 belong")
+}
+
+test "edges" {
+    faulted("func 0x10 ssa\nb0:\n  jump b0\n", "jumps to the first block")
+    faulted("func 0x10 ssa\nb0: succs b1 b1\n  jump\nb1:\n  stop\n", "needs 1 successors")
+    faulted("func 0x10 ssa\nb0:\n  jump b1\nb1: preds b0 b0\n  stop\n", "lists b0 in preds, which does not go there")
+    faulted("func 0x10 ssa\nb0:\n  v0:1 = const 0\n  branch v0 b1 b1\nb1: preds b0\n  stop\n",
+        "which does not list it in preds")
+    faulted("func 0x10 ssa\nb0:\n  v0:8 = const 0\n  switch v0 [1 b1, 2] b1\nb1:\n  stop\n", "needs 3 successors")
+    faulted("func 0x10 ssa\nb0:\n  v0:8 = const 0\n  switch v0 [1 b1, 1 b1] b1\nb1:\n  stop\n", "stands twice")
+    faulted("func 0x10 ssa\nb0:\n  v0:8 = const 0\n  switch v0 [256 b1] b1\nb1:\n  stop\n", "does not fit 8 bits")
+    faulted("func 0x10 ssa\nb0:\n  v0:128 = const 0\n  switch v0 [1 b1] b1\nb1:\n  stop\n", "a switch over 128 bits")
+    faulted("func 0x10 ssa\nb0: handler b1\n  v0 = call 0x20 ()\n  stop\nb1:\n  stop\n", "no warning")
+    faulted("func 0x10 ssa\n  warning 0x10 \"w\"\nb0: handler b1\n  stop\nb1:\n  stop\n", "no call that could throw")
+}
+
+test "a value is made before it is used" {
+    let head = "func 0x10 ssa\n  signature (rdi:1) -> eax:32\nb0:\n  v0:1 = param 0\n"
+    faulted("${head}  v1:32 = add v2 v2\n  v2:32 = const 1\n  return v1\n", "not made on every path")
+    faulted("${head}  v1:32 = add v1 v1\n  return v1\n", "not made on every path")
+    // Made on one arm only.
+    faulted("${head}  branch v0 b1 b2\nb1:\n  v1:32 = const 1\n  jump b2\nb2: preds b0 b1\n  return v1\n",
+        "not made on every path")
+    // The same value is fine as the phi's operand from that arm, and not from the other.
+    let arms = "${head}  v2:32 = const 2\n  branch v0 b1 b2\nb1:\n  v1:32 = const 1\n  jump b2\nb2: preds b0 b1\n"
+    clean("${arms}  v3:32 = phi v2 v1\n  return v3\n")
+    faulted("${arms}  v3:32 = phi v1 v2\n  return v3\n", "not made on every path")
+    // Around a loop: the latch's value reaches the phi but not the use before it on the way in.
+    let entry = "${head}  v4:32 = const 0\n  jump b1\nb1: preds b0 b1\n"
+    clean("${entry}  v1:32 = phi v4 v2\n  v2:32 = add v1 v1\n  branch v0 b1 b2\nb2:\n  return v2\n")
+    faulted("${entry}  v1:32 = add v2 v2\n  v2:32 = const 1\n  branch v0 b1 b2\nb2:\n  return v2\n",
+        "not made on every path")
+    // Nothing is asked of a block that cannot be reached, but nothing may take from it either.
+    clean("${head}  v1:32 = const 0\n  return v1\nb1:\n  v2:32 = add v3 v3\n  v3:32 = const 0\n  stop\n")
+    faulted("${head}  jump b2\nb1:\n  v1:32 = const 0\n  jump b2\nb2: preds b0 b1\n  return v1\n",
+        "not made on every path")
+}
+
+test "the side tables and the ops" {
+    clean("func 0x10 ssa\n  slot -16 8\n  slot -8 8\nb0:\n  stop\n")
+    faulted("func 0x10 ssa\n  slot -16 9\n  slot -8 8\nb0:\n  stop\n", "two slots overlap")
+    faulted("func 0x10 ssa\n  slot -16 0\nb0:\n  stop\n", "has no size")
+    faulted("func 0x10 ssa\n  slot 0x7fffffffffffffff 9\nb0:\n  stop\n", "has no size or wraps")
+    faulted("func 0x10 ssa\n  range 0xffffffffffffffff 2\nb0:\n  stop\n", "wraps around")
+    faulted("func 0x10 ssa\n  source 1 = 0x20 0x10\nb0:\n  stop @1\n", "not sorted")
+    faulted("func 0x10 ssa\n  source 0 = 0x10\nb0:\n  stop\n", "set 0 is not empty")
+    faulted("func 0x10 ssa\nb0:\n  stop @3\n", "there is no source set")
+
+    let f = Func.new(Addr.at(0))
+    assert found(verify(f, x86_64()), "no block")
+    let b = f.add_block(.None)
+    let stop = f.push(b, .Stop, 0, [], NO_SOURCE)
+    assert verify(f, x86_64()).is_empty()
+    f.blocks[0].ops.push(stop)
+    assert found(verify(f, x86_64()), "twice")
+    f.blocks[0].ops = [OpId.of(7)]
+    let list = verify(f, x86_64())
+    assert found(list, "there is no operation v7")
+    assert found(list, "in no block and not dead")
+    f.blocks[0].ops = [stop]
+    f.ops[0].kind = .Dead
+    assert found(verify(f, x86_64()), "dead and still in a block")
+    f.ops[0].kind = .Call { index: 3 }
+    assert found(verify(f, x86_64()), "there is no call 3")
+    f.ops[0].kind = .Switch { index: 3 }
+    assert found(verify(f, x86_64()), "there is no switch 3")
+    f.ops[0].kind = .Intrinsic { index: 3 }
+    assert found(verify(f, x86_64()), "there is no intrinsic 3")
+    f.ops[0].kind = .Wide { index: 3 }
+    assert found(verify(f, x86_64()), "there is no wide constant 3")
+}
+
+test "a report stays short" {
+    let text = "func 0x10 ssa\nb0:\n"
+    for _ in 0..500 { text.push("  stop\n") }
+    assert problems(text).len() == 100
+}
