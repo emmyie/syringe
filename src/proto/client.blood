@@ -1,0 +1,210 @@
+/// The client's side: find the host of a program or start it, ask, and collect messages. poll never waits, for a
+/// program with a frame loop; wait does, for the command line.
+namespace proto
+
+@derive(Eq, Show)
+pub enum State {
+    /// Looking for the host, or waiting for it to start. What is asked meanwhile is sent once it is there.
+    Starting
+    Connected
+    /// The connection is over. What was asked and not answered is lost, and so may be edits that were accepted
+    /// and never reported as on disk. restart looks for a host again.
+    Closed { why: str }
+}
+
+pub struct Client {
+    program: str
+    who: Author
+    launch: Vec<str>
+    phase: State
+    conn: Conn
+    queued: Vec<Request>
+    next_id: u64
+    began_ms: u64
+    spawned_ms: u64
+    host_pid: i64
+}
+
+/// A host that does not come up in this time is given up.
+priv const START_MS: u64 = 20000
+/// How long to wait after starting a host before starting another, if there is still none.
+priv const AGAIN_MS: u64 = 500
+
+/// launch is the command that starts a host, such as ["syringe"]; "host" and the program's path are added to it.
+/// With an empty launch nothing is started. Never waits.
+pub fn Client.start(program: str, who: Author, launch: Vec<str>) -> Client needs { Sys } {
+    let real: str = canonical(program) ?? program.clone()
+    let c = Client {
+        program: move real, who, launch: launch.clone(), phase: .Starting, conn: Conn.new(-1, 0),
+        queued: [], next_id: 1, began_ms: Sys.now_ms(), spawned_ms: 0, host_pid: 0,
+    }
+    let _ = c.poll()
+    c
+}
+
+pub fn Client.state(c: Client) -> State { c.phase.clone() }
+
+/// The socket, for a loop that sleeps in poll(2) until there is something to read. There is none while starting
+/// (call poll on a timer then), and it is another one after a restart.
+pub fn Client.fd(c: Client) -> Option<i32> {
+    if c.conn.fd >= 0 && !c.conn.closed { .Some(c.conn.fd) } else { .None }
+}
+
+/// Queue a question and send what can be sent now. The answer carries the number returned here.
+pub fn Client.ask(mut c: Client, move ask: Ask) -> u64 needs { Sys } {
+    let id = c.next_id
+    c.next_id += 1
+    let ask: Ask = match move ask {
+        // The host compares real paths, and only the client knows what a relative one is relative to.
+        .Open { path } => .Open { path: canonical(path) ?? path.clone() },
+        other => move other,
+    }
+    let request = Request { id, ask: move ask }
+    match c.phase {
+        .Connected => {
+            let _ = c.conn.send(request)
+            c.conn.flush()
+        }
+        .Starting => c.queued.push(move request),
+        .Closed { .. } => {}
+    }
+    id
+}
+
+/// Do what can be done without waiting and return the messages that have arrived.
+pub fn Client.poll(mut c: Client) -> Vec<Message> needs { Sys } {
+    let got: Vec<Message> = []
+    if c.host_pid > 0 && Sys.reap(c.host_pid) == 1 { c.host_pid = 0 }
+    match c.phase {
+        .Starting => c.advance(),
+        .Connected => {}
+        .Closed { .. } => return got
+    }
+    if c.phase == State.Connected {
+        c.conn.flush()
+        c.conn.fill(16777216)
+        while true {
+            let next: Take<Message> = c.conn.take()
+            match move next {
+                .Got(m) => got.push(move m),
+                .More => {
+                    if c.conn.closed { c.fail_with("the host ended") }
+                    break
+                }
+                .Bad(why) => {
+                    c.fail_with("the host sent something that cannot be read: $why")
+                    break
+                }
+            }
+        }
+    }
+    got
+}
+
+priv fn Client.fail_with(mut c: Client, why: str) needs { Sys } {
+    c.conn.shut()
+    c.queued = []
+    c.phase = .Closed { why: why.clone() }
+}
+
+/// Connect, or start a host, or exchange greetings: whatever is next.
+priv fn Client.advance(mut c: Client) needs { Sys } {
+    let now = Sys.now_ms()
+    if c.conn.fd < 0 {
+        let Some(dir) = runtime_dir() else {
+            c.fail_with("there is no runtime folder that only this user can enter")
+            return
+        }
+        let fd = Sys.connect(dir, host_file(c.program, ".sock"))
+        if fd >= 0 {
+            c.conn = Conn.new(fd, LONGEST.to_u64())
+            let _ = c.conn.send(Hello { version: VERSION, who: c.who })
+        } else {
+            if c.launch.len() > 0 && c.host_pid == 0 && (c.spawned_ms == 0 || now - c.spawned_ms >= AGAIN_MS) {
+                c.spawned_ms = now
+                c.host_pid = Sys.spawn(c.command().view_of(), dir, host_file(c.program, ".log"))
+                if c.host_pid <= 0 {
+                    c.fail_with("the host cannot be started: ${c.launch[0]}")
+                    return
+                }
+            }
+            if now - c.began_ms > START_MS { c.fail_with("no host: it did not start; see its log in $dir") }
+            return
+        }
+    }
+    c.conn.flush()
+    c.conn.fill(65536)
+    let first: Take<Hello> = c.conn.take()
+    match move first {
+        .Got(h) => {
+            if h.version != VERSION {
+                c.fail_with("the host speaks version ${h.version} of the protocol and this program $VERSION")
+                return
+            }
+            c.phase = .Connected
+            let queued = std.mem.take(mut c.queued)
+            for r in queued { let _ = c.conn.send(r) }
+        }
+        .More => {
+            // A host that was about to end closes before it greets: look again.
+            if c.conn.closed {
+                c.conn.shut()
+                if now - c.began_ms > START_MS { c.fail_with("no host answers") }
+            } else if now - c.began_ms > START_MS {
+                c.fail_with("the host does not answer")
+            }
+        }
+        .Bad(why) => c.fail_with("the host sent something that cannot be read: $why")
+    }
+}
+
+priv fn Client.command(c: Client) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for a in c.launch {
+        out.push_str(a)
+        out.push_byte(0u8)
+    }
+    out.push_str("host")
+    out.push_byte(0u8)
+    out.push_str(c.program)
+    out.push_byte(0u8)
+    out
+}
+
+/// Block until a message has arrived, the connection is over or timeout_ms have passed.
+pub fn Client.wait(mut c: Client, timeout_ms: u64) -> Vec<Message> needs { Sys } {
+    let until = Sys.now_ms() + std.num.min(timeout_ms, 86400000)
+    loop {
+        let got = c.poll()
+        if got.len() > 0 { return got }
+        if c.phase is .Closed { .. } { return got }
+        let now = Sys.now_ms()
+        if now >= until { return got }
+        let fds: [i32; 1] = [c.conn.fd]
+        let want: [u32; 1] = [if c.conn.pending() > 0 { 3u32 } else { 1u32 }]
+        let ready: [u32; 1] = [0]
+        let nap: u64 = if c.phase == State.Connected { std.num.min(until - now, 1000) } else { 10 }
+        if c.conn.fd >= 0 {
+            let _ = Sys.poll(fds, want, mut ready, nap.to_u32().to_i32())
+        } else {
+            let none_i: [i32; 0] = []
+            let none_w: [u32; 0] = []
+            let none_g: [u32; 0] = []
+            let _ = Sys.poll(none_i, none_w, mut none_g, nap.to_u32().to_i32())
+        }
+    }
+}
+
+/// Forget the connection and look for the host again, starting one if there is none. Watch and Open have to be
+/// asked again.
+pub fn Client.restart(mut c: Client) needs { Sys } {
+    c.conn.shut()
+    c.queued = []
+    c.phase = .Starting
+    c.began_ms = Sys.now_ms()
+    c.spawned_ms = 0
+}
+
+pub fn Client.stop(mut c: Client) needs { Sys } {
+    c.fail_with("closed by this program")
+}

@@ -1,0 +1,188 @@
+/// A stand-in for the project host: the same socket and messages over a made-up program, for those who build a
+/// client before the host is there.
+///
+///   proto [--functions N] [--delay-ms N] [--die-after N] [--event-ms N] [--idle SECONDS] host PROGRAM
+///
+/// PROGRAM is any file that exists. --delay-ms holds every answer back, --die-after ends the process without a word
+/// after that many questions, --event-ms sends Progress and Changed events to those who watch.
+namespace proto.standin
+
+@derive(Copy)
+struct Options { functions: u64, delay_ms: u64, die_after: u64, event_ms: u64, idle_ms: u64 }
+
+struct Peer {
+    conn: proto.Conn
+    serial: u64
+    who: proto.Author
+    greeted: bool
+    watching: bool
+    closing: bool
+}
+
+struct Due { at_ms: u64, serial: u64, message: proto.Message, ready: Option<u64> }
+
+struct Server {
+    options: Options
+    fake: Fake
+    peers: Vec<Peer>
+    due: Vec<Due>
+    next_serial: u64
+    asked: u64
+    quiet_since: u64
+    next_event: u64
+    tick: u64
+}
+
+fn number(args: Vec<str>, name: str, otherwise: u64) -> u64 {
+    for i in 0..args.len() {
+        if args[i] == name && i + 1 < args.len() {
+            return std.text.parse_u64(args[i + 1]) catch { std.Malformed { .. } | std.Overflow { .. } => otherwise }
+        }
+    }
+    otherwise
+}
+
+/// The program path: what follows "host".
+fn program(args: Vec<str>) -> str {
+    for i in 0..args.len() {
+        if args[i] == "host" && i + 1 < args.len() { return args[i + 1].clone() }
+    }
+    ""
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let options = Options {
+        functions: std.num.clamp(number(args, "--functions", 3000), 20, 200000),
+        delay_ms: number(args, "--delay-ms", 0),
+        die_after: number(args, "--die-after", std.u64.MAX),
+        event_ms: number(args, "--event-ms", 0),
+        idle_ms: number(args, "--idle", 60) * 1000,
+    }
+    let asked = program(args)
+    provide { proto.Sys } {
+        proto.Sys.ignore_signals()
+        if args.len() == 2 && args[0] == "probe" { return probe(args[1]) }
+        let Some(path) = proto.canonical(asked) else {
+            std.sys.Stdio.eprintln("usage: proto [options] host PROGRAM (a file that exists)")
+            return 2
+        }
+        match proto.listen(path) {
+            .Ready(listener) => serve(move listener, options, path),
+            .Taken => 0,
+            .Failed(why) => {
+                std.sys.Stdio.eprintln(why)
+                1
+            }
+        }
+    }
+}
+
+fn serve(move listener: proto.Listener, options: Options, path: str) -> u8 needs { proto.Sys } {
+    let now = proto.Sys.now_ms()
+    let s = Server {
+        options
+        fake: Fake { path: path.clone(), n: options.functions, store: Store.new(), ready: Set.new() }
+        peers: [], due: [], next_serial: 1, asked: 0, quiet_since: now, next_event: now, tick: 0,
+    }
+    while true {
+        s.wait(listener)
+        while listener.accept() is .Some(fd) {
+            s.peers.push(Peer {
+                conn: proto.Conn.new(fd, 1048576), serial: s.next_serial, who: .User, greeted: false, watching: false,
+                closing: false,
+            })
+            s.next_serial += 1
+        }
+        for i in 0..s.peers.len() { s.hear(i) }
+        s.deliver()
+        s.events()
+        for i in 0..s.peers.len() {
+            s.peers[i].conn.flush()
+            if s.peers[i].closing && s.peers[i].conn.pending() == 0 { s.peers[i].conn.shut() }
+        }
+        s.peers.retain { p => !p.conn.closed }
+        let now = proto.Sys.now_ms()
+        if s.peers.len() > 0 { s.quiet_since = now }
+        if now - s.quiet_since >= s.options.idle_ms { break }
+    }
+    listener.stop()
+    0
+}
+
+fn Server.wait(s: Server, listener: proto.Listener) needs { proto.Sys } {
+    let fds: Vec<i32> = [listener.fd]
+    let want: Vec<u32> = [1u32]
+    for p in s.peers {
+        fds.push(p.conn.fd)
+        want.push(if p.conn.pending() > 0 { 3u32 } else { 1u32 })
+    }
+    let got: Vec<u32> = Vec.filled(fds.len(), 0u32)
+    let now = proto.Sys.now_ms()
+    let nap: u64 = 200
+    for d in s.due { nap = std.num.min(nap, d.at_ms - std.num.min(d.at_ms, now)) }
+    if s.options.event_ms > 0 { nap = std.num.min(nap, s.options.event_ms) }
+    let n = got.len()
+    let _ = proto.Sys.poll(fds.view_of(), want.view_of(), mut got.slice_mut(0, n), nap.to_u32().to_i32())
+}
+
+fn Server.hear(mut s: Server, i: u64) needs { proto.Sys } {
+    s.peers[i].conn.fill(1048576)
+    if !s.peers[i].greeted {
+        let hello: proto.Take<proto.Hello> = s.peers[i].conn.take()
+        match hello {
+            .Got(h) => {
+                s.peers[i].greeted = true
+                s.peers[i].who = h.who
+                let _ = s.peers[i].conn.send(proto.Hello { version: proto.VERSION, who: .Engine })
+                if h.version != proto.VERSION { s.peers[i].closing = true }
+            }
+            .More => return
+            .Bad(_) => {
+                s.peers[i].conn.shut()
+                return
+            }
+        }
+    }
+    while !s.peers[i].closing {
+        let next: proto.Take<proto.Request> = s.peers[i].conn.take()
+        match move next {
+            .Got(r) => s.handle(i, move r),
+            .More => break
+            .Bad(_) => {
+                s.peers[i].conn.shut()
+                break
+            }
+        }
+    }
+}
+
+fn Server.handle(mut s: Server, i: u64, move request: proto.Request) needs { proto.Sys } {
+    s.asked += 1
+    // As abrupt as a crash: a trap ends the process at once.
+    assert s.asked <= s.options.die_after
+    let proto.Request { id, ask } = move request
+    let watch = ask == proto.Ask.Watch
+    let close = ask == proto.Ask.Close
+    let out = s.fake.ask(move ask, s.peers[i].who)
+    if watch { s.peers[i].watching = true }
+    let now = proto.Sys.now_ms()
+    let at_ms = now + s.options.delay_ms
+    let serial = s.peers[i].serial
+    let accepted: Option<u64> = if out.reply is .Accepted { version, .. } { .Some(version) } else { .None }
+    s.due.push(Due { at_ms, serial, message: .Reply { id, answer: out.reply.clone() }, ready: .None })
+    if close { s.peers[i].closing = true }
+    for e in out.events {
+        for p in s.peers {
+            if p.watching { s.due.push(Due { at_ms, serial: p.serial, message: .Event { event: e.clone() }, ready: .None }) }
+        }
+    }
+    if accepted is .Some(v) {
+        let message: proto.Message = .Event { event: .OnDisk { version: v } }
+        s.due.push(Due { at_ms: at_ms + 30, serial, message, ready: .None })
+    }
+    if out.later is .Some(f) {
+        let message: proto.Message = .Event { event: .Decompiled { at: address(f), version: s.fake.store.version } }
+        s.due.push(Due { at_ms: at_ms + 50, serial, message, ready: .Some(f) })
+    }
+}

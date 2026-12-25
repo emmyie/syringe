@@ -1,0 +1,36 @@
+/// Sending what is due.
+namespace proto.standin
+
+/// Send what has come due, in the order it was made.
+fn Server.deliver(mut s: Server) needs { proto.Sys } {
+    let now = proto.Sys.now_ms()
+    let waiting = std.mem.take(mut s.due)
+    for d in waiting {
+        if d.at_ms > now {
+            s.due.push(d.clone())
+            continue
+        }
+        if d.ready is .Some(f) { let _ = s.fake.ready.insert(f) }
+        for i in 0..s.peers.len() {
+            if s.peers[i].serial == d.serial { let _ = s.peers[i].conn.send(d.message.clone()) }
+        }
+    }
+}
+
+fn Server.events(mut s: Server) needs { proto.Sys } {
+    if s.options.event_ms == 0 { return }
+    let now = proto.Sys.now_ms()
+    if now < s.next_event { return }
+    s.next_event = now + s.options.event_ms
+    s.tick += 1
+    let n = s.fake.n
+    let changed: proto.Event = .Changed {
+        version: s.fake.store.version, functions: [address((s.tick * 13) % n)], everything: false,
+    }
+    let progress: proto.Event = .Progress { done: std.num.min(s.tick * 100, n), of: n }
+    for i in 0..s.peers.len() {
+        if !s.peers[i].watching { continue }
+        let _ = s.peers[i].conn.send(proto.Message.Event { event: progress.clone() })
+        let _ = s.peers[i].conn.send(proto.Message.Event { event: changed.clone() })
+    }
+}

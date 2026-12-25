@@ -1,0 +1,64 @@
+/// The system calls proto needs (net.c), and where a program's host is found: a socket in the user's runtime folder
+/// named after a hash of the program's real path.
+namespace proto
+
+pub extern service Sys {
+    fn runtime_dir(mut out: [u8]) -> i64 = "pio_runtime_dir"
+    fn realpath(path: [u8], mut out: [u8]) -> i64 = "pio_realpath"
+    fn connect(dir: [u8], name: [u8]) -> i32 = "pio_connect"
+    fn listen(dir: [u8], name: [u8]) -> i32 = "pio_listen"
+    fn unlink(dir: [u8], name: [u8]) = "pio_unlink"
+    fn lock(dir: [u8], name: [u8]) -> i32 = "pio_lock"
+    fn accept(listener: i32) -> i32 = "pio_accept"
+    fn read(fd: i32, mut buf: [u8]) -> i64 = "pio_read"
+    fn write(fd: i32, buf: [u8]) -> i64 = "pio_write"
+    fn close(fd: i32) = "pio_close"
+    fn poll(fds: [i32], want: [u32], mut got: [u32], timeout_ms: i32) -> i32 = "pio_poll"
+    fn now_ms() -> u64 = "pio_now_ms"
+    fn spawn(args: [u8], dir: [u8], log: [u8]) -> i64 = "pio_spawn"
+    fn reap(pid: i64) -> i32 = "pio_reap"
+    fn ignore_signals() = "pio_ignore_signals"
+}
+
+priv const PATH_BYTES: u64 = 4096
+
+priv fn filled(n: i64, buf: Vec<u8>) -> Option<str> {
+    if n <= 0 || n.to_u64() > buf.len() { return .None }
+    try {
+        Option.Some(std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()])?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+/// The folder for sockets, made if needed. Nothing if there is none that only this user can enter.
+pub fn runtime_dir() -> Option<str> needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(PATH_BYTES, 0u8)
+    let n = Sys.runtime_dir(mut buf.slice_mut(0, PATH_BYTES))
+    filled(n, buf)
+}
+
+/// The real path of a file that exists: absolute, without links.
+pub fn canonical(path: str) -> Option<str> needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(PATH_BYTES, 0u8)
+    let n = Sys.realpath(path, mut buf.slice_mut(0, PATH_BYTES))
+    filled(n, buf)
+}
+
+/// FNV-1a, 64 bits. It only has to tell the programs of one user apart: the host checks the path it is asked for.
+@overflow(wrap)
+pub fn path_hash(path: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    let bytes: [u8] = path
+    for b in bytes { h = (h ^ b.to_u64()) * 1099511628211 }
+    h
+}
+
+/// The names in the runtime folder that belong to the host of a program: h-HASH.sock, .lock and .log.
+pub fn host_file(program: str, ending: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("h-")
+    out.push_hex(path_hash(program), 16, .Lower)
+    out.push_str(ending)
+    std.text.from_utf8_lossy(out.view_of())
+}

@@ -1,0 +1,92 @@
+/// Frames: the length of the packed value as a 32-bit little-endian number, then the value packed with bind.Pack.
+/// What arrives is never trusted: a length of 0 or over the reader's limit, bytes that do not decode and bytes left
+/// over all break the stream for good, and nothing that arrives can trap.
+namespace proto
+
+/// Append value as one frame. False, and nothing added, if it would be longer than LONGEST.
+pub fn write_frame<T: bind.Pack>(mut out: std.bytes.Bytes, value: T) -> bool {
+    let body: Vec<u8> = []
+    bind.Pack.pack(value, mut body.items)
+    if body.len() > LONGEST.to_u64() { return false }
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    true
+}
+
+pub enum Take<T> {
+    Got(T)
+    /// The next frame is not all here yet.
+    More
+    /// The stream is broken: close it. Every later call says so again.
+    Bad(str)
+}
+
+/// Bytes as they come in, handed out as whole values.
+pub struct Inbox {
+    data: std.bytes.Bytes
+    at: u64
+    /// The longest frame accepted. Room is never set aside for a longer one.
+    most: u64
+    broken: bool
+}
+
+pub fn Inbox.new(most: u64) -> Inbox {
+    Inbox { data: std.bytes.Bytes.new(), at: 0, most: std.num.min(most, LONGEST.to_u64()), broken: false }
+}
+
+pub fn Inbox.push(mut q: Inbox, bytes: [u8]) {
+    if q.broken { return }
+    q.compact()
+    q.data.push_bytes(bytes)
+}
+
+priv fn Inbox.compact(mut q: Inbox) {
+    if q.at == 0 { return }
+    if q.at >= q.data.len() {
+        // A large frame should not keep its memory for the rest of the connection.
+        if q.data.cap() > 1048576 { q.data = std.bytes.Bytes.new() } else { q.data.clear() }
+        q.at = 0
+    } else if q.at >= 65536 && q.at >= q.data.len() / 2 {
+        let rest = std.bytes.Bytes.with_capacity(q.data.len() - q.at)
+        rest.push_bytes(q.data.view_range(q.at, q.data.len()))
+        q.data = rest
+        q.at = 0
+    }
+}
+
+/// Bytes received and not yet handed out.
+pub fn Inbox.waiting(q: Inbox) -> u64 { q.data.len() - q.at }
+
+pub fn Inbox.take<T: bind.Pack>(mut q: Inbox) -> Take<T> {
+    if q.broken { return .Bad("the stream is broken") }
+    let have = q.data.len() - q.at
+    if have < 4 { return .More }
+    let n = std.bytes.load_u32_le(q.data.view_of(), q.at).to_u64()
+    if n == 0 || n > q.most {
+        q.broken = true
+        return .Bad("a frame of $n bytes is not accepted")
+    }
+    if have - 4 < n { return .More }
+    let start = q.at + 4
+    let value: Option<T> = unpack(q.data.view_range(start, start + n))
+    q.at = start + n
+    match move value {
+        .Some(v) => .Got(move v),
+        .None => {
+            q.broken = true
+            .Bad("a frame does not decode")
+        }
+    }
+}
+
+priv fn unpack<T: bind.Pack>(body: [u8]) -> Option<T> {
+    try {
+        let r = bind.reader_with_limit(body, LONGEST.to_u64())?
+        let v: T = bind.Pack.unpack(body, mut r)?
+        bind.finished(body, r)?
+        Option.Some(move v)
+    } catch {
+        std.Malformed { .. } => Option.None,
+        bind.TooLarge { .. } => Option.None,
+    }
+}

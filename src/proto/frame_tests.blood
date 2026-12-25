@@ -1,0 +1,129 @@
+namespace proto
+
+priv fn samples() -> Vec<Message> {
+    let at = core.Addr.at(0x123456789abcdef0)
+    let token = core.Token { text: "x", kind: .Local, what: .Local { of: at, key: std.u64.MAX }, source: 0 }
+    [
+        .Reply { id: std.u64.MAX, answer: .Done },
+        .Reply { id: 0, answer: .Failed { why: "no such function" } },
+        .Reply { id: 7, answer: .Listing { total: 3, lines: [Line { at, tokens: [token] }] } },
+        .Reply { id: 8, answer: .History { total: 1, groups: [Group {
+            number: 4294967297, author: .Mcp, edits: [.Rename { what: .Function { at }, name: "main2" }], undone: true,
+        }] } },
+        .Event { event: .Changed { version: 9, functions: [at], everything: false } },
+        .Event { event: .OnDisk { version: 9 } },
+    ]
+}
+
+priv fn stream() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for m in samples() { assert write_frame(mut out, m) }
+    out
+}
+
+test "messages come out as they went in, however the bytes are cut" {
+    let out = stream()
+    let steps: [u64; 4] = [1, 3, 64, 100000]
+    for step in steps {
+        let q = Inbox.new(1000000)
+        let got: Vec<Message> = []
+        let at: u64 = 0
+        while at < out.len() {
+            let to = std.num.min(at + step, out.len())
+            q.push(out.view_range(at, to))
+            at = to
+            while true {
+                let next: Take<Message> = q.take()
+                match move next {
+                    .Got(m) => got.push(move m),
+                    .More => break,
+                    .Bad(why) => { assert why == "" }
+                }
+            }
+        }
+        assert got == samples()
+        assert q.waiting() == 0
+    }
+}
+
+priv fn first(mut q: Inbox) -> u8 {
+    let next: Take<Message> = q.take()
+    match next { .Got(_) => 1, .More => 2, .Bad(_) => 3 }
+}
+
+priv fn verdict(bytes: [u8], most: u64) -> u8 {
+    let q = Inbox.new(most)
+    q.push(bytes)
+    first(mut q)
+}
+
+test "a length of 0 or over the limit breaks the stream before room is made for it" {
+    let zero: Vec<u8> = [0, 0, 0, 0]
+    let huge: Vec<u8> = [255, 255, 255, 255]
+    let over: Vec<u8> = [101, 0, 0, 0]
+    let edge: Vec<u8> = [100, 0, 0, 0]
+    assert verdict(zero.view_of(), 100) == 3
+    assert verdict(huge.view_of(), LONGEST.to_u64()) == 3
+    assert verdict(over.view_of(), 100) == 3
+    assert verdict(edge.view_of(), 100) == 2
+}
+
+test "a broken stream stays broken" {
+    let q = Inbox.new(100)
+    let bad: Vec<u8> = [0, 0, 0, 0]
+    q.push(bad.view_of())
+    assert first(mut q) == 3
+    q.push(stream().view_of())
+    assert first(mut q) == 3
+}
+
+test "bytes left over in a frame are refused" {
+    let out = std.bytes.Bytes.new()
+    assert write_frame(mut out, Message.Reply { id: 1, answer: .Done })
+    let n = std.bytes.load_u32_le(out.view_of(), 0)
+    out.put_u32_le(0, n + 1)
+    out.push_byte(0u8)
+    assert verdict(out.view_of(), 1000) == 3
+}
+
+test "damaged and random frames never trap" (seed: u64) {
+    let base = stream()
+    let state: u64 = seed * 2654435761 + 99991
+    for round in 0..4000u64 {
+        let bytes: Vec<u8> = []
+        if round % 2 == 0 {
+            for i in 0..base.len() { bytes.push(base.byte(i)) }
+            for _k in 0..1 + round % 7 {
+                state = step(state)
+                bytes[state % bytes.len()] = ((state >> 32) % 256).to_u8()
+            }
+        } else {
+            state = step(state)
+            let n = state % 64
+            bytes.push(n.to_u8())
+            bytes.push(0)
+            bytes.push(0)
+            bytes.push(0)
+            for _i in 0..n {
+                state = step(state)
+                bytes.push(((state >> 33) % 256).to_u8())
+            }
+        }
+        let q = Inbox.new(65536)
+        q.push(bytes.view_of())
+        let turns: u64 = 0
+        while first(mut q) == 1 {
+            turns += 1
+            assert turns < 100
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn step(x: u64) -> u64 { x * 6364136223846793005 + 1442695040888963407 }
+
+test "names in the runtime folder are fixed" {
+    assert path_hash("") == 14695981039346656037
+    assert path_hash("a") == 12638187200555641996
+    assert host_file("a", ".sock") == "h-af63dc4c8601ec8c.sock"
+}

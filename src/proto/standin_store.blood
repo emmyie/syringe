@@ -1,0 +1,108 @@
+/// The stand-in's names, comments and edit groups. It keeps them in memory only.
+namespace proto.standin
+
+struct LocalName { of: u64, key: u64, name: str }
+
+struct Saved { group: proto.Group, before: Vec<proto.Edit> }
+
+struct Store {
+    version: u64
+    names: Map<u64, str>
+    locals: Vec<LocalName>
+    comments: Vec<(u64, str)>
+    groups: Vec<Saved>
+    /// The version at which each thing was last changed, by address.
+    changed: Map<u64, u64>
+}
+
+fn Store.new() -> Store {
+    Store { version: 4294967296, names: Map.new(), locals: [], comments: [], groups: [], changed: Map.new() }
+}
+
+fn Store.name_of(s: Store, i: u64) -> str { s.global(address(i), original_name(i)) }
+
+fn Store.global(s: Store, at: core.Addr, otherwise: str) -> str {
+    match s.names.get_view(at.offset) { .Some(n) => n.to_owned(), .None => otherwise.clone() }
+}
+
+fn Store.local(s: Store, of: core.Addr, key: u64, otherwise: str) -> str {
+    for l in s.locals { if l.of == of.offset && l.key == key { return l.name.clone() } }
+    otherwise.clone()
+}
+
+/// The address an edit is about, and the edit that would undo it.
+fn Store.inverse(s: Store, e: proto.Edit) -> (u64, proto.Edit) {
+    match e {
+        .Rename { what, .. } => match what {
+            .Local { of, key } => (of.offset, .Rename { what: what.clone(), name: s.local(of, key, "") }),
+            .Function { at } | .Global { at } | .Place { at } => (at.offset, .Rename { what: what.clone(), name: s.global(at, "") }),
+            .None => (0, .Rename { what: .None, name: "" }),
+        },
+        .Comment { at, .. } => {
+            let old = ""
+            for c in s.comments { if c.0 == at.offset { old = c.1.clone() } }
+            (at.offset, .Comment { at, text: old })
+        }
+    }
+}
+
+fn Store.apply(mut s: Store, e: proto.Edit) {
+    match e {
+        .Rename { what, name } => match what {
+            .Local { of, key } => {
+                s.locals.retain { l => l.of != of.offset || l.key != key }
+                if name != "" { s.locals.push(LocalName { of: of.offset, key, name: name.clone() }) }
+            }
+            .Function { at } | .Global { at } | .Place { at } => {
+                if name == "" { let _ = s.names.remove(at.offset) } else { s.names.insert(at.offset, name.clone()) }
+            }
+            .None => {}
+        },
+        .Comment { at, text } => {
+            s.comments.retain { c => c.0 != at.offset }
+            if text != "" { s.comments.push((at.offset, text.clone())) }
+        }
+    }
+}
+
+/// Make a group of these edits, or nothing if something was changed after seen.
+fn Store.edit(mut s: Store, edits: Vec<proto.Edit>, seen: u64, who: proto.Author) -> Option<u64> {
+    for e in edits {
+        let at = s.inverse(e).0
+        if s.changed.get_view(at) is .Some(v) && v.to_owned() > seen { return .None }
+    }
+    s.version += 1
+    let before: Vec<proto.Edit> = []
+    for e in edits {
+        let back = s.inverse(e)
+        s.changed.insert(back.0, s.version)
+        before.push(back.1.clone())
+        s.apply(e)
+    }
+    before.reverse()
+    let group = proto.Group { number: s.version, author: who, edits: edits.clone(), undone: false }
+    s.groups.push(Saved { group, before })
+    .Some(s.version)
+}
+
+/// Undo (back) or redo one group: the one with this number, else the author's latest that can be.
+fn Store.turn(mut s: Store, number: Option<u64>, who: proto.Author, back: bool) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.groups.len() {
+        let wanted = match number {
+            .Some(n) => s.groups[i].group.number == n,
+            .None => s.groups[i].group.author == who,
+        }
+        if wanted && s.groups[i].group.undone != back { found = .Some(i) }
+    }
+    let Some(i) = found else { return .None }
+    s.version += 1
+    let edits = if back { s.groups[i].before.clone() } else { s.groups[i].group.edits.clone() }
+    for e in edits {
+        let at = s.inverse(e).0
+        s.changed.insert(at, s.version)
+        s.apply(e)
+    }
+    s.groups[i].group.undone = back
+    .Some(s.groups[i].group.number)
+}
