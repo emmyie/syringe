@@ -140,3 +140,47 @@ test "what clears memory is not the result, but it is told" {
     let Some(t) = h.signature else { std.test.fail_msg("no signature"); return }
     assert t.result.is_some()
 }
+
+/// The function ends with the check of the number that it saved at its start. COMPARE leaves something in rax.
+const CHECKED: str = r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const 24
+  v2:64 = sub v0 v1
+  put rsp v2
+  v4:64 = const 0x28
+  v5:64 = load.fs v4
+  put rax v5
+  v7:64 = const 8
+  v8:64 = add v2 v7
+  v9:64 = get rax
+  store v8 v9
+  v11:64 = get rdi
+  v12:32 = const 7
+  store v11 v12
+COMPARE
+  branch v20 b1 b2
+b1:
+  put rsp v0
+  return
+b2:
+  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)
+  stop
+"#
+
+test "the check of the stack leaves no result" {
+    let known = core.Known.none()
+    known.functions.push(core.KnownFunction { at: core.Addr.at(0x9000), name: "ends", signature: .Some(core.Signature {
+        params: [], result: .None, variadic: false, stops: true, kept: [], origin: .Library }) })
+    let gcc = "  v14:64 = load v8\n  v15:64 = const 0x28\n  v16:64 = load.fs v15\n  v17:64 = sub v14 v16\n  put rax v17\n  v19:64 = get rax\n  v21:64 = const 0\n  v20:1 = eq v19 v21"
+    let clang = "  v14:64 = const 0x28\n  v15:64 = load.fs v14\n  put rax v15\n  v17:64 = get rax\n  v18:64 = load v8\n  v20:1 = eq v17 v18"
+    for code in [gcc, clang] {
+        let g = must_convert(test_image(), read_func(CHECKED.replace("COMPARE", code)), known)
+        let Some(s) = g.signature else { std.test.fail_msg("no signature"); return }
+        if s.result.is_some() || g.warnings.len() > 0 { std.test.fail_msg(core.show(g, core.x86_64())) }
+    }
+    // A number of the thread that is not compared with a saved one is what the function was asked for.
+    let plain = must_convert(test_image(), read_func("func 0x1000 machine\nb0:\n  v0:64 = const 0x40\n  v1:64 = load.fs v0\n  put rax v1\n  return\n"), known)
+    let Some(t) = plain.signature else { std.test.fail_msg("no signature"); return }
+    assert t.result.is_some()
+}

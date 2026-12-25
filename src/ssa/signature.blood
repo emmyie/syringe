@@ -104,6 +104,54 @@ priv struct Evidence {
     bits: u16 = 512
 }
 
+/// Whether a value was only made to check that the stack is unharmed: compilers keep a number in the thread's memory,
+/// save it in the frame and compare the two before the return, by subtracting or in some other way. By then the frame's
+/// copy can already be a value here, that is, another load of the same number.
+priv fn only_guards(f: core.Func, v: core.OpId) -> bool {
+    let work: Vec<core.OpId> = [v]
+    let seen = Set.new<u32>()
+    while work.try_pop() is .Some(x) {
+        if !seen.insert(x.raw) { continue }
+        if seen.len() > 64 { return false }
+        let op = f.ops[x.index()]
+        match op.kind {
+            .Phi => for a in op.args { work.push(a) }
+            .Binary { op: .Subtract | .Xor } => if !guarded(f, op.args[0], op.args[1]) { return false }
+            .Load { .. } => if !is_compared(f, x) { return false }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// A load at a fixed place of the thread's memory.
+priv fn thread_number(f: core.Func, v: core.OpId) -> Option<(core.Kind, u64)> {
+    let .Load { space } = f.ops[v.index()].kind else { return .None }
+    if space == core.MEMORY { return .None }
+    .Some((f.ops[v.index()].kind, number_of(f, f.ops[v.index()].args[0])?))
+}
+
+/// Whether these two are the number and its saved copy, in either order.
+priv fn guarded(f: core.Func, a: core.OpId, b: core.OpId) -> bool {
+    let x = thread_number(f, a)
+    let y = thread_number(f, b)
+    if x.is_some() && y.is_some() { return a != b && x == y }
+    let other = if x.is_some() { b } else if y.is_some() { a } else { return false }
+    direct(f, other).is_some()
+}
+
+/// Whether a load is compared with what makes a guard of it.
+priv fn is_compared(f: core.Func, v: core.OpId) -> bool {
+    for b in f.blocks {
+        for id in b.ops {
+            if !(f.ops[id.index()].kind is .Compare { .. } | .Binary { op: .Subtract | .Xor }) { continue }
+            let args: [core.OpId] = f.ops[id.index()].args
+            if (args[0] == v || args[1] == v) && guarded(f, args[0], args[1]) { return true }
+        }
+    }
+    false
+}
+
 priv fn evidence(f: core.Func, offered: Offered, defined: Vec<u16>, unset: Set<u32>, place: u64) -> Evidence {
     let out = Evidence {}
     for b in f.blocks {
@@ -112,6 +160,10 @@ priv fn evidence(f: core.Func, offered: Offered, defined: Vec<u16>, unset: Set<u
         let t = offer(offered, id, 1 + place)
         let v = f.ops[id.index()].args[1 + place]
         let bits = std.num.min(defined[v.index()], f.ops[v.index()].bits)
+        if only_guards(f, v) {
+            out.nothing = true
+            continue
+        }
         // What a pop took off the stack that nobody put there only made room.
         if t.start || t.lost || unset.contains(v.raw) {
             out.nothing = true

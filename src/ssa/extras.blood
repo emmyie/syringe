@@ -31,9 +31,14 @@ priv fn handed(f: core.Func, call: core.OpId, n: u64) -> Option<core.OpId> {
     f.ops[call.index()].args.get_cloned(front + n)
 }
 
-/// The arguments beyond the fixed ones, if the program tells them.
-priv fn extras_told(im: core.Image, f: core.Func, plans: Vec<Plan>, n: u64, id: core.OpId) -> Option<Vec<Wanted>> {
-    if format_place(im, f, plans[n], id) is .Some((place, scans)) { return by_strings(im, f, plans, handed(f, id, place)?, scans) }
+/// The arguments beyond the fixed ones, if the program tells them. sure is false if that is only so if a function of the
+/// program is what it seems. Then it counts if it fits what was set for the call.
+priv fn extras_told(im: core.Image, f: core.Func, plans: Vec<Plan>, n: u64, id: core.OpId, mut sure: bool) -> Option<Vec<Wanted>> {
+    sure = true
+    if format_place(im, f, plans[n], id) is .Some((place, scans)) {
+        sure = !(f.calls[n].to is .Function { .. })
+        return by_strings(im, f, plans, handed(f, id, place)?, scans, mut sure)
+    }
     let .Call { index } = f.ops[id.index()].kind else { return .None }
     if !(f.calls[index.to_u64()].to is .Import { .. }) { return .None }
     let long = Wanted.Integer { bits: im.arch.pointer_bits }
@@ -58,7 +63,7 @@ priv fn extras_told(im: core.Image, f: core.Func, plans: Vec<Plan>, n: u64, id: 
 }
 
 /// What the format asks for if v is a constant string, a translation of one, or one of several that ask for the same.
-priv fn by_strings(im: core.Image, f: core.Func, plans: Vec<Plan>, v: core.OpId, scans: bool) -> Option<Vec<Wanted>> {
+priv fn by_strings(im: core.Image, f: core.Func, plans: Vec<Plan>, v: core.OpId, scans: bool, mut sure: bool) -> Option<Vec<Wanted>> {
     let found: Option<Vec<Wanted>> = .None
     let work: Vec<core.OpId> = [v]
     let seen = Set.new<u32>()
@@ -81,7 +86,21 @@ priv fn by_strings(im: core.Image, f: core.Func, plans: Vec<Plan>, v: core.OpId,
             .After { loc } => {
                 let call = f.ops[x.index()].args[0]
                 let .Call { index } = f.ops[call.index()].kind else { return .None }
-                if im.abi.integer_results.len() == 0 || loc != im.abi.integer_results[0] || !(f.calls[index.to_u64()].to is .Import { .. }) { return .None }
+                if im.abi.integer_results.len() == 0 || loc != im.abi.integer_results[0] { return .None }
+                if f.calls[index.to_u64()].to is .Function { .. } {
+                    // Many programs have a small function of their own around gettext.
+                    let strings: Vec<core.OpId> = []
+                    for k in 0..plans[index.to_u64()].certain {
+                        let Some(a) = handed(f, call, k) else { continue }
+                        let place = match f.ops[a.index()].kind { .Global { at } => at, .Const { value } => core.Addr.at(value), _ => continue }
+                        if constant_string(im, place).is_some() { strings.push(a) }
+                    }
+                    if strings.len() == 0 { return .None }
+                    sure = false
+                    for a in strings { work.push(a) }
+                    continue
+                }
+                if !(f.calls[index.to_u64()].to is .Import { .. }) { return .None }
                 let k = TRANSLATING.find_index({ t => t.0 == plans[index.to_u64()].name })?
                 work.push(handed(f, call, TRANSLATING[k].1)?)
                 continue

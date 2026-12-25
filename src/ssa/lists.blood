@@ -1,0 +1,296 @@
+namespace ssa
+
+// The bodies of functions with a variable number of arguments. In C such a function prepares a list, va_start, and hands
+// it on, or fetches one argument after the other from it. What the list looks like and where the arguments lie is a
+// matter of the convention: C code that wrote it out would be right on one machine only. So what prepares a list becomes
+// one operation again, and a function that touches the list or the saved registers in any other way is refused.
+
+/// Prepares the list whose address it gets. This and the next one are written as if they were functions: the operands
+/// and the result are where the convention puts those of a function.
+pub const START_LIST: str = "__builtin_va_start"
+
+/// A list as the convention for x86-64 has it: how far the saved registers for whole numbers (4 bytes) and those for
+/// floating-point numbers (4 bytes) are used up, the next argument on the stack, and the area of the saved registers.
+const LIST_SIZE: i64 = 24
+const LIST_STACK: i64 = 8
+const LIST_AREA: i64 = 16
+
+/// A list that is prepared: its place in the frame, the stores that do it in the order of the code, and how many registers
+/// of each kind it says hold fixed arguments.
+priv struct Start { block: u64, list: i64, stores: Vec<core.OpId>, integers: u64, floats: u64 }
+
+/// Something with a known content that a store writes, counted in bytes from where the store begins.
+@derive(Copy)
+priv struct Written { at: i64, content: Content }
+
+@derive(Copy, Eq)
+priv enum Content {
+    /// 4 bytes.
+    Number { value: u64 }
+    /// 8 bytes: an address in the frame.
+    Place { offset: i64 }
+    Other
+}
+
+/// A store can write several fields at once.
+priv fn contents(f: core.Func, value: core.OpId) -> Vec<Written> {
+    let out: Vec<Written> = []
+    let work: Vec<(core.OpId, i64)> = [(value, 0)]
+    while work.try_pop() is .Some((v, at)) {
+        let bits = f.ops[v.index()].bits
+        // No field has less than 4 bytes, and no store has more than 64.
+        if out.len() > 16 { return [Written { at: 0, content: .Other }] }
+        match f.ops[v.index()].kind {
+            .Frame { offset } => out.push(Written { at, content: .Place { offset } })
+            .Const { value: n } if bits == 32 => out.push(Written { at, content: .Number { value: n } })
+            .Const { value: n } if bits == 64 => {
+                out.push(Written { at, content: .Number { value: n & 0xffff_ffff } })
+                out.push(Written { at: at + 4, content: .Number { value: n >> 32 } })
+            }
+            .Concat => {
+                let (high, low) = (f.ops[v.index()].args[0], f.ops[v.index()].args[1])
+                work.push((high, at + (f.ops[low.index()].bits / 8).to_i64()))
+                work.push((low, at))
+            }
+            _ => out.push(Written { at, content: .Other })
+        }
+    }
+    out
+}
+
+/// A list of which some fields are written.
+priv struct Begun { list: i64, stores: Vec<core.OpId>, integers: Option<u64>, floats: Option<u64>, stack: bool, area: bool }
+
+priv fn strange(f: core.Func, id: core.OpId) -> core.Refused {
+    refusal(f, id, "the function takes a variable number of arguments, and uses the list of them in a way that is not supported")
+}
+
+/// Find what prepares lists. Whatever else it finds at the lists in between is refused.
+priv fn starts_of(im: core.Image, f: core.Func, fixed: Fixed) -> Vec<Start> fails { core.Refused } {
+    let lists = Set.new<i64>()
+    for b in f.blocks {
+        for id in b.ops {
+            let Some((offset, _)) = direct(f, id) else { continue }
+            if !(f.ops[id.index()].kind is .Store { .. }) { continue }
+            for w in contents(f, f.ops[id.index()].args[1]) {
+                if w.content == (Content.Place { offset: fixed.area }) { let _ = lists.insert(offset + w.at - LIST_AREA) }
+            }
+        }
+    }
+    let out: Vec<Start> = []
+    for b in 0..f.blocks.len() {
+        let begun: Vec<Begun> = []
+        for id in f.blocks[b].ops {
+            let place = direct(f, id)
+            if !(f.ops[id.index()].kind is .Store { .. }) || place.is_none() {
+                // Nothing may look at a list that is only half there.
+                if begun.len() > 0 && looks_at_frame(f, id) { fail strange(f, id) }
+                continue
+            }
+            let Some((offset, size)) = place else { continue }
+            let mine: Option<i64> = .None
+            for l in lists.items_view() { if offset < l + LIST_SIZE && l < offset + size { mine = .Some(l) } }
+            let Some(list) = mine else { continue }
+            if offset < list || offset + size > list + LIST_SIZE { fail strange(f, id) }
+            let n = begun.find_index({ x => x.list == list }) ?? begun.len()
+            if n == begun.len() { begun.push(Begun { list, stores: [], integers: .None, floats: .None, stack: false, area: false }) }
+            begun[n].stores.push(id)
+            for w in contents(f, f.ops[id.index()].args[1]) {
+                let at = offset + w.at - list
+                let good = match w.content {
+                    .Number { value } => if at == 0 && value % 8 == 0 {
+                        begun[n].integers = .Some(value / 8)
+                        true
+                    } else if at == 4 && value >= 48 && value % 16 == 0 {
+                        begun[n].floats = .Some((value - 48) / 16)
+                        true
+                    } else { false }
+                    .Place { offset: p } => if at == LIST_STACK && p == im.abi.stack_args_at.to_i64() {
+                        begun[n].stack = true
+                        true
+                    } else if at == LIST_AREA && p == fixed.area {
+                        begun[n].area = true
+                        true
+                    } else { false }
+                    .Other => false
+                }
+                if !good { fail strange(f, id) }
+            }
+            let x = begun[n]
+            let Some(integers) = x.integers else { continue }
+            let Some(floats) = x.floats else { continue }
+            if !x.stack || !x.area { continue }
+            out.push(Start { block: b, list, stores: x.stores.clone(), integers, floats })
+            let _ = begun.try_remove(n)
+        }
+        if begun.len() > 0 { fail strange(f, begun[0].stores[0]) }
+    }
+    out
+}
+
+/// Whether an operation can touch memory of the frame, or hands an address in it to somebody.
+priv fn looks_at_frame(f: core.Func, id: core.OpId) -> bool {
+    match f.ops[id.index()].kind {
+        .Call { .. } | .Intrinsic { .. } | .FillMemory | .CopyMemory { .. } => return true
+        .Load { .. } | .Store { .. } | .Atomic { .. } | .CompareExchange { .. } => {}
+        _ => return false
+    }
+    // An address that was computed from one in the frame, in whatever way.
+    let work: Vec<core.OpId> = [f.ops[id.index()].args[0]]
+    let seen = Set.new<u32>()
+    while work.try_pop() is .Some(v) {
+        if !seen.insert(v.raw) { continue }
+        if seen.len() > 64 { return true }
+        match f.ops[v.index()].kind {
+            .Frame { .. } => return direct(f, id).is_none()
+            .Phi | .Select | .Unary { .. } | .Binary { .. } | .ZeroExtend | .SignExtend | .Extract { .. } | .Concat => {
+                for a in f.ops[v.index()].args { work.push(a) }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The fixed arguments, once the lists say how many there are. Those that the function never reads count too.
+priv fn all_fixed(im: core.Image, f: core.Func, move found: Vec<core.Carrier>, fixed: Fixed, starts: Vec<Start>) -> Vec<core.Carrier> fails { core.Refused } {
+    for s in starts {
+        let same = s.integers == fixed.integers && s.floats == starts[0].floats && s.floats <= im.abi.float_args.len()
+            && s.floats == (fixed.floats ?? s.floats)
+        if !same { fail strange(f, s.stores[0]) }
+    }
+    let floats = if starts.len() > 0 { starts[0].floats } else { fixed.floats ?? 0 }
+    let out: Vec<core.Carrier> = []
+    for (count, places, usual) in [(fixed.integers, im.abi.integer_args.clone(), im.arch.pointer_bits), (floats, im.abi.float_args.clone(), 64u16)] {
+        for k in 0..count {
+            let had = found.find({ c => c.place == (core.Place.Register { loc: places[k] }) })
+            let bits = if had is .Some(c) { c.bits } else { usual }
+            out.push(core.Carrier { place: .Register { loc: places[k] }, bits })
+        }
+    }
+    // What is read beyond that is no fixed argument, or the count is wrong.
+    for c in found { if !out.any({ o => o.place == c.place }) { fail core.Refused { reason: "the function takes a variable number of arguments, and which are fixed is not clear" } } }
+    out
+}
+
+/// Put one operation in the place of each group of stores, and take away what saves the registers.
+priv fn start_lists(im: core.Image, mut f: core.Func, fixed: Fixed, starts: Vec<Start>) -> () fails { core.Refused } {
+    let gone = Set.new<u32>()
+    let made: Map<u32, (core.OpId, i64)> = Map.new<u32, (core.OpId, i64)>()
+    for s in starts {
+        for id in s.stores { let _ = gone.insert(id.raw) }
+        made.insert(s.stores[s.stores.len() - 1].raw, (s.stores[s.stores.len() - 1], s.list))
+    }
+    for b in f.blocks { for id in b.ops { if saves_register(im, f, fixed, id) { let _ = gone.insert(id.raw) } } }
+    for b in 0..f.blocks.len() {
+        let old = std.mem.take(mut f.blocks[b].ops)
+        let out: Vec<core.OpId> = Vec.with_capacity(old.len())
+        for id in old {
+            if made.lookup(id.raw) is .Some((_, list)) {
+                let source = f.ops[id.index()].source
+                let at = loose(mut f, core.BlockId.of(b), source, .Frame { offset: list }, im.arch.pointer_bits, [])
+                let index = f.intrinsics.len().to_u32()
+                f.intrinsics.push(core.Intrinsic {
+                    name: START_LIST, reads_memory: false, writes_memory: true, may_not_return: false, reads: [im.abi.integer_args[0]], writes: [],
+                })
+                out.push(at)
+                out.push(loose(mut f, core.BlockId.of(b), source, .Intrinsic { index }, 0, [at]))
+            }
+            if gone.contains(id.raw) { kill(mut f, id) } else { out.push(id) }
+        }
+        f.blocks[b].ops = move out
+    }
+    // The addresses that only those stores used go first.
+    remove_dead(mut f)
+    forget_empty_branches(mut f)
+    // Whoever still knows where the registers or the arguments on the stack are would use them.
+    let count = im.abi.integer_args.len().to_i64()
+    let end = fixed.area + count * im.abi.stack_arg_step.to_i64() + (if fixed.floats.is_some() { im.abi.float_args.len().to_i64() * 16 } else { 0 })
+    for b in f.blocks {
+        for id in b.ops {
+            for a in f.ops[id.index()].args {
+                let .Frame { offset } = f.ops[a.index()].kind else { continue }
+                if (offset >= fixed.area && offset < end) || offset >= im.abi.stack_args_at.to_i64() { fail strange(f, id) }
+            }
+        }
+    }
+}
+
+/// Whether this puts one of the registers that are not fixed into the area.
+priv fn saves_register(im: core.Image, f: core.Func, fixed: Fixed, id: core.OpId) -> bool {
+    if !(f.ops[id.index()].kind is .Store { .. }) { return false }
+    let Some((offset, _)) = direct(f, id) else { return false }
+    let .Entry { loc } = f.ops[f.ops[id.index()].args[1].index()].kind else { return false }
+    let step = im.abi.stack_arg_step.to_i64()
+    for k in fixed.integers..im.abi.integer_args.len() { if im.abi.integer_args[k] == loc && offset == fixed.area + k.to_i64() * step { return true } }
+    let floats = fixed.area + im.abi.integer_args.len().to_i64() * step
+    for k in (fixed.floats ?? 0)..im.abi.float_args.len() { if im.abi.float_args[k].offset == loc.offset && offset == floats + k.to_i64() * 16 { return true } }
+    false
+}
+
+/// A branch around a block that has nothing in it any more decides nothing. It is left with a constant.
+priv fn forget_empty_branches(mut f: core.Func) {
+    for b in 0..f.blocks.len() {
+        let last = f.blocks[b].ops[f.blocks[b].ops.len() - 1]
+        if f.ops[last.index()].kind != core.Kind.Branch { continue }
+        let ends = [goes_on(f, b, f.blocks[b].succs[0].index()), goes_on(f, b, f.blocks[b].succs[1].index())]
+        if ends[0].0 != ends[1].0 || ends[0].1 == ends[1].1 { continue }
+        let join = ends[0].0
+        let first = f.blocks[join].preds.find_index({ p => p.index() == ends[0].1 })
+        let second = f.blocks[join].preds.find_index({ p => p.index() == ends[1].1 })
+        let Some(m) = first else { continue }
+        let Some(n) = second else { continue }
+        let same = f.blocks[join].ops.all { id => f.ops[id.index()].kind != core.Kind.Phi || f.ops[id.index()].args[m] == f.ops[id.index()].args[n] }
+        if !same { continue }
+        let one = loose(mut f, core.BlockId.of(b), f.ops[last.index()].source, .Const { value: 1 }, 1, [])
+        let count = f.blocks[b].ops.len()
+        f.blocks[b].ops[count - 1] = one
+        f.blocks[b].ops.push(last)
+        f.ops[last.index()].args[0] = one
+    }
+}
+
+/// Where a way out of a block leads, past one empty block that only it leads to, and from which block it arrives there.
+priv fn goes_on(f: core.Func, from: u64, to: u64) -> (u64, u64) {
+    let b = f.blocks[to]
+    if b.preds.len() == 1 && b.ops.len() == 1 && f.ops[b.ops[0].index()].kind == core.Kind.Jump { (b.succs[0].index(), to) } else { (to, from) }
+}
+
+/// Whether an address is that of a prepared list. Nothing leads from there to anything around it.
+priv fn lists_in(f: core.Func) -> Set<i64> {
+    let out = Set.new<i64>()
+    if f.intrinsics.len() == 0 { return out }
+    for b in f.blocks {
+        for id in b.ops {
+            let .Intrinsic { index } = f.ops[id.index()].kind else { continue }
+            if f.intrinsics[index.to_u64()].name != START_LIST { continue }
+            if f.ops[f.ops[id.index()].args[0].index()].kind is .Frame { offset } { let _ = out.insert(offset) }
+        }
+    }
+    out
+}
+
+/// At the end a list has to be a variable of its own, and nothing may have looked into it.
+priv fn check_lists(im: core.Image, f: core.Func, slots: [core.Slot]) -> () fails { core.Refused } {
+    let lists = lists_in(f)
+    if lists.len() == 0 { return }
+    for l in lists.items_view() {
+        if !slots.any({ s => s.offset == l && s.size == LIST_SIZE.to_u64() }) {
+            fail core.Refused { reason: "the list of the variable arguments cannot be told from what lies around it" }
+        }
+    }
+    for r in reaches(im, f) {
+        for l in lists.items_view() {
+            if r.high < l || r.low >= l + LIST_SIZE { continue }
+            let handed = match f.ops[r.op.index()].kind {
+                .Call { .. } | .Intrinsic { .. } => true
+                // Its address in some structure is as good as in an argument.
+                .Store { .. } => r.first == 1
+                _ => false
+            }
+            // What ends where the list begins has nothing to do with it.
+            if r.low < l && r.high == l { continue }
+            if !handed || r.low != l { fail strange(f, r.op) }
+        }
+    }
+}
