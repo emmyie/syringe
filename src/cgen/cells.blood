@@ -1,0 +1,329 @@
+namespace cgen
+
+// Constant tables that mix numbers, texts and addresses, as a list of options does, and tables of functions. They are
+// printed word by word: {(uint64_t)"red", 3, (uint64_t)fn_1234}. A function or variable stands there by its name, and so
+// has the address that it has in the program. A text is printed as such only if nothing asks where it lies. Otherwise it
+// is declared like a variable.
+
+priv enum Word {
+    Number { value: u64 }
+    Text { bytes: Vec<u8> }
+    /// An address in the program that nobody has looked at yet.
+    Open { to: u64 }
+    /// off bytes behind the start of the object with this number.
+    To { object: u32, off: i64 }
+}
+
+priv enum Shape { Texts, Functions, Words }
+
+/// The words of a table, or nothing if the loader puts something in it that has no address in this program.
+priv fn table_words(im: core.Image, start: u64, count: u64) -> Option<Vec<Word>> {
+    let out: Vec<Word> = []
+    if start % 8 != 0 || count % 8 != 0 { return .None }
+    for n in 0..count / 8 {
+        let at = start + 8 * n
+        if address_at(im, at) is .Some(to) { out.push(.Open { to }); continue }
+        out.push(.Number { value: im.constant(core.Addr.at(at), 8)? })
+    }
+    .Some(out)
+}
+
+/// Whether an address leads to a text that stands for itself: a constant without a name. With what is not certain about
+/// it, or an empty reason.
+priv fn own_text(im: core.Image, places: core.Places, to: u64, starts: Set<u64>) -> Option<str> {
+    let there = core.Addr.at(to)
+    if !is_nameless(im, there) { return .None }
+    let size = text_or_empty(im, to)?
+    let end = section_end(im, there)?
+    // In a program that cannot move this may be a number, which hardly leads to the first letter of a text.
+    if !im.movable && !(im.constant(core.Addr.at(to - 1), 1) is .Some(0)) && places.find(there).is_none() { return .None }
+    let s = stretch_from(im, places, to, end)
+    if s.literal || (size > 1 && starts.contains(to + size)) { return .Some("") }
+    // One or two letters are as likely a number.
+    if size < 4 { return .None }
+    .Some(if s.why.len > 0 { "more follows one of its texts, and is taken for something else" } else { "zeros follow one of its texts, and are taken for filling" })
+}
+
+/// Find what the tables lead to. Every function and variable among it becomes an object with a declaration.
+priv fn follow_tables(im: core.Image, known: core.Known, places: core.Places, m: Maker, mut groups: Vec<Group>, touches: Vec<Touch>) fails { core.Refused } {
+    let of: Map<u32, u64> = Map.new()
+    for n in 0..groups.len() { for t in groups[n].touches { let _ = of.insert(touches[t.to_u64()].op, n) } }
+    for n in 0..groups.len() {
+        let size = groups[n].data.len()
+        if groups[n].entries.len() > 0 {
+            let texts: Vec<bool> = [e.is_some() for e in groups[n].entries]
+            if !address_counts(m, of, groups, n, texts) { continue }
+            let Some(all) = table_words(im, groups[n].start, size) else { continue }
+            groups[n].entries = []
+            groups[n].words = all
+            open_words(im, known, places, m, mut groups, n, false)?
+        } else if groups[n].words.len() > 0 {
+            let starts: Set<u64> = Set.new()
+            for w in groups[n].words { if w is .Open { to } { let _ = starts.insert(to) } }
+            let texts: Vec<bool> = [match w { .Open { to } => own_text(im, places, to, starts).is_some(), _ => false } for w in groups[n].words]
+            let free = !address_counts(m, of, groups, n, texts)
+            open_words(im, known, places, m, mut groups, n, free)?
+        }
+    }
+}
+
+priv fn open_words(im: core.Image, known: core.Known, places: core.Places, m: Maker, mut groups: Vec<Group>, n: u64, free: bool) fails { core.Refused } {
+    let starts: Set<u64> = Set.new()
+    for w in groups[n].words { if w is .Open { to } { let _ = starts.insert(to) } }
+    for k in 0..groups[n].words.len() {
+        let .Open { to } = groups[n].words[k] else { continue }
+        if free {
+            if own_text(im, places, to, starts) is .Some(why) {
+                let Some(bytes) = text_at(im, core.Addr.at(to)) else { continue }
+                groups[n].words[k] = .Text { bytes }
+                if groups[n].why.len() == 0 { groups[n].why = why }
+                continue
+            }
+        }
+        let object = target(im, known, m, mut groups, to)?
+        groups[n].words[k] = .To { object: object.to_u32(), off: to.wrapping_sub(groups[object].start).to_i64() }
+    }
+}
+
+/// The object at an address that a table holds. Not one of the copies in the text: that lies somewhere else.
+priv fn target(im: core.Image, known: core.Known, m: Maker, mut groups: Vec<Group>, to: u64) -> u64 fails { core.Refused } {
+    let there = core.Addr.at(to)
+    let where = "not supported yet: constants with the address 0x${hex(to)} in them"
+    for r in m.f.ranges { if r.holds(there) { fail refuse("$where, which is in this function") } }
+    if there == m.f.entry { fail refuse("$where, which is in this function") }
+    let one: Vec<Touch> = [Touch { op: 0, at: to, home: to, stack: false, size: 0, moving: false, even: true, write: false, extent: .Passed, listed: false, step: 0 }]
+    let s = spots_of(im, one)[0]
+    for n in 0..groups.len() {
+        if groups[n].stack { continue }
+        if groups[n].data.len() > 0 && to.wrapping_sub(groups[n].start) <= groups[n].data.len() { fail refuse("$where, which is copied here too") }
+        if groups[n].start == s.start { return n }
+    }
+    for i in 0..m.text_of.len() {
+        if m.text_of[i] == NONE { continue }
+        let Some(at) = place_of(m.f.ops[i].kind) else { continue }
+        if to.wrapping_sub(at) <= m.texts[m.text_of[i].to_u64()].len() { fail refuse("$where, which is copied here too") }
+    }
+    let code = im.executable(there)
+    let fixed = !code && s.symbol == NONE && stays_same(im, to)
+    let why = ""
+    if fixed { why = "is only declared: a table here leads to it, and what lies there is not in the text" }
+    if code && s.symbol == NONE && known.find(there).is_none() {
+        let stub = false
+        for i in im.imports { stub = stub || i.stubs.contains(there) }
+        if !stub { why = "only its address is used, and nothing else says that a function begins there" }
+    }
+    groups.push(Group {
+        start: s.start, stack: false, size: s.size, symbol: s.symbol, touches: [], loose: true,
+        // Whoever has the address may write there.
+        write: !code && !fixed && s.symbol == NONE, data: [], outside: fixed, entries: [], words: [], why, list: false,
+    })
+    groups.len() - 1
+}
+
+/// Whether the function does something with a text's address in table n that a text somewhere else would answer in another
+/// way: compares it, calculates with it, or takes only a part of it. texts: which of the words these are.
+priv fn address_counts(m: Maker, of: Map<u32, u64>, groups: Vec<Group>, n: u64, texts: Vec<bool>) -> bool {
+    if !texts.contains(true) { return false }
+    for b in m.g.order {
+        for id in m.f.blocks[b.to_u64()].ops {
+            let op = m.f.ops[id.index()]
+            if !m.p.needed[id.index()] { continue }
+            // A copy of the table is read somewhere else.
+            if op.kind is .CopyMemory { .. } { if comes_from(m.f, of, op.args[1], n) { return true } }
+            if op.kind is .Call { .. } {
+                for a in 0..op.args.len() { if m.reads.contains((id.raw, a.to_u32())) && comes_from(m.f, of, op.args[a], n) { return true } }
+            }
+            if !(op.kind is .Load { .. }) || !comes_from(m.f, of, op.args[0], n) { continue }
+            if !reads_text(m, of, groups, n, op.args[0], (op.bits / 8).to_u64(), texts) { continue }
+            if op.bits != 64 || !only_reads(m, id.raw) { return true }
+        }
+    }
+    false
+}
+
+priv fn comes_from(f: core.Func, of: Map<u32, u64>, op: core.OpId, n: u64) -> bool {
+    for o in origins(f, op) { if of.lookup(o) == .Some(n) { return true } }
+    false
+}
+
+/// Whether an access of size bytes may meet one of the texts. An index times 24 only leads to every third word.
+priv fn reads_text(m: Maker, of: Map<u32, u64>, groups: Vec<Group>, n: u64, address: core.OpId, size: u64, texts: Vec<bool>) -> bool {
+    let parts = parts_of(m.f, m.p, address)
+    let at = parts.disp
+    let based = false
+    let rest: Vec<(u32, i64)> = []
+    for (id, by) in parts.terms {
+        if !based && by == 1 && of.lookup(id) == .Some(n) {
+            based = true
+            at = at.wrapping_add((place_of(m.f.ops[id.to_u64()].kind) ?? 0).wrapping_sub(groups[n].start).to_i64())
+            continue
+        }
+        rest.push((id, by))
+    }
+    if !based { return true }
+    let step = step_of(m.f, rest)
+    let from = at.to_u64()
+    for w in 0..texts.len() {
+        if !texts[w] { continue }
+        for x in 0..size {
+            for y in 0..8u64 {
+                let far = (8 * w + y).wrapping_sub(from.wrapping_add(x)).to_i64()
+                let near = if far < 0 { 0i64.wrapping_sub(far).to_u64() } else { far.to_u64() }
+                if near == 0 || (step > 0 && near % step == 0) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// What everything that is added is a multiple of. 0 if nothing is.
+priv fn step_of(f: core.Func, terms: Vec<(u32, i64)>) -> u64 {
+    let step: u64 = 0
+    for (id, by) in terms {
+        let a = (if by < 0 { 0i64.wrapping_sub(by).to_u64() } else { by.to_u64() }).wrapping_mul(factor_of(f, id))
+        if a == 0 { continue }
+        let c = step
+        while a != 0 { let r = c % a; c = a; a = r }
+        step = c
+    }
+    step
+}
+
+/// How far a pointer that begins here is moved: the largest step that explains all of it, or 1 if that is not clear.
+priv fn step_from(f: core.Func, k: Facts, p: Plan, op: u32) -> u64 {
+    let step: u64 = 0
+    for u in users(k, op) {
+        if !(f.ops[u.to_u64()].kind is .Binary { op: .Add }) { continue }
+        let parts = parts_of(f, p, core.OpId { raw: u })
+        let rest: Vec<(u32, i64)> = []
+        for t in parts.terms { if t.0 != op { rest.push(t) } }
+        let c = step_of(f, rest)
+        // The factors of the sum itself, if it is a variable and not taken apart.
+        if parts.terms.len() == 1 && rest.len() == 1 && rest[0].0 == u {
+            let o = f.ops[u.to_u64()]
+            let other = if o.args[0].raw == op { o.args[1] } else { o.args[0] }
+            c = if constant(f, other.raw) is .Some(v) { v } else { factor_of(f, other.raw) }
+        }
+        if c == 0 { continue }
+        if step == 0 { step = c } else if step != c { return 1 }
+    }
+    step
+}
+
+/// What a value is a multiple of, as far as shifts and products say it.
+priv fn factor_of(f: core.Func, op: u32) -> u64 {
+    let out: u64 = 1
+    let i = op
+    for _ in 0..8 {
+        let o = f.ops[i.to_u64()]
+        match o.kind {
+            .ZeroExtend | .SignExtend => i = o.args[0].raw
+            .Binary { op: .ShiftLeft } => {
+                let c = constant(f, o.args[1].raw) ?? 64
+                if c > 12 { break }
+                out = out << c
+                i = o.args[0].raw
+            }
+            .Binary { op: .Multiply } => {
+                let c = constant(f, o.args[1].raw) ?? 0
+                if c == 0 || c > 4096 { break }
+                // Going around at the width keeps only powers of two.
+                out = out * (if o.bits == 64 { c } else { lowest_bit(c) })
+                i = o.args[0].raw
+            }
+            _ => break
+        }
+        if out > 0x1_0000 { break }
+    }
+    out
+}
+
+priv fn shape_of(objects: Vec<Object>, words: Vec<Word>) -> Shape {
+    let functions = false
+    for w in words {
+        match w {
+            .Number { value: 0 } => {}
+            .To { object, off: 0 } if objects[object.to_u64()].code => functions = true
+            _ => return .Words
+        }
+    }
+    if functions { .Functions } else { .Words }
+}
+
+/// static const uint64_t table[2] = {(uint64_t)"red", 3}; without the semicolon.
+priv fn words_text(mut p: Page, m: Maker, o: Object) {
+    let functions = o.shape is .Functions
+    keyword(mut p, "static")
+    space(mut p)
+    if functions {
+        say(mut p, "void", .Type)
+        space(mut p)
+        mark(mut p, "(*")
+    }
+    keyword(mut p, "const")
+    space(mut p)
+    if !functions { say(mut p, "uint64_t", .Type); space(mut p) }
+    name(mut p, m, o.name)
+    mark(mut p, "[")
+    say(mut p, "${o.words.len()}", .Number)
+    mark(mut p, if functions { "])()" } else { "]" })
+    space(mut p)
+    mark(mut p, "=")
+    space(mut p)
+    mark(mut p, "{")
+    let all: u64 = 0
+    for w in o.words { all += length_of(m, w) }
+    let wide = all > 80
+    let line: u64 = 200
+    for n in 0..o.words.len() {
+        if n > 0 { mark(mut p, ",") }
+        let long = length_of(m, o.words[n])
+        if wide && line + long > 100 { new_line(mut p, 1); line = 0 } else if n > 0 { space(mut p) }
+        line += long
+        word_of_table(mut p, m, o.words[n], functions)
+    }
+    if wide { new_line(mut p, 0) }
+    mark(mut p, "}")
+}
+
+/// Letters on the line, about.
+priv fn length_of(m: Maker, w: Word) -> u64 {
+    match w {
+        .Text { bytes } => bytes.len() + 14
+        .To { object, .. } => m.names.list[m.objects[object.to_u64()].name.to_u64()].text.len() + 14
+        .Number { value } => if value > 0x7fff_ffff { 20 } else { 6 }
+        _ => 20
+    }
+}
+
+priv fn to_number(mut p: Page) { mark(mut p, "("); say(mut p, "uint64_t", .Type); mark(mut p, ")") }
+
+priv fn word_of_table(mut p: Page, m: Maker, w: Word, functions: bool) {
+    match w {
+        .Number { value } => say(mut p, if value > 0x7fff_ffff || hex_looks_better(value) { "0x${hex(value)}" } else { "$value" }, .Number)
+        .Text { bytes } => { to_number(mut p); say(mut p, string_text(bytes), .Text) }
+        .Open { to } => say(mut p, "0x${hex(to)}", .Number)
+        .To { object, off } => {
+            let x = m.objects[object.to_u64()]
+            if functions {
+                // Called here too, it is declared with what it takes.
+                for e in 1..m.externs.len() {
+                    if m.externs[e].name == x.name { mark(mut p, "("); say(mut p, "void", .Type); space(mut p); mark(mut p, "(*)())"); break }
+                }
+                name(mut p, m, x.name)
+                return
+            }
+            to_number(mut p)
+            if off != 0 { mark(mut p, "(("); say(mut p, "uint8_t", .Type); space(mut p); mark(mut p, "*)") }
+            if !x.array && !x.code { mark(mut p, "&") }
+            name(mut p, m, x.name)
+            if off != 0 {
+                space(mut p)
+                mark(mut p, if off < 0 { "-" } else { "+" })
+                space(mut p)
+                say(mut p, "${if off < 0 { 0i64.wrapping_sub(off) } else { off }}", .Number)
+                mark(mut p, ")")
+            }
+        }
+    }
+}

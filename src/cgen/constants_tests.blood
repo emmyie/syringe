@@ -123,9 +123,9 @@ b0:
     assert lacks(c, ["WARNING", "extern uint8_t"]) == ""
 }
 
-test "constants with an address of the program in them are refused" {
+test "constants that lead into themselves are refused" {
     let c = told(constants([0x10, 0, 0x61, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]), HANDED, [0, 16])
-    assert has(c, ["refused: ", "with addresses in them"]) == ""
+    assert has(c, ["refused: ", "with the address 0x610010 in them, which is copied here too"]) == ""
 }
 
 /// A loop that adds up 4-byte numbers from $at + $more + i, for i from -64 up to 0.
@@ -186,7 +186,8 @@ test "in a program that can move a number is not an address" {
     let all: Vec<core.Segment> = [segment(0, [0x7f], false, false)]
     for s in im.segments { all.push(s.clone()) }
     im.segments = all
-    assert has(told(im, HANDED, [0, 16]), ["refused: "]) == ""
+    // It may be one, and says so.
+    assert has(told(im, HANDED, [0, 16]), ["(uint64_t)data_0065", "WARNING data_0065 is only declared: "]) == ""
     im.movable = true
     assert has(told(im, HANDED, [0, 16]), ["static"]) == ""
 }
@@ -298,10 +299,12 @@ test "a table of texts is printed with its texts" {
         assert lacks(told(im, picks("  return v7\n"), [0x20, 0x24, 0x29, 0x40]), ["zeros follow"]) == ""
         // What is compared with an address from elsewhere has to be the program's own.
         let c = told(im, picks("  v8:1 = eq v7 v1\n  v9:64 = zext v8\n  return v9\n"), [0x20, 0x24, 0x29, 0x40])
-        assert has(c, ["refused: ", "used as numbers"]) == ""
+        assert has(c, ["extern const uint8_t ", "[2] = {(uint64_t)", "WARNING ", " is only declared: a table here leads to it"]) == ""
+        assert lacks(c, ["\"red\"", "\"blue\""]) == ""
         // The second one is no text.
         im.segments[3].bytes[0x24] = 1
-        assert has(told(im, picks("  return v7\n"), [0x20, 0x24, 0x29, 0x40]), ["refused: ", "with addresses in them"]) == ""
+        let c = told(im, picks("  return v7\n"), [0x20, 0x24, 0x29, 0x40])
+        assert has(c, ["[2] = {(uint64_t)\"red\", (uint64_t)data_610024};"]) == ""
     }
 }
 
@@ -346,4 +349,61 @@ test "constants are copied or declared and never both" {
     // Into the middle of it.
     let c = told(im, BACK.replace("FROM", "0x610005"), [0, 5, 10])
     assert lacks(c, ["\"some text\"", "static"]) == ""
+}
+
+/// Two structures at 0x610020: an address of a text, a number; the texts "red" and "blue" and 40 bytes of 7 behind them.
+fn with_pairs() -> core.Image {
+    let im = constants(bytes_of(["12345678901234567890123456789012", "xxxxxxxx", "3|||||||", "xxxxxxxx", "4|||||||", "red|blue|"]))
+    for n in 0..2u64 {
+        for k in 0..8u64 { im.segments[3].bytes[0x20 + 16 * n + k] = 0 }
+        im.relocations.push(core.Relocation { at: core.Addr.at(0x61_0020 + 16 * n), bytes: 8, value: .Inside { to: core.Addr.at(0x61_0040 + 4 * n) } })
+    }
+    im.movable = true
+    im
+}
+
+/// Reads 8 bytes at 0x610020 + MORE + 16 * (argument & MASK).
+const PAIRS: str = "func 0x401000 ssa
+  signature (rdi:64) -> rax:64
+b0:
+  v0:64 = param 0
+  v1:64 = const MASK
+  v2:64 = and v0 v1
+  v3:64 = const 4
+  v4:64 = shl v2 v3
+  v5:64 = global WHERE
+  v6:64 = add v5 v4
+  v7:64 = load v6
+  return v7
+"
+
+test "a table of structures is printed with all its words" {
+    let im = with_pairs()
+    let c = told(im, PAIRS.replace("MASK", "1").replace("WHERE", "0x610020"), [0x20, 0x40, 0x44, 0x49])
+    assert has(c, ["static const uint64_t ", "[3] = {(uint64_t)\"red\", 51, (uint64_t)\"blue\"};"]) == ""
+    // Nobody knows how far the index goes: not only to the first word that is no text.
+    let c = told(im, PAIRS.replace("  v1:64 = const MASK\n  v2:64 = and v0 v1\n", "").replace("shl v2", "shl v0").replace("WHERE", "0x610020"), [0x20, 0x40, 0x44, 0x49])
+    assert has(c, ["(uint64_t)\"red\", 51,", "(uint64_t)\"blue\", 52"]) == ""
+    // The numbers between the texts may be calculated with, the texts themselves may not.
+    let sum = "  v8:64 = xor v7 v0\n  return v8\n"
+    let c = told(im, PAIRS.replace("MASK", "1").replace("WHERE", "0x610028").replace("  return v7\n", sum), [0x20, 0x40, 0x44, 0x49])
+    assert lacks(c, ["str_", "WARNING", "refused"]) == ""
+    let c = told(im, PAIRS.replace("MASK", "1").replace("WHERE", "0x610020").replace("  return v7\n", sum), [0x20, 0x40, 0x44, 0x49])
+    assert lacks(c, ["\"red\""]) == ""
+    assert has(c, ["{(uint64_t)data_610040, 51, (uint64_t)data_610044}", "extern const uint8_t data_610040[];"]) == ""
+}
+
+test "a table of functions names them" {
+    let im = with_pairs()
+    for n in 0..2u64 {
+        im.relocations[n].value = .Inside { to: core.Addr.at(0x50_0100 + 16 * n) }
+        im.segments[3].bytes[0x28 + 16 * n] = 0
+    }
+    let call = "  v8 = call v7 (rdi:64) [v0]\n  return v7\n"
+    let c = told(im, PAIRS.replace("MASK", "1").replace("WHERE", "0x610020").replace("  return v7\n", call), [0x20, 0x40, 0x44, 0x49])
+    assert has(c, ["extern void fn_500100();", "static void (*const ", "[3])() = {fn_500100, 0, fn_500110};"]) == ""
+    // A function that is called here has a type of its own.
+    let both = "  v8 = call 0x500100 (rdi:64) [v0]\n  return v7\n"
+    let c = told(im, PAIRS.replace("MASK", "1").replace("WHERE", "0x610020").replace("  return v7\n", both), [0x20, 0x40, 0x44, 0x49])
+    assert has(c, ["extern void fn_500100(uint64_t);", "{(void (*)())fn_500100, 0, fn_500110};"]) == ""
 }
