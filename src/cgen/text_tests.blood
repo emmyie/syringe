@@ -164,7 +164,7 @@ b0:
   v11:32 = add v7 v10
   return v11
 ")
-    assert has(c, ["static const uint32_t data_610010[4] = {0, 3, 6, 9};", "extern uint32_t data_600010[];"]) == ""
+    assert has(c, ["static const uint32_t data_610010[4] = {0, 3, 6, 9};", "extern u32 data_600010[];"]) == ""
 }
 
 test "a table of unknown length goes to the end of its section" {
@@ -202,7 +202,7 @@ b0:
     let im = image()
     named(mut im, "a", 0x60_0000, 16)
     named(mut im, "b", 0x60_0010, 32)
-    assert has(c_with(im, text, Options {}), ["extern volatile uint32_t a[];", "extern volatile uint32_t b[];"]) == ""
+    assert has(c_with(im, text, Options {}), ["extern volatile u32 a[];", "extern volatile u32 b[];"]) == ""
 }
 
 /// A number from an array, read one element in front of $at with an index from 1.
@@ -291,7 +291,7 @@ b0:
   v5:64 = load v4
   return v5
 ", Options {})
-    assert has(c, ["extern volatile uint64_t first[];", "extern volatile uint64_t second[];"]) == ""
+    assert has(c, ["extern volatile u64 first[];", "extern volatile u64 second[];"]) == ""
 }
 
 test "the compiler's own function for counting ones is an operation" {
@@ -427,11 +427,10 @@ b2:
     assert has(c, ["uint32_t v1 = a1;", "a1 = a2;", "a2 = v1;"]) == ""
 }
 
-test "a pointer that walks down keeps its table outside" {
+test "a table that a pointer walks down is refused" {
     let c = c_of("func 0x401000 ssa
-  signature (rdi:64) -> eax:32
+  signature () -> eax:32
 b0:
-  v0:64 = param 0
   v1:64 = global 0x610030
   v2:32 = const 0
   jump b1
@@ -442,13 +441,13 @@ b1:
   v7:32 = add v5 v6
   v9:64 = const 0xfffffffffffffffc
   v8:64 = add v4 v9
-  v10:1 = ne v8 v0
+  v11:32 = load v8
+  v10:1 = ne v11 v2
   branch v10 b1 b2
 b2:
   return v7
 ")
-    assert has(c, ["data_610030[]"]) == ""
-    assert lacks(c, ["static"]) == ""
+    assert has(c, ["refused: not supported yet: constants without a name at 0x610030 that are walked backwards"]) == ""
 }
 
 test "four names need no address" {
@@ -467,3 +466,37 @@ b0:
     let .Ok(code) = c else { assert false; return }
     assert [x.name.clone() for x in code.refs] == ["fn_401000", "puts"]
 }
+
+test "nothing is promised about where a foreign object lies, and enough about an own one" {
+    let c = c_of("func 0x401000 ssa
+  signature (rdi:64) -> rax:64
+  slot -32 16
+b0:
+  v0:64 = param 0
+  v1:64 = global 0x600010
+  v2:64 = load v1
+  v3:64 = frame -32
+  store v3 v2
+  v4:64 = const 4
+  v5:64 = or v3 v4
+  v6:32 = load v5
+  v7:64 = zext v6
+  v8:64 = add v7 v0
+  return v8
+")
+    assert has(c, ["extern u64 data_600010", "__attribute__((aligned("]) == ""
+}
+
+test "an address from elsewhere may be that of the constants" {
+    let c = c_of("func 0x401000 ssa
+  signature (rdi:64) -> eax:32
+b0:
+  v0:64 = param 0
+  v1:64 = global 0x610010
+  v2:1 = eq v0 v1
+  v3:32 = zext v2
+  return v3
+")
+    assert has(c, ["refused: not supported yet: constants without a name at 0x610010 whose address is used as a number"]) == ""
+}
+

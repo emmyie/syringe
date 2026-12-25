@@ -4,7 +4,10 @@ namespace cgen
 // own goes into the text, with the values it has. What may be read of it has to be in there: up to the last byte that can
 // be reached if the index is known to be small, else all up to the end of its section.
 
+/// What is read of a section to its end without a question, and the longest text.
 priv const MOST_BYTES: u64 = 4096
+/// The longest table. More would be a file and nothing to read.
+priv const MOST_TABLE: u64 = 0x1_0000
 
 /// How many bytes from its address on an access can reach. Forward: nobody knows, sure: but never to the other side.
 /// Passed: somebody else gets the address, and reads as far as they like. Unknown: it may well go backwards.
@@ -24,15 +27,58 @@ priv fn extent_of(f: core.Func, k: Facts, terms: Vec<(u32, i64)>, size: u64) -> 
     if known { .Bytes { count: far } } else { .Forward { sure } }
 }
 
-/// An address that is used by itself.
+/// An address that is used by itself. Chosen between several, or asked whether it is 0, it is still only handed on.
 priv fn extent_of_address(f: core.Func, k: Facts, op: u32) -> Extent {
     let passed = true
-    for u in users(k, op) {
-        let kind = f.ops[u.to_u64()].kind
-        if !(kind is .Call { .. } | .Return | .Store { .. }) { passed = false }
-        if kind is .Phi | .Select | .Binary { .. } { if goes_back(f, u) { return .Unknown } }
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [op]
+    while work.try_pop() is .Some(i) {
+        if !seen.insert(i) { continue }
+        if seen.len() > 200 { return .Unknown }
+        for u in users(k, i) {
+            let o = f.ops[u.to_u64()]
+            match o.kind {
+                .Call { .. } | .Return => {}
+                .Store { .. } => if o.args[0].raw == i { passed = false }
+                .Phi | .Concat => work.push(u)
+                .Select => if o.args[0].raw == i { passed = false } else { work.push(u) }
+                .Compare { .. } => if !(constant(f, o.args[1].raw) is .Some(0)) { passed = false }
+                .Binary { op: b } => {
+                    passed = false
+                    // The distance from here to somewhere: nothing is reached through it.
+                    if b == .Subtract && o.args[1].raw == i { continue }
+                    if goes_back(f, u) { return .Unknown }
+                }
+                _ => passed = false
+            }
+        }
     }
     if passed { .Passed } else { .Forward { sure: true } }
+}
+
+/// Whether the address goes to where the rest of the program may compare it with the one that it knows.
+priv fn leaves(f: core.Func, k: Facts, op: u32) -> bool {
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [op]
+    while work.try_pop() is .Some(i) {
+        if !seen.insert(i) { continue }
+        if seen.len() > 200 { return true }
+        for u in users(k, i) {
+            let o = f.ops[u.to_u64()]
+            match o.kind {
+                .Return => return true
+                .Store { .. } => {
+                    if o.args[0].raw == i { continue }
+                    let to = origins(f, o.args[0])
+                    if to.len() == 0 { return true }
+                    for x in to { if !(f.ops[x.to_u64()].kind is .Frame { .. }) { return true } }
+                }
+                .Phi | .Concat | .Select => work.push(u)
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Whether an index may be meant to be negative: it starts below 0 or counts down.
@@ -89,16 +135,14 @@ priv fn stretch_from(im: core.Image, places: core.Places, at: u64, end: u64) -> 
         return Stretch { count: next - at, literal: false, why: "more follows the text in it that the program does not refer to; it is taken as part of it" }
     }
     let gap = next - behind
-    let literal = gap == 0 || (size >= 32 && gap < 8 && next % 8 == 0)
+    // Zeros at the next place too can be the rest of this one: char key[16] = "hello", and somewhere a pointer to its end.
+    let ends = next == end || !(im.constant(core.Addr.at(next), 1) is .Some(0))
+    let literal = ends && (gap == 0 || (size >= 32 && gap < 8 && next % 8 == 0))
     if literal { return Stretch { count: size, literal, why: "" } }
-    // An address that may be just a number does not cut off zeros that may count.
+    // No other place cuts off zeros that may count, and zeros too many do no harm.
     let far = next
-    while far < end && !is_certain(places, far) && im.constant(core.Addr.at(far), 1) is .Some(0) { far += 1 }
+    while far < end && far - at < MOST_BYTES && im.constant(core.Addr.at(far), 1) is .Some(0) { far += 1 }
     Stretch { count: far - at, literal, why: "" }
-}
-
-priv fn is_certain(places: core.Places, at: u64) -> bool {
-    match places.find(core.Addr.at(at)) { .Some(p) => !p.maybe, .None => false }
 }
 
 /// The bytes of a text and its 0, if this is one: characters that can be seen, blanks and ends of lines, everything beyond
@@ -134,11 +178,14 @@ priv fn is_nameless(im: core.Image, at: core.Addr) -> bool {
     spots_of(im, one)[0].symbol == NONE
 }
 
-/// Give g the bytes that stand for it in the text. It has none if it has to stay outside.
-priv fn fill_table(im: core.Image, places: core.Places, mut g: Group, touches: Vec<Touch>) {
-    if g.stack || g.symbol != NONE || g.write { return }
+/// Give g the bytes that stand for it in the text, if it is a constant without a name. Nobody could find it under a name
+/// made from its address, so what cannot stand in the text is refused.
+priv fn fill_table(im: core.Image, places: core.Places, f: core.Func, k: Facts, mut g: Group, touches: Vec<Touch>) fails { core.Refused } {
+    if g.stack || g.symbol != NONE { return }
     let start = core.Addr { space: core.MEMORY, offset: g.start }
     if im.constant(start, 1).is_none() || im.executable(start) { return }
+    let where = "constants without a name at 0x${hex(g.start)}"
+    if g.write { fail refuse("not supported yet: $where whose address is used as a number") }
     let Some(end) = section_end(im, start) else { return }
     let count: u64 = 0
     let why = ""
@@ -161,17 +208,25 @@ priv fn fill_table(im: core.Image, places: core.Places, mut g: Group, touches: V
                 let s = stretch_from(im, places, x.at, end)
                 count = std.num.max(count, from.wrapping_add(s.count))
                 if why.len == 0 { why = s.why.clone() }
+                if why.len == 0 && leaves(f, k, x.op) { why = "its address goes to other parts of the program, which have it somewhere else" }
             }
-            .Unknown => return
+            .Unknown => {
+                // Where it ends is known at best, not where it begins.
+                if x.size == 0 { fail refuse("not supported yet: $where that are walked backwards") }
+                let s = stretch_from(im, places, x.home, end)
+                count = std.num.max(count, x.home.wrapping_sub(g.start).wrapping_add(s.count))
+                why = "an index into it counts down and may lead in front of the constants in it"
+            }
         }
     }
-    if count == 0 || count > MOST_BYTES { return }
+    if count == 0 { return }
+    if count > MOST_TABLE { fail refuse("not supported yet: $where, more than $MOST_TABLE bytes") }
     let out: Vec<u8> = []
     for n in 0..count {
-        let Some(v) = im.constant(core.Addr { space: core.MEMORY, offset: g.start.wrapping_add(n) }, 1) else { return }
+        let Some(v) = im.constant(core.Addr { space: core.MEMORY, offset: g.start.wrapping_add(n) }, 1) else { fail refuse("not supported yet: $where that the loader changes") }
         out.push(v.to_u8())
     }
-    if has_address(im, g.start, out) { return }
+    if has_address(im, g.start, out) { fail refuse("not supported yet: $where with addresses in them") }
     g.data = out
     g.why = why
 }
@@ -202,6 +257,8 @@ priv fn join_tables(im: core.Image, groups: Vec<Group>, touches: Vec<Touch>) -> 
             let o = out[last]
             let open = !o.stack && o.symbol == NONE && !o.write && is_open(o, touches)
             let same = open && section_end(im, core.Addr.at(o.start)) == section_end(im, core.Addr.at(g.start))
+            // Members of one structure lie near each other.
+            same = same && g.start - o.start < if is_walked(o, touches) || is_walked(g, touches) { 256 } else { MOST_BYTES }
             if same && im.constant(core.Addr.at(g.start), 1).is_some() && im.constant(core.Addr.at(o.start), 1).is_some() && !im.executable(core.Addr.at(g.start)) {
                 for t in g.touches { out[last].touches.push(t) }
                 out[last].loose = true
@@ -209,9 +266,15 @@ priv fn join_tables(im: core.Image, groups: Vec<Group>, touches: Vec<Touch>) -> 
             }
         }
         if !joined { out.push(Group { start: g.start, stack: g.stack, size: g.size, symbol: g.symbol, touches: g.touches.clone(),
-            loose: g.loose, write: g.write, data: [], why: "" }) }
+            loose: g.loose, write: g.write, data: [], why: "", list: g.list }) }
     }
     out
+}
+
+/// Whether nothing says that there is an index, only that the address moves on.
+priv fn is_walked(g: Group, touches: Vec<Touch>) -> bool {
+    for t in g.touches { if touches[t.to_u64()].size != 0 { return false } }
+    true
 }
 
 priv fn is_open(g: Group, touches: Vec<Touch>) -> bool {
@@ -227,6 +290,7 @@ priv fn table_text(mut p: Page, o: Object) {
     say(mut p, "$count", .Number)
     mark(mut p, "]")
     space(mut p)
+    if o.aligned > 1 { say(mut p, "__attribute__((aligned(${o.aligned})))", .Keyword); space(mut p) }
     mark(mut p, "=")
     space(mut p)
     if size == 1 { if as_text(o.data) is .Some(t) { say(mut p, string_text(t), .Text); return } }

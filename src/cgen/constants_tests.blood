@@ -93,10 +93,14 @@ test "what only looks like a text is a table" {
     }
 }
 
-test "without a place behind it a table that is too long stays outside" {
+test "without a place behind it a table goes to the end, up to a limit" {
     let c = told(constants([1, 2, 3]), HANDED, [0])
-    assert has(c, ["extern "]) == ""
-    assert lacks(c, ["static"]) == ""
+    assert has(c, ["static uint8_t data_610000[6003] = {"]) == ""
+    let im = constants([1, 2, 3])
+    for _ in 0..70000 { im.segments[3].bytes.push(9) }
+    im.segments[3].size = im.segments[3].bytes.len()
+    im.sections[0].range.size = im.segments[3].size
+    assert has(told(im, HANDED, [0]), ["refused: ", "more than 65536 bytes"]) == ""
 }
 
 test "an open text does not swallow a table whose size is known" {
@@ -119,12 +123,53 @@ b0:
     assert lacks(c, ["WARNING", "extern uint8_t"]) == ""
 }
 
-test "constants with an address of the program in them stay outside" {
+test "constants with an address of the program in them are refused" {
     let c = told(constants([0x10, 0, 0x61, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]), HANDED, [0, 16])
-    assert lacks(c, ["static"]) == ""
+    assert has(c, ["refused: ", "with addresses in them"]) == ""
 }
 
-test "constants whose address is used as a number stay outside" {
+/// A loop that adds up 4-byte numbers from $at + $more + i, for i from -64 up to 0.
+fn up_to_zero(at: str, more: u64) -> str {
+    "func 0x401000 ssa
+  signature () -> rax:32
+b0:
+  v0:64 = const 0xffffffffffffffc0
+  v1:32 = const 0
+  v2:64 = $at
+  v3:64 = const 4
+  v12:64 = const $more
+  v13:64 = add v2 v12
+  jump b1
+b1: preds b0 b1
+  v4:64 = phi v0 v9
+  v5:32 = phi v1 v8
+  v6:64 = add v4 v13
+  v7:32 = load v6
+  v8:32 = add v5 v7
+  v9:64 = add v4 v3
+  v10:64 = const 0
+  v11:1 = ne v9 v10
+  branch v11 b1 b2
+b2:
+  return v8
+"
+}
+
+test "a walk from the end of an array is not taken for its neighbour" {
+    let im = image()
+    named(mut im, "cells", 0x60_0000, 64)
+    named(mut im, "bytes", 0x60_0040, 16)
+    assert has(told(im, up_to_zero("global 0x600040", 0), []), ["refused: an index that begins in front"]) == ""
+    assert has(told(im, up_to_zero("const 0x600040", 0), []), ["refused: memory at 0x600040, a number"]) == ""
+    // Just behind the last thing the program has.
+    assert has(told(im, up_to_zero("const 0x601004", 0), []), ["refused: memory at 0x601004, a number"]) == ""
+    // Named after the array itself it is fine.
+    let c = told(im, up_to_zero("global 0x600000", 64), [])
+    assert has(c, ["cells["]) == ""
+    assert lacks(c, ["refused", "bytes"]) == ""
+}
+
+test "constants whose address is used as a number are refused" {
     let c = told(constants([1, 2, 3, 4, 5, 6, 7, 8]), "func 0x401000 ssa
   signature (rdi:64) -> rax:64
 b0:
@@ -133,8 +178,7 @@ b0:
   v2:64 = xor v1 v0
   return v2
 ", [0, 8])
-    assert has(c, ["extern "]) == ""
-    assert lacks(c, ["static"]) == ""
+    assert has(c, ["refused: ", "used as a number"]) == ""
 }
 
 test "in a program that can move a number is not an address" {
@@ -142,7 +186,7 @@ test "in a program that can move a number is not an address" {
     let all: Vec<core.Segment> = [segment(0, [0x7f], false, false)]
     for s in im.segments { all.push(s.clone()) }
     im.segments = all
-    assert lacks(told(im, HANDED, [0, 16]), ["static"]) == ""
+    assert has(told(im, HANDED, [0, 16]), ["refused: "]) == ""
     im.movable = true
     assert has(told(im, HANDED, [0, 16]), ["static"]) == ""
 }
@@ -170,4 +214,19 @@ b2:
 ", [0, 8])
     assert has(c, ["data_610000[8] = {3, 1, 4, 1, 5, 9, 2, 6};"]) == ""
     assert lacks(c, ["extern"]) == ""
+}
+
+test "one of two texts is still a text" {
+    let c = told(image(), "func 0x401000 ssa
+  signature (rdi:1)
+b0:
+  v0:1 = param 0
+  v1:64 = global 0x610000
+  v2:64 = const 0
+  v3:64 = select v0 v1 v2
+  call import 1 (rdi:64) [v3]
+  return
+", [0, 7])
+    assert has(c, ["hello"]) == ""
+    assert lacks(c, ["refused", "extern uint8_t"]) == ""
 }
