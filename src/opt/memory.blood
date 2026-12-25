@@ -334,7 +334,7 @@ pub fn constant_load_rule(im: core.Image, mut f: core.Func, mut s: State, id: co
     let i = id.index()
     let .Load { space } = f.ops[i].kind else { return false }
     let bits = f.ops[i].bits
-    if bits == 0 || bits > 64 || bits % 8 != 0 || space != core.MEMORY { return false }
+    if bits == 0 || bits > 512 || bits % 8 != 0 || space != core.MEMORY { return false }
     let address = f.ops[i].args[0]
     let at = match kind(f, address) {
         .Global { at } => if at.space == core.MEMORY { at.offset } else { return false }
@@ -342,6 +342,7 @@ pub fn constant_load_rule(im: core.Image, mut f: core.Func, mut s: State, id: co
         .Const { value } => if im.movable { return false } else { value }
         _ => return false
     }
+    if bits > 64 { return wide_load(im, mut f, mut s, id, at) }
     let bytes = bits.to_u64() / 8
     let place = core.Addr.at(at)
     // An address of the program that the loader writes there can still be named.
@@ -351,6 +352,23 @@ pub fn constant_load_rule(im: core.Image, mut f: core.Func, mut s: State, id: co
     let Some(value) = im.constant(place, bytes) else { return false }
     let value = if im.arch.big_endian { value.swap_bytes() >> (64 - 8 * bytes) } else { value }
     s.become(mut f, id, .Const { value }, bits, [])
+}
+
+/// A load of more than 64 bits from memory that nothing can change, put together from 64-bit words. Where the
+/// loader writes into it, it stays a load.
+priv fn wide_load(im: core.Image, mut f: core.Func, mut s: State, id: core.OpId, at: u64) -> bool {
+    let bits = f.ops[id.index()].bits
+    if bits % 64 != 0 { return false }
+    let count = bits.to_u64() / 64
+    let words: Vec<u64> = []
+    for i in 0..count {
+        // Past the top of the address space there is no segment: the load stays.
+        let Some(word) = im.constant(core.Addr.at(at.wrapping_add(8 * i)), 8) else { return false }
+        words.push(if im.arch.big_endian { word.swap_bytes() } else { word })
+    }
+    if im.arch.big_endian { words.reverse() }
+    let kind = f.constant_kind(core.Bits.from_words(words, bits))
+    s.become(mut f, id, kind, bits, [])
 }
 
 priv fn in_segment(im: core.Image, at: u64) -> bool { im.segment_of(core.Addr.at(at)) is .Some(_) }
@@ -375,18 +393,7 @@ priv fn as_global(im: core.Image, mut f: core.Func, mut s: State, id: core.OpId,
 @overflow(wrap)
 pub fn address_rule(im: core.Image, mut f: core.Func, mut s: State, id: core.OpId) -> bool {
     let i = id.index()
-    // How many of the first operands are addresses.
-    let addresses: u64 = match f.ops[i].kind {
-        .Load { space } => if space == core.MEMORY { 1 } else { 0 }
-        .Store { space } => if space == core.MEMORY { 1 } else { 0 }
-        .Atomic { space, .. } => if space == core.MEMORY { 1 } else { 0 }
-        .CompareExchange { space } => if space == core.MEMORY { 1 } else { 0 }
-        .FillMemory => 1
-        .CopyMemory { .. } => 2
-        .Call { index } => if f.calls[index.to_u64()].to is .Value { 1 } else { 0 }
-        .JumpTo => 1
-        _ => 0
-    }
+    let addresses = address_operands(f, id)
     if addresses > 0 {
         // In a program that can be loaded anywhere a number is not one of its addresses.
         if im.movable { return false }
@@ -419,32 +426,6 @@ pub fn address_rule(im: core.Image, mut f: core.Func, mut s: State, id: core.OpI
         }
         _ => false
     }
-}
-
-/// So many warnings about numbers that look like addresses are enough.
-const MOST_ADDRESS_WARNINGS: u64 = 8
-
-/// Numbers that lie in the program and are not used as addresses here may still be addresses, of something that
-/// another function reads. Nothing is changed; the user is told.
-pub fn address_warnings(im: core.Image, mut f: core.Func) {
-    if im.movable { return }
-    let seen: Vec<u64> = []
-    let found: Vec<core.Warning> = []
-    for b in 0..f.blocks.len() {
-        for id in f.blocks[b].ops {
-            for a in f.ops[id.index()].args {
-                if seen.len() >= MOST_ADDRESS_WARNINGS { break }
-                if width(f, a) != im.arch.pointer_bits { continue }
-                let Some(v) = const_of(f, a) else { continue }
-                if !in_segment(im, v) || seen.contains(v) { continue }
-                seen.push(v)
-                let number = core.Bits.from_u64(v, 64).hex()
-                let text = "the number $number lies inside the program and may be an address; it is kept as a number"
-                found.push(core.Warning { at: place_in_code(f, id), text })
-            }
-        }
-    }
-    for w in found { f.warnings.push(w.clone()) }
 }
 
 /// The first instruction that an operation came from, or the start of the function.

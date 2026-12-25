@@ -1,0 +1,144 @@
+/// Numbers that are addresses become Global, others stay numbers, and where only the evidence is weak it is said.
+namespace opt
+
+/// The test image with sections over the first 48 bytes of each segment (the rest is what headers and gaps are), a
+/// text at CONSTANTS + 8, a named object at GLOBALS + 16 and a function that the file lists at FUNCTION.
+const FUNCTION: u64 = 0x50_0000
+
+fn placed_image(movable: bool) -> core.Image {
+    let im = test_image(movable)
+    let text: Vec<u8> = []
+    for i in 0..DATA_SIZE { text.push(if i == 8 { 104 } else if i == 9 { 105 } else { 0 }) }
+    im.segments[0].bytes = move text
+    let data = core.Access { read: true, write: true }
+    im.sections.push(core.Section {
+        name: ".rodata", range: core.Range { start: core.Addr.at(CONSTANTS), size: 48 }, access: core.Access { read: true },
+    })
+    im.sections.push(core.Section { name: ".data", range: core.Range { start: core.Addr.at(GLOBALS), size: 48 }, access: data })
+    im.symbols.push(core.Symbol { name: "table", at: core.Addr.at(GLOBALS + 16), size: 8, kind: .Object, global: true })
+    im.listed_starts.push(core.Addr.at(FUNCTION))
+    im
+}
+
+fn address_function(lines: view str, result: view str) -> str {
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n$lines  return $result\n"
+}
+
+priv fn named(f: core.Func) -> u64 { count_ops(f) { kind => kind is .Global { .. } } }
+
+priv fn warned(f: core.Func, part: view str) -> bool {
+    for w in f.warnings { if std.text.contains(w.text.clone(), part.to_owned()) { return true } }
+    false
+}
+
+/// Simplifies and checks the number of places named and whether the user was told, "" or a part of the warning.
+priv fn expect(text: str, places: u64, said: view str) -> str {
+    let out = checked_with(text.clone(), Rules.all(), placed_image(false), 100)
+    let right = named(out.f) == places && (if said == "" { out.f.warnings.len() == 0 } else { warned(out.f, said) })
+    let warnings = ""
+    for w in out.f.warnings { warnings.push("${w.text}\n") }
+    if right { "" } else { "expected $places places and '$said': $warnings${shown(out.f)}" }
+}
+
+const TAKEN: str = "is taken for an address"
+const KEPT_NUMBER: str = "kept as a number"
+
+@timeout(ms: 600000)
+test "a number that is used as an address may be is one" {
+    let weak = GLOBALS + 24
+    let other = GLOBALS + 40
+    // Returned, stored, passed, added to and picked.
+    let said = expect(address_function("  v1:64 = const $weak\n", "v1"), 1, TAKEN)
+    assert said == ""
+    let said = expect(address_function("  v1:64 = const $weak\n  v2:64 = const $GLOBALS\n  store v2 v1\n", "v0"), 2, TAKEN)
+    assert said == ""
+    let said = expect(address_function("  v1:64 = const $weak\n  v9 = call 0x500000 (rdi:64) -> rax:64 [v1] $KEPT\n  v2:64 = after v9 rax\n", "v2"), 1, TAKEN)
+    assert said == ""
+    let said = expect(address_function("  v1:64 = const $weak\n  v2:64 = add v0 v1\n", "v2"), 1, TAKEN)
+    assert said == ""
+    let said = expect(address_function("  v1:64 = const $weak\n  v2:64 = const 8\n  v3:64 = mul v0 v2\n  v4:64 = add v3 v1\n", "v4"), 1, TAKEN)
+    assert said == ""
+    let both = "  v1:64 = const $weak\n  v2:64 = const $other\n  v3:64 = const 0\n  v4:1 = eq v0 v3\n  v5:64 = select v4 v1 v2\n"
+    let said = expect(address_function(both, "v5"), 2, TAKEN)
+    assert said == ""
+}
+
+@timeout(ms: 600000)
+test "what is known about a place" {
+    // A symbol, inside a symbol, a function, a text: nothing to say.
+    for place in [GLOBALS + 16, GLOBALS + 20, FUNCTION, CONSTANTS + 8] {
+        let said = expect(address_function("  v1:64 = const $place\n", "v1"), 1, "")
+        assert said == ""
+    }
+    // The function loads from there itself.
+    let loaded = GLOBALS + 24
+    let said = expect(address_function("  v1:64 = const $loaded\n  v2:64 = load v1\n  v3:64 = add v2 v1\n", "v3"), 2, "")
+    assert said == ""
+}
+
+@timeout(ms: 600000)
+test "a number stays a number" {
+    let inside = GLOBALS + 24
+    for lines in [
+        "  v1:64 = const $inside\n  v2:64 = mul v0 v1\n",
+        "  v1:64 = const $inside\n  v2:64 = divu v0 v1\n",
+        "  v1:64 = const $inside\n  v2:64 = and v0 v1\n",
+        "  v1:64 = const $inside\n  v2:64 = xor v0 v1\n",
+        "  v1:64 = const $inside\n  v3:64 = add v0 v1\n  v4:64 = const 3\n  v2:64 = mul v3 v4\n",
+        "  v1:64 = const $inside\n  v3:32 = extract v1 0\n  store v0 v3\n  v2:64 = add v0 v0\n",
+    ] {
+        let said = expect(address_function(lines, "v2"), 0, "")
+        assert said == ""
+    }
+    // Behind the sections, and in front of them: headers and gaps are no data.
+    for place in [GLOBALS + 56, CONSTANTS + 60, 0x60_2000] {
+        let said = expect(address_function("  v1:64 = const $place\n", "v1"), 0, "")
+        assert said == ""
+    }
+    // In a program that can be loaded anywhere.
+    let moved = checked_with(address_function("  v1:64 = const $inside\n", "v1"), Rules.all(), placed_image(true), 100)
+    assert named(moved.f) == 0 && moved.f.warnings.len() == 0
+}
+
+@timeout(ms: 600000)
+test "a comparison with a number that may be an address" {
+    let weak = GLOBALS + 24
+    let table = GLOBALS + 16
+    let end = GLOBALS + 48
+    let compare = "  v2:1 = eq v0 v1\n  v3:64 = zext v2\n"
+    // Nothing shows that v0 is an address.
+    let said = expect(address_function("  v1:64 = const $weak\n$compare", "v3"), 0, KEPT_NUMBER)
+    assert said == ""
+    // A named place: a pointer that was handed in.
+    let said = expect(address_function("  v1:64 = const $table\n$compare", "v3"), 1, "")
+    assert said == ""
+    // v0 is loaded through, so what it is compared with is an address too; also just behind the data.
+    let through = "  v4:32 = load v0\n  v5:64 = zext v4\n"
+    let said = expect(address_function("$through  v1:64 = const $weak\n$compare  v6:64 = add v3 v5\n", "v6"), 1, TAKEN)
+    assert said == ""
+    let said = expect(address_function("$through  v1:64 = const $end\n$compare  v6:64 = add v3 v5\n", "v6"), 1, TAKEN)
+    assert said == ""
+}
+
+@timeout(ms: 600000)
+test "addresses loaded with 32-bit moves" {
+    let one = GLOBALS + 16
+    let two = GLOBALS + 20
+    let text = "func 0x10 ssa\n  signature (edi:32) -> rax:64\nb0:\n  v0:32 = param 0\n  v1:32 = const $one\n  v2:32 = const $two\n  v3:32 = const 0\n  v4:1 = eq v0 v3\n  branch v4 b1 b2\nb1: preds b0\n  jump b3\nb2: preds b0\n  jump b3\nb3: preds b1 b2\n  v5:32 = phi v1 v2\n  v6:64 = zext v5\n  return v6\n"
+    let out = checked_with(text, Rules.all(), placed_image(false), 100)
+    let said = if named(out.f) == 2 && out.f.ops[returned(out.f).index()].bits == 64 { "" } else { shown(out.f) }
+    assert said == ""
+    // The same with a select and one of the two 0.
+    let picked = "func 0x10 ssa\n  signature (edi:32) -> rax:64\nb0:\n  v0:32 = param 0\n  v1:32 = const $one\n  v3:32 = const 0\n  v4:1 = eq v0 v3\n  v5:32 = select v4 v1 v3\n  v6:64 = zext v5\n  return v6\n"
+    let out = checked_with(picked, Rules.all(), placed_image(false), 100)
+    assert named(out.f) == 1
+}
+
+/// Two pointers that a compiler wrote with one vector store.
+@timeout(ms: 600000)
+test "a wide constant made of addresses" {
+    let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = const ${GLOBALS + 16}\n  v2:64 = const $FUNCTION\n  v3:128 = concat v2 v1\n  store v0 v3\n  return v0\n"
+    let out = checked_with(text, Rules.all(), placed_image(false), 0)
+    let said = if named(out.f) == 2 && out.f.warnings.len() == 0 { "" } else { shown(out.f) }
+    assert said == ""
+}
