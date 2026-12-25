@@ -1,0 +1,170 @@
+namespace ssa
+
+// What given.blood says about each bit is compared with what happens: random calculations from arguments, constants and
+// registers that nobody set are run many times. Whatever is called 0 or 1 has to be, and what is not called rubbish must
+// not move when only the unset registers change.
+
+struct Sums { f: core.Func, seed: u64, n: u64, pool: Vec<core.OpId> }
+
+fn Sums.roll(mut s: Sums, below: u64) -> u64 {
+    s.n += 1
+    core.noise(s.seed, s.n, 23) % below
+}
+
+fn Sums.op(mut s: Sums, kind: core.Kind, bits: u16, move args: Vec<core.OpId>) -> core.OpId {
+    let id = s.f.push(core.BlockId { raw: 0 }, kind, bits, move args, core.NO_SOURCE)
+    s.pool.push(id)
+    id
+}
+
+/// Some value of this width, made from another one if there is none.
+fn Sums.value(mut s: Sums, bits: u16) -> core.OpId {
+    if s.roll(5) == 0 {
+        let v = [1u64, 0xf, 0xff, 0xfff0, 0xffff, 0xffff_ffff, u64.MAX, s.seed][s.roll(8)] & core.low_mask(std.num.min(bits, 64))
+        if bits <= 64 { return s.op(.Const { value: v }, bits, []) }
+    }
+    let from = s.pool[s.roll(s.pool.len())]
+    for _ in 0..8 {
+        if s.f.ops[from.index()].bits == bits { return from }
+        from = s.pool[s.roll(s.pool.len())]
+    }
+    let had = s.f.ops[from.index()].bits
+    if had == bits { from } else if had > bits { s.op(.Extract { from: (s.roll(((had - bits) / 8).to_u64() + 1) * 8).to_u16() % (had - bits + 1) }, bits, [from]) } else {
+        s.op(if s.roll(3) == 0 { .SignExtend } else { .ZeroExtend }, bits, [from])
+    }
+}
+
+fn Sums.random(mut s: Sums) {
+    let widths: [u16; 6] = [8, 16, 32, 64, 32, 128]
+    let bits = widths[s.roll(6)]
+    let a = s.value(bits)
+    let b = s.value(bits)
+    let ops: [core.Binary; 17] = [.And, .Or, .Add, .And, .Or, .Add, .Subtract, .Xor, .Multiply, .ShiftLeft, .ShiftRight, .ShiftRightSigned,
+        .RotateLeft, .RotateRight, .DivideUnsigned, .RemainderUnsigned, .DivideSigned]
+    let tests: [core.Compare; 8] = [.Equal, .NotEqual, .LessUnsigned, .LessEqualUnsigned, .LessSigned, .LessEqualSigned, .AddOverflowsUnsigned, .SubtractOverflowsSigned]
+    let changes: [core.Unary; 6] = [.Not, .Negate, .CountOnes, .LeadingZeros, .TrailingZeros, .ReverseBytes]
+    match s.roll(12) {
+        0 => { let _ = s.op(.Compare { op: tests[s.roll(8)] }, 1, [a, b]) }
+        1 => {
+            let c = s.value(1)
+            let _ = s.op(.Select, bits, [c, a, b])
+        }
+        2 if bits >= 16 => { let _ = s.op(.Unary { op: changes[s.roll(6)] }, bits, [a]) }
+        3 if bits < 128 => { let _ = s.op(.Concat, bits * 2, [a, b]) }
+        4 => {
+            let low = s.value(8)
+            let _ = s.op(.Concat, bits + 8, [a, low])
+        }
+        5 | 6 => {
+            let n = s.op(.Const { value: s.roll(bits.to_u64() + 1) & core.low_mask(bits) }, bits, [])
+            let _ = s.op(.Binary { op: ops[9 + s.roll(5)] }, bits, [a, n])
+        }
+        _ => { let _ = s.op(.Binary { op: ops[s.roll(17)] }, bits, [a, b]) }
+    }
+}
+
+/// The values of all operations. There is none where a division by zero comes in.
+fn run_sums(f: core.Func, given: u64, unset: u64) -> Vec<Option<core.Bits>> {
+    let out: Vec<Option<core.Bits>> = []
+    for id in f.blocks[0].ops {
+        let op = f.ops[id.index()]
+        let v: Option<core.Bits> = match op.kind {
+            .Entry { loc } => {
+                let from = if starts_at(core.sysv_x86_64().integer_args, loc) { given } else { unset }
+                // Now and then all zeros or all ones, which random numbers hardly ever are.
+                let n = if from % 8 == 6 { 0 } else if from % 8 == 7 { u64.MAX } else { core.noise(from, loc.offset.to_u64(), 5) }
+                .Some(core.Bits.from_u64(n, 64))
+            }
+            .Const { .. } => f.constant_value(id)
+            _ => {
+                let args: Vec<core.Bits> = []
+                for a in op.args { if out[a.index()] is .Some(x) { args.push(x) } }
+                if core.evaluate(op.kind, op.bits, args) is .Some(.Ok(x)) { .Some(x) } else { .None }
+            }
+        }
+        out.push(v)
+    }
+    out
+}
+
+/// What is wrong with what is said about one value, which was x in one run, and y in another one that had other rubbish.
+fn wrong_about(g: Given, x: core.Bits, y: core.Bits) -> str {
+    for v in [x, y] {
+        if v.low() & g.zero != 0 { return "a zero is not" }
+        if ~v.low() & g.one != 0 { return "a one is not" }
+        if g.high_zero && v.width > 64 { if !core.eval_extract(v, 64, v.width - 64).is_zero() { return "the upper part is not 0" } }
+    }
+    if (x.low() ^ y.low()) & ~g.rubbish != 0 { return "something moves that is no rubbish" }
+    if !g.high_rubbish && x.width > 64 {
+        if core.eval_extract(x, 64, x.width - 64) != core.eval_extract(y, 64, x.width - 64) { return "something moves above" }
+    }
+    ""
+}
+
+test "bits that are said to be given do not move with what nobody set" {
+    let im = test_image()
+    // Of the bits that are called rubbish, how many never moved: the price of not knowing better. Most of them come from
+    // calculations with the same value twice, which are folded before, and from 128 bits.
+    let called: u64 = 0
+    let still: u64 = 0
+    for seed in 0..1500u64 {
+        let s = Sums { f: core.Func.new(core.Addr.at(0x1000)), seed, n: 0, pool: [] }
+        let _ = s.f.add_block(.None)
+        for r in ["rdi", "rsi", "r10", "rbx"] { let _ = s.op(.Entry { loc: reg(r) }, 64, []) }
+        for _ in 0..12u64 { s.random() }
+        let known = all_given(im, s.f, [])
+        let moved: Vec<u64> = Vec.filled(s.f.ops.len(), 0)
+        for given in 0..8u64 {
+            let first = run_sums(s.f, given, 6)
+            for unset in 1..9u64 {
+                let other = run_sums(s.f, given, unset)
+                for n in 0..first.len() {
+                    let (Some(x), Some(y)) = (first[n], other[n]) else { continue }
+                    let bad = wrong_about(known[n], x, y)
+                    if bad != "" { std.test.fail_msg("$seed: v$n: $bad: ${known[n].zero} ${known[n].one} ${known[n].rubbish}: $x $y\n${core.show(s.f, im.arch)}") }
+                    moved[n] = moved[n] | (x.low() ^ y.low())
+                }
+            }
+        }
+        for n in 0..moved.len() {
+            called += core.eval_unary(.CountOnes, core.Bits.from_u64(known[n].rubbish, 64)).low()
+            still += core.eval_unary(.CountOnes, core.Bits.from_u64(known[n].rubbish & ~moved[n], 64)).low()
+        }
+    }
+    if still * 100 > called * 15 { std.test.fail_msg("$still of $called bits that are called rubbish never moved") }
+}
+
+/// How wide the result of a function is that calls something with 16 bits of result, and does this with what it gets.
+fn width_after(then: str) -> u16 needs { std.test.Asserts } {
+    let known = random_known()
+    let g = must_convert(test_image(), read_func("func 0x1000 machine\nb0:\n  call 0x9001 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n$then  return\n"), known)
+    if g.signature is .Some(s) && s.result is .Some(c) { c.bits } else { 0 }
+}
+
+test "rubbish above a short result is cut off, and nothing else" {
+    assert width_after("") == 16
+    assert width_after("  v1:16 = get ax\n  v2:16 = const 5\n  v3:16 = add v1 v2\n  put ax v3\n") == 16
+    // Masked, it is a number like any other: an index, of which an address is made.
+    let masked = "  v1:32 = get eax\n  v2:32 = const 15\n  v3:32 = and v1 v2\n  v4:64 = zext v3\n"
+    assert width_after("$masked  put rax v4\n") == 64
+    assert width_after("$masked  v5:64 = const 4\n  v6:64 = mul v4 v5\n  v7:64 = global 0x600000\n  v8:64 = add v6 v7\n  put rax v8\n") == 64
+    // An address stays whole even if rubbish got into it.
+    assert width_after("  v1:64 = get rax\n  v2:64 = global 0x600000\n  v3:64 = add v1 v2\n  put rax v3\n") == 64
+    // 32 bits of which the upper half is what the lower was.
+    assert width_after("  v1:32 = get eax\n  v2:32 = const 16\n  v3:32 = shl v1 v2\n  v4:64 = get rax\n  put eax v3\n") == 32
+    // What a shift to the right leaves above is 0.
+    assert width_after("  v1:32 = get eax\n  v2:64 = zext v1\n  v3:64 = const 8\n  v4:64 = shr v2 v3\n  put rax v4\n") == 8
+}
+
+/// The same on one of two ways, and this on the other. end is what stands between the ways and the return.
+fn width_either(other: str, end: str) -> u16 needs { std.test.Asserts } {
+    width_after("  v1:32 = get ebx\n  v2:32 = const 3\n  v3:1 = eq v1 v2\n  branch v3 b1 b2\nb1: preds b0\n$other$end")
+}
+
+test "the widest of several ways decides" {
+    for end in ["  jump b2\nb2: preds b0 b1\n", "  return\nb2: preds b0\n"] {
+        assert width_either("  v4:64 = const 100000\n  put rax v4\n", end) == 32
+        assert width_either("  v4:64 = const 1\n  put rax v4\n", end) == 16
+        assert width_either("  v4:64 = global 0x600000\n  put rax v4\n", end) == 64
+    }
+}

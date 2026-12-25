@@ -28,6 +28,8 @@ struct Writer {
     /// Two variables may hold each other's address. Neither can then be converted before the other.
     tangled: bool
     faults: bool
+    /// The result comes straight from a callee.
+    passes_on: bool
     depth: u64
     left: i64
     address: u64
@@ -291,10 +293,75 @@ fn Writer.call(mut m: Writer) {
     let index = (m.f.calls.len() - 1).to_u32()
     let _ = m.op(.Call { index }, 0, [])
     for n in WORK { m.ready[n.to_u64()] = false }
-    if which != 0 { m.ready[0] = true } else {
+    if which == 1 { m.short_result() } else if which != 0 { m.ready[0] = true } else {
         let v = m.number(3, 64)
         m.instruction()
         m.set(0, v)
+    }
+}
+
+/// The second callee gives 16 bits back and leaves rubbish above them. Get rid of that in one of the usual ways.
+fn Writer.short_result(mut m: Writer) {
+    m.instruction()
+    let v = match m.roll(4) {
+        0 => { let x = m.get(0, 16); m.op(.ZeroExtend, 32, [x]) }
+        1 => { let x = m.get(0, 16); m.op(.SignExtend, 64, [x]) }
+        2 => {
+            let x = m.get(0, 32)
+            let n = [0xfu64, 0xff, 0xffff, 0x8000][m.roll(4)]
+            let mask = m.number(n, 32)
+            m.op(.Binary { op: .And }, 32, [x, mask])
+        }
+        _ => {
+            let x = m.get(0, 32)
+            let n = m.number(16, 32)
+            m.op(.Binary { op: .ShiftLeft }, 32, [x, n])
+        }
+    }
+    m.set(0, v)
+}
+
+/// Return what the second callee gives back, the rubbish above it included, perhaps with something done to it.
+fn Writer.pass_on(mut m: Writer) {
+    if m.roll(3) > 0 { return m.pass_on_plain() }
+    // On one of two ways it is a number instead.
+    let c = m.condition()
+    let yes = m.f.add_block(.None)
+    let no = m.f.add_block(.None)
+    let end = m.f.add_block(.None)
+    let _ = m.op(.Branch, 0, [c])
+    m.f.link(m.at, yes)
+    m.f.link(m.at, no)
+    m.at = yes
+    m.instruction()
+    m.pass_on_plain()
+    m.jump(end)
+    m.at = no
+    m.instruction()
+    let v = m.number([0u64, 1, 300, 0x5_0000, 0x7_0000_0000][m.roll(5)], 64)
+    m.set(0, v)
+    m.jump(end)
+    m.at = end
+}
+
+fn Writer.pass_on_plain(mut m: Writer) {
+    for n in [7u32, 6] {
+        let v = m.number(m.roll(9), 64)
+        m.set(n, v)
+    }
+    m.instruction()
+    m.f.calls.push(core.Call { to: .Function { at: core.Addr.at(0x9001) }, signature: .None, preserved: core.sysv_x86_64().preserved, extra: 0 })
+    let index = (m.f.calls.len() - 1).to_u32()
+    let _ = m.op(.Call { index }, 0, [])
+    m.instruction()
+    let bits: u16 = [8u16, 16, 32, 64][m.roll(4)]
+    let x = m.get(0, bits)
+    let v = [0xfu64, 0x101, 0x7fff, 0xffff_0000][m.roll(4)]
+    let y = m.number(v, bits)
+    let kinds: [core.Binary; 6] = [.And, .Or, .Add, .Xor, .Multiply, .Subtract]
+    if m.roll(4) > 0 {
+        let z = m.op(.Binary { op: kinds[m.roll(6)] }, bits, [x, y])
+        m.set(0, z)
     }
 }
 
@@ -420,14 +487,14 @@ fn Writer.statement(mut m: Writer) {
     }
 }
 
-/// The signatures of the functions that random functions call: one, two and three arguments, and a result except for
-/// the first.
+/// The signatures of the functions that random functions call: one, two and three arguments, and no result, one of 16
+/// bits, and one of 64.
 fn random_known() -> core.Known {
     let out = core.Known.none()
     let args: [u32; 3] = [7, 6, 2]
     for n in 0..3u64 {
         let params = [core.Carrier { place: .Register { loc: r64(args[k]) }, bits: 64 } for k in 0..n + 1]
-        let result: Option<core.Carrier> = if n == 0 { .None } else { .Some(core.Carrier { place: .Register { loc: r64(0) }, bits: 64 }) }
+        let result: Option<core.Carrier> = if n == 0 { .None } else { .Some(core.Carrier { place: .Register { loc: r64(0) }, bits: if n == 1 { 16 } else { 64 } }) }
         out.functions.push(core.KnownFunction { at: core.Addr.at(0x9000 + n), name: "f$n",
             signature: .Some(core.Signature { params, result, variadic: false, stops: false, kept: [], origin: .Debug }) })
     }
@@ -443,12 +510,12 @@ fn Random.objects(r: Random) -> Vec<(i64, i64)> {
 
 /// arrays are the pieces of the frame that have to stay memory; there may be more if an address got out or two
 /// variables hold each other's.
-struct Random { f: core.Func, scalars: Vec<i64>, arrays: Vec<(i64, i64)>, escapes: bool }
+struct Random { f: core.Func, scalars: Vec<i64>, arrays: Vec<(i64, i64)>, escapes: bool, passes_on: bool }
 
 fn random_with(seed: u64, size: i64) -> Random {
     let m = Writer {
         f: core.Func.new(core.Addr.at(0x1000)), at: core.BlockId { raw: 0 }, seed, n: 0, ready: Vec.filled(16, false), free: [],
-        sp: 0, base: .None, scalars: [], arrays: [], calls: false, escapes: false, tangled: false, faults: false, depth: 0, left: size,
+        sp: 0, base: .None, scalars: [], arrays: [], calls: false, escapes: false, tangled: false, faults: false, passes_on: false, depth: 0, left: size,
         address: 0x1000, source: core.NO_SOURCE,
     }
     m.at = m.f.add_block(.Some(core.Addr.at(0x1000)))
@@ -514,9 +581,14 @@ fn random_with(seed: u64, size: i64) -> Random {
     }
     while m.left > 0 { m.statement() }
     m.instruction()
-    let x = m.source_register()
-    let result = m.get(x, if m.roll(2) == 0 { 32 } else { 64 })
-    m.set(0, result)
+    if m.calls && m.roll(3) == 0 {
+        m.passes_on = true
+        m.pass_on()
+    } else {
+        let x = m.source_register()
+        let result = m.get(x, if m.roll(2) == 0 { 32 } else { 64 })
+        m.set(0, result)
+    }
     m.instruction()
     if above != m.sp {
         let sp = m.get(4, 64)
@@ -533,8 +605,8 @@ fn random_with(seed: u64, size: i64) -> Random {
     m.instruction()
     let _ = m.op(.Return, 0, [])
     let escapes = (m.escapes && m.calls) || m.tangled
-    let Writer { f, scalars, arrays, .. } = move m
-    Random { f, scalars, arrays, escapes }
+    let Writer { f, scalars, arrays, passes_on, .. } = move m
+    Random { f, scalars, arrays, escapes, passes_on }
 }
 
 /// The smallest function of this seed that shows a fault, with what became of it.
@@ -549,15 +621,81 @@ fn report(im: core.Image, known: core.Known, seed: u64, most: i64) -> str {
     "function $seed of size $most fails, but no smaller one"
 }
 
+/// What the register for results holds in the end, if callees leave this rubbish behind.
+fn left_in_result(im: core.Image, f: core.Func, known: core.Known, seed: u64, rubbish: u64) -> Option<u64> {
+    let m = core.Machine.new(f, im.arch)
+    let _ = m.map(0, SHARED, SHARED_SIZE, true, .Seeded)
+    m.reset(seed)
+    for l in zero_registers(im) { m.set_register(core.Loc { offset: l.to_u32(), bits: 1 }, core.Bits.zero(1)) }
+    for turn in 0..500u64 {
+        match m.step_until(f, 20000) {
+            .Returned { .. } => return .Some(m.register(r64(0)).low())
+            .Call { index, .. } => {
+                m.clobber(im.abi.preserved)
+                for n in WORK { m.set_register(r64(n), core.Bits.from_u64(core.noise(rubbish, n.to_u64(), turn), 64)) }
+                let .Function { at } = f.calls[index.to_u64()].to else { return .None }
+                let Some(k) = known.find(at) else { return .None }
+                let Some(s) = k.signature else { return .None }
+                let Some(c) = s.result else { continue }
+                m.set_register(core.Loc { offset: 0, bits: c.bits }, core.Bits.from_u64(core.noise(seed, turn, 78), c.bits))
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// Whether the result of the converted function is narrower than what the function gives its callers: a bit above it that
+/// is 1 for some inputs, whatever callees leave behind.
+fn cut_off(im: core.Image, f: core.Func, known: core.Known) -> str {
+    let .Ok(g) = converted(im, f, known) else { return "" }
+    let Some(s) = g.signature else { return "" }
+    let Some(c) = s.result else { return "" }
+    if c.bits >= 64 { return "" }
+    for seed in 0..6u64 {
+        let Some(first) = left_in_result(im, f, known, seed, 100 * seed) else { continue }
+        let lost = first & ~core.low_mask(c.bits)
+        let runs: u64 = 0
+        for rubbish in 1..33u64 {
+            if lost == 0 { break }
+            let Some(other) = left_in_result(im, f, known, seed, 100 * seed + rubbish) else { continue }
+            lost = lost & other
+            runs += 1
+        }
+        // With fewer a bit can stay by chance.
+        if lost != 0 && runs > 24 { return "the result has ${c.bits} bits, but for input $seed $lost is given too" }
+    }
+    ""
+}
+
+/// What goes wrong with a function that ends with what a callee gave it. Rubbish can be among the bits of the result, and
+/// nobody has to give the same rubbish. So then everything but the result is compared.
+fn trouble_passed_on(im: core.Image, r: Random, known: core.Known) -> str {
+    let g = match converted(im, r.f, known) { .Ok(g) => g, .Err(e) => return e }
+    let Some(s) = g.signature else { return "no signature" }
+    let short = if s.result is .Some(c) { c.bits <= 16 } else { false }
+    if short { return trouble_between(im, r.f, g, r.objects(), 6, 0) }
+    let without = r.f.clone()
+    try { convert(im, mut without, known, .Some(core.Signature { result: .None, ..s.clone() }))? } catch { e => return "refused: ${e.reason}" }
+    trouble_between(im, r.f, without, r.objects(), 6, 0)
+}
+
 fn try_random(from: u64, count: u64, sizes: u64) needs { std.test.Asserts } {
     let im = test_image()
     let known = random_known()
     for seed in from..from + count {
         let size = 10 + (seed % sizes).to_i64()
         let r = random_with(seed, size)
+        let cut = cut_off(im, r.f, known)
+        if cut != "" { std.test.fail_msg("function $seed: $cut\n${core.show(r.f, im.arch)}") }
+        if r.passes_on {
+            let what = trouble_passed_on(im, r, known)
+            if what != "" { std.test.fail_msg("function $seed: $what\n${core.show(r.f, im.arch)}") }
+            continue
+        }
         if trouble(im, r.f, known, r.objects(), 6, 0) != "" { std.test.fail_msg(report(im, known, seed, size)) }
     }
-}
+    }
 
 /// The long run takes a few minutes: SSA_FULL=1 python3 tools/build.py test ssa -- -k random --release --timeout 900
 fn full() -> bool needs { std.sys.Env } { std.sys.Env.var("SSA_FULL") is .Some(_) }
