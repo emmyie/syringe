@@ -41,7 +41,7 @@ fn told_to_stop(im: core.Image, names: Vec<str>) -> core.Known {
     core.Known { functions: all }
 }
 
-test "what only the padding behind a call says is warned of, there and in every caller" {
+test "what only the padding behind a call says is warned of, there and in every caller that loses code" {
     provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, x86.Zx,
         x86.Cpu } {
         let dir = std.r#test.TempDir.with_prefix("flow_real-")?.keep()
@@ -57,6 +57,38 @@ test "what only the padding behind a call says is warned of, there and in every 
         std.test.assert_eq("framed is refused", shape_of(im, "framed", core.Known.none()).refused, true)
         let main = shape_of(im, "main", core.Known.none())
         std.test.assert_eq("main goes on", main.returns && !main.warns, true)
+        let _ = run("rm", ["-rf", dir.clone()])
+    }
+}
+
+/// "refused", "warns" or "quiet".
+fn said_of(im: core.Image, name: str) -> str needs { core.Cpu, std.test.Asserts } {
+    let shape = shape_of(im, name, core.Known.none())
+    if shape.refused { "refused" } else if shape.warns { "warns" } else { "quiet" }
+}
+
+test "the callers of a function show whether it comes back" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, x86.Zx,
+        x86.Cpu } {
+        let dir = std.r#test.TempDir.with_prefix("flow_real-")?.keep()
+        let im = built(dir, "assumed_callers.s")?
+        // Nothing behind it in two callers, and nothing lost anywhere: it does not come back.
+        for name in ["stops_a", "a_one", "a_two", "a_past"] {
+            std.test.assert_eq(name, said_of(im, name), "quiet")
+        }
+        std.test.assert_eq("stops_b", said_of(im, "stops_b"), "warns")
+        std.test.assert_eq("b_one", said_of(im, "b_one"), "quiet")
+        for name in ["stops_c", "c_one", "c_two"] { std.test.assert_eq(name, said_of(im, name), "refused") }
+        for name in ["stops_d", "d_one"] { std.test.assert_eq(name, said_of(im, name), "warns") }
+        std.test.assert_eq("d_two", said_of(im, "d_two"), "quiet")
+        std.test.assert_eq("stops_f", said_of(im, "stops_f"), "warns")
+        for name in ["f_one", "f_two"] { std.test.assert_eq(name, said_of(im, name), "quiet") }
+        for name in ["stops_h", "h_one", "stops_i"] { std.test.assert_eq(name, said_of(im, name), "warns") }
+        std.test.assert_eq("i_one", said_of(im, "i_one"), "quiet")
+        let im = built(dir, "assumed_unwinds.s")?
+        for name in ["stops_c", "c_one", "c_two"] { std.test.assert_eq(name, said_of(im, name), "warns") }
+        for name in ["stops_e", "e_three"] { std.test.assert_eq(name, said_of(im, name), "warns") }
+        for name in ["e_one", "e_two"] { std.test.assert_eq(name, said_of(im, name), "quiet") }
         let _ = run("rm", ["-rf", dir.clone()])
     }
 }

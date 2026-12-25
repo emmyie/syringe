@@ -75,6 +75,13 @@ struct Solver {
     start: u64
 }
 
+/// What is solved for: where the jump at the end of a block goes, or the value that a register has there.
+@derive(Copy)
+struct Sought {
+    block: u64
+    register: Option<core.Loc>
+}
+
 priv fn unique(v: Vec<core.BlockId>) -> Vec<u64> {
     let out: Vec<u64> = [b.index() for b in v]
     out.sort_unstable()
@@ -91,46 +98,109 @@ priv fn lengthen(f: core.Func, mut path: Vec<u64>) {
     }
 }
 
+/// The ways back from one jump, as far as they have been followed.
+struct Ways {
+    ends: Vec<End>
+    paths: u64
+    /// Ways that are waiting to be followed.
+    waiting: u64
+    /// Whether the nearest table without a checked bound stands where no way back shows a checked one.
+    nearest: bool
+    /// Where what is sought is a register as the block ends and not the target of its jump.
+    register: Option<core.Loc>
+}
+
 fn Solver.solve(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Heights, block: u64) -> Solution
     needs { core.Cpu } {
-    let work: Vec<Vec<u64>> = [[block]]
-    let ends: Vec<End> = []
-    let paths: u64 = 0
-    while work.try_pop() is .Some(taken) {
-        let path = taken
-        lengthen(g.f, mut path)
-        paths += 1
-        if paths > MOST_PATHS { return .Unknown { why: "too many ways lead to it" } }
-        let end = only_from_the_chain(g.f, block, s.along(p, im, g, c, h, path))
-        let settled = match end {
-            .Table { shown } => shown.checked
-            .Direct { .. } | .Import { .. } | .Never => true
-            .Pointer { .. } | .Fail { .. } => false
-        }
-        if settled {
-            ends.push(move end)
-            continue
-        }
-        // One more block back may show more, if every block before this one is a new one.
-        let preds = unique(g.f.blocks[path[path.len() - 1]].preds)
-        let fresh = preds.all { b => !path.contains(b) }
-        if preds.len() > 1 && fresh && path.len() < MOST_LENGTH && paths + work.len() + preds.len() <= MOST_PATHS {
-            for b in preds {
-                let longer = path.clone()
-                longer.push(b)
-                work.push(move longer)
-            }
-            continue
-        }
-        // A pointer that is only there when the way begins, somewhere in the middle, may be a computed one. Not after
-        // the function has given its frame back: there is nothing inside it to go on with then.
-        if end is .Pointer { seen } && !seen && !preds.is_empty() && !gave_back(im, g.f, h, path) {
-            ends.push(.Fail { why: "where its target comes from is out of sight" })
-        } else {
-            ends.push(move end)
-        }
+    let here = Sought { block, register: .None }
+    let first = s.follow_back(p, im, g, c, h, here, false)
+    if !(first is .Unknown { .. }) { return first }
+    // Ways further back may each have their index somewhere else. What bounds it before the jump by its own shape,
+    // as a mask does, then holds for all of them, and the table it gives there is the answer for all.
+    let second = s.follow_back(p, im, g, c, h, here, true)
+    if !(second is .Unknown { .. }) { return second }
+    // The target may have been worked out once, before a loop, and lie in a register since.
+    let Some(before) = computed_before(im, g.f, h, block) else { return first }
+    let third = s.follow_back(p, im, g, c, h, before, false)
+    if third is .Table { .. } { third } else { first }
+}
+
+/// Where the register that the block jumps through was last written, if that is one other block on every way and the
+/// block itself leaves the register alone.
+priv fn computed_before(im: core.Image, f: core.Func, h: Heights, block: u64) -> Option<Sought> {
+    let ops = f.blocks[block].ops.len()
+    if ops == 0 { return .None }
+    let jump = f.ops[f.blocks[block].ops[ops - 1].index()]
+    if jump.args.is_empty() { return .None }
+    let Some(k) = h.at[block] else { return .None }
+    let .Get { loc } = f.ops[jump.args[0].index()].kind else { return .None }
+    if loc.bits != im.arch.pointer_bits { return .None }
+    for id in f.blocks[block].ops {
+        if f.ops[id.index()].kind is .Put { loc: other } && other.offset >= loc.offset
+            && other.offset < loc.offset + loc.bytes() { return .None }
     }
-    combine(move ends)
+    let Some(def) = k.written_in(loc.offset) else { return .None }
+    if def == block { .None } else { .Some(Sought { block: def, register: .Some(loc) }) }
+}
+
+fn Solver.follow_back(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Heights, sought: Sought,
+    nearest: bool) -> Solution needs { core.Cpu } {
+    let ways = Ways { ends: [], paths: 0, waiting: 0, nearest, register: sought.register }
+    let _ = s.way(p, im, g, c, h, [sought.block], mut ways)
+    if ways.paths > MOST_PATHS { return .Unknown { why: "too many ways lead to it" } }
+    combine(std.mem.take(mut ways.ends))
+}
+
+/// Follow the ways back that end as path does, and note what each shows. True if one of them has a checked bound.
+fn Solver.way(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Heights, taken: Vec<u64>,
+    mut ways: Ways) -> bool needs { core.Cpu } {
+    let path = taken.clone()
+    lengthen(g.f, mut path)
+    ways.paths += 1
+    if ways.paths > MOST_PATHS { return false }
+    let block = path[0]
+    let found = s.along(p, im, g, c, h, path, ways.register)
+    let end = only_from_the_chain(g.f, block, found)
+    // What is in registers there may be gone when the jump comes: only what an operation made is still at hand.
+    let end = if ways.register is .Some(_) { only_made(move end) } else { end }
+    let settled = match end {
+        .Table { shown } => shown.checked
+        .Direct { .. } | .Import { .. } | .Never => true
+        .Pointer { .. } | .Fail { .. } => false
+    }
+    if settled {
+        let checked = end is .Table { .. }
+        ways.ends.push(move end)
+        return checked
+    }
+    // One more block back may show more, if every block before this one is a new one.
+    let preds = unique(g.f.blocks[path[path.len() - 1]].preds)
+    let fresh = preds.all { b => !path.contains(b) }
+    if preds.len() > 1 && fresh && path.len() < MOST_LENGTH
+        && ways.paths + ways.waiting + preds.len() <= MOST_PATHS {
+        let before = ways.ends.len()
+        let checked = false
+        ways.waiting += preds.len()
+        for k in 0..preds.len() {
+            ways.waiting -= 1
+            let longer = path.clone()
+            longer.push(preds[preds.len() - 1 - k])
+            if s.way(p, im, g, c, h, longer, mut ways) { checked = true }
+        }
+        if ways.nearest && !checked && end is .Table { .. } {
+            ways.ends.truncate(before)
+            ways.ends.push(move end)
+        }
+        return checked
+    }
+    // A pointer that is only there when the way begins, somewhere in the middle, may be a computed one. Not after
+    // the function has given its frame back: there is nothing inside it to go on with then.
+    if end is .Pointer { seen } && !seen && !preds.is_empty() && !gave_back(im, g.f, h, path) {
+        ways.ends.push(.Fail { why: "where its target comes from is out of sight" })
+    } else {
+        ways.ends.push(move end)
+    }
+    false
 }
 
 /// Whether the stack is at the jump as at the start of the function, and was not somewhere on the way back.
@@ -141,6 +211,20 @@ priv fn gave_back(im: core.Image, f: core.Func, h: Heights, path: Vec<u64>) -> b
         if k.find(im.arch.stack.offset) is .Some(height) && height != 0 { return true }
     }
     false
+}
+
+priv fn only_made(move end: End) -> End {
+    match move end {
+        .Table { shown } => {
+            let shown = shown
+            for k in 0..shown.choices.len() {
+                shown.choices[k].held.clear()
+                shown.choices[k].early.clear()
+            }
+            .Table { shown }
+        }
+        other => other
+    }
 }
 
 /// A value can only be used at the jump if its operation is passed on every way there.
@@ -197,6 +281,44 @@ priv fn make_equal(layout: Layout, k: Level, bits: u16, mut m: Run) {
     }
 }
 
+/// A register that holds the lower half of another, with 0 above it, gets that.
+priv fn take_halves(layout: Layout, k: Level, bits: u16, mut m: Run) {
+    for pair in k.halves {
+        if k.find(pair.0) is .Some(_) || k.number(pair.0) is .Some(_) { continue }
+        let whole = m.get(layout, core.Loc { offset: pair.1, bits })
+        let low = m.values.make(.Extract { from: 0 }, 32, whole, NONE, NONE)
+        let node = m.values.make(.ZeroExtend, bits, low, NONE, NONE)
+        m.put(core.Loc { offset: pair.0, bits }, node)
+    }
+}
+
+/// What the slots of the function's own hold as the way begins: what an equal register holds, or some number cut
+/// down to the bound.
+priv fn fill_slots(layout: Layout, k: Level, bits: u16, mut m: Run) {
+    for slot in k.slots {
+        let width = (slot.bytes * 8).to_u16()
+        let node = if slot.same is .Some(r) {
+            m.get(layout, core.Loc { offset: r, bits: width })
+        } else {
+            let Some(most) = slot.most else { continue }
+            let any = m.values.unknown(width)
+            at_most(mut m, width, any, most)
+        }
+        let frame = m.values.frame(bits)
+        let by = m.values.constant(offset_bits(slot.at), bits)
+        let address = m.values.binary(.Add, bits, frame, by)
+        m.remember(Cell { address, bytes: slot.bytes, value: node })
+    }
+}
+
+/// Some number cut down to at most so much. Where the bound holds anyway, this changes no value.
+priv fn at_most(mut m: Run, bits: u16, any: u32, most: u64) -> u32 {
+    let all_ones = (most & most.wrapping_add(1)) == 0
+    let op: core.Binary = if all_ones { .And } else { .RemainderUnsigned }
+    let by = m.values.constant(if all_ones { most } else { most + 1 }, bits)
+    m.values.binary(op, bits, any, by)
+}
+
 /// Run the blocks of a way and record what its branches say. path has the block of the jump first.
 fn Solver.walk(s: Solver, p: Program, im: core.Image, g: Graph, h: Heights, path: Vec<u64>, mut m: Run)
     -> Vec<Constraint> {
@@ -218,13 +340,13 @@ fn Solver.walk(s: Solver, p: Program, im: core.Image, g: Graph, h: Heights, path
             if k.find(e.0) is .Some(_) || k.number(e.0) is .Some(_) { continue }
             let loc = core.Loc { offset: e.0, bits }
             let any = m.get(s.layout, loc)
-            let all_ones = (e.1 & e.1.wrapping_add(1)) == 0
-            let op: core.Binary = if all_ones { .And } else { .RemainderUnsigned }
-            let by = m.values.constant(if all_ones { e.1 } else { e.1 + 1 }, bits)
-            let node = m.values.binary(op, bits, any, by)
+            let node = at_most(mut m, bits, any, e.1)
             m.put(loc, node)
         }
         make_equal(s.layout, k, bits, mut m)
+        take_halves(s.layout, k, bits, mut m)
+        m.own_frame = h.own
+        fill_slots(s.layout, k, bits, mut m)
     }
     let constraints: Vec<Constraint> = []
     let i = path.len()
@@ -248,13 +370,13 @@ fn Solver.walk(s: Solver, p: Program, im: core.Image, g: Graph, h: Heights, path
     constraints
 }
 
-fn Solver.along(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Heights, path: Vec<u64>) -> End
-    needs { core.Cpu } {
+fn Solver.along(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Heights, path: Vec<u64>,
+    register: Option<core.Loc>) -> End needs { core.Cpu } {
     let m = Run.new()
     let constraints = s.walk(p, im, g, h, path, mut m)
     let count = g.f.blocks[path[0]].ops.len()
     let jump = g.f.blocks[path[0]].ops[count - 1]
-    let target = m.arg(g.f, jump, 0)
+    let target = if register is .Some(loc) { m.get(s.layout, loc) } else { m.arg(g.f, jump, 0) }
     if m.values.number(target) is .Some(to) {
         // As to a function that the program was built without: no system lets anything be put at 0 or in the pages
         // next to it, so a jump there only ends the program.

@@ -53,7 +53,9 @@ struct Run {
     /// The registers as the block of the jump found them.
     before: Map<u32, Held>
     /// How often the registers that calls do not keep have been lost.
-    epoch: u64 = 0
+    epoch: u64 = 0,
+    /// Whether the slots of the frame are the function's own (slots.blood).
+    own_frame: bool = false
 }
 
 fn Run.new() -> Run {
@@ -141,6 +143,17 @@ fn Run.may_overlap(m: Run, first: u32, a: u32, second: u32, b: u32) -> bool {
     !((m.is_frame(x) && y == NONE) || (m.is_frame(y) && x == NONE))
 }
 
+/// The distance of an address in the frame.
+fn Run.distance(m: Run, address: u32) -> Option<i64> {
+    let (base, by) = m.split(address)
+    if m.is_frame(base) { .Some(signed_of(by)) } else { .None }
+}
+
+/// Whether the cell is in a slot that only the function itself can reach.
+fn Run.own(m: Run, c: Cell) -> bool {
+    m.own_frame && m.distance(c.address) is .Some(_)
+}
+
 fn Run.remember(mut m: Run, cell: Cell) {
     if m.cells.len() >= MOST_CELLS { m.cells.drop_front(1) }
     m.cells.push(cell)
@@ -172,7 +185,10 @@ fn Run.store(mut m: Run, address: u32, value: u32) {
     let kept: Vec<Cell> = []
     for i in 0..m.cells.len() {
         let c = m.cells[i]
-        if !m.may_overlap(c.address, c.bytes, address, bytes) { kept.push(c) }
+        // An address that is not itself one of the frame cannot be one of the function's own slots.
+        if !m.may_overlap(c.address, c.bytes, address, bytes) || (m.own(c) && m.distance(address) is .None) {
+            kept.push(c)
+        }
     }
     m.cells = kept
     m.remember(Cell { address, bytes, value })
@@ -185,10 +201,17 @@ fn Run.call(mut m: Run, layout: Layout, preserved: Vec<core.Loc>, stack: core.Lo
         for k in 0..loc.bytes() { kept.push((loc.offset + k, m.byte(layout, loc.offset + k))) }
     }
     for k in 0..stack.bytes() { kept.push((stack.offset + k, m.byte(layout, stack.offset + k))) }
+    let sp = m.distance(m.get(layout, stack))
+    let cells: Vec<Cell> = []
+    for i in 0..m.cells.len() {
+        let c = m.cells[i]
+        // What lies below the stack pointer is the called one's to use.
+        if m.own(c) && sp is .Some(top) && m.distance(c.address) is .Some(d) && d >= top { cells.push(c) }
+    }
+    m.cells = cells
     m.regs.clear()
     m.epoch += 1
     for e in kept { m.regs.insert(e.0, e.1) }
-    m.cells.clear()
 }
 
 fn Run.of(mut m: Run, f: core.Func, op: core.OpId) -> u32 {
@@ -261,6 +284,10 @@ fn Run.step(mut m: Run, p: Program, im: core.Image, layout: Layout, f: core.Func
         if !m.origin.contains(node) { m.origin.insert(node, id.raw) }
     }
 }
+
+/// The signed number with these bits.
+@overflow(wrap)
+priv fn signed_of(v: u64) -> i64 { v.to_i64() }
 
 /// The bits of a signed number.
 @overflow(wrap)

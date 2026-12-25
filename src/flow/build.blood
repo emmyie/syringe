@@ -70,24 +70,45 @@ priv fn analyse(mut p: Program, im: core.Image, start: u64, c: Code, mut g: Grap
         let (site, b) = (g.jumps[j].0, g.jumps[j].1.to_u64())
         finish_jump(p, im, c, mut g, h, site, b, solutions[j], used)?
     }
-    warn_of_assumptions(mut p, im, c, mut g.f, facts)
+    warn_of_assumptions(mut p, im, c, mut g.f, facts)?
     true
 }
 
 /// Say which calls are taken never to return for no other reason than the padding behind them, here or in the
 /// function that is called.
 priv fn warn_of_assumptions(mut p: Program, im: core.Image, c: Code, mut f: core.Func, facts: Facts)
-    needs { core.Cpu } {
+    needs { core.Cpu } fails { core.Refused } {
     let here: std.Set<u64> = std.Set.new()
     for site in sorted_items(c.assumed) { let _ = here.insert(site) }
     for site in sorted_items(facts.doubted) { let _ = here.insert(site) }
-    for site in sorted_items(here) {
+    // The callers of this function may show that it never returns, and then nothing is in doubt.
+    let shown = !here.is_empty() && p.doubtful(im, f.entry.offset) && shown_to_stop(p, f.entry.offset)?
+    let doubts: Vec<u64> = if shown { [] } else { sorted_items(here) }
+    for site in doubts {
         let why = "only padding follows it (hand-written code may run on instead)"
         f.warnings.push(core.Warning {
             at: core.Addr.at(site)
             text: "the call at ${hex(site)} is taken never to return: $why"
         })
     }
+    warn_of_losses(mut p, im, c, mut f, here)?
+}
+
+/// Whether the callers of a function show that it never returns. It is refused if they show that it probably does:
+/// then nothing is to be left out for it.
+priv fn shown_to_stop(p: Program, at: u64) -> bool fails { core.Refused } {
+    let Some(found) = p.shown.get_view(at) else { return false }
+    let stops_ = found.to_owned()
+    if !stops_ {
+        refuse("the function at ${hex(at)} probably returns: several callers have code behind their call of it")?
+    }
+    true
+}
+
+/// Warn of each call of this function behind which code is left out for a doubtful callee. Where nothing but
+/// padding follows, or what follows is reached from elsewhere, nothing is lost.
+priv fn warn_of_losses(mut p: Program, im: core.Image, c: Code, mut f: core.Func, here: std.Set<u64>)
+    needs { core.Cpu } fails { core.Refused } {
     for b in 0..f.blocks.len() {
         for k in 1..std.num.max(f.blocks[b].ops.len(), 1) {
             let call = f.ops[f.blocks[b].ops[k - 1].index()]
@@ -97,6 +118,14 @@ priv fn warn_of_assumptions(mut p: Program, im: core.Image, c: Code, mut f: core
             if f.sources[call.source.raw.to_u64()].is_empty() { continue }
             let site = f.sources[call.source.raw.to_u64()][0].offset
             if here.contains(site) || at.space != core.MEMORY || !p.doubtful(im, at.offset) { continue }
+            let Some(i) = c.at(site) else { continue }
+            let next = site.wrapping_add(c.insns[i].length.to_u64())
+            let lost = match p.behind_call(im, next, std.Set.new(), std.Set.new()) {
+                .Code { at: code } => !c.index.contains(next) && !c.index.contains(code)
+                .Nothing | .Shared => false
+            }
+            if !lost { continue }
+            let _ = shown_to_stop(p, at.offset)?
             f.warnings.push(core.Warning {
                 at: core.Addr.at(site)
                 text: "what follows the call at ${hex(site)} is left out: the function at ${hex(at.offset)} is taken never to return only because of the padding behind a call in it or below it"

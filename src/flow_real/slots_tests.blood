@@ -1,0 +1,40 @@
+namespace flow_real
+
+// An index that waits in a stack slot: it is known there only as long as nothing else can reach the slot.
+
+fn left_open(im: core.Image, at: core.Addr, known: core.Known) -> bool needs { core.Cpu } {
+    match try flow.build(im, at, known) {
+        .Ok(f) => !f.warnings.is_empty(),
+        .Err(_) => true
+    }
+}
+
+/// What a caller knows that was told that the function keeps the registers that arguments come in.
+fn keeping_its_arguments(im: core.Image, name: str) -> core.Known {
+    let Some(at) = address_of(im, name) else { return core.Known.none() }
+    let signature = core.Signature {
+        params: [], result: .None, variadic: false, stops: false, kept: im.abi.integer_args.clone(), origin: .Inferred
+    }
+    core.Known { functions: [core.KnownFunction { at, name: "", signature: .Some(move signature) }] }
+}
+
+test "a stack slot that something else can reach is not taken to hold what was put there" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, x86.Zx,
+        x86.Cpu } {
+        let dir = std.r#test.TempDir.with_prefix("flow_real-")?.keep()
+        let out = "$dir/slots"
+        std.test.assert_eq("compiles", compile("gcc", "flow_real/programs/slots.s", out, ["-no-pie"]), true)
+        let im = elf.load(std.sys.Fs.read(out)?)?
+        for name in ["kept", "given", "behind", "chained", "noted", "indexed", "either", "below", "over", "filled"] {
+            let Some(at) = address_of(im, name) else {
+                std.test.assert_eq(name, false, true)
+                continue
+            }
+            std.test.assert_eq(name, left_open(im, at, core.Known.none()), name != "kept")
+            // The same where the one called is known to leave its arguments in their registers: it may still
+            // have looked at them.
+            std.test.assert_eq("$name, told", left_open(im, at, keeping_its_arguments(im, "other")), name != "kept")
+        }
+        let _ = run("rm", ["-rf", dir.clone()])
+    }
+}
