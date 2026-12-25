@@ -87,6 +87,25 @@ class Deps(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("Could not be checked", json.loads(out)["systemMessage"])
 
+    def lock(self, url, commit):
+        (self.root / "src").mkdir(exist_ok=True)
+        (self.root / "src" / "package.lock").write_text(
+            f'Lock {{\n  deps: [\n    LockedDep {{\n      name: "mcp"\n      url: "{url}"\n      commit: "{commit}"\n    }}\n  ]\n}}\n')
+
+    def test_packages_of_another_blood_are_outdated(self):
+        self.write(track="github:anomalyco/blood", commit="c1")
+        self.releases = [release("v1.9.0")]
+        blood = "https://github.com/anomalyco/blood.git"
+        for url, commit, code in ((blood, "c1", 0), (blood, "c0", 1), ("https://x.invalid/other.git", "c1", 2)):
+            self.lock(url, commit)
+            self.assertEqual(self.run_it(deps.check, False)[0], code, (url, commit))
+        self.assertIn("mcp (src/package.lock)", self.run_it(deps.check, True)[1])
+
+    def test_a_lock_without_a_pin_of_the_compiler_is_never_reported_as_current(self):
+        self.releases = [release("v1.9.0")]
+        self.lock("https://github.com/anomalyco/blood.git", "c1")
+        self.assertEqual(self.run_it(deps.check, False)[0], 2)
+
     def test_unknown_kinds_broken_files_and_no_pins_are_never_reported_as_current(self):
         self.write(track="container:debian")
         self.assertEqual(self.run_it(deps.check, False)[0], 2)
