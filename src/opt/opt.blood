@@ -22,16 +22,9 @@ pub struct Report {
 }
 
 /// Simplifies a function in stage Ssa; one in another stage is left alone. The image says what is constant memory
-/// and which numbers lie inside the program.
-pub fn simplify(im: core.Image, mut f: core.Func, rules: Rules) {
-    let _ = simplify_report(im, mut f, rules, false)
-}
-
-/// simplify, knowing where the code of the whole program loads and stores: accessed holds the memory that some
-/// instruction reads or writes at a constant address (for an array, its first element), sorted by start, without
-/// overlaps. A number there is surely an address.
-pub fn simplify_knowing(im: core.Image, accessed: Vec<core.Range>, mut f: core.Func, rules: Rules) {
-    let _ = report_knowing(im, accessed, mut f, rules, false)
+/// and which numbers lie inside the program, places which addresses the whole program refers to.
+pub fn simplify(im: core.Image, places: core.Places, mut f: core.Func, rules: Rules) {
+    let _ = report_with(im, places, mut f, rules, false)
 }
 
 struct Run {
@@ -41,13 +34,14 @@ struct Run {
     broken: Vec<str>
 }
 
-/// simplify, telling what it did.
+/// simplify without knowing anything about the rest of the program, telling what it did.
 pub fn simplify_report(im: core.Image, mut f: core.Func, rules: Rules, check: bool) -> Report {
-    report_knowing(im, [], mut f, rules, check)
+    let places = core.Places.none()
+    report_with(im, places, mut f, rules, check)
 }
 
-/// simplify_knowing, telling what it did.
-pub fn report_knowing(im: core.Image, accessed: Vec<core.Range>, mut f: core.Func, rules: Rules, check: bool) -> Report {
+/// simplify, telling what it did.
+pub fn report_with(im: core.Image, places: core.Places, mut f: core.Func, rules: Rules, check: bool) -> Report {
     if !(f.stage is .Ssa) || f.blocks.len() == 0 {
         return Report { fired: Vec.filled(RULE_COUNT, 0u64), steps: 0, rounds: 0, stopped: .None, broken: [] }
     }
@@ -69,10 +63,11 @@ pub fn report_knowing(im: core.Image, accessed: Vec<core.Range>, mut f: core.Fun
     s.materialize(mut f)
     // Last, when every constant has its value: what is left of them that is an address gets its name.
     if enter(f, mut s, run, .Address) {
-        numbers_pass(im, accessed, mut f, mut s)
+        let order = symbol_order(im)
+        numbers_pass(im, order, places, mut f, mut s)
         leave(im, mut f, mut s, mut run)
         if enter(f, mut s, run, .Address) {
-            rebase_pass(im, accessed, mut f, mut s)
+            rebase_pass(im, order, places, mut f, mut s)
             leave(im, mut f, mut s, mut run)
         }
         if enter(f, mut s, run, .Dead) {

@@ -179,8 +179,8 @@ test "an array that is used from index 1 names itself and not what is in front" 
     // Where the code of the program loads from tells too.
     let before = parsed(from_one(below))
     let after = parsed(from_one(below))
-    let accessed: Vec<core.Range> = [core.Range { start: core.Addr.at(start), size: 8 }]
-    let _ = report_knowing(neighbours(false), accessed, mut after, Rules.all(), true)
+    let places = core.Places { list: [core.Referred { at: core.Addr.at(start), read: 8, write: 0, taken: false, maybe: false }] }
+    let _ = report_with(neighbours(false), places, mut after, Rules.all(), true)
     let (_, difference) = compare_runs(before, after, neighbours(false), 100)
     assert difference == ""
     assert naming(after, start) == 1 && after.warnings.len() == 0
@@ -225,16 +225,64 @@ test "symbols are found by their address, objects in objects too" {
     im.symbols.push(core.Symbol { name: "outer", at: core.Addr.at(GLOBALS), size: 64, kind: .Object, global: true })
     im.symbols.push(core.Symbol { name: "inner", at: core.Addr.at(GLOBALS + 8), size: 8, kind: .Object, global: true })
     im.symbols.push(core.Symbol { name: "label", at: core.Addr.at(GLOBALS + 80), size: 0, kind: .Other, global: false })
-    assert symbol_around(im, GLOBALS + 12, false) is .Some(0)
-    assert symbol_around(im, GLOBALS + 63, false) is .Some(0)
-    assert symbol_around(im, GLOBALS + 64, false) is .None
-    assert symbol_around(im, GLOBALS + 80, false) is .None
-    assert symbol_around(im, GLOBALS + 80, true) is .Some(2)
-    assert symbol_around(im, GLOBALS - 1, true) is .None
+    assert symbol_around(im, [], GLOBALS + 12, false) is .Some(0)
+    assert symbol_around(im, [], GLOBALS + 63, false) is .Some(0)
+    assert symbol_around(im, [], GLOBALS + 64, false) is .None
+    assert symbol_around(im, [], GLOBALS + 80, false) is .None
+    assert symbol_around(im, [], GLOBALS + 80, true) is .Some(2)
+    assert symbol_around(im, [], GLOBALS - 1, true) is .None
 }
 
 test "what two stretches of memory are compared at is an address, how many and which way are numbers" {
     let text = address_function("  v1:64 = const ${GLOBALS + 24}\n  v2:64 = const ${GLOBALS + 40}\n  v3:64 = const 1\n  v4:1 = const 0\n  v5:80 = comparememory.8 v1 v2 v3 v4\n  v6:64 = extract v5 0\n", "v6")
     let out = checked_with(text, Rules.all(), placed_image(false), 100)
     assert named(out.f) == 2
+}
+
+@timeout(ms: 600000)
+test "the end of an array that a pointer in the frame walks to belongs to that array" {
+    let front = GLOBALS
+    let back = GLOBALS + 16
+    let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\n  slot -32 24\nb0:\n  v0:64 = param 0\n  v1:64 = frame -24\n  v2:64 = frame -16\n  v3:64 = global $front\n  store v1 v3\n  v5:64 = const 0\n  store v2 v5\n  jump b2\nb1: preds b2\n  v10:64 = load v1\n  v11:64 = load v10\n  v12:64 = load v2\n  v13:64 = add v12 v11\n  store v2 v13\n  v15:64 = load v1\n  v16:64 = const 8\n  v17:64 = add v15 v16\n  store v1 v17\n  jump b2\nb2: preds b0 b1\n  v20:64 = load v1\n  v21:64 = global $back\n  v22:1 = ne v20 v21\n  branch v22 b1 b3\nb3: preds b2\n  v30:64 = load v2\n  return v30\n"
+    for symbols in [true, false] {
+        let out = checked_with(text.clone(), Rules.all(), neighbours(symbols), 100)
+        let said = if naming(out.f, back) == 0 && naming(out.f, front) == 2 { "" } else { shown(out.f) }
+        assert said == ""
+    }
+    // A slot that is also set to something else says nothing.
+    let other = std.text.replace(text, "  store v2 v5\n", "  store v2 v5\n  store v1 v0\n")
+    let out = checked_with(other, Rules.all(), neighbours(true), 100)
+    assert naming(out.f, back) == 1
+}
+
+test "symbols that are not in the order of their addresses are still found" {
+    let im = neighbours(false)
+    im.symbols.push(core.Symbol { name: "back", at: core.Addr.at(GLOBALS + 16), size: 32, kind: .Object, global: true })
+    im.symbols.push(core.Symbol { name: "front", at: core.Addr.at(GLOBALS), size: 16, kind: .Object, global: true })
+    let order = symbol_order(im)
+    assert order.len() == 2
+    assert symbol_around(im, order, GLOBALS + 4, false) is .Some(1)
+    assert symbol_around(im, order, GLOBALS + 20, false) is .Some(0)
+    assert symbol_around(im, order, GLOBALS + 48, false) is .None
+    let in_order = neighbours(true)
+    assert symbol_order(in_order).len() == 0
+}
+
+test "what the program refers to for certain needs no warning, a number that only may be one does not count" {
+    let weak = GLOBALS + 24
+    let text = address_function("  v1:64 = const $weak\n", "v1")
+    let referred = [
+        (core.Referred { at: core.Addr.at(weak), read: 0, write: 0, taken: true, maybe: false }, 0u64),
+        (core.Referred { at: core.Addr.at(weak - 4), read: 0, write: 8, taken: false, maybe: false }, 0u64),
+        (core.Referred { at: core.Addr.at(weak - 8), read: 8, write: 0, taken: false, maybe: false }, 1u64),
+        (core.Referred { at: core.Addr.at(weak - 8), read: 0, write: 0, taken: true, maybe: false }, 1u64),
+        (core.Referred { at: core.Addr.at(weak), read: 0, write: 0, taken: false, maybe: true }, 1u64),
+    ]
+    for (one, warnings) in referred {
+        let f = parsed(text.clone())
+        let places = core.Places { list: [one] }
+        let _ = report_with(placed_image(false), places, mut f, Rules.all(), true)
+        assert named(f) == 1
+        assert f.warnings.len() == warnings
+    }
 }

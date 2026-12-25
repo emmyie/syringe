@@ -7,9 +7,9 @@ namespace cgen
 priv const MOST_BYTES: u64 = 4096
 
 /// How many bytes from its address on an access can reach. Forward: nobody knows, sure: but never to the other side.
-/// Unknown: it may well go backwards.
+/// Passed: somebody else gets the address, and reads as far as they like. Unknown: it may well go backwards.
 @derive(Copy)
-priv enum Extent { Bytes { count: u64 }, Forward { sure: bool }, Unknown }
+priv enum Extent { Bytes { count: u64 }, Forward { sure: bool }, Passed, Unknown }
 
 priv fn extent_of(f: core.Func, k: Facts, terms: Vec<(u32, i64)>, size: u64) -> Extent {
     let far: u64 = size
@@ -24,12 +24,15 @@ priv fn extent_of(f: core.Func, k: Facts, terms: Vec<(u32, i64)>, size: u64) -> 
     if known { .Bytes { count: far } } else { .Forward { sure } }
 }
 
-/// An address that is used by itself. Whoever is called with it goes on from there, as far as it knows.
+/// An address that is used by itself.
 priv fn extent_of_address(f: core.Func, k: Facts, op: u32) -> Extent {
+    let passed = true
     for u in users(k, op) {
-        if f.ops[u.to_u64()].kind is .Phi | .Select | .Binary { .. } { if goes_back(f, u) { return .Unknown } }
+        let kind = f.ops[u.to_u64()].kind
+        if !(kind is .Call { .. } | .Return | .Store { .. }) { passed = false }
+        if kind is .Phi | .Select | .Binary { .. } { if goes_back(f, u) { return .Unknown } }
     }
-    .Forward { sure: true }
+    if passed { .Passed } else { .Forward { sure: true } }
 }
 
 /// Whether an index may be meant to be negative: it starts below 0 or counts down.
@@ -60,40 +63,141 @@ priv fn section_end(im: core.Image, at: core.Addr) -> Option<u64> {
     .Some(im.segments[n].start.offset.wrapping_add(im.segments[n].size))
 }
 
-/// The bytes that stand for a group in the text, or nothing if it has to stay outside.
-priv fn table_of(im: core.Image, g: Group, touches: Vec<Touch>) -> Option<Vec<u8>> {
-    if g.stack || g.symbol != NONE || g.write { return .None }
+/// The next place behind an address that the program refers to, but not beyond the end of the section.
+priv fn next_place(places: core.Places, at: u64, end: u64) -> u64 {
+    match places.after(core.Addr.at(at)) { .Some(next) => std.num.min(next.at.offset, end), .None => end }
+}
+
+/// What somebody may read who is given an address of constants. Nothing says it for certain. The next thing that the
+/// program refers to is most likely another object, and what lies in between belongs to this one.
+/// why: what remains open, if anything does.
+priv struct Stretch { count: u64, literal: bool, why: str }
+
+/// A text may be shorter than what belongs to it: char key[16] = "hello" has zeros behind it that count, and the number 65
+/// is an A with three zeros. A literal has the bytes of the text and one 0. So it stands only for a text that something
+/// else follows at once, or as closely as gcc puts what follows a literal of 32 bytes and more, which it aligns to 8.
+priv fn stretch_from(im: core.Image, places: core.Places, at: u64, end: u64) -> Stretch {
+    let Some(size) = text_size(im, at) else {
+        let count = next_place(places, at, end).wrapping_sub(at)
+        return Stretch { count, literal: false, why: "nothing says how far the constants in it go; it ends here where the program refers to the next address" }
+    }
+    let behind = at + size
+    let next = next_place(places, behind - 1, end)
+    let more = behind
+    while more < next && im.constant(core.Addr.at(more), 1) is .Some(0) { more += 1 }
+    if more < next {
+        return Stretch { count: next - at, literal: false, why: "more follows the text in it that the program does not refer to; it is taken as part of it" }
+    }
+    let gap = next - behind
+    let literal = gap == 0 || (size >= 32 && gap < 8 && next % 8 == 0)
+    if literal { return Stretch { count: size, literal, why: "" } }
+    // An address that may be just a number does not cut off zeros that may count.
+    let far = next
+    while far < end && !is_certain(places, far) && im.constant(core.Addr.at(far), 1) is .Some(0) { far += 1 }
+    Stretch { count: far - at, literal, why: "" }
+}
+
+priv fn is_certain(places: core.Places, at: u64) -> bool {
+    match places.find(core.Addr.at(at)) { .Some(p) => !p.maybe, .None => false }
+}
+
+/// The bytes of a text and its 0, if this is one: characters that can be seen, blanks and ends of lines, everything beyond
+/// ASCII in correct UTF-8. Up to three bytes are as likely a number, and only letters, digits and signs speak for a text.
+priv fn text_size(im: core.Image, at: u64) -> Option<u64> {
+    // Bytes of the current character that are still to come.
+    let left: u32 = 0
+    let control = false
+    for n in 0..MOST_BYTES {
+        let Some(v) = im.constant(core.Addr.at(at.wrapping_add(n)), 1) else { return .None }
+        let c = v.to_u8()
+        if left > 0 {
+            if c < 0x80 || c >= 0xc0 { return .None }
+            left -= 1
+            continue
+        }
+        if c == 0 { return if n == 0 || (n < 4 && control) { .None } else { .Some(n + 1) } }
+        if c >= 0x80 {
+            if c < 0xc2 || c > 0xf4 { return .None }
+            left = if c < 0xe0 { 1 } else if c < 0xf0 { 2 } else { 3 }
+        } else if c < 0x20 || c == 0x7f {
+            if !(c >= 7 && c <= 13) && c != 0x1b { return .None }
+            control = true
+        }
+    }
+    .None
+}
+
+/// A constant that no symbol names and that no address in it needs to be filled in for.
+priv fn is_nameless(im: core.Image, at: core.Addr) -> bool {
+    if at.space != core.MEMORY || im.constant(at, 1).is_none() || im.executable(at) { return false }
+    let one: Vec<Touch> = [Touch { op: 0, at: at.offset, home: at.offset, stack: false, size: 0, moving: false, even: true, write: false, extent: .Passed }]
+    spots_of(im, one)[0].symbol == NONE
+}
+
+/// Give g the bytes that stand for it in the text. It has none if it has to stay outside.
+priv fn fill_table(im: core.Image, places: core.Places, mut g: Group, touches: Vec<Touch>) {
+    if g.stack || g.symbol != NONE || g.write { return }
     let start = core.Addr { space: core.MEMORY, offset: g.start }
-    if im.constant(start, 1).is_none() || im.executable(start) { return .None }
+    if im.constant(start, 1).is_none() || im.executable(start) { return }
+    let Some(end) = section_end(im, start) else { return }
     let count: u64 = 0
+    let why = ""
     for t in g.touches {
         let x = touches[t.to_u64()]
         let from = x.at.wrapping_sub(g.start)
+        if is_before(x.at, g.start) || x.extent is .Forward { sure: false } { why = "no index may lead in front of the constants in it" }
         match x.extent {
             .Bytes { count: c } => count = std.num.max(count, from.wrapping_add(c))
             .Forward { .. } => {
-                let Some(end) = section_end(im, start) else { return .None }
-                count = std.num.max(count, end.wrapping_sub(g.start))
+                let all = end.wrapping_sub(g.start)
+                if all > MOST_BYTES {
+                    let s = stretch_from(im, places, x.home, end)
+                    all = x.home.wrapping_sub(g.start).wrapping_add(s.count)
+                    why = "an index into it may go further than the next address that the program refers to, where it ends here"
+                }
+                count = std.num.max(count, all)
             }
-            .Unknown => return .None
+            .Passed => {
+                let s = stretch_from(im, places, x.at, end)
+                count = std.num.max(count, from.wrapping_add(s.count))
+                if why.len == 0 { why = s.why.clone() }
+            }
+            .Unknown => return
         }
     }
-    if count == 0 || count > MOST_BYTES { return .None }
+    if count == 0 || count > MOST_BYTES { return }
     let out: Vec<u8> = []
     for n in 0..count {
-        let Some(v) = im.constant(core.Addr { space: core.MEMORY, offset: g.start.wrapping_add(n) }, 1) else { return .None }
+        let Some(v) = im.constant(core.Addr { space: core.MEMORY, offset: g.start.wrapping_add(n) }, 1) else { return }
         out.push(v.to_u8())
     }
-    .Some(out)
+    if has_address(im, g.start, out) { return }
+    g.data = out
+    g.why = why
+}
+
+/// Whether one of the constants is the address of something in the program. As a number it would lead nowhere as soon as
+/// the program is put together anew. In a program that can move the loader fills in every address, and what it fills in is
+/// no constant: what is left there are numbers.
+priv fn has_address(im: core.Image, start: u64, data: Vec<u8>) -> bool {
+    if im.movable { return false }
+    let n = (8 - start % 8) % 8
+    while n + 8 <= data.len() {
+        let v: u64 = 0
+        for b in 0..8u64 { v = v | (data[n + b].to_u64() << (8 * b)) }
+        if v != 0 && im.segment_of(core.Addr.at(v)).is_some() { return true }
+        n += 8
+    }
+    false
 }
 
 /// Two places in one section, read through an index of which nobody knows how far it goes, are one table: they may be
-/// members of the same structures.
+/// members of the same structures. What has a known end, or is only passed on, stays by itself.
 priv fn join_tables(im: core.Image, groups: Vec<Group>, touches: Vec<Touch>) -> Vec<Group> {
     let out: Vec<Group> = []
     for g in groups {
         let joined = false
-        if out.len() > 0 && !g.stack && g.symbol == NONE && !g.write {
+        if out.len() > 0 && !g.stack && g.symbol == NONE && !g.write && is_open(g, touches) {
             let last = out.len() - 1
             let o = out[last]
             let open = !o.stack && o.symbol == NONE && !o.write && is_open(o, touches)
@@ -105,15 +209,9 @@ priv fn join_tables(im: core.Image, groups: Vec<Group>, touches: Vec<Touch>) -> 
             }
         }
         if !joined { out.push(Group { start: g.start, stack: g.stack, size: g.size, symbol: g.symbol, touches: g.touches.clone(),
-            loose: g.loose, write: g.write, data: [] }) }
+            loose: g.loose, write: g.write, data: [], why: "" }) }
     }
     out
-}
-
-/// Whether an index with a sign might be below 0 without anything that speaks for it.
-priv fn in_doubt(g: Group, touches: Vec<Touch>) -> bool {
-    for t in g.touches { if touches[t.to_u64()].extent is .Forward { sure: false } { return true } }
-    false
 }
 
 priv fn is_open(g: Group, touches: Vec<Touch>) -> bool {

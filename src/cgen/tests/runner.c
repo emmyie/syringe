@@ -98,6 +98,14 @@ uint64_t on_call(uint64_t *registers, uint64_t *stack, unsigned callee)
     while (*(kind = word()) != 'H') {
         long place = decimal(), bits = decimal();
         uint64_t is = place < 6 ? registers[place] : stack[place - 6];
+        if (*kind == 'K') {
+            /* Constants without a name are in the C and so somewhere else. What counts is what stands there. */
+            uint64_t v = hexadecimal();
+            for (long i = 0; is != v && i < bits; i++)
+                if (((volatile unsigned char *)is)[i] != ((unsigned char *)v)[i])
+                    wrong("constant behind an argument", ((unsigned char *)is)[i], ((unsigned char *)v)[i]);
+            continue;
+        }
         if (*kind == 'A') {
             uint64_t v = hexadecimal();
             if (masked(is, bits) != v)
