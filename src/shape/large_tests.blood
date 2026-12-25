@@ -1,20 +1,19 @@
-// Graphs of about 100,000 blocks: structure() must answer in time, and the answer must still be right.
+// Large graphs, of about 100,000 blocks in the full run: structure() must answer in time, and the answer must still
+// be right.
 
 namespace shape
 
-const BIG: u64 = 100000
-
-fn chain() -> core.Graph {
+fn chain(big: u64) -> core.Graph {
     let blocks: Vec<core.GraphBlock> = []
-    for i in 0..BIG - 1 { blocks.push(block(.Jump, false, ids([i + 1]))) }
+    for i in 0..big - 1 { blocks.push(block(.Jump, false, ids([i + 1]))) }
     blocks.push(block(.Return, false, []))
     core.Graph { blocks }
 }
 
 /// Branches in a row that all leave to one block.
-fn ladder() -> core.Graph {
+fn ladder(big: u64) -> core.Graph {
     let blocks: Vec<core.GraphBlock> = []
-    for i in 0..BIG - 1 { blocks.push(block(.Branch, false, ids([i + 1, BIG - 1]))) }
+    for i in 0..big - 1 { blocks.push(block(.Branch, false, ids([i + 1, big - 1]))) }
     blocks.push(block(.Return, false, []))
     core.Graph { blocks }
 }
@@ -50,8 +49,8 @@ fn nested_loops(depth: u64) -> core.Graph {
 }
 
 /// a && b && c && ... as the test of one if.
-fn long_and() -> core.Graph {
-    let n = BIG
+fn long_and(big: u64) -> core.Graph {
+    let n = big
     let blocks: Vec<core.GraphBlock> = []
     for i in 0..n { blocks.push(block(.Branch, i > 0, ids([i + 1, n + 1]))) }
     blocks.push(block(.Jump, false, ids([n + 1])))
@@ -59,8 +58,8 @@ fn long_and() -> core.Graph {
     core.Graph { blocks }
 }
 
-fn wide_switch() -> core.Graph {
-    let n = BIG
+fn wide_switch(big: u64) -> core.Graph {
+    let n = big
     let blocks: Vec<core.GraphBlock> = []
     let arms: Vec<core.BlockId> = []
     for i in 0..n { arms.push(core.BlockId.of(i + 1)) }
@@ -71,9 +70,9 @@ fn wide_switch() -> core.Graph {
 }
 
 /// Switches in a row whose case blocks fall into one another.
-fn switch_chain() -> core.Graph {
+fn switch_chain(big: u64) -> core.Graph {
     let blocks: Vec<core.GraphBlock> = []
-    for k in 0..BIG / 5 {
+    for k in 0..big / 5 {
         let at = k * 5
         blocks.push(block(.Switch, false, ids([at + 1, at + 2, at + 3, at + 4])))
         blocks.push(block(.Jump, false, ids([at + 2])))
@@ -85,23 +84,23 @@ fn switch_chain() -> core.Graph {
     core.Graph { blocks }
 }
 
-fn big_random() -> core.Graph {
+fn big_random(big: u64) -> core.Graph {
     let r = std.rand.seeded(99)
     let blocks: Vec<core.GraphBlock> = []
-    for i in 0..BIG { blocks.push(random_block(mut r, i, BIG)) }
+    for i in 0..big { blocks.push(random_block(mut r, i, big)) }
     // Random endings end a path soon, so give every other block a way on.
-    for i in 0..BIG - 1 {
+    for i in 0..big - 1 {
         if i % 2 == 0 {
-            blocks[i] = block(.Branch, false, ids([i + 1, r.below(BIG)]))
+            blocks[i] = block(.Branch, false, ids([i + 1, r.below(big)]))
         }
     }
     core.Graph { blocks }
 }
 
 /// One small loop with two entries after another.
-fn many_irreducible() -> core.Graph {
+fn many_irreducible(big: u64) -> core.Graph {
     let blocks: Vec<core.GraphBlock> = []
-    for k in 0..BIG / 3 {
+    for k in 0..big / 3 {
         let at = k * 3
         blocks.push(block(.Branch, false, ids([at + 1, at + 2])))
         blocks.push(block(.Branch, false, ids([at + 2, at + 3])))
@@ -111,16 +110,18 @@ fn many_irreducible() -> core.Graph {
     core.Graph { blocks }
 }
 
-fn silent_cycle() -> core.Graph {
+fn silent_cycle(big: u64) -> core.Graph {
     let blocks: Vec<core.GraphBlock> = []
-    for i in 0..BIG { blocks.push(block(.Jump, true, ids([(i + 1) % BIG]))) }
+    for i in 0..big { blocks.push(block(.Jump, true, ids([(i + 1) % big]))) }
     core.Graph { blocks }
 }
 
+fn big() -> u64 needs { std.sys.Env } { sized(10000, 100000) }
+
 /// Structure, check and walk one large graph, and print what each took.
-fn time_one(name: str, g: core.Graph) needs { std.test.Asserts } {
+fn time_one(name: str, g: core.Graph) needs { std.test.Asserts, std.sys.Stdio } {
     let b = bench()
-        let start = std.perf.now_ns()
+    let start = std.perf.now_ns()
     let s = structure(g)
     let made = std.perf.now_ns()
     if examine(g, mut s, mut b.ix) is .Some(why) { report(name, g, why, 3, 2000) }
@@ -134,31 +135,71 @@ fn time_one(name: str, g: core.Graph) needs { std.test.Asserts } {
 }
 
 @timeout(ms: 120000)
-test "large: straight chain" { time_one("straight chain", chain()) }
+test "large: straight chain" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        time_one("straight chain", chain(big()))
+    }
+}
 
 @timeout(ms: 120000)
-test "large: ladder of branches" { time_one("ladder", ladder()) }
+test "large: ladder of branches" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        time_one("ladder", ladder(big()))
+    }
+}
 
 @timeout(ms: 120000)
-test "large: nested ifs 30000 deep" { time_one("nested ifs", nested_ifs(30000)) }
+test "large: nested ifs, deep" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        time_one("nested ifs", nested_ifs(big() * 3 / 10))
+    }
+}
 
 @timeout(ms: 120000)
-test "large: nested loops 30000 deep" { time_one("nested loops", nested_loops(30000)) }
+test "large: nested loops, deep" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        time_one("nested loops", nested_loops(big() * 3 / 10))
+    }
+}
 
 @timeout(ms: 120000)
-test "large: chain of 100000 conditions" { time_one("&& chain", long_and()) }
+test "large: chain of conditions" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        time_one("&& chain", long_and(big()))
+    }
+}
 
 @timeout(ms: 120000)
-test "large: switch of 100000 arms" { time_one("wide switch", wide_switch()) }
+test "large: wide switch" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        time_one("wide switch", wide_switch(big()))
+    }
+}
 
 @timeout(ms: 120000)
-test "large: switches that fall through" { time_one("switch chain", switch_chain()) }
+test "large: switches that fall through" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        time_one("switch chain", switch_chain(big()))
+    }
+}
 
 @timeout(ms: 120000)
-test "large: random edges" { time_one("random edges", big_random()) }
+test "large: random edges" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        time_one("random edges", big_random(big()))
+    }
+}
 
 @timeout(ms: 120000)
-test "large: many irreducible loops" { time_one("irreducible", many_irreducible()) }
+test "large: many irreducible loops" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        time_one("irreducible", many_irreducible(big()))
+    }
+}
 
 @timeout(ms: 120000)
-test "large: silent jumps in a cycle" { time_one("silent cycle", silent_cycle()) }
+test "large: silent jumps in a cycle" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        time_one("silent cycle", silent_cycle(big()))
+    }
+}
