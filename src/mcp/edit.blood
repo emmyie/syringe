@@ -1,0 +1,277 @@
+/// Renames and comments, all or none.
+namespace mcp_server
+
+priv const LONGEST_NAME: u64 = 200
+priv const LONGEST_COMMENT: u64 = 4000
+priv const UNKNOWN: str = "(not known)"
+
+/// One edit, with what there is now.
+priv struct Planned {
+    priv edit: proto.Edit
+    priv label: str
+    priv old: str
+    priv new: str
+}
+
+priv fn name_ok(s: str) -> bool {
+    if s.len() > LONGEST_NAME { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        if !(letter || (i > 0 && b >= '0' && b <= '9')) { return false }
+    }
+    true
+}
+
+priv fn need_name(v: std.json.Value) -> str fails { Problem } {
+    let name = need_text(v, "name")?
+    if !name_ok(name) {
+        fail problem("\"name\" must be a C identifier (letters, digits and _, not starting with a digit) of at most ${LONGEST_NAME} characters, or empty to remove the name.")
+    }
+    name
+}
+
+priv fn need_comment(v: std.json.Value) -> str fails { Problem } {
+    let s = need_text(v, "text")?
+    if s.len() > LONGEST_COMMENT { fail problem("\"text\" must be at most ${LONGEST_COMMENT} bytes.") }
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c != 10 && c != 9 && hidden(c) {
+            fail problem("\"text\" holds control or invisible characters. Send plain text.")
+        }
+    }
+    s
+}
+
+/// The name the program has for the global at at, read from the C of a function that uses it.
+priv fn global_name(mut io: Io, at: core.Addr) -> str needs { proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Problem, LinkLost } {
+    let uses = match move io.ask(.Uses { of: at })? {
+        .Uses { uses } => uses,
+        _ => return UNKNOWN.clone(),
+    }
+    for u in uses {
+        if u.function is .Some(f) {
+            let d = decompile(mut io, f)?
+            if d.outcome is .Code(code) {
+                for r in code.refs {
+                    if r.at == at { return r.name.clone() }
+                }
+            }
+        }
+    }
+    UNKNOWN.clone()
+}
+
+priv fn plan_rename(mut io: Io, v: std.json.Value) -> Planned needs { proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Problem, LinkLost } {
+    only(v, ["op", "at", "name"], "A rename")?
+    let at = need_addr(v, "at")?
+    let name = need_name(v)?
+    let found = function_at(mut io, at)?
+    if found is .Some(f) && f.at == at {
+        return Planned {
+            edit: .Rename { what: .Function { at }, name: name.clone() },
+            label: "name of function ${show_addr(at)}",
+            old: f.name.clone(),
+            new: name,
+        }
+    }
+    if found is .Some(f) {
+        fail problem("${show_addr(at)} is inside the function at ${show_addr(f.at)}. To rename the function use that address; to rename a variable use op \"rename_local\".")
+    }
+    let old = global_name(mut io, at)?
+    Planned {
+        edit: .Rename { what: .Global { at }, name: name.clone() },
+        label: "name of global ${show_addr(at)}",
+        old,
+        new: name,
+    }
+}
+
+priv fn plan_local(mut io: Io, v: std.json.Value) -> Planned needs { proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Problem, LinkLost } {
+    only(v, ["op", "function", "local", "name"], "A rename_local")?
+    let at = need_addr(v, "function")?
+    let local = need_text(v, "local")?
+    let name = need_name(v)?
+    let f = need_function(mut io, at)?
+    let d = decompile(mut io, f.at)?
+    let .Code { code } = d.outcome else {
+        fail problem("The engine gives no C for ${show_addr(f.at)}, so it has no variables to rename.")
+    }
+    let names = ""
+    let listed: Vec<str> = []
+    for t in code.tokens {
+        if t.what is .Local { of, key } {
+            if t.text == local {
+                return Planned {
+                    edit: .Rename { what: .Local { of: of, key: key }, name: name.clone() },
+                    label: "variable of function ${show_addr(f.at)}",
+                    old: local,
+                    new: name,
+                }
+            }
+            let known = false
+            for n in listed {
+                if n == t.text { known = true }
+            }
+            if !known {
+                listed.push(t.text.clone())
+                if !names.is_empty() { names.push(", ") }
+                names.push(t.text)
+            }
+        }
+    }
+    fail Problem {
+        why: "That function has no variable with this name now (version ${d.version}). Its variables are listed below.",
+        data: [names],
+    }
+}
+
+priv fn plan_comment(mut io: Io, v: std.json.Value) -> Planned needs { proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Problem, LinkLost } {
+    only(v, ["op", "at", "text"], "A comment")?
+    let at = need_addr(v, "at")?
+    let body = need_comment(v)?
+    let old = ""
+    if function_at(mut io, at)? is .Some(f) {
+        for (where_, comment) in decompile(mut io, f.at)?.comments {
+            if where_ == at { old = comment.clone() }
+        }
+    }
+    Planned {
+        edit: .Comment { at, text: body.clone() },
+        label: "comment at ${show_addr(at)}",
+        old,
+        new: body,
+    }
+}
+
+priv fn plan(mut io: Io, v: std.json.Value) -> Vec<Planned> needs { proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Problem, LinkLost } {
+    let shape = "\"edits\" must be an array of 1 to 100 objects, each with an \"op\": \"rename\", \"rename_local\" or \"comment\". Send the array itself, not a string holding it."
+    let .Some(member) = v.get_view("edits") else { fail problem(shape) }
+    if !member.is_array() || member.len() == 0 || member.len() > 100 { fail problem(shape) }
+    let out: Vec<Planned> = []
+    for i in 0..member.len() {
+        if io.stopped() { fail problem("Cancelled.") }
+        let .Some(one) = member.at_view(i) else { break }
+        if !one.is_object() { fail problem(shape) }
+        let op = need_text(one, "op")?
+        let planned = if op == "rename" {
+            plan_rename(mut io, one)?
+        } else if op == "rename_local" {
+            plan_local(mut io, one)?
+        } else if op == "comment" {
+            plan_comment(mut io, one)?
+        } else {
+            fail problem(shape)
+        }
+        out.push(planned)
+    }
+    out
+}
+
+priv fn show_plan(mut a: Answer, plan: [Planned]) {
+    let json: Vec<str> = []
+    for p in plan {
+        a.data("${p.label}: \"${clean(p.old, 400)}\" -> \"${clean(p.new, 400)}\"")
+        json.push("{\"what\":${quoted(p.label)},\"now\":${quoted(clean(p.old))},\"wanted\":${quoted(clean(p.new))}}")
+    }
+    a.member("changes", list(json))
+}
+
+/// How an accepted change stands on disk, after waiting a little for it.
+@derive(Eq)
+pub enum Saving { OnDisk, NotYet, Failed { why: str }, Lost }
+
+priv fn saving(mut io: Io, version: u64) -> Saving needs { proto.Sys } {
+    let start = proto.Sys.now_ms()
+    loop {
+        if io.save_failed() is .Some(why) { return .Failed { why: why.clone() } }
+        if io.on_disk() >= version { return .OnDisk }
+        if proto.Sys.now_ms() - start >= 2000 { return .NotYet }
+        let lost = try {
+            io.hear(50)?
+            false
+        } catch {
+            LinkLost { .. } => true,
+        }
+        if lost { return .Lost }
+    }
+}
+
+/// Says how an accepted change stands. Only OnDisk may be told as saved.
+pub fn say_saving(mut a: Answer, saving: Saving) {
+    match saving {
+        .OnDisk => a.line("It is saved on disk."),
+        .NotYet => a.line("The host has not yet confirmed that it is on disk."),
+        .Lost => a.line("The connection was lost before the host confirmed that it is on disk. Look at the history."),
+        .Failed { why } => {
+            a.line("It counts now but is NOT on disk: the host could not save. Tell the user. The reason is below.")
+            a.data(why)
+        }
+    }
+    a.member("on_disk", if saving is .OnDisk { "true" } else { "false" })
+}
+
+priv fn undo(mut io: Io, v: std.json.Value) -> Answer needs { proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Problem, LinkLost } {
+    only(v, ["program", "action"], "The arguments of undo")?
+    match io.ask(.Undo { group: .None })? {
+        .Accepted { group, version } => {
+            let a = Answer {}
+            a.line("Undone: group ${group}. Version is now ${version}.")
+            say_saving(mut a, saving(mut io, version))
+            a.member("undone_group", "${group}")
+            a.member("version", "${version}")
+            a
+        }
+        .Outdated { version } => fail problem("Nothing was undone: what that group changed has been changed again since. Version is now ${version}. Look with get, kind \"history\"."),
+        .Failed { why } => fail Problem { why: "Nothing was undone.", data: [why.clone()] },
+        _ => fail problem("The project host gave an answer this tool does not understand."),
+    }
+}
+
+pub fn edit_tool(mut io: Io, v: std.json.Value) -> Answer needs { proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Problem, LinkLost } {
+    let action = text(v, "action")? ?? "apply"
+    if action == "undo" { return undo(mut io, v)? }
+    only(v, ["program", "action", "seen", "edits"], "The arguments of edit")?
+    if action != "apply" && action != "preview" {
+        fail problem("\"action\" must be \"apply\", \"preview\" or \"undo\".")
+    }
+    let seen = number(v, "seen", 0, 1_000_000_000_000)?
+    if action == "apply" && seen is .None {
+        fail problem("\"seen\" is missing. Send the version number from the answer you read (project status, or get).")
+    }
+    // Read before the edit, so that a change made while the plan is put together is caught by the host.
+    let version = status_of(mut io)?.version
+    let plan = plan(mut io, v)?
+    let a = Answer {}
+    if action == "preview" {
+        a.line("Preview: nothing was changed. Version is ${version}.")
+        if seen is .Some(s) && s != version {
+            a.line("You read version ${s}; something has changed since.")
+        }
+        a.member("version", "${version}")
+        show_plan(mut a, plan)
+        return a
+    }
+    if io.stopped() { fail problem("Cancelled.") }
+    let edits: Vec<proto.Edit> = [p.edit.clone() for p in plan]
+    match io.ask(.Edit { edits, seen: seen ?? 0 })? {
+        .Accepted { group, version } => {
+            let disk = saving(mut io, version)
+            a.line("Applied as group ${group}. Version is now ${version}.")
+            say_saving(mut a, disk)
+            a.member("group", "${group}")
+            a.member("version", "${version}")
+            show_plan(mut a, plan)
+        }
+        .Outdated { version } => {
+            a.failed = true
+            a.line("Nothing was changed: one of these things was changed after version ${seen ?? 0}. Version is now ${version}. The current values are below; if your edits still make sense, send them again with \"seen\": ${version}.")
+            a.member("outdated", "true")
+            a.member("version", "${version}")
+            show_plan(mut a, plan)
+        }
+        .Failed { why } => fail Problem { why: "Nothing was changed.", data: [why.clone()] },
+        _ => fail problem("The project host gave an answer this tool does not understand."),
+    }
+    a
+}

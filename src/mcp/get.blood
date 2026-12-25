@@ -1,0 +1,377 @@
+/// Several reads in one call, cut to a size limit.
+namespace mcp_server
+
+priv const DEFAULT_MAX: u64 = 16_000
+/// Entries read from the host for one item of one call.
+priv const CHUNK: u64 = 500
+
+priv struct Item {
+    priv kind: str
+    priv at: Option<core.Addr>
+    priv from: u64
+}
+
+priv fn Item.ask_again(i: Item, from: u64) -> str {
+    let at = match i.at {
+        .Some(a) => ",\"at\":\"${show_addr(a)}\"",
+        .None => "",
+    }
+    "{\"kind\":\"${i.kind}\"${at},\"from\":${from}}"
+}
+
+/// One thing read: its entries from number first on, each as a line of data and as JSON.
+priv struct Section {
+    priv head: Vec<str> = []
+    priv lines: Vec<str> = []
+    priv json: Vec<str> = []
+    priv first: u64 = 0
+    /// There are entries after the last one here.
+    priv open: bool = false
+}
+
+priv fn Section.entry(mut s: Section, line: str, move json: str) {
+    s.lines.push(clean(line))
+    s.json.push(json)
+}
+
+priv fn read_item(v: std.json.Value) -> Item fails { Problem } {
+    only(v, ["kind", "at", "from"], "An item")?
+    let kind = need_text(v, "kind")?
+    if kind != "c" && kind != "asm" && kind != "uses" && kind != "comments" && kind != "history" {
+        fail problem("\"kind\" must be \"c\", \"asm\", \"uses\", \"comments\" or \"history\".")
+    }
+    let at: Option<core.Addr> = if kind == "history" {
+        if v.get_view("at") is .Some(_) { fail problem("An item of kind \"history\" takes no \"at\".") }
+        .None
+    } else {
+        .Some(need_addr(v, "at")?)
+    }
+    let from = number(v, "from", 0, 1_000_000_000)? ?? 0
+    Item { kind, at, from }
+}
+
+priv struct CLine {
+    priv at: Option<core.Addr>
+    priv text: str
+}
+
+priv fn c_lines(code: core.Code) -> Vec<CLine> {
+    let out: Vec<CLine> = []
+    let line = ""
+    let at: Option<core.Addr> = .None
+    for t in code.tokens {
+        if t.kind == core.TokenKind.NewLine {
+            out.push(CLine { at, text: line.clone() })
+            line = ""
+            at = .None
+            continue
+        }
+        line.push(t.text)
+        let n = t.source.to_u64()
+        if n < code.sources.len() {
+            for a in code.sources[n] {
+                if at is .Some(lowest) && lowest <= a { continue }
+                at = .Some(a)
+            }
+        }
+    }
+    if !line.is_empty() { out.push(CLine { at, text: line }) }
+    out
+}
+
+/// Every entry of the C view: warnings, the code with its comments, and where the names in it are.
+priv fn c_entries(d: Decompiled, code: core.Code, mut s: Section) {
+    for w in code.warnings {
+        s.entry("warning at ${show_addr(w.at)}: ${w.text}",
+            "{\"warning\":${quoted(clean(w.text))},\"at\":${quoted(show_addr(w.at))}}")
+    }
+    let lines = c_lines(code)
+    let width = 0u64
+    for l in lines {
+        if l.at is .Some(a) && show_addr(a).len() > width { width = show_addr(a).len() }
+    }
+    let shown = [false for _ in 0..d.comments.len()]
+    for l in lines {
+        let at = match l.at {
+            .Some(a) => show_addr(a),
+            .None => "",
+        }
+        for i in 0..d.comments.len() {
+            let (where_, comment) = d.comments[i].clone()
+            if !shown[i] && l.at == .Some(where_) {
+                shown[i] = true
+                s.entry("${pad(at, width)}  // comment: ${comment}",
+                    "{\"comment\":${quoted(clean(comment))},\"at\":${quoted(at)}}")
+            }
+        }
+        s.entry("${pad(at, width)}  ${l.text}", "{\"at\":${quoted(at)},\"text\":${quoted(clean(l.text))}}")
+    }
+    for i in 0..d.comments.len() {
+        let (where_, comment) = d.comments[i].clone()
+        if !shown[i] {
+            s.entry("comment at ${show_addr(where_)}: ${comment}",
+                "{\"comment\":${quoted(clean(comment))},\"at\":${quoted(show_addr(where_))}}")
+        }
+    }
+    let seen: Vec<core.Addr> = []
+    for r in code.refs {
+        let known = false
+        for a in seen {
+            if a == r.at { known = true }
+        }
+        if known { continue }
+        seen.push(r.at)
+        s.entry("name: ${r.name} is at ${show_addr(r.at)}",
+            "{\"name\":${quoted(clean(r.name))},\"at\":${quoted(show_addr(r.at))}}")
+    }
+}
+
+priv fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn c_section(mut io: Io, at: core.Addr) -> Section needs { proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Problem, LinkLost } {
+    let f = need_function(mut io, at)?
+    let d = decompile(mut io, f.at)?
+    let s = Section {}
+    s.head.push("C of the function at ${show_addr(f.at)}, version ${d.version}")
+    match d.outcome {
+        .Code { code } => c_entries(d, code, mut s),
+        .Refused { reason } => {
+            s.head.push("No C: the engine refuses this function. Read it with kind \"asm\".")
+            s.entry("refused: ${reason}", "{\"refused\":${quoted(clean(reason))}}")
+        }
+    }
+    s
+}
+
+priv fn asm_section(mut io: Io, at: core.Addr, from: u64) -> Section needs { proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Problem, LinkLost } {
+    let found = function_at(mut io, at)?
+    let start = at
+    let end: Option<core.Addr> = .None
+    if found is .Some(f) {
+        start = f.at
+        end = f.at.plus(f.size)
+    }
+    let position = match io.ask(.At { at: start })? {
+        .Position { line } => line,
+        .Failed { why } => fail Problem { why: "The host has no listing there.", data: [why.clone()] },
+        _ => fail problem("The project host gave an answer this tool does not understand."),
+    }
+    let s = Section { first: from }
+    s.head.push(if found is .Some(_) {
+        "instructions of the function at ${show_addr(start)}"
+    } else {
+        "instructions from ${show_addr(start)}, which is in no function"
+    })
+    let first_line = position.checked_add(from) ?? return s
+    match move io.ask(.Listing { from: first_line, count: (CHUNK + 1).to_u32() })? {
+        .Listing { total, lines } => {
+            let _ = total
+            for l in lines {
+                if end is .Some(e) && (l.at.space != start.space || l.at.offset >= e.offset) { return s }
+                if s.lines.len() >= CHUNK {
+                    s.open = true
+                    return s
+                }
+                let line = ""
+                for t in l.tokens { line.push(t.text) }
+                s.entry("${show_addr(l.at)}  ${line}", "{\"at\":${quoted(show_addr(l.at))},\"text\":${quoted(clean(line))}}")
+            }
+        }
+        .Failed { why } => fail Problem { why: "The host could not list the instructions.", data: [why.clone()] },
+        _ => fail problem("The project host gave an answer this tool does not understand."),
+    }
+    s
+}
+
+priv fn use_word(k: proto.UseKind) -> str {
+    match k {
+        .Call => "call",
+        .Jump => "jump",
+        .Read => "read",
+        .Write => "write",
+        .Address => "address taken",
+    }
+}
+
+priv fn uses_section(mut io: Io, of: core.Addr) -> Section needs { proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Problem, LinkLost } {
+    let uses = match move io.ask(.Uses { of })? {
+        .Uses { uses } => uses,
+        .Failed { why } => fail Problem { why: "The host could not tell the uses.", data: [why.clone()] },
+        _ => fail problem("The project host gave an answer this tool does not understand."),
+    }
+    let s = Section {}
+    s.head.push("uses of ${show_addr(of)}: ${uses.len()}")
+    for u in uses {
+        let (inside, function) = match u.function {
+            .Some(f) => (" in ${clean(u.name, 200)} (${show_addr(f)})", quoted(show_addr(f))),
+            .None => (" outside any function", "null"),
+        }
+        s.entry("${show_addr(u.at)}  ${use_word(u.how)}${inside}",
+            "{\"at\":${quoted(show_addr(u.at))},\"how\":${quoted(use_word(u.how))},\"function\":${function},\"name\":${quoted(clean(u.name, 200))}}")
+    }
+    s
+}
+
+priv fn comments_section(mut io: Io, at: core.Addr) -> Section needs { proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Problem, LinkLost } {
+    let f = need_function(mut io, at)?
+    let d = decompile(mut io, f.at)?
+    let s = Section {}
+    s.head.push("comments in the function at ${show_addr(f.at)}: ${d.comments.len()}, version ${d.version}")
+    for (where_, comment) in d.comments {
+        s.entry("${show_addr(where_)}  ${comment}",
+            "{\"at\":${quoted(show_addr(where_))},\"comment\":${quoted(clean(comment))}}")
+    }
+    s
+}
+
+/// One change in words. The result holds names and comment texts, so it is data.
+pub fn edit_words(e: proto.Edit) -> str {
+    match e {
+        .Rename { what, name } => {
+            let thing = match what {
+                .Function { at } => "function ${show_addr(at)}",
+                .Global { at } => "global ${show_addr(at)}",
+                .Local { of, .. } => "a local of ${show_addr(of)}",
+                .Place { at } => "place ${show_addr(at)}",
+                .None => "nothing",
+            }
+            if name.is_empty() { "remove the name of ${thing}" } else { "rename ${thing} to \"${clean(name, 200)}\"" }
+        }
+        .Comment { at, text } => {
+            if text.is_empty() {
+                "remove the comment at ${show_addr(at)}"
+            } else {
+                "comment ${show_addr(at)}: \"${clean(text, 200)}\""
+            }
+        }
+    }
+}
+
+pub fn author_word(a: proto.Author) -> str {
+    match a {
+        .User => "user",
+        .Mcp => "mcp",
+        .Script => "script",
+        .Plugin => "plugin",
+        .Engine => "engine",
+    }
+}
+
+priv fn history_section(mut io: Io, from: u64) -> Section needs { proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Problem, LinkLost } {
+    let (total, groups) = match move io.ask(.History { from, count: CHUNK.to_u32() })? {
+        .History { total, groups } => (total, groups),
+        .Failed { why } => fail Problem { why: "The host could not tell the history.", data: [why.clone()] },
+        _ => fail problem("The project host gave an answer this tool does not understand."),
+    }
+    let s = Section { first: from, open: from < total && total - from > groups.len() }
+    s.head.push("groups of changes: ${total}")
+    for g in groups {
+        let words = ""
+        for e in g.edits {
+            if !words.is_empty() { words.push("; ") }
+            if words.len() >= LONGEST_LINE { break }
+            words.push(edit_words(e))
+        }
+        let undone = if g.undone { ", undone" } else { "" }
+        s.entry("group ${g.number} by ${author_word(g.author)}${undone}: ${words}",
+            "{\"group\":${g.number},\"author\":${quoted(author_word(g.author))},\"undone\":${g.undone},\"edits\":${quoted(clean(words))}}")
+    }
+    s
+}
+
+priv fn read_section(mut io: Io, item: Item) -> Section needs { proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Problem, LinkLost } {
+    let at = item.at ?? core.Addr.at(0)
+    let s = if item.kind == "c" {
+        c_section(mut io, at)?
+    } else if item.kind == "asm" {
+        return asm_section(mut io, at, item.from)?
+    } else if item.kind == "uses" {
+        uses_section(mut io, at)?
+    } else if item.kind == "comments" {
+        comments_section(mut io, at)?
+    } else {
+        return history_section(mut io, item.from)?
+    }
+    // These kinds come whole from the host: leave out what the caller has.
+    let skipped = if item.from < s.lines.len() { item.from } else { s.lines.len() }
+    Section {
+        head: s.head.clone(),
+        lines: [s.lines[i].clone() for i in skipped..s.lines.len()],
+        json: [s.json[i].clone() for i in skipped..s.json.len()],
+        first: skipped,
+    }
+}
+
+/// Puts a section into the answer as far as room lasts, and gives its structured form.
+priv fn write_section(mut a: Answer, item: Item, s: Section, max: u64) -> str {
+    for h in s.head { a.line(h) }
+    let shown = 0u64
+    while shown < s.lines.len() {
+        // At least one entry of every section that is started, so that asking again always gets further.
+        if shown > 0 && a.text.len() + s.lines[shown].len() + 3 > max { break }
+        a.text.push(DATA)
+        a.line(s.lines[shown])
+        shown += 1
+    }
+    let next = s.first + shown
+    let more = shown < s.lines.len() || s.open
+    if more { a.line("There is more: ask with the item ${item.ask_again(next)}") }
+    let json: Vec<str> = [s.json[i].clone() for i in 0..shown]
+    let head: Vec<str> = [quoted(h) for h in s.head]
+    let next_from = if more { ",\"next_from\":${next}" } else { "" }
+    "{\"kind\":${quoted(item.kind)},\"about\":${list(head)},\"entries\":${list(json)}${next_from}}"
+}
+
+pub fn get_tool(mut io: Io, v: std.json.Value) -> Answer needs { proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Problem, LinkLost } {
+    only(v, ["program", "items", "max_chars"], "The arguments of get")?
+    let max = number(v, "max_chars", 2000, 100_000)? ?? DEFAULT_MAX
+    let shape = "\"items\" must be an array of 1 to 20 objects such as {\"kind\":\"c\",\"at\":\"0x401136\"}. Send the array itself, not a string holding it."
+    let .Some(member) = v.get_view("items") else { fail problem(shape) }
+    let items: Vec<Item> = []
+    match member {
+        .List { .. } => {
+            let count = member.len()
+            if count == 0 || count > 20 { fail problem(shape) }
+            for i in 0..count {
+                if member.at_view(i) is .Some(one) { items.push(read_item(one)?) }
+            }
+        }
+        _ => fail problem(shape),
+    }
+    let a = Answer {}
+    let sections: Vec<str> = []
+    let errors = 0u64
+    let unread: Vec<str> = []
+    for item in items {
+        if io.stopped() { fail problem("Cancelled.") }
+        if a.text.len() + 400 > max {
+            unread.push(item.ask_again(item.from))
+            continue
+        }
+        let read: Result<Section, Problem> = try { .Ok(read_section(mut io, item)?) } catch {
+            Problem { why, data } => .Err(Problem { why, data }),
+            _ => ?,
+        }
+        match move read {
+            .Ok(s) => sections.push(write_section(mut a, item, s, max)),
+            .Err(p) => {
+                errors += 1
+                let message = "${item.kind}: ${p.why}"
+                a.line("error for ${message}")
+                for d in p.data { a.data(d) }
+                sections.push("{\"kind\":${quoted(item.kind)},\"error\":${quoted(p.why)}}")
+            }
+        }
+    }
+    if unread.len() > 0 {
+        a.line("Not read, for size. Ask again with these items: ${list(unread)}")
+        a.member("unread", list(unread))
+    }
+    a.member("items", list(sections))
+    a.failed = errors == items.len()
+    a
+}

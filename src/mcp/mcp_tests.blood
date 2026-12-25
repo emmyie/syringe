@@ -1,0 +1,38 @@
+namespace mcp_server
+
+test "hidden and reordering characters are written as escapes, on one line" {
+    assert clean("a\nb\tc\u{1b}[0m") == "a\\nb c\\u{1b}[0m"
+    assert clean("x\u{202e}y\u{200b}z\u{2028}w\u{feff}\u{e0041}") == "x\\u{202e}y\\u{200b}z\\u{2028}w\\u{feff}\\u{e0041}"
+    assert clean("plain é ∑ text") == "plain é ∑ text"
+    assert clean("abcdef", 3) == "abc...(cut)"
+}
+
+test "addresses are read and written as text" {
+    assert read_addr("0x401136") == .Some(core.Addr.at(0x401136))
+    assert read_addr("0XFFFFFFFFFFFFFFFF") == .Some(core.Addr.at(18446744073709551615))
+    for bad in ["", "0x", "401136", "0x1g", "0x10000000000000000", " 0x1", "1x10"] {
+        assert read_addr(bad.clone()) is .None
+    }
+    assert show_addr(core.Addr.at(0)) == "0x0"
+    assert show_addr(core.Addr { space: core.FS, offset: 40 }) == "fs:0x28"
+}
+
+test "inside a folder means below it, not beside it" {
+    assert inside("/a/b/c", "/a/b")
+    assert inside("/a/b", "/a/b")
+    assert inside("/a", "/")
+    assert !inside("/a/bc", "/a/b")
+    assert !inside("/a", "/a/b")
+}
+
+test "only a change on disk is said to be saved" {
+    let told: Vec<str> = []
+    for saving in [Saving.OnDisk, Saving.NotYet, Saving.Lost, Saving.Failed { why: "disk full" }] {
+        let a = Answer {}
+        say_saving(mut a, saving.clone())
+        assert a.text.contains("It is saved on disk.") == (saving == Saving.OnDisk)
+        assert a.members.contains("\"on_disk\":true") == (saving == Saving.OnDisk)
+        told.push(a.text.clone())
+    }
+    assert told[3].contains("NOT on disk") && told[3].contains("| disk full")
+}

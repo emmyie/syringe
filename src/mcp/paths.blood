@@ -1,0 +1,64 @@
+/// Which files may be opened: regular files inside a folder that was allowed on the command line. Both are compared
+/// with every symbolic link resolved. A local user who can swap a link between this check and the opening of the
+/// file could get around it; an MCP client cannot.
+namespace mcp_server
+
+/// The folders, resolved. A folder that does not exist is refused.
+pub fn resolve_folders(folders: [str]) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let out: Vec<str> = []
+    for folder in folders {
+        let found: Option<str> = try {
+            let real = std.sys.Fs.resolve(folder.clone())?
+            let stat = std.sys.Fs.stat(real)?
+            if stat.kind is .Dir { .Some(real) } else { .None }
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let .Some(real) = found else {
+            fail Problem { why: "--allow needs an existing folder.", data: [clean(folder.clone())] }
+        }
+        out.push(real)
+    }
+    out
+}
+
+/// path is inside dir, or is dir. Both are absolute and resolved.
+pub fn inside(path: str, dir: str) -> bool {
+    if dir == "/" { return true }
+    if path.len() <= dir.len() { return path == dir }
+    path[0..dir.len()] == dir && path.byte(dir.len()) == '/'
+}
+
+/// The resolved path of a program the caller named, if it may be opened.
+pub fn allowed_file(folders: [str], given: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if folders.is_empty() {
+        fail problem("No folder is allowed, so no program can be opened. Ask the user to start the server with: syringe mcp --allow FOLDER")
+    }
+    if given.len() == 0 || given.byte(0) != '/' {
+        fail problem("\"program\" must be the absolute path of the program file.")
+    }
+    let found = try {
+        let real = std.sys.Fs.resolve(given.clone())?
+        let stat = std.sys.Fs.stat(real)?
+        Option.Some((real, stat.kind is .File))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let permitted = ""
+    for folder in folders {
+        if !permitted.is_empty() { permitted.push(", ") }
+        permitted.push(clean(folder.clone()))
+    }
+    // A missing file and a file outside the folders get the same answer, so that nothing can be probed.
+    let refusal = Problem {
+        why: "There is no regular file at this path inside an allowed folder. Allowed folders are listed below; ask the user to allow another with: syringe mcp --allow FOLDER",
+        data: [permitted],
+    }
+    let .Some((real, regular)) = found else { fail refusal }
+    let within = false
+    for folder in folders {
+        if inside(real, folder) { within = true }
+    }
+    if !within || !regular { fail refusal }
+    real
+}

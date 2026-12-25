@@ -10,12 +10,16 @@ A package is a folder of src/. Blood compiles C files only if they lie inside a 
 libraries pinned in src/deps.json are copied into one workspace, build/ws/. Only files that differ are written, and
 files that are no longer there are removed. Archives are kept in the user's cache folder; SYRINGE_MIRROR names a
 folder to take them from instead of the network. tools/setup.py must have run.
+
+A package may depend on one of Blood's own packages (source: .Blood). src/package.lock pins them by content; they are
+fetched once from Blood's repository at the compiler's tag, or from a clone of it named by SYRINGE_BLOOD_REPO.
 """
 import filecmp
 import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -138,16 +142,38 @@ def assemble(window=False):
             sys.exit(f"build: make-ui.sh failed:\n{done.stdout}{done.stderr}")
         wanted |= files_of(ui / "pkg", pathlib.Path("pkg"))
         members.append("pkg/**")
+    lock = SRC / "package.lock"
+    if lock.is_file():
+        wanted[pathlib.Path("package.lock")] = lock
     listed = ", ".join(f'"{m}"' for m in members)
     wanted[pathlib.Path("workspace.blood")] = f"Workspace {{\n    members: [{listed}]\n}}\n".encode()
     WORKSPACE.mkdir(parents=True, exist_ok=True)
     mirror(wanted, WORKSPACE)
 
 
-def blood(*arguments):
+def blood(*arguments, **how):
     """Run blood in the workspace, with the project's own tools."""
     command = '. "$1"; cd "$2"; shift 2; exec blood "$@"'
-    return subprocess.run(["sh", "-c", command, "sh", ROOT / ".tools" / "env.sh", WORKSPACE, *arguments]).returncode
+    environment = dict(os.environ, BLOOD_PKG_CACHE=str(CACHE.parent / "blood-packages"))
+    if os.environ.get("SYRINGE_BLOOD_REPO"):
+        environment["BLOOD_PKG_OFFICIAL_REPO"] = os.environ["SYRINGE_BLOOD_REPO"]
+    return subprocess.run(["sh", "-c", command, "sh", ROOT / ".tools" / "env.sh", WORKSPACE, *arguments],
+                          env=environment, **how).returncode
+
+
+def fetch_packages():
+    """Make sure the packages of src/package.lock are in the cache. Nothing is downloaded if they are."""
+    if not (SRC / "package.lock").is_file():
+        return
+    silent = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    if blood("pkg", "fetch", "--offline", **silent) and blood("pkg", "fetch"):
+        sys.exit("build: could not fetch the Blood packages of src/package.lock")
+
+
+def package_name(folder):
+    """The name a package is checked and built by, which need not be its folder's."""
+    manifest = (SRC / folder / "package.blood").read_text()
+    return re.search(r'Package \{\s*name: "([^"]+)"', manifest).group(1)
 
 
 def main():
@@ -168,11 +194,13 @@ def main():
         rest = rest or ["syringe"]
         assemble(WINDOW in rest)
         (BUILD / "bin").mkdir(exist_ok=True)
-        return max(blood("build", "--release", name, "-o", BUILD / "bin" / name) for name in rest)
+        fetch_packages()
+        return max(blood("build", "--release", package_name(name), "-o", BUILD / "bin" / name) for name in rest)
     assemble(WINDOW in rest)
     if not rest:
         rest = sorted(p.parent.name for p in SRC.glob("*/package.blood") if p.parent.name != WINDOW)
-    return blood(command, *rest, *more)
+    fetch_packages()
+    return blood(command, *[package_name(name) for name in rest], *more)
 
 
 if __name__ == "__main__":

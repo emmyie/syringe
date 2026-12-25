@@ -1,0 +1,219 @@
+/// MCP over standard input and output. Calls are answered one at a time, and input is looked at while one runs, so
+/// that it can be cancelled.
+namespace mcp_server
+
+priv const READ_CHUNK: u64 = 65_536
+/// Calls a client may have waiting.
+priv const MAX_WAITING: u64 = 256
+
+pub struct Options {
+    /// Folders whose files may be opened, as given.
+    pub folders: Vec<str>
+    pub version: str = "0.1.0"
+    /// How long one call waits for the host.
+    pub patience_ms: u64 = 60_000
+    /// The command that starts a host; "host" and the program's path are added to it. Empty: none is started.
+    pub launch: Vec<str> = []
+}
+
+/// The protocol state, the input not yet used, and the calls not yet answered.
+pub struct Io {
+    priv session: mcp.Session
+    priv framer: mcp.LineFramer
+    priv line: std.bytes.Bytes
+    priv poller: std.sys.Poller
+    /// Set if standard input cannot be polled, as with a file, where reading never blocks.
+    priv always_ready: bool
+    priv waiting: Vec<mcp.Tool.Call> = []
+    priv current: Option<mcp.CallId> = .None
+    priv current_cancelled: bool = false
+    priv ended: bool = false
+    priv broken: bool = false
+    pub patience_ms: u64
+    pub launch: Vec<str>
+    priv links: Vec<Link> = []
+    /// The connection the current call talks to.
+    priv chosen: u64 = 0
+}
+
+priv fn Io.flush(mut io: Io) needs { std.sys.Stdio } {
+    for frame in io.session.take_outbound() {
+        if io.broken { return }
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(frame.bytes.view_of())
+        out.push_byte('\n')
+        try { std.sys.Stdio.write_out_no_sigpipe(out.view_of())? } catch {
+            std.sys.IoError { .. } => { io.broken = true },
+        }
+    }
+}
+
+priv fn Io.take(mut io: Io, move event: Option<mcp.Event>) {
+    let .Some(event) = move event else { return }
+    match move event {
+        .CallTool(call) => io.waiting.push(move call),
+        .Cancelled { call, .. } => {
+            let .Some(id) = call else { return }
+            if io.current == .Some(id) { io.current_cancelled = true }
+            for i in 0..io.waiting.len() {
+                if io.waiting[i].id == id {
+                    try { let _ = io.waiting.remove(i)? } catch { std.NotFound { .. } => () }
+                    break
+                }
+            }
+        }
+        _ => (),
+    }
+}
+
+/// Reads what is there (or waits for it) and hands every whole line to the protocol.
+priv fn Io.read(mut io: Io) needs { std.sys.Stdio } {
+    let chunk = std.bytes.Bytes.new()
+    let n = try { std.sys.Stdio.read_in_max(mut chunk, READ_CHUNK)? } catch {
+        std.sys.IoError { .. } => 0,
+    }
+    if n == 0 {
+        io.ended = true
+        match io.framer.finish_into(mut io.line) {
+            .Line => {
+                let event = io.session.feed(io.line.view_of())
+                io.take(move event)
+            }
+            .TooLong => io.session.reject_oversized(),
+            .Empty => (),
+        }
+        io.flush()
+        return
+    }
+    let used = 0u64
+    while used < chunk.len() {
+        match io.framer.feed(chunk.view_range(used, chunk.len()), mut io.line) {
+            .Line(consumed) => {
+                used += consumed
+                let event = io.session.feed(io.line.view_of())
+                io.take(move event)
+            }
+            .TooLong(consumed) => {
+                used += consumed
+                io.session.reject_oversized()
+            }
+            .NeedMore => { used = chunk.len() }
+        }
+        io.flush()
+    }
+}
+
+priv fn Io.ready(mut io: Io) -> bool needs { std.sys.Poll } {
+    if io.always_ready { return true }
+    let events: Vec<std.sys.PollEvent> = []
+    try { std.sys.Poll.wait(mut io.poller, mut events, .Some(0))? > 0 } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// The call being worked on has been cancelled, or nobody is listening any more.
+pub fn Io.stopped(mut io: Io) -> bool needs { std.sys.Stdio, std.sys.Poll } {
+    while !io.ended && !io.current_cancelled && io.waiting.len() < MAX_WAITING && io.ready() {
+        io.read()
+    }
+    io.current_cancelled || io.broken
+}
+
+priv struct Server {
+    priv folders: Vec<str>
+}
+
+priv fn Server.run_tool(s: Server, mut io: Io, tool: str, v: std.json.Value) -> Answer needs { std.sys.Fs, proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Problem } {
+    let given = need_text(v, "program")?
+    let path = allowed_file(s.folders, given)?
+    try {
+        io.use_program(path)?
+        let answer = if tool == "project" {
+            project_tool(mut io, v)?
+        } else if tool == "get" {
+            get_tool(mut io, v)?
+        } else {
+            edit_tool(mut io, v)?
+        }
+        // Said on every answer for as long as it lasts, not only to the call that made the change.
+        if io.save_failed() is .Some(why) {
+            answer.line("Warning: the project host cannot save. Recent changes are not on disk. The reason is below.")
+            answer.data(why)
+        }
+        answer
+    } catch {
+        LinkLost { why } => {
+            io.drop_link()
+            fail Problem { why: "No connection to the project host. Call again to connect anew; before repeating an edit, check the history.", data: [why.clone()] }
+        }
+        _ => ?,
+    }
+}
+
+priv fn Server.answer(mut s: Server, mut io: Io, move call: mcp.Tool.Call) needs { std.sys.Fs, proto.Sys, std.sys.Stdio, std.sys.Poll } {
+    io.current = .Some(call.id)
+    io.current_cancelled = false
+    let answer = try {
+        let parsed: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(call.arguments_raw.clone())?) } catch {
+            std.json.Bad { .. } => Option.None,
+        }
+        let .Some(v) = parsed else { fail problem("The arguments are not valid JSON.") }
+        s.run_tool(mut io, call.name, v)?
+    } catch {
+        Problem { why, data } => Answer.from_problem(Problem { why, data }),
+    }
+    let structured = "{\"note\":${quoted(NOTE)},${answer.members}}"
+    let result = if answer.failed {
+        mcp.Tool.Result.error(answer.text.clone())
+    } else {
+        mcp.Tool.Result.text(answer.text.clone())
+    }
+    result.structured = try { .Some(mcp.JsonObject.parse(structured)?) } catch {
+        mcp.Error { .. } => .None,
+    }
+    let _ = io.session.reply_tool(call.id, move result)
+    io.current = .None
+    io.flush()
+}
+
+priv fn start(move options: Options) -> Io needs { std.sys.Poll } fails { mcp.Error, Problem } {
+    let config = mcp.Session.Config {
+        server: mcp.Implementation { name: "syringe", version: options.version.clone() },
+        instructions: .Some(INSTRUCTIONS.clone()),
+        max_in_flight: MAX_WAITING,
+    }
+    let session = mcp.Session.new(move config, catalog()?)?
+    let framer = mcp.LineFramer.new(session.max_message_bytes())?
+    let poller: std.sys.Poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => fail problem("cannot watch standard input"),
+    }
+    let always_ready = try {
+        std.sys.Poll.register(mut poller, 0i32, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        false
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+    Io {
+        session, framer, line: std.bytes.Bytes.new(), poller, always_ready, patience_ms: options.patience_ms,
+        launch: options.launch.clone(),
+    }
+}
+
+/// Serves until standard input ends. Returns the exit status.
+pub fn serve(move options: Options) -> u8 needs { std.sys.Fs, proto.Sys, std.sys.Stdio, std.sys.Poll } fails { mcp.Error, Problem } {
+    let server = Server { folders: resolve_folders(options.folders)? }
+    let io = start(move options)?
+    while !io.broken {
+        if io.waiting.len() > 0 {
+            try {
+                let call = io.waiting.remove(0)?
+                server.answer(mut io, move call)
+            } catch { std.NotFound { .. } => () }
+        } else if io.ended {
+            break
+        } else {
+            io.read()
+        }
+    }
+    0
+}

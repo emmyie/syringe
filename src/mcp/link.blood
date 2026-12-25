@@ -1,0 +1,117 @@
+/// The connections to the hosts, one for each program, and asking them. A host is looked for, and started if there
+/// is none, by proto.Client; this side says it is an AI tool, so that the host records its edits as such.
+namespace mcp_server
+
+/// The connection is gone. What was asked and not answered is lost.
+pub struct LinkLost { pub why: str }
+
+pub struct Link {
+    priv path: str
+    priv client: proto.Client
+    priv opened: bool = false
+    /// A function that was being worked on is ready.
+    priv ready: bool = false
+    priv on_disk: u64 = 0
+    /// Why the host cannot write the project, until it can again.
+    pub save_failed: Option<str> = .None
+}
+
+priv fn Link.note(mut l: Link, event: proto.Event) {
+    match event {
+        .Decompiled { .. } => { l.ready = true }
+        .OnDisk { version } => {
+            l.on_disk = version
+            l.save_failed = .None
+        }
+        .SaveFailed { why } => { l.save_failed = .Some(why.clone()) }
+        .Changed { .. } | .Progress { .. } => (),
+    }
+}
+
+/// Waits at most ms for something to arrive. Returns the answer to question id if it did.
+priv fn Link.pump(mut l: Link, ms: u64, id: u64) -> Option<proto.Answer> needs { proto.Sys } fails { LinkLost } {
+    let found: Option<proto.Answer> = .None
+    for message in move l.client.wait(ms) {
+        match move message {
+            .Reply { id: of, answer } => {
+                if of == id { found = .Some(move answer) }
+            }
+            .Event { event } => l.note(event),
+        }
+    }
+    if found is .None && l.client.state() is .Closed { why } {
+        fail LinkLost { why: why.clone() }
+    }
+    found
+}
+
+/// The number of the connection for this program, made if there is none.
+pub fn Io.use_program(mut io: Io, path: str) needs { proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Problem, LinkLost } {
+    for i in 0..io.links.len() {
+        if io.links[i].path == path {
+            io.chosen = i
+            if io.links[i].opened { return }
+            break
+        }
+    }
+    if io.links.len() == 0 || io.links[io.chosen].path != path {
+        let client = proto.Client.start(path, .Mcp, io.launch.clone())
+        io.links.push(Link { path: path.clone(), client })
+        io.chosen = io.links.len() - 1
+    }
+    match io.ask(.Open { path: path.clone() })? {
+        .Failed { why } => fail Problem { why: "The program could not be opened.", data: [why.clone()] },
+        _ => { io.links[io.chosen].opened = true }
+    }
+}
+
+/// Forgets the chosen connection, so that the next call connects anew.
+pub fn Io.drop_link(mut io: Io) needs { proto.Sys } {
+    if io.chosen >= io.links.len() { return }
+    io.links[io.chosen].client.stop()
+    try { let _ = io.links.remove(io.chosen)? } catch { std.NotFound { .. } => () }
+    io.chosen = 0
+}
+
+/// Asks the host of the chosen program and waits for the answer. A cancelled call stops waiting, except for a
+/// change: that has been sent, and its outcome is seen to the end.
+pub fn Io.ask(mut io: Io, move ask: proto.Ask) -> proto.Answer needs { proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Problem, LinkLost } {
+    let changes = match ask {
+        .Edit { .. } | .Undo { .. } | .Redo => true,
+        _ => false,
+    }
+    let i = io.chosen
+    let id = io.links[i].client.ask(move ask)
+    let start = proto.Sys.now_ms()
+    loop {
+        if io.links[i].pump(50, id)? is .Some(answer) { return answer.clone() }
+        if io.stopped() && !changes { fail problem("Cancelled.") }
+        if proto.Sys.now_ms() - start >= io.patience_ms {
+            fail problem(if changes {
+                "The host has not answered. The change may still happen: look at the history before sending it again."
+            } else {
+                "The host has not answered. Ask again in a little while."
+            })
+        }
+    }
+}
+
+/// Waits at most ms for events from the chosen host.
+pub fn Io.hear(mut io: Io, ms: u64) needs { proto.Sys } fails { LinkLost } {
+    let i = io.chosen
+    let _ = io.links[i].pump(ms, 0)?
+}
+
+/// Whether a function that was being worked on has become ready since this was last asked.
+pub fn Io.take_ready(mut io: Io) -> bool {
+    let i = io.chosen
+    let ready = io.links[i].ready
+    io.links[i].ready = false
+    ready
+}
+
+pub fn Io.on_disk(io: Io) -> u64 { io.links[io.chosen].on_disk }
+
+pub fn Io.save_failed(io: Io) -> Option<str> {
+    if io.chosen < io.links.len() { io.links[io.chosen].save_failed.clone() } else { .None }
+}

@@ -1,0 +1,95 @@
+/// Text for a model. Everything that comes from the analysed program or the project is written on its own lines,
+/// each starting with DATA, with every character that could end a line, hide or reorder text written as an escape.
+/// No line of our own starts that way, so data can never pose as an instruction.
+namespace mcp_server
+
+pub const DATA: str = "| "
+
+/// No line of data is longer than this many bytes.
+pub const LONGEST_LINE: u64 = 1000
+
+fn hidden(c: u32) -> bool {
+    c < 32 || (c >= 0x7f && c < 0xa0) || c == 0xad || c == 0x61c || c == 0x180e
+        || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x2064)
+        || (c >= 0x2066 && c <= 0x206f) || c == 0xfeff || (c >= 0xfff9 && c <= 0xfffb)
+        || (c >= 0xe0000 && c <= 0xe007f)
+}
+
+/// s on one line, safe to show: hidden characters escaped, cut after limit bytes.
+pub fn clean(s: str, limit: u64 = LONGEST_LINE) -> str {
+    let out = ""
+    for ch in s.chars() {
+        if out.len() >= limit {
+            out.push("...(cut)")
+            break
+        }
+        let c: u32 = ch
+        if c == 10 {
+            out.push("\\n")
+        } else if c == 9 {
+            out.push(" ")
+        } else if hidden(c) {
+            out.push("\\u{")
+            out.push(hex(c.to_u64()))
+            out.push("}")
+        } else {
+            out.push_char(ch)
+        }
+    }
+    out
+}
+
+pub fn hex(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let started = false
+    for i in 0..16u64 {
+        let d = (n >> ((15 - i) * 4).to_u32()) & 15
+        if d != 0 || started || i == 15 {
+            started = true
+            out.push(digits[d..d + 1])
+        }
+    }
+    out
+}
+
+/// An address as it is written everywhere: 0x401136, or fs:0x28.
+pub fn show_addr(a: core.Addr) -> str {
+    let space = if a.space == core.FS { "fs:" } else if a.space == core.GS { "gs:" } else { "" }
+    "${space}0x${hex(a.offset)}"
+}
+
+/// An address as a caller writes it: "0x" and 1 to 16 hex digits.
+pub fn read_addr(s: str) -> Option<core.Addr> {
+    if s.len() < 3 || s.len() > 18 || (s.byte(0) != '0') || (s.byte(1) != 'x' && s.byte(1) != 'X') {
+        return .None
+    }
+    let n = 0u64
+    for i in 2..s.len() {
+        let b = s.byte(i)
+        let d = if b >= '0' && b <= '9' {
+            b - '0'
+        } else if b >= 'a' && b <= 'f' {
+            b - 'a' + 10
+        } else if b >= 'A' && b <= 'F' {
+            b - 'A' + 10
+        } else {
+            return .None
+        }
+        n = n * 16 + d.to_u64()
+    }
+    .Some(core.Addr.at(n))
+}
+
+/// s as a JSON string, appended to out.
+pub fn quote(mut out: str, s: str) {
+    let buffer = std.bytes.Bytes.new()
+    std.json.push_str(mut buffer, s)
+    out.push(buffer.into_str_lossy())
+}
+
+pub fn quoted(s: str) -> str {
+    let out = ""
+    quote(mut out, s)
+    out
+}

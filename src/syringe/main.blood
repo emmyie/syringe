@@ -1,0 +1,188 @@
+/// The command line. Exit status: 0 all done; 1 some function was refused; 2 anything else went wrong.
+namespace syringe
+
+priv const HELP: str = "usage:
+  syringe decompile FILE [FUNCTION | ADDRESS ...]
+      C of the named functions, or of all, on standard output.
+      Refusals and warnings go to standard error.
+  syringe functions FILE
+      One line for each function: address, size, function or import, name (tabs between).
+  syringe mcp --allow FOLDER [--allow FOLDER ...] [--wait SECONDS]
+      Serve AI tools over MCP on standard input and output. Only programs inside an
+      allowed folder can be opened. --wait: how long one call waits for an analysis (60).
+  syringe help
+
+exit status: 0 done, 1 a function was refused, 2 error
+"
+
+priv struct Stop { priv why: str }
+
+/// One function, as the engine lists it.
+priv struct Entry {
+    priv at: core.Addr
+    priv size: u64
+    priv name: str
+    priv import: bool
+}
+
+priv fn out(s: str) needs { std.sys.Stdio } fails { Stop } {
+    try { std.sys.Stdio.write_out_no_sigpipe(s)? } catch {
+        std.sys.IoError { .. } => fail Stop { why: "cannot write the output" },
+    }
+}
+
+priv fn note(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("syringe: $s")
+}
+
+priv fn functions(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let program = load(path)?
+    let text = ""
+    for f in listed(program) {
+        let kind = if f.import { "import" } else { "function" }
+        text.push("${mcp_server.show_addr(f.at)}\t${f.size}\t${kind}\t${mcp_server.clean(f.name)}\n")
+    }
+    out(text)?
+    0
+}
+
+/// The functions an argument names: an address at or inside one, or the exact name.
+priv fn chosen(all: [Entry], word: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let address = mcp_server.read_addr(word)
+    for i in 0..all.len() {
+        let f = all[i].at
+        let hit = match address {
+            .Some(a) => a == f || (a.space == f.space && a.offset >= f.offset && a.offset - f.offset < all[i].size),
+            .None => all[i].name == word,
+        }
+        if hit { found.push(i) }
+    }
+    found
+}
+
+priv fn decompile(path: str, wanted: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let program = load(path)?
+    let all = listed(program)
+    let status = 0u8
+    let picked: Vec<u64> = []
+    if wanted.len() == 0 {
+        for i in 0..all.len() {
+            if !all[i].import { picked.push(i) }
+        }
+    } else {
+        for word in wanted {
+            let found = chosen(all, word)
+            if found.len() == 0 {
+                note("no function ${mcp_server.clean(word)}")
+                status = 2
+            }
+            for i in found { picked.push(i) }
+        }
+    }
+    let printed = 0u64
+    for i in picked {
+        let label = "${mcp_server.clean(all[i].name, 200)} at ${mcp_server.show_addr(all[i].at)}"
+        let outcome: core.Outcome = if all[i].import {
+            .Refused { reason: "it is imported, so the program holds no code for it" }
+        } else {
+            engine_decompile(program, all[i].at)
+        }
+        match move outcome {
+            .Code { code } => {
+                for w in code.warnings {
+                    note("warning: ${label}: at ${mcp_server.show_addr(w.at)}: ${mcp_server.clean(w.text)}")
+                }
+                if printed > 0 { out("\n")? }
+                out(code.text())?
+                printed += 1
+            }
+            .Refused { reason } => {
+                note("refused: ${label}: ${mcp_server.clean(reason)}")
+                if status == 0 { status = 1 }
+            }
+        }
+    }
+    status
+}
+
+priv fn seconds(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 6 { return .None }
+    let n = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+priv fn mcp_command(words: [str]) -> u8 needs { std.sys.Fs, proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Stop } {
+    let options = mcp_server.Options { folders: [] }
+    // A host is this program again. Without its path none is started, only one that runs already is found.
+    let own: Option<str> = try { Option.Some(std.sys.Fs.read_link("/proc/self/exe")?) } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if own is .Some(path) { options.launch.push(path.clone()) }
+    let i = 0u64
+    while i < words.len() {
+        if i + 1 >= words.len() { fail Stop { why: "${mcp_server.clean(words[i])} needs a value; see syringe help" } }
+        if words[i] == "--allow" {
+            options.folders.push(words[i + 1].clone())
+        } else if words[i] == "--wait" {
+            let .Some(n) = seconds(words[i + 1]) else { fail Stop { why: "--wait needs a number of seconds" } }
+            options.patience_ms = n * 1000
+        } else {
+            fail Stop { why: "unknown option ${mcp_server.clean(words[i])}; see syringe help" }
+        }
+        i += 2
+    }
+    try { mcp_server.serve(move options)? } catch {
+        mcp.Error { message, .. } => fail Stop { why: message },
+        mcp_server.Problem { why, data } => {
+            let text = why.clone()
+            for d in data { text.push(" ${d}") }
+            fail Stop { why: text }
+        }
+    }
+}
+
+priv fn run(words: [str]) -> u8 needs { std.sys.Fs, proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Stop } {
+    if words.len() == 0 {
+        std.sys.Stdio.eprintln(HELP)
+        return 2
+    }
+    let command = words[0].clone()
+    let rest = [words[i].clone() for i in 1..words.len()]
+    if command == "help" || command == "--help" || command == "-h" {
+        out(HELP)?
+        0
+    } else if command == "decompile" && rest.len() >= 1 {
+        let wanted = [rest[i].clone() for i in 1..rest.len()]
+        decompile(rest[0], wanted)?
+    } else if command == "functions" && rest.len() == 1 {
+        functions(rest[0])?
+    } else if command == "mcp" {
+        mcp_command(rest)?
+    } else if command == "host" || command == "worker" {
+        // STAND-IN: the host's library is not part of this build yet.
+        fail Stop { why: "${command} is not built in yet" }
+    } else {
+        fail Stop { why: "wrong arguments; see syringe help" }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll } {
+    // The words after the program's own name.
+    let words = std.os.args()
+    provide { proto.Sys } {
+        // A host or a reader that goes away must not end this program by a signal.
+        proto.Sys.ignore_signals()
+        try { run(words)? } catch {
+            Stop { why } => {
+                note(why)
+                2
+            }
+        }
+    }
+}

@@ -1,0 +1,81 @@
+/// STAND-IN, to be deleted: a made-up "program" written as text, so that the command line can be tried before the
+/// engine exists. It cannot read a real program.
+///
+///     SYRINGE-STANDIN 1
+///     fn 0x1000 32 main
+///     c 0x1000 int main(void) {
+///     c - }
+///     warn some doubt
+///     fn 0x1020 16 other
+///     refuse some reason
+///     import 0x2000 puts
+namespace syringe
+
+priv const STANDIN_FIRST_LINE: str = "SYRINGE-STANDIN 1"
+
+priv struct StandinFunction {
+    priv at: core.Addr
+    priv size: u64
+    priv name: str
+    priv import: bool = false
+    priv c: Vec<str> = []
+    priv warnings: Vec<str> = []
+    priv refused: Option<str> = .None
+}
+
+priv struct StandinProgram {
+    priv functions: Vec<StandinFunction> = []
+}
+
+priv fn first_word(s: str) -> (str, str) {
+    for i in 0..s.len() {
+        if s.byte(i) == ' ' { return (s[0..i].clone(), s[i + 1..s.len()].clone()) }
+    }
+    (s.clone(), "")
+}
+
+priv fn decimal(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 15 { return .None }
+    let n = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// The program described by the text, or nothing if it is not a stand-in file.
+priv fn read_standin(content: str) -> Option<StandinProgram> {
+    let p = StandinProgram {}
+    let first = true
+    let start = 0u64
+    for i in 0..=content.len() {
+        if i < content.len() && content.byte(i) != '\n' { continue }
+        let line = content[start..i].clone()
+        start = i + 1
+        if first {
+            if line != STANDIN_FIRST_LINE { return .None }
+            first = false
+            continue
+        }
+        let (word, rest) = first_word(line)
+        if word == "fn" || word == "import" {
+            let (at, after) = first_word(rest)
+            let (size, name) = if word == "fn" { first_word(after) } else { ("0", after) }
+            let .Some(at) = mcp_server.read_addr(at) else { continue }
+            p.functions.push(StandinFunction { at, size: decimal(size) ?? 0, name, import: word == "import" })
+        } else if p.functions.len() > 0 {
+            let n = p.functions.len() - 1
+            if word == "c" {
+                let (_, body) = first_word(rest)
+                p.functions[n].c.push(body)
+            } else if word == "warn" {
+                p.functions[n].warnings.push(rest)
+            } else if word == "refuse" {
+                p.functions[n].refused = .Some(rest)
+            }
+        }
+    }
+    if first { .None } else { .Some(p) }
+}
