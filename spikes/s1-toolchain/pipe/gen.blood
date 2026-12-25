@@ -1,0 +1,128 @@
+namespace pipe
+
+pub struct Rng { s: u64 }
+
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u64 {
+    r.s += 0x9E37_79B9_7F4A_7C15
+    let z = r.s
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+pub fn Rng.below(mut r: Rng, n: u64) -> u64 { r.next() % n }
+
+priv fn bin_of(k: u64) -> BinOp {
+    match k {
+        0 => .Add
+        1 => .Sub
+        2 => .Mul
+        3 => .And
+        4 => .Or
+        _ => .Xor
+    }
+}
+
+/// Fills one block with `n` straight-line operations over virtual registers.
+priv fn body(mut f: Func, b: u32, mut r: Rng, n: u64) {
+    let vars = NVARS.to_u64()
+    let i: u64 = 0
+    while i < n {
+        match r.below(6) {
+            0 => {
+                let c = f.emit(b, .Const { v: r.below(4) })
+                let _ = f.emit(b, .WriteVar { var: r.below(vars).to_u32(), val: c })
+                i += 2
+            }
+            1 => {
+                let x = f.emit(b, .ReadVar { var: r.below(vars).to_u32() })
+                let y = f.emit(b, .ReadVar { var: r.below(vars).to_u32() })
+                let z = f.emit(b, .Bin { op: bin_of(r.below(6)), a: x, b: y })
+                let _ = f.emit(b, .WriteVar { var: r.below(vars).to_u32(), val: z })
+                i += 4
+            }
+            2 => {
+                let x = f.emit(b, .ReadVar { var: r.below(vars).to_u32() })
+                let y = f.emit(b, .Copy { src: x })
+                let _ = f.emit(b, .WriteVar { var: r.below(vars).to_u32(), val: y })
+                i += 3
+            }
+            3 => {
+                let x = f.emit(b, .ReadVar { var: r.below(vars).to_u32() })
+                let y = f.emit(b, .Load { addr: x })
+                let _ = f.emit(b, .WriteVar { var: r.below(vars).to_u32(), val: y })
+                i += 3
+            }
+            4 => {
+                let x = f.emit(b, .ReadVar { var: r.below(vars).to_u32() })
+                let y = f.emit(b, .ReadVar { var: r.below(vars).to_u32() })
+                let _ = f.emit(b, .Store { addr: x, val: y })
+                i += 3
+            }
+            _ => {
+                let x = f.emit(b, .ReadVar { var: r.below(vars).to_u32() })
+                let c = f.emit(b, .Const { v: r.below(2) })
+                let z = f.emit(b, .Bin { op: bin_of(r.below(6)), a: x, b: c })
+                let _ = f.emit(b, .WriteVar { var: r.below(vars).to_u32(), val: z })
+                i += 4
+            }
+        }
+    }
+}
+
+pub fn generate(seed: u64, ops: u64) -> Func {
+    let r = Rng { s: seed }
+    let f = Func {}
+    let entry = f.block()
+    for v in 0..NVARS {
+        let p = f.emit(entry, .Param { index: v })
+        let _ = f.emit(entry, .WriteVar { var: v, val: p })
+    }
+    let cur = entry
+    while f.insts.len() < ops {
+        let shape = r.below(3)
+        if shape == 0 {
+            let n = f.block()
+            f.edge(cur, n)
+            let _ = f.emit(cur, .Jump)
+            body(mut f, n, mut r, 20)
+            cur = n
+        } else if shape == 1 {
+            let cond = f.emit(cur, .ReadVar { var: r.below(NVARS.to_u64()).to_u32() })
+            let _ = f.emit(cur, .Branch { cond })
+            let t = f.block()
+            let e = f.block()
+            let j = f.block()
+            f.edge(cur, t)
+            f.edge(cur, e)
+            body(mut f, t, mut r, 16)
+            let _ = f.emit(t, .Jump)
+            f.edge(t, j)
+            body(mut f, e, mut r, 16)
+            let _ = f.emit(e, .Jump)
+            f.edge(e, j)
+            body(mut f, j, mut r, 8)
+            cur = j
+        } else {
+            let head = f.block()
+            f.edge(cur, head)
+            let _ = f.emit(cur, .Jump)
+            body(mut f, head, mut r, 8)
+            let cond = f.emit(head, .ReadVar { var: r.below(NVARS.to_u64()).to_u32() })
+            let _ = f.emit(head, .Branch { cond })
+            let b = f.block()
+            let exit = f.block()
+            f.edge(head, b)
+            f.edge(head, exit)
+            body(mut f, b, mut r, 24)
+            let _ = f.emit(b, .Jump)
+            f.edge(b, head)
+            body(mut f, exit, mut r, 8)
+            cur = exit
+        }
+    }
+    let v = f.emit(cur, .ReadVar { var: 0 })
+    let _ = f.emit(cur, .Ret { v })
+    f
+}

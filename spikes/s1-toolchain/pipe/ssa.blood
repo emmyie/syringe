@@ -1,0 +1,159 @@
+namespace pipe
+
+pub fn place_phis(mut f: Func, df: Vec<Vec<u32>>) -> u64 {
+    let n = f.blocks.len()
+    let nv = NVARS.to_u64()
+    let defs: Vec<Vec<u32>> = Vec.with_capacity(nv)
+    for _ in 0..nv { defs.push([]) }
+    for b in 0..n {
+        for id in f.blocks[b].insts {
+            if f.insts[id.to_u64()].op is .WriteVar { var, .. } {
+                let v = var.to_u64()
+                if defs[v].len() == 0 || defs[v][defs[v].len() - 1] != b.to_u32() { defs[v].push(b.to_u32()) }
+            }
+        }
+    }
+    let count: u64 = 0
+    let has: Vec<u32> = Vec.filled(n, NONE)
+    let queued: Vec<u32> = Vec.filled(n, NONE)
+    for v in 0..NVARS {
+        let work = defs[v.to_u64()].clone()
+        for b in work { queued[b.to_u64()] = v }
+        while (try work.pop()).ok() is .Some(b) {
+            for d in df[b.to_u64()] {
+                let di = d.to_u64()
+                if has[di] != v {
+                    has[di] = v
+                    let id = f.insts.len().to_u32()
+                    let args = Vec.filled(f.blocks[di].preds.len(), NONE)
+                    f.insts.push(Inst { op: .Phi { var: v, args }, block: d })
+                    f.blocks[di].phis.push(id)
+                    count += 1
+                    if queued[di] != v {
+                        queued[di] = v
+                        work.push(d)
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+@derive(Copy)
+priv struct Frame {
+    block: u32
+    child: u64
+    mark: u64
+}
+
+priv fn index_of_pred(f: Func, b: u32, p: u32) -> u64 {
+    let preds: [u32] = f.blocks[b.to_u64()].preds
+    for i in 0..preds.len() {
+        if preds[i] == p { return i }
+    }
+    0
+}
+
+/// Follows `repl` so reads and copies of removed variable reads see the reaching value.
+priv fn resolve(repl: Vec<u32>, x: u32) -> u32 {
+    let y = x
+    while repl[y.to_u64()] != NONE { y = repl[y.to_u64()] }
+    y
+}
+
+priv fn rewrite_args(mut op: Op, repl: Vec<u32>) {
+    let taken = std.mem.replace(mut op, .Dead)
+    op = match move taken {
+        .Bin { op, a, b } => .Bin { op, a: resolve(repl, a), b: resolve(repl, b) }
+        .Copy { src } => .Copy { src: resolve(repl, src) }
+        .Load { addr } => .Load { addr: resolve(repl, addr) }
+        .Store { addr, val } => .Store { addr: resolve(repl, addr), val: resolve(repl, val) }
+        .WriteVar { var, val } => .WriteVar { var, val: resolve(repl, val) }
+        .Branch { cond } => .Branch { cond: resolve(repl, cond) }
+        .Ret { v } => .Ret { v: resolve(repl, v) }
+        other => move other
+    }
+}
+
+/// Dominator-tree walk that replaces variable reads with SSA values.
+pub fn rename(mut f: Func, idom: Vec<u32>) {
+    let n = f.blocks.len()
+    let kids: Vec<Vec<u32>> = Vec.with_capacity(n)
+    for _ in 0..n { kids.push([]) }
+    for b in 1..n {
+        if idom[b] != NONE { kids[idom[b].to_u64()].push(b.to_u32()) }
+    }
+    let nv = NVARS.to_u64()
+    let stacks: Vec<Vec<u32>> = Vec.with_capacity(nv)
+    for _ in 0..nv { stacks.push([]) }
+    let log: Vec<u32> = []
+    let repl: Vec<u32> = Vec.filled(f.insts.len(), NONE)
+    let walk: Vec<Frame> = [Frame { block: 0, child: 0, mark: 0 }]
+    let entering = true
+    while walk.len() > 0 {
+        let top = walk.len() - 1
+        let fr = walk[top]
+        let b = fr.block.to_u64()
+        if entering {
+            for id in f.blocks[b].phis {
+                if f.insts[id.to_u64()].op is .Phi { var, .. } {
+                    stacks[var.to_u64()].push(id)
+                    log.push(var)
+                }
+            }
+            for k in 0..f.blocks[b].insts.len() {
+                let id = f.blocks[b].insts[k]
+                let i = id.to_u64()
+                rewrite_args(mut f.insts[i].op, repl)
+                match f.insts[i].op {
+                    .ReadVar { var } => {
+                        let s = var.to_u64()
+                        repl[i] = stacks[s][stacks[s].len() - 1]
+                    }
+                    .WriteVar { var, val } => {
+                        stacks[var.to_u64()].push(val)
+                        log.push(var)
+                    }
+                    _ => {}
+                }
+            }
+            for s in f.blocks[b].succs {
+                let j = index_of_pred(f, s, fr.block)
+                for k in 0..f.blocks[s.to_u64()].phis.len() {
+                    let phi = f.blocks[s.to_u64()].phis[k].to_u64()
+                    let taken = std.mem.replace(mut f.insts[phi].op, .Dead)
+                    f.insts[phi].op = match move taken {
+                        .Phi { var, args } => {
+                            let st = var.to_u64()
+                            args[j] = if stacks[st].len() > 0 { stacks[st][stacks[st].len() - 1] } else { NONE }
+                            .Phi { var, args }
+                        }
+                        other => move other
+                    }
+                }
+            }
+        }
+        if fr.child < kids[b].len() {
+            walk[top].child += 1
+            walk.push(Frame { block: kids[b][fr.child], child: 0, mark: log.len() })
+            entering = true
+        } else {
+            while log.len() > fr.mark {
+                let var = log[log.len() - 1]
+                log.truncate(log.len() - 1)
+                let s = var.to_u64()
+                stacks[s].truncate(stacks[s].len() - 1)
+            }
+            walk.truncate(top)
+            entering = false
+        }
+    }
+    for i in 0..f.insts.len() {
+        let gone = match f.insts[i].op {
+            .ReadVar { .. } | .WriteVar { .. } => true
+            _ => false
+        }
+        if gone { f.insts[i].op = .Dead }
+    }
+}

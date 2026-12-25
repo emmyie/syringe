@@ -1,0 +1,83 @@
+namespace pipe
+
+/// Reverse postorder, computed with an explicit stack.
+pub fn rpo(f: Func) -> Vec<u32> {
+    let n = f.blocks.len()
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let post: Vec<u32> = Vec.with_capacity(n)
+    let stack: Vec<(u32, u64)> = [(0, 0)]
+    seen[0] = true
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let (b, i) = stack[top]
+        if i < f.blocks[b.to_u64()].succs.len() {
+            stack[top] = (b, i + 1)
+            let s = f.blocks[b.to_u64()].succs[i]
+            if !seen[s.to_u64()] {
+                seen[s.to_u64()] = true
+                stack.push((s, 0))
+            }
+        } else {
+            post.push(b)
+            stack.truncate(top)
+        }
+    }
+    post.reverse()
+    post
+}
+
+priv fn intersect(idom: Vec<u32>, num: Vec<u32>, a: u32, b: u32) -> u32 {
+    let x = a
+    let y = b
+    while x != y {
+        while num[x.to_u64()] > num[y.to_u64()] { x = idom[x.to_u64()] }
+        while num[y.to_u64()] > num[x.to_u64()] { y = idom[y.to_u64()] }
+    }
+    x
+}
+
+/// Cooper, Harvey and Kennedy's iterative dominators.
+pub fn dominators(f: Func, order: Vec<u32>) -> Vec<u32> {
+    let n = f.blocks.len()
+    let num: Vec<u32> = Vec.filled(n, 0)
+    for i in 0..order.len() { num[order[i].to_u64()] = i.to_u32() }
+    let idom: Vec<u32> = Vec.filled(n, NONE)
+    idom[0] = 0
+    let changed = true
+    while changed {
+        changed = false
+        for i in 1..order.len() {
+            let b = order[i]
+            let new: u32 = NONE
+            for p in f.blocks[b.to_u64()].preds {
+                if idom[p.to_u64()] != NONE {
+                    new = if new == NONE { p } else { intersect(idom, num, p, new) }
+                }
+            }
+            if idom[b.to_u64()] != new {
+                idom[b.to_u64()] = new
+                changed = true
+            }
+        }
+    }
+    idom
+}
+
+pub fn frontiers(f: Func, idom: Vec<u32>) -> Vec<Vec<u32>> {
+    let n = f.blocks.len()
+    let df: Vec<Vec<u32>> = Vec.with_capacity(n)
+    for _ in 0..n { df.push([]) }
+    for b in 0..n {
+        if f.blocks[b].preds.len() >= 2 {
+            for p in f.blocks[b].preds {
+                let run = p
+                while run != idom[b] {
+                    let r = run.to_u64()
+                    if !df[r].contains(b.to_u32()) { df[r].push(b.to_u32()) }
+                    run = idom[r]
+                }
+            }
+        }
+    }
+    df
+}

@@ -1,0 +1,210 @@
+namespace pipe
+
+priv fn each_arg(op: Op, f: u32 -> ()) {
+    match op {
+        .Bin { a, b, .. } => { f(a); f(b) }
+        .Copy { src } => f(src)
+        .Load { addr } => f(addr)
+        .Store { addr, val } => { f(addr); f(val) }
+        .Phi { args, .. } => { for a in args { if a != NONE { f(a) } } }
+        .WriteVar { val, .. } => f(val)
+        .Branch { cond } => f(cond)
+        .Ret { v } => f(v)
+        .Const { .. } | .Param { .. } | .ReadVar { .. } | .Jump | .Dead => {}
+    }
+}
+
+pub fn build_uses(mut f: Func) -> u64 {
+    let total: u64 = 0
+    let args: Vec<u32> = []
+    for i in 0..f.insts.len() {
+        args.clear()
+        each_arg(f.insts[i].op) { a => args.push(a) }
+        for a in args { f.insts[a.to_u64()].users.push(i.to_u32()) }
+        total += args.len()
+    }
+    total
+}
+
+priv fn sub(x: u32, old: u32, new: u32) -> u32 { if x == old { new } else { x } }
+
+priv fn replace_arg(mut op: Op, old: u32, new: u32) {
+    let taken = std.mem.replace(mut op, .Dead)
+    op = match move taken {
+        .Bin { op, a, b } => .Bin { op, a: sub(a, old, new), b: sub(b, old, new) }
+        .Copy { src } => .Copy { src: sub(src, old, new) }
+        .Load { addr } => .Load { addr: sub(addr, old, new) }
+        .Store { addr, val } => .Store { addr: sub(addr, old, new), val: sub(val, old, new) }
+        .Phi { var, args } => {
+            for a in mut args { if a == old { a = new } }
+            .Phi { var, args }
+        }
+        .WriteVar { var, val } => .WriteVar { var, val: sub(val, old, new) }
+        .Branch { cond } => .Branch { cond: sub(cond, old, new) }
+        .Ret { v } => .Ret { v: sub(v, old, new) }
+        other => move other
+    }
+}
+
+priv fn replace_all_uses(mut f: Func, old: u32, new: u32, mut work: Vec<u32>, mut queued: Vec<bool>) {
+    let users = std.mem.take(mut f.insts[old.to_u64()].users)
+    for u in users {
+        if u == old { continue }
+        replace_arg(mut f.insts[u.to_u64()].op, old, new)
+        f.insts[new.to_u64()].users.push(u)
+        if !queued[u.to_u64()] {
+            queued[u.to_u64()] = true
+            work.push(u)
+        }
+    }
+}
+
+priv fn const_of(f: Func, x: u32) -> Option<u64> {
+    if f.insts[x.to_u64()].op is .Const { v } { .Some(v) } else { .None }
+}
+
+@derive(Copy)
+priv enum Action {
+    Keep
+    Fold { v: u64 }
+    Forward { to: u32 }
+}
+
+@overflow(wrap)
+priv fn apply(op: BinOp, a: u64, b: u64) -> u64 {
+    match op {
+        .Add => a + b
+        .Sub => a - b
+        .Mul => a * b
+        .And => a & b
+        .Or => a | b
+        .Xor => a ^ b
+    }
+}
+
+priv fn simplify(f: Func, i: u32) -> Action {
+    match f.insts[i.to_u64()].op {
+        .Bin { op, a, b } => {
+            let x = const_of(f, a)
+            let y = const_of(f, b)
+            if x is .Some(l) && y is .Some(r) {
+                return .Fold { v: apply(op, l, r) }
+            }
+            if y is .Some(r) && r == 0 && (op == .Add || op == .Sub || op == .Or || op == .Xor) {
+                return .Forward { to: a }
+            }
+            if y is .Some(r) && r == 1 && op == .Mul {
+                return .Forward { to: a }
+            }
+            .Keep
+        }
+        .Copy { src } => .Forward { to: src }
+        .Phi { args, .. } => {
+            let same: u32 = NONE
+            for a in args {
+                if a == i || a == NONE { continue }
+                if same != NONE && same != a { return .Keep }
+                same = a
+            }
+            if same == NONE { .Keep } else { .Forward { to: same } }
+        }
+        _ => .Keep
+    }
+}
+
+priv fn pure_op(op: Op) -> bool {
+    match op {
+        .Const { .. } | .Param { .. } | .Bin { .. } | .Copy { .. } | .Phi { .. } => true
+        .Load { .. } | .Store { .. } | .ReadVar { .. } | .WriteVar { .. } | .Jump | .Branch { .. } | .Ret { .. } | .Dead => false
+    }
+}
+
+pub struct Stats {
+    folded: u64 = 0
+    forwarded: u64 = 0
+    removed: u64 = 0
+}
+
+pub fn optimize(mut f: Func) -> Stats {
+    let st = Stats {}
+    let n = f.insts.len()
+    let queued: Vec<bool> = Vec.filled(n, true)
+    let work: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { work.push((n - 1 - i).to_u32()) }
+    while (try work.pop()).ok() is .Some(i) {
+        let k = i.to_u64()
+        queued[k] = false
+        match simplify(f, i) {
+            .Keep => {}
+            .Fold { v } => {
+                let args: Vec<u32> = []
+                each_arg(f.insts[k].op) { a => args.push(a) }
+                for a in args { drop_use(mut f, a, i, mut work, mut queued) }
+                f.insts[k].op = .Const { v }
+                st.folded += 1
+                for u in f.insts[k].users {
+                    if !queued[u.to_u64()] {
+                        queued[u.to_u64()] = true
+                        work.push(u)
+                    }
+                }
+            }
+            .Forward { to } => {
+                if to != i && f.insts[k].users.len() > 0 {
+                    replace_all_uses(mut f, i, to, mut work, mut queued)
+                    st.forwarded += 1
+                }
+            }
+        }
+        if f.insts[k].users.len() == 0 && pure_op(f.insts[k].op) {
+            let args: Vec<u32> = []
+            each_arg(f.insts[k].op) { a => args.push(a) }
+            f.insts[k].op = .Dead
+            st.removed += 1
+            for a in args { drop_use(mut f, a, i, mut work, mut queued) }
+        }
+    }
+    st
+}
+
+priv fn drop_use(mut f: Func, def: u32, user: u32, mut work: Vec<u32>, mut queued: Vec<bool>) {
+    let d = def.to_u64()
+    for p in 0..f.insts[d].users.len() {
+        if f.insts[d].users[p] == user {
+            let _ = f.insts[d].users.swap_remove(p) ?? 0
+            break
+        }
+    }
+    if f.insts[d].users.len() == 0 && !queued[d] {
+        queued[d] = true
+        work.push(def)
+    }
+}
+
+@overflow(wrap)
+pub fn checksum(f: Func) -> u64 {
+    let h: u64 = 1469598103934665603
+    for i in 0..f.insts.len() {
+        let tag: u64 = match f.insts[i].op {
+            .Const { v } => 1 + v * 31
+            .Param { index } => 2 + index.to_u64() * 31
+            .Bin { a, b, .. } => 3 + a.to_u64() * 31 + b.to_u64() * 961
+            .Copy { src } => 4 + src.to_u64() * 31
+            .Load { addr } => 5 + addr.to_u64() * 31
+            .Store { addr, val } => 6 + addr.to_u64() * 31 + val.to_u64() * 961
+            .Phi { args, .. } => {
+                let s: u64 = 7
+                for a in args { s = s * 31 + a.to_u64() }
+                s
+            }
+            .ReadVar { .. } => 8
+            .WriteVar { .. } => 9
+            .Jump => 10
+            .Branch { cond } => 11 + cond.to_u64() * 31
+            .Ret { v } => 12 + v.to_u64() * 31
+            .Dead => 13
+        }
+        h = (h ^ tag) * 1099511628211
+    }
+    h
+}
