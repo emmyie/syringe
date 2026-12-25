@@ -12,7 +12,7 @@
 extern char *const table[];
 extern const char *const narrow[];
 
-enum { DATA = 0x600000, CONSTANTS = 0x610000, CODE = 0x500000, SIZE = 0x1000, PICTURES = 16 };
+enum { DATA = 0x600000, CONSTANTS = 0x610000, NEIGHBOURS = 0x620000, APART = 0x630000, CODE = 0x500000, SIZE = 0x1000, PICTURES = 16 };
 
 static uint64_t pictures[PICTURES][1024];
 static int picture;
@@ -86,6 +86,7 @@ static uint64_t masked(uint64_t v, long bits) { return bits >= 64 ? v : v & (((u
 
 /* Set while the texts of a table are compared, whose addresses come from the C. */
 static volatile int comparing;
+static volatile long hung;
 
 uint64_t on_call(uint64_t *registers, uint64_t *stack, unsigned callee)
 {
@@ -159,6 +160,8 @@ static void on_signal(int number)
         signal(number, SIG_DFL);
         return;
     }
+    if (number == SIGALRM)
+        hung++;
     if (comparing) {
         /* What stands where a text should be leads nowhere. */
         snprintf(problem, sizeof problem, "constant behind an argument is no address");
@@ -257,8 +260,16 @@ int main(int count, char **arguments)
     int prot = PROT_READ | PROT_WRITE, flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
     char *code = mmap((void *)CODE, SIZE, prot, flags, -1, 0);
     if (code != (void *)CODE || mmap((void *)DATA, SIZE, prot, flags, -1, 0) != (void *)DATA
-        || mmap((void *)CONSTANTS, SIZE, prot, flags, -1, 0) != (void *)CONSTANTS)
+        || mmap((void *)CONSTANTS, SIZE, prot, flags, -1, 0) != (void *)CONSTANTS
+        || mmap((void *)NEIGHBOURS, SIZE, prot, flags, -1, 0) != (void *)NEIGHBOURS
+        || mmap((void *)APART, SIZE, prot, flags, -1, 0) != (void *)APART)
         return 3;
+    /* Of each pair of arrays the second one is moved away, and where it was is something else. */
+    for (int i = 0; i < 0x100; i++) {
+        int second = i % 64 / (4 << i / 64) == 1;
+        ((unsigned char *)NEIGHBOURS)[i] = second ? 0xee : i * 37 + 11;
+        ((unsigned char *)APART)[i] = second ? i * 37 + 11 : 0xdd;
+    }
     for (unsigned i = 0; i < 64; i++) {
         /* mov $i, %r11d; jmp *pointer at the end of the page */
         unsigned char bytes[12] = {0x41, 0xbb, i, 0, 0, 0, 0xff, 0x25};
@@ -277,8 +288,8 @@ int main(int count, char **arguments)
         sigaction(signals[i], &action, 0);
     char *next = at;
     long skipped = 0, shown = 0, ran = 0;
-    /* Enough is enough: a function that hangs takes a while. */
-    for (long n = 0; *next == 'T' && shown < 40; n++) {
+    /* Enough is enough: a function that hangs takes a while. Who reads this knows which ones may differ, so it gets all. */
+    for (long n = 0; *next == 'T' && hung < 20; n++) {
         long id = strtol(next + 2, 0, 10);
         next = strchr(next, '\n') + 1;
         char *runs = next;
@@ -292,15 +303,13 @@ int main(int count, char **arguments)
                 if (failed || !run(table[2 * n + way], narrow[2 * n + way], next, arguments[2], &skipped))
                     continue;
                 failed = 1;
-                if (shown++ < 12)
-                    printf("%ld%c input %d: %s\n", id, 'a' + way, inputs, problem);
+                shown++;
+                printf("%ld%c input %d: %s\n", id, 'a' + way, inputs, problem);
             }
         }
     }
-    if (*next && shown < 40)
+    if (*next)
         printf("the cases go on: %.60s\n", next);
     printf("ran %ld\nskipped %ld\n", ran, skipped);
-    if (shown > 12)
-        printf("%ld functions are wrong\n", shown);
     return shown != 0;
 }
