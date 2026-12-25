@@ -15,6 +15,7 @@ pub struct Image {
     sections: Vec<Section>
     symbols: Vec<Symbol>
     imports: Vec<Import>
+    /// Sorted by address. No two share a byte.
     relocations: Vec<Relocation>
     /// Function starts that the file itself lists, such as those of the unwind tables. Sorted, without repeats.
     listed_starts: Vec<Addr>
@@ -63,11 +64,13 @@ pub struct Import {
     stubs: Vec<Addr>
 }
 
-/// A value that is only known when the program is loaded. The bytes of the segment hold what it would be if the
-/// program lay where the image says.
+/// Memory that the loader fills in when the program starts, whether the file asks for it or the loader does it by
+/// itself. For Inside, the bytes of the segment hold what it would be if the program lay where the image says. For the
+/// others they say nothing.
 pub struct Relocation {
     at: Addr
-    bytes: u8
+    /// How many bytes: usually those of a pointer, for an object copied from a library all of it.
+    bytes: u64
     value: RelocationValue
 }
 
@@ -111,19 +114,49 @@ pub fn Image.read(im: Image, a: Addr, count: u64) -> Vec<u8> {
     out
 }
 
-/// A little-endian number of 1 to 8 bytes that no instruction of the program can change, or nothing if it may
-/// change or is not all inside one segment.
-pub fn Image.constant(im: Image, a: Addr, bytes: u64) -> Option<u64> requires bytes >= 1 && bytes <= 8 {
-    let Some(n) = im.segment_of(a) else { return .None }
-    if im.segments[n].access.write && !im.segments[n].settled { return .None }
-    let from = a.offset - im.segments[n].start.offset
-    if im.segments[n].size - from < bytes { return .None }
-    let v: u64 = 0
-    for i in 0..bytes {
-        let b = if from + i < im.segments[n].bytes.len() { im.segments[n].bytes[from + i] } else { 0 }
-        v = v | (b.to_u64() << (8 * i))
+/// The relocation that fills in one of these bytes, as a position in Image.relocations. bytes is not 0, and the last of
+/// them is still in the address space.
+fn Image.filled_in(im: Image, a: Addr, bytes: u64) -> Option<u64> {
+    let last = Addr { space: a.space, offset: a.offset + (bytes - 1) }
+    let lo: u64 = 0
+    let hi = im.relocations.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if im.relocations[mid].at <= last { lo = mid + 1 } else { hi = mid }
     }
+    if lo == 0 { return .None }
+    // No two share a byte, so if the last one that starts here or before does not reach a, none does.
+    let at = im.relocations[lo - 1].at
+    if at.space != a.space { return .None }
+    if at >= a || a.offset - at.offset < im.relocations[lo - 1].bytes { .Some(lo - 1) } else { .None }
+}
+
+/// Whether these bytes lie in one segment and no instruction of the program can change them.
+fn Image.unchanging(im: Image, a: Addr, bytes: u64) -> bool {
+    let Some(n) = im.segment_of(a) else { return false }
+    if im.segments[n].access.write && !im.segments[n].settled { return false }
+    im.segments[n].size - (a.offset - im.segments[n].start.offset) >= bytes
+}
+
+/// A little-endian number of 1 to 8 bytes that is the same in every run: nothing if an instruction may change it, if
+/// the loader fills in a part of it, or if it is not all inside one segment. Addresses inside the program that the
+/// loader fills in come from Image.pointer.
+pub fn Image.constant(im: Image, a: Addr, bytes: u64) -> Option<u64> requires bytes >= 1 && bytes <= 8 {
+    if !im.unchanging(a, bytes) || im.filled_in(a, bytes) is .Some(_) { return .None }
+    let v: u64 = 0
+    let read = im.read(a, bytes)
+    for i in 0..read.len() { v = v | (read[i].to_u64() << (8 * i)) }
     .Some(v)
+}
+
+/// The address inside this program that the loader writes here and that nothing changes afterwards. In a program that
+/// cannot move there may be no relocation: such an address is a constant like any other.
+pub fn Image.pointer(im: Image, a: Addr) -> Option<Addr> {
+    let bytes = im.arch.pointer_bits.to_u64() / 8
+    if bytes == 0 || !im.unchanging(a, bytes) { return .None }
+    let Some(n) = im.filled_in(a, bytes) else { return .None }
+    if im.relocations[n].at != a || im.relocations[n].bytes != bytes { return .None }
+    match im.relocations[n].value { .Inside { to } => .Some(to), _ => .None }
 }
 
 pub fn Image.executable(im: Image, a: Addr) -> bool {
