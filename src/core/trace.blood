@@ -92,6 +92,11 @@ fn input_value(input: u64, k: u64, bits: u16) -> u64 {
     v & low_mask(bits)
 }
 
+/// The direction flag of x86 is clear at every call and at every return, by every convention of this processor.
+fn clear_direction(mut m: Machine, arch: Arch) {
+    if arch.register("df") is .Some(df) { m.set_register(df, Bits.zero(1)) }
+}
+
 /// Registers and arguments as a caller leaves them. What is above an argument's width belongs to the input too: a
 /// function that reads it gets the same in every version of it.
 fn set_inputs(mut m: Machine, arch: Arch, who: Observer, input: u64) {
@@ -105,8 +110,7 @@ fn set_inputs(mut m: Machine, arch: Arch, who: Observer, input: u64) {
             m.set_register(r.loc, value)
         }
     }
-    // The direction flag is clear at every call, by every convention of this processor.
-    if arch.register("df") is .Some(df) { m.set_register(df, Bits.zero(1)) }
+    clear_direction(mut m, arch)
     for i in 0..who.params.len() {
         let bits = who.params[i].bits
         let high = noise(input, i, 3) & (low_mask(bits) ^ u64.MAX)
@@ -154,7 +158,7 @@ fn write_somewhere(mut m: Machine, input: u64, n: u64) {
     let _ = m.write(Addr.at(at), Bits.from_u64(noise(input, n, 5), 32))
 }
 
-fn take_call(mut r: Run, mut m: Machine, f: Func, who: Observer, stop: Stop) {
+fn take_call(mut r: Run, mut m: Machine, f: Func, arch: Arch, who: Observer, stop: Stop) {
     let .Call { index, target, args, .. } = stop else { return }
     let k = index.to_u64()
     let to = f.calls[k].to
@@ -192,6 +196,7 @@ fn take_call(mut r: Run, mut m: Machine, f: Func, who: Observer, stop: Stop) {
 
     r.calls += 1
     m.clobber(f.calls[k].preserved)
+    clear_direction(mut m, arch)
     if signature is .Some(s) {
         if s.result is .Some(c) {
             if c.place is .Register { loc } {
@@ -248,7 +253,7 @@ pub fn trace(mut m: Machine, f: Func, arch: Arch, who: Observer, input: u64, und
         }
         let stop = m.step_until(f, fuel - used)
         if stop is .Call { .. } {
-            take_call(mut r, mut m, f, who, stop)
+            take_call(mut r, mut m, f, arch, who, stop)
             continue
         }
         if stop is .Intrinsic { .. } {
@@ -341,27 +346,34 @@ pub fn compare(before: Func, after: Func, arch: Arch, inputs: u64, seed: u64) ->
     let fuel: u64 = 20000
     for n in 0..inputs {
         let input = noise(seed, n, 8)
-        let seen = trace(mut first, before, arch, who, input, 1, fuel)
+        // Other values for every input: a single bit that nobody has set is the same twice in every second case.
+        let unset = [noise(input, 1, 9), noise(input, 2, 9)]
+        let seen = trace(mut first, before, arch, who, input, unset[0], fuel)
         if !seen.events.is_empty() {
             if seen.events[seen.events.len() - 1] is .NotSupported { why } {
                 out.difference = "the first version does not run: $why"
                 return out
             }
         }
-        let again = trace(mut first, before, arch, who, input, 2, fuel)
+        let again = trace(mut first, before, arch, who, input, unset[1], fuel)
         if ran_out(seen) || seen != again {
             out.skipped += 1
             continue
         }
+        let by_luck = false
         // Twice, so that a version that has come to depend on something undefined is noticed.
-        for undefined in [1u64, 2] {
+        for undefined in unset {
             let now = trace(mut second, after, arch, who, input, undefined, 4 * fuel)
-            if !follows(seen, now) {
-                out.difference = "input $n of seed $seed: ${first_difference(seen, now)}"
-                return out
+            if follows(seen, now) { continue }
+            // The first version may depend on something undefined too, and have been the same twice by luck.
+            for k in 3..35u64 {
+                if trace(mut first, before, arch, who, input, noise(input, k, 9), fuel) != seen { by_luck = true; break }
             }
+            if by_luck { break }
+            out.difference = "input $n of seed $seed: ${first_difference(seen, now)}"
+            return out
         }
-        out.compared += 1
+        if by_luck { out.skipped += 1 } else { out.compared += 1 }
     }
     out
 }
