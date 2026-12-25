@@ -1,0 +1,97 @@
+namespace flow
+
+// The instructions of one function without lifting them, for looking over a whole program.
+
+priv const MOST_WALKED: u64 = 200_000
+
+/// The instructions of a function. open is true if it jumps to places that are not known.
+struct Walked { insns: Vec<core.Insn>, open: bool }
+
+/// Follow a function from its first instruction. Stops at other functions, at what does not decode and after calls
+/// that never return. If it jumps through a computed address, the function is built to see where that leads.
+fn walk(mut p: Program, im: core.Image, at: u64) -> Walked needs { core.Cpu } {
+    let insns: Vec<core.Insn> = []
+    let seen: std.Set<u64> = std.Set.new()
+    let work: Vec<u64> = [at]
+    let computed = false
+    while work.try_pop() is .Some(from) {
+        let a = from
+        while insns.len() < MOST_WALKED && !seen.contains(a) {
+            let Some(insn) = fetch(im, a) else { break }
+            let _ = seen.insert(a)
+            let next = a.wrapping_add(insn.length.to_u64())
+            let straight = match insn.flow {
+                .Next | .System => true
+                .Call => !p.never(im, callee_of(p, im, insn))
+                .Branch => {
+                    if insn.target is .Some(t) && elsewhere(p, at, t.offset) == false { work.push(t.offset) }
+                    true
+                }
+                .Jump => {
+                    if insn.target is .Some(t) {
+                        if !elsewhere(p, at, t.offset) { work.push(t.offset) }
+                    } else if fixed_slot(insn) is .None {
+                        computed = true
+                    }
+                    false
+                }
+                .Return | .Stop => false
+            }
+            insns.push(move insn)
+            if !straight || next <= a || elsewhere(p, at, next) { break }
+            a = next
+        }
+    }
+    if !computed { return Walked { insns, open: false } }
+    match try build_in(mut p, im, core.Addr.at(at)) {
+        .Ok(f) => Walked { insns: instructions_in(im, f.ranges), open: !f.warnings.is_empty() },
+        .Err(_) => Walked { insns, open: true }
+    }
+}
+
+/// Whether a is where another function than the one at from is.
+priv fn elsewhere(p: Program, from: u64, a: u64) -> bool { a != from && (p.is_start(a) || p.stub(a) is .Some(_)) }
+
+/// The instructions that fill these stretches.
+fn instructions_in(im: core.Image, ranges: Vec<core.Range>) -> Vec<core.Insn> needs { core.Cpu } {
+    let out: Vec<core.Insn> = []
+    for r in ranges {
+        let a = r.start.offset
+        let end = r.start.offset + r.size
+        while a < end && out.len() < MOST_WALKED {
+            let Some(insn) = fetch(im, a) else { break }
+            let length = insn.length.to_u64()
+            out.push(move insn)
+            a += length
+        }
+    }
+    out
+}
+
+/// The address an operand names without computing anything at run time: a place in the image whose address the
+/// instruction takes, reads or writes.
+fn named_address(im: core.Image, insn: core.Insn, o: core.Operand) -> Option<(u64, proto.UseKind)> {
+    let (address, how) = match o.value {
+        .Memory { address } => {
+            if address.space != core.MEMORY || address.base is .Some(_) { return .None }
+            // With an index this is a table; its start is what is named.
+            if !address.fixed && address.index is .None && address.displacement == 0 { return .None }
+            let how: proto.UseKind = if address.address_only { .Address }
+                else if o.use.write || o.use.maybe_write { .Write }
+                else { .Read }
+            (address.displacement, how)
+        }
+        // A number is an address only where the program cannot be loaded elsewhere.
+        .Immediate { value } => {
+            if im.movable || insn.flow != .Next { return .None }
+            (value, proto.UseKind.Address)
+        }
+        .Relative { to } => {
+            if insn.target is .Some(_) { return .None }
+            (to.offset, proto.UseKind.Address)
+        }
+        .Register { .. } | .Other { .. } => return .None
+    }
+    if im.segment_of(core.Addr.at(address)) is .None { return .None }
+    .Some((address, how))
+}

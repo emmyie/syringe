@@ -1,0 +1,188 @@
+namespace flow
+
+// Which instructions belong to a function: follow every way from its first one. What a round of following, lifting
+// and analysis finds out (where an indirect jump goes, that a call does not come back) is given to the next, until
+// a round finds nothing new.
+
+priv const MOST_INSTRUCTIONS: u64 = 200_000
+
+/// Where an indirect jump goes. values[n] leads to targets[n], every other value to other. A jump that always goes to
+/// one place has no values and that place as other.
+struct Table { values: Vec<u64>, targets: Vec<u64>, other: u64 }
+
+fn Table.equals(a: Table, b: Table) -> bool { a.values == b.values && a.targets == b.targets && a.other == b.other }
+
+fn Table.duplicate(t: Table) -> Table { Table { values: t.values.clone(), targets: t.targets.clone(), other: t.other } }
+
+/// What earlier rounds found out, by the address of the instruction.
+struct Facts {
+    tables: Map<u64, Table>
+    /// Jumps whose table did not hold up once more of the function was seen.
+    dropped: Map<u64, str>
+    /// Calls that never come back, found after their target was worked out.
+    ends: std.Set<u64>
+    /// Instructions after which the function goes on where another one starts.
+    follow: std.Set<u64>
+}
+
+fn Facts.new() -> Facts {
+    Facts { tables: Map.new(), dropped: Map.new(), ends: std.Set.new(), follow: std.Set.new() }
+}
+
+/// The instructions of a function, and what is special about some of them, by address.
+struct Code {
+    insns: Vec<core.Insn>
+    index: Map<u64, u32>
+    /// Addresses where a block has to begin.
+    leaders: std.Set<u64>
+    /// Calls that do not come back.
+    stops: std.Set<u64>
+    /// Jumps and branches whose target is another function.
+    tails: std.Set<u64>
+    /// Instructions that run on into another function.
+    falls: std.Set<u64>
+    /// Whether something comes back to the first instruction.
+    again: bool = false
+}
+
+fn Code.new() -> Code {
+    Code {
+        insns: [], index: Map.new(), leaders: std.Set.new(), stops: std.Set.new(), tails: std.Set.new(),
+        falls: std.Set.new(),
+    }
+}
+
+fn Code.at(c: Code, a: u64) -> Option<u64> {
+    let Some(i) = c.index.get_view(a) else { return .None }
+    .Some(i.to_owned().to_u64())
+}
+
+/// Whether a lies inside an instruction that starts before it.
+fn Code.covered(c: Code, a: u64, longest: u64) -> bool {
+    for back in 1..longest {
+        if back > a { break }
+        if c.at(a - back) is .Some(i) && c.insns[i].length.to_u64() > back { return true }
+    }
+    false
+}
+
+fn Code.go(mut c: Code, start: u64, to: u64, mut work: Vec<u64>) {
+    if to == start { c.again = true }
+    c.leaders.insert(to)
+    work.push(to)
+}
+
+/// A jump from site to to: to another function, or on within this one.
+fn Code.aim(mut c: Code, p: Program, start: u64, facts: Facts, site: u64, to: u64, mut work: Vec<u64>) {
+    if to != start && (p.stub(to) is .Some(_) || (p.is_start(to) && !facts.follow.contains(site))) {
+        let _ = c.tails.insert(site)
+    } else {
+        c.go(start, to, mut work)
+    }
+}
+
+priv fn no_instruction(im: core.Image, a: u64) -> str {
+    if !im.executable(core.Addr.at(a)) {
+        "the code runs out of executable memory at ${hex(a)}"
+    } else {
+        "no whole instruction at ${hex(a)}"
+    }
+}
+
+/// Where the processor can go after this instruction, within the function. True if straight on to the next.
+fn Code.after(mut c: Code, mut p: Program, im: core.Image, start: u64, facts: Facts, insn: core.Insn, next: u64,
+    mut work: Vec<u64>) -> bool needs { core.Cpu } fails { core.Refused } {
+    let site = insn.at.offset
+    match insn.flow {
+        .Next | .System => true
+        .Call => {
+            // A call of the next instruction is how code asks where it is; nothing here understands that.
+            if insn.target is .Some(t) && t.offset == next && !p.is_start(next) {
+                refuse("calls the next instruction at ${hex(site)}")?
+            }
+            if facts.ends.contains(site) || p.never(im, callee_of(p, im, insn)) {
+                c.stops.insert(site)
+                false
+            } else {
+                true
+            }
+        }
+        .Branch => {
+            let Some(t) = insn.target else {
+                refuse("a conditional jump to a computed address at ${hex(site)}")?
+                return false
+            }
+            c.aim(p, start, facts, site, t.offset, mut work)
+            c.leaders.insert(next)
+            true
+        }
+        .Jump => {
+            if insn.target is .Some(t) {
+                c.aim(p, start, facts, site, t.offset, mut work)
+            } else if facts.tables.get_view(site) is .Some(table) {
+                if table.values.is_empty() {
+                    c.aim(p, start, facts, site, table.other, mut work)
+                } else {
+                    for to in table.targets { c.go(start, to, mut work) }
+                    c.go(start, table.other, mut work)
+                }
+            }
+            false
+        }
+        .Return | .Stop => false
+    }
+}
+
+priv fn discover(mut p: Program, im: core.Image, start: u64, facts: Facts) -> Code
+    needs { core.Cpu } fails { core.Refused } {
+    let c = Code.new()
+    c.leaders.insert(start)
+    let work: Vec<u64> = [start]
+    while work.try_pop() is .Some(from) {
+        let a = from
+        while !c.index.contains(a) {
+            let Some(insn) = fetch(im, a) else {
+                refuse(no_instruction(im, a))?
+                break
+            }
+            if c.insns.len() >= MOST_INSTRUCTIONS { refuse("more than $MOST_INSTRUCTIONS instructions")? }
+            let next = a.wrapping_add(insn.length.to_u64())
+            if next <= a { refuse("the code wraps around the end of memory at ${hex(a)}")? }
+            c.index.insert(a, c.insns.len().to_u32())
+            let straight = c.after(mut p, im, start, facts, insn, next, mut work)?
+            c.insns.push(move insn)
+            if !straight { break }
+            if next == start {
+                c.again = true
+                break
+            }
+            if p.is_start(next) && !facts.follow.contains(a) {
+                c.falls.insert(a)
+                break
+            }
+            if c.index.contains(next) {
+                c.leaders.insert(next)
+                break
+            }
+            a = next
+        }
+    }
+    c
+}
+
+/// The stretches of memory that the instructions take up.
+priv fn ranges_of(c: Code) -> Vec<core.Range> {
+    let spans: Vec<(u64, u64)> = [(i.at.offset, i.at.offset.wrapping_add(i.length.to_u64())) for i in c.insns]
+    spans.sort_unstable_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => a.0.cmp(b.0) }
+    let out: Vec<core.Range> = []
+    for s in spans {
+        let n = out.len()
+        if n > 0 && s.0 <= out[n - 1].start.offset + out[n - 1].size {
+            let end = std.num.max(s.1, out[n - 1].start.offset + out[n - 1].size)
+            out[n - 1].size = end - out[n - 1].start.offset
+        } else {
+            out.push(core.Range { start: core.Addr.at(s.0), size: s.1 - s.0 })
+        }
+    }
+    out
+}

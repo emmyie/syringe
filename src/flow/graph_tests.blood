@@ -1,0 +1,192 @@
+namespace flow
+
+// Graphs written out as code, in any order and with gaps, and found again.
+
+/// How a block ends: where to, by the numbers of blocks.
+struct Ending {
+    /// 0 jump, 1 branch, 2 return, 3 halt.
+    kind: u64
+    first: u64
+    second: u64
+}
+
+/// The code of a random graph of n blocks, and for each block start the starts that can follow it.
+struct Written { code: Vec<u8>, truth: Map<u64, Vec<u64>> }
+
+priv fn reachable(ends: Vec<Ending>) -> Vec<bool> {
+    let seen: Vec<bool> = [false for _ in 0..ends.len()]
+    let work: Vec<u64> = [0]
+    while work.try_pop() is .Some(b) {
+        if seen[b] { continue }
+        seen[b] = true
+        if ends[b].kind <= 1 { work.push(ends[b].first) }
+        if ends[b].kind == 1 { work.push(ends[b].second) }
+    }
+    seen
+}
+
+priv fn write_graph(seed: u64) -> Written {
+    let n = 2 + pick(seed, 0, 0, 24)
+    let ends: Vec<Ending> = []
+    for b in 0..n {
+        let roll = pick(seed, b, 1, 10)
+        let kind: u64 = if roll < 3 { 0 } else if roll < 8 { 1 } else if roll < 9 { 2 } else { 3 }
+        ends.push(Ending { kind, first: pick(seed, b, 2, n), second: pick(seed, b, 3, n) })
+    }
+    let live = reachable(ends)
+    let order: Vec<u64> = [b for b in 1..n]
+    for i in 0..order.len() {
+        let j = i + pick(seed, i, 4, order.len() - i)
+        let x = order[i]
+        order[i] = order[j]
+        order[j] = x
+    }
+    // The block the function starts with stands first.
+    let layout: Vec<u64> = [0]
+    for b in order { layout.push(b) }
+    let targeted: Vec<u64> = []
+    for b in 0..n {
+        if !live[b] { continue }
+        if ends[b].kind <= 1 { targeted.push(ends[b].first) }
+        if ends[b].kind == 1 { targeted.push(ends[b].second) }
+    }
+    assemble_graph(seed, ends, layout, live, targeted)
+}
+
+priv fn assemble_graph(seed: u64, ends: Vec<Ending>, layout: Vec<u64>, live: Vec<bool>, targeted: Vec<u64>)
+    -> Written {
+    let a = Asm.new()
+    // Where each block's code ends up, and the successors of every piece, by label or by address.
+    let pieces: Vec<(u64, Vec<u64>)> = []
+    for i in 0..layout.len() {
+        let b = layout[i]
+        a.label(b)
+        let start = a.here()
+        for k in 0..pick(seed, b, 5, 3) { a.with_number(ADD, [(k % 4).to_u8()], 1) }
+        let e = ends[b]
+        let next: u64 = if i + 1 < layout.len() { layout[i + 1] } else { layout.len() }
+        let adjacent = pick(seed, b, 6, 2) == 0
+        let succs: Vec<u64> = []
+        // Whether the block runs on into the next one, so that nothing may stand between.
+        let falls = false
+        match e.kind {
+            0 => {
+                // Falling into the next block is the same graph, if something else jumps there too.
+                let others: u64 = targeted.fold(0u64) { c, t => if t == next { c + 1 } else { c } }
+                falls = e.first == next && adjacent && others > 1
+                if !falls { a.jump(JMP, [], .None, e.first) }
+                succs.push(e.first)
+            }
+            1 => {
+                a.jump(JZ, [1u8], .None, e.first)
+                succs.push(e.first)
+                falls = e.second == next && adjacent
+                if falls {
+                    succs.push(e.second)
+                } else {
+                    let other = a.here()
+                    a.jump(JMP, [], .None, e.second)
+                    if live[b] { pieces.push((other, [e.second])) }
+                    // Above 1000000 is an address and no label.
+                    succs.push(other + 1_000_000)
+                }
+            }
+            2 => { a.byte(RET) }
+            _ => { a.byte(HALT) }
+        }
+        if live[b] { pieces.push((start, move succs)) }
+        if !falls {
+            for _ in 0..pick(seed, b, 7, 4) { a.byte((pick(seed, b, 8, 200) + 30).to_u8()) }
+        }
+    }
+    let code = a.finish()
+    let truth: Map<u64, Vec<u64>> = Map.new()
+    for p in pieces {
+        let out: Vec<u64> = [if s >= 1_000_000 { s - 1_000_000 } else { a.address(s) } for s in p.1]
+        out.sort_unstable()
+        truth.insert(p.0, move out)
+    }
+    Written { code, truth }
+}
+
+/// The successors of every block that has a start, by addresses, through blocks that have none.
+priv fn found_graph(f: core.Func) -> Map<u64, Vec<u64>> {
+    let out: Map<u64, Vec<u64>> = Map.new()
+    for b in 0..f.blocks.len() {
+        let Some(start) = f.blocks[b].start else { continue }
+        let succs: Vec<u64> = []
+        for s in f.blocks[b].succs {
+            if f.blocks[s.index()].start is .Some(to) { succs.push(to.offset) }
+        }
+        succs.sort_unstable()
+        out.insert(start.offset, move succs)
+    }
+    out
+}
+
+test "a random graph written out as code is found again" {
+    provide { Toy } {
+        let blocks: u64 = 0
+        for seed in 0..1500u64 {
+            let w = write_graph(seed)
+            let im = toy_image(w.code, [])
+            match try build(im, core.Addr.at(CODE), core.Known.none()) {
+                .Ok(f) => {
+                    let wrong = core.verify(f, im.arch)
+                    std.test.assert_eq("seed $seed verifies", wrong.len(), 0u64)
+                    let found = found_graph(f)
+                    std.test.assert_eq("seed $seed blocks", found.len(), w.truth.len())
+                    for at in w.truth.keys_view() {
+                        let same = match (found.get_view(at), w.truth.get_view(at)) {
+                            (.Some(x), .Some(y)) => x == y,
+                            _ => false
+                        }
+                        std.test.assert_eq("seed $seed block at ${hex(at)}", same, true)
+                    }
+                    blocks += found.len()
+                }
+                .Err(e) => std.test.assert_eq("seed $seed: ${e.reason}", false, true)
+            }
+        }
+        std.test.assert_eq("there were blocks", blocks > 3000, true)
+    }
+}
+
+test "damaged and random code is built or refused, and what is built passes the check" {
+    provide { Toy } {
+        let built: u64 = 0
+        let refused: u64 = 0
+        for seed in 0..4000u64 {
+            let code: Vec<u8> = []
+            let n = 1 + pick(seed, 0, 0, 120)
+            // Mostly real opcodes, so that something happens, with jumps that stay near.
+            while code.len() < n {
+                let op: u8 = if pick(seed, code.len(), 1, 8) == 0 { pick(seed, code.len(), 2, 256).to_u8() }
+                    else { (1 + pick(seed, code.len(), 3, 19)).to_u8() }
+                code.push(op)
+                for k in 1..std.num.max(length_of(op), 1) {
+                    let r = pick(seed, code.len(), 4 + k, 100)
+                    let near = pick(seed, code.len(), 20 + k, 60)
+                    code.push(if r < 60 { (r % 8).to_u8() } else if r < 90 { near.to_u8() } else { 0xffu8 })
+                }
+            }
+            if pick(seed, 1, 30, 4) == 0 { code.truncate(1 + pick(seed, 2, 31, code.len())) }
+            let data: Vec<u8> = words([CODE + pick(seed, 3, 32, n) for _ in 0..4u64])
+            let im = toy_image(code, data)
+            match try build(im, core.Addr.at(CODE + pick(seed, 4, 33, 3)), core.Known.none()) {
+                .Ok(f) => {
+                    built += 1
+                    let wrong = core.verify(f, im.arch)
+                    let first: str = if wrong.is_empty() { "" } else { wrong[0].clone() }
+                    std.test.assert_eq("seed $seed", first, "")
+                }
+                .Err(_) => { refused += 1 }
+            }
+            let found = functions(im)
+            let l = listing(im, found)
+            let _ = l.lines(im, 0, 100)
+            let _ = uses(im, found)
+        }
+        std.test.assert_eq("both happen", built > 200 && refused > 200, true)
+    }
+}

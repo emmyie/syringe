@@ -1,0 +1,218 @@
+namespace flow
+
+// From the instructions of a function to blocks in stage Machine.
+
+priv const MOST_OPERATIONS: u64 = 4_000_000
+
+/// A function as lifted, and where to find things in it again.
+struct Graph {
+    f: core.Func
+    block_of: Map<u64, u32>
+    /// For each instruction that ends a block: that block.
+    end_of: Map<u64, u32>
+    /// Indirect jumps: (instruction address, block), in the order lifted.
+    jumps: Vec<(u64, u32)>
+}
+
+/// The set that holds just this address.
+priv fn source_of(mut f: core.Func, a: u64) -> core.SourceId {
+    let at = core.Addr.at(a)
+    let n = f.sources.len()
+    if n > 0 && f.sources[n - 1].len() == 1 && f.sources[n - 1][0] == at {
+        return core.SourceId { raw: (n - 1).to_u32() }
+    }
+    f.sources.push([at])
+    core.SourceId { raw: n.to_u32() }
+}
+
+/// The registers a call leaves alone.
+priv fn preserved_by(p: Program, im: core.Image, callee: core.Callee) -> Vec<core.Loc> {
+    let out = im.abi.preserved.clone()
+    if callee is .Function { at } && p.kept.get_view(at.offset) is .Some(more) {
+        for k in 0..more.len() { out.push(more[k]) }
+    }
+    out
+}
+
+priv fn move_stack(mut f: core.Func, im: core.Image, b: core.BlockId, op: core.Binary, source: core.SourceId) {
+    let bits = im.arch.pointer_bits
+    let now = f.push(b, .Get { loc: im.arch.stack }, bits, [], source)
+    let by = f.push(b, .Const { value: im.arch.call_pushes.to_u64() }, bits, [], source)
+    let then = f.push(b, .Binary { op }, bits, [now, by], source)
+    let _ = f.push(b, .Put { loc: im.arch.stack }, 0, [then], source)
+}
+
+/// The end of a function by a jump to another one, as core.Kind.Call says it is written.
+priv fn call_and_return(mut f: core.Func, p: Program, im: core.Image, b: core.BlockId, to: core.Callee,
+    target: Option<core.OpId>, source: core.SourceId) {
+    let adjust = im.arch.call_pushes > 0
+    if adjust { move_stack(mut f, im, b, .Add, source) }
+    let index = f.calls.len().to_u32()
+    f.calls.push(core.Call { to, signature: .None, preserved: preserved_by(p, im, to), extra: 0 })
+    let args: Vec<core.OpId> = []
+    if target is .Some(t) { args.push(t) }
+    let _ = f.push(b, .Call { index }, 0, move args, source)
+    if adjust { move_stack(mut f, im, b, .Subtract, source) }
+    let _ = f.push(b, .Return, 0, [], source)
+}
+
+/// The callee of a direct jump or a run into another function.
+priv fn function_at(p: Program, to: u64) -> core.Callee {
+    if p.stub(to) is .Some(index) { .Import { index } } else { .Function { at: core.Addr.at(to) } }
+}
+
+fn Graph.block(g: Graph, a: u64) -> core.BlockId fails { core.Refused } {
+    let Some(b) = g.block_of.get_view(a) else {
+        refuse("internal: no block at ${hex(a)}")?
+        return core.BlockId { raw: 0 }
+    }
+    core.BlockId { raw: b.to_owned() }
+}
+
+/// A block of its own that only hands over to another function.
+fn Graph.handover(mut g: Graph, p: Program, im: core.Image, to: u64, site: u64) -> core.BlockId {
+    let b = g.f.add_block(.None)
+    let source = source_of(mut g.f, site)
+    call_and_return(mut g.f, p, im, b, function_at(p, to), .None, source)
+    b
+}
+
+/// Give the call just lifted its callee, where the instruction says more than the lifter does.
+priv fn set_callee(mut g: Graph, p: Program, im: core.Image, insn: core.Insn, index: u64) {
+    let found = callee_of(p, im, insn)
+    if index >= g.f.calls.len() || g.f.ops.is_empty() { return }
+    let call = g.f.ops.len() - 1
+    if found != .Value {
+        if g.f.calls[index].to == .Value && !g.f.ops[call].args.is_empty() { g.f.ops[call].args.clear() }
+        g.f.calls[index].to = found
+    } else if g.f.calls[index].to is .Function { at } && p.stub(at.offset) is .Some(i) {
+        g.f.calls[index].to = .Import { index: i }
+    }
+    let to = g.f.calls[index].to
+    g.f.calls[index].preserved = preserved_by(p, im, to)
+}
+
+/// How one instruction ends its block, if it does. True if the block is finished.
+fn Graph.finish(mut g: Graph, p: Program, im: core.Image, c: Code, facts: Facts, i: u64, b: core.BlockId,
+    lifted: core.Lifted) -> bool fails { core.Refused } {
+    let a = c.insns[i].at.offset
+    let next = a.wrapping_add(c.insns[i].length.to_u64())
+    let flow = c.insns[i].flow
+    match lifted {
+        .Next => {
+            if flow != .Next && flow != .System { refuse("internal: ${hex(a)} goes elsewhere than decoded")? }
+            if !c.falls.contains(a) { return false }
+            let source = source_of(mut g.f, a)
+            call_and_return(mut g.f, p, im, b, function_at(p, next), .None, source)
+        }
+        .Call { index } => {
+            if flow != .Call { refuse("internal: ${hex(a)} calls but was not decoded so")? }
+            set_callee(mut g, p, im, c.insns[i], index.to_u64())
+            let source = source_of(mut g.f, a)
+            if c.stops.contains(a) {
+                let _ = g.f.push(b, .Stop, 0, [], source)
+            } else if c.falls.contains(a) {
+                call_and_return(mut g.f, p, im, b, function_at(p, next), .None, source)
+            } else {
+                return false
+            }
+        }
+        .Branch { when, to } => {
+            if flow != .Branch { refuse("internal: ${hex(a)} branches but was not decoded so")? }
+            let taken = if c.tails.contains(a) { g.handover(p, im, to.offset, a) } else { g.block(to.offset)? }
+            let other = if c.falls.contains(a) { g.handover(p, im, next, a) } else { g.block(next)? }
+            let source = source_of(mut g.f, a)
+            let _ = g.f.push(b, .Branch, 0, [when], source)
+            g.f.link(b, taken)
+            g.f.link(b, other)
+        }
+        .Jump { to } => {
+            if flow != .Jump { refuse("internal: ${hex(a)} jumps but was not decoded so")? }
+            let source = source_of(mut g.f, a)
+            if c.tails.contains(a) {
+                call_and_return(mut g.f, p, im, b, function_at(p, to.offset), .None, source)
+            } else {
+                let _ = g.f.push(b, .Jump, 0, [], source)
+                let target = g.block(to.offset)?
+                g.f.link(b, target)
+            }
+        }
+        .JumpTo { address } => {
+            if flow != .Jump { refuse("internal: ${hex(a)} jumps but was not decoded so")? }
+            let source = source_of(mut g.f, a)
+            let _ = g.f.push(b, .JumpTo, 0, [address], source)
+            g.jumps.push((a, b.raw))
+            // The edges of a table found earlier. The operation is made a Switch once the table holds up.
+            if facts.tables.get_view(a) is .Some(table) {
+                if !table.values.is_empty() {
+                    for t in table.targets {
+                        let target = g.block(t)?
+                        g.f.link(b, target)
+                    }
+                    let target = g.block(table.other)?
+                    g.f.link(b, target)
+                } else if !c.tails.contains(a) {
+                    let target = g.block(table.other)?
+                    g.f.link(b, target)
+                }
+            }
+        }
+        .Return => {
+            if flow != .Return { refuse("internal: ${hex(a)} returns but was not decoded so")? }
+            let source = source_of(mut g.f, a)
+            let _ = g.f.push(b, .Return, 0, [], source)
+        }
+        .Stop => {
+            let source = source_of(mut g.f, a)
+            let _ = g.f.push(b, .Stop, 0, [], source)
+        }
+        .Unsupported { why } => { refuse("not supported yet: $why at ${hex(a)}")? }
+    }
+    g.end_of.insert(a, b.raw)
+    true
+}
+
+priv fn lift_code(p: Program, im: core.Image, start: u64, facts: Facts, c: Code) -> Graph
+    needs { core.Cpu } fails { core.Refused } {
+    let g = Graph { f: core.Func.new(core.Addr.at(start)), block_of: Map.new(), end_of: Map.new(), jumps: [] }
+    g.f.ranges = ranges_of(c)
+    if c.again { let _ = g.f.add_block(.None) }
+    let others: Vec<u64> = [a for a in c.leaders.items_view() if a != start && c.index.contains(a)]
+    others.sort_unstable()
+    let leaders: Vec<u64> = [start]
+    for a in others { leaders.push(a) }
+    for a in leaders {
+        let b = g.f.add_block(.Some(core.Addr.at(a)))
+        g.block_of.insert(a, b.raw)
+    }
+    if c.again {
+        let first = core.BlockId { raw: 0 }
+        let _ = g.f.push(first, .Jump, 0, [], core.NO_SOURCE)
+        let target = g.block(start)?
+        g.f.link(first, target)
+    }
+    for first in leaders {
+        let b = g.block(first)?
+        let a = first
+        loop {
+            let Some(i) = c.at(a) else {
+                refuse("internal: no instruction at ${hex(a)}")?
+                break
+            }
+            let lifted = core.Cpu.lift(im, c.insns[i], mut g.f, b)
+            if g.f.ops.len() > MOST_OPERATIONS { refuse("more than $MOST_OPERATIONS operations")? }
+            if g.finish(p, im, c, facts, i, b, lifted)? { break }
+            let next = a.wrapping_add(c.insns[i].length.to_u64())
+            if c.leaders.contains(next) || next == start {
+                let source = source_of(mut g.f, a)
+                let _ = g.f.push(b, .Jump, 0, [], source)
+                let target = g.block(next)?
+                g.f.link(b, target)
+                g.end_of.insert(a, b.raw)
+                break
+            }
+            a = next
+        }
+    }
+    g
+}

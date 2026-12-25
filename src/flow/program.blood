@@ -1,0 +1,256 @@
+namespace flow
+
+// What is looked up about a whole program while following one function, put in order once.
+
+/// What the file and the caller say about where functions and imports are. Addresses are offsets in ordinary memory.
+pub struct Program {
+    /// Every address where a function is known to start, sorted.
+    priv starts: Vec<u64>
+    /// Starts that the symbol table itself calls functions, sorted. These follow the calling convention.
+    priv named: Vec<u64>
+    /// Pieces that a compiler split off a function: they use their parent's registers and stack. (start, size)
+    priv fragments: Vec<(u64, u64)>
+    /// (stub, import), sorted.
+    priv stubs: Vec<(u64, u32)>
+    /// (slot, import), sorted.
+    priv slots: Vec<(u64, u32)>
+    /// Whether the function at an address returns, as far as that has been worked out.
+    priv returns: Map<u64, bool>
+    /// The same as the caller said it.
+    priv said: Map<u64, bool>
+    /// Which imports never return, by their number.
+    priv stopping: Vec<bool>
+    /// The size the symbol table gives a function, where it gives one.
+    priv sizes: Map<u64, u64>
+    /// Registers a function of known keeps beyond the convention.
+    priv kept: Map<u64, Vec<core.Loc>>
+    /// Places in code that the data holds the address of: (the address, where it stands), sorted.
+    priv targets: Vec<(u64, u64)>
+}
+
+/// Whether the compiler split this off another function, by the name compilers give such a piece.
+priv fn is_fragment_name(name: view str) -> bool {
+    let b: [u8] = name
+    let n = b.len()
+    let at: u64 = 0
+    while at + 5 <= n {
+        if b[at] == 46 && b[at + 1] == 99 && b[at + 2] == 111 && b[at + 3] == 108 && b[at + 4] == 100
+            && (at + 5 == n || b[at + 5] == 46) {
+            return true
+        }
+        at += 1
+    }
+    false
+}
+
+priv fn sorted(move v: Vec<u64>) -> Vec<u64> {
+    let v = v
+    v.sort_unstable()
+    v.dedup()
+    v
+}
+
+priv fn by_address(mut v: Vec<(u64, u32)>) {
+    v.sort_unstable_by { (a: (u64, u32), b: (u64, u32)) -> std.Ordering =>
+        match a.0.cmp(b.0) { .Equal => a.1.cmp(b.1), other => other }
+    }
+}
+
+priv fn holds(v: Vec<u64>, x: u64) -> bool { (try v.binary_search(x)) is .Ok(_) }
+
+/// The position of the first number that is at least x.
+priv fn first_from(v: Vec<u64>, x: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if v[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The value beside the first entry with this address.
+priv fn lookup(v: Vec<(u64, u32)>, address: u64) -> Option<u32> {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if v[mid].0 < address { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < v.len() && v[lo].0 == address { .Some(v[lo].1) } else { .None }
+}
+
+/// Put in order what the image and known say. Functions of known with a signature are taken at their word on
+/// whether they return.
+pub fn prepare(im: core.Image, known: core.Known) -> Program {
+    let starts: Vec<u64> = []
+    let named: Vec<u64> = []
+    let fragments: Vec<(u64, u64)> = []
+    let sizes: Map<u64, u64> = Map.new()
+    for s in im.symbols {
+        if s.kind != .Function || s.at.space != core.MEMORY { continue }
+        if is_fragment_name(s.name) {
+            fragments.push((s.at.offset, s.size))
+        } else {
+            starts.push(s.at.offset)
+            named.push(s.at.offset)
+            if s.size > 0 { sizes.insert(s.at.offset, s.size) }
+        }
+    }
+    fragments.sort_unstable_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => a.0.cmp(b.0) }
+    for a in im.listed_starts { if a.space == core.MEMORY { starts.push(a.offset) } }
+    if im.entry is .Some(a) && a.space == core.MEMORY { starts.push(a.offset) }
+    let stopping: Vec<bool> = []
+    for i in 0..im.imports.len() {
+        stopping.push(if core.library(im.imports[i].name) is .Some(f) { f.stops } else { false })
+    }
+    let stubs: Vec<(u64, u32)> = []
+    let slots: Vec<(u64, u32)> = []
+    for i in 0..im.imports.len() {
+        let index = i.to_u32()
+        if im.imports[i].slot is .Some(a) && a.space == core.MEMORY { slots.push((a.offset, index)) }
+        for a in im.imports[i].stubs {
+            if a.space == core.MEMORY {
+                stubs.push((a.offset, index))
+                starts.push(a.offset)
+            }
+        }
+    }
+    for r in im.relocations {
+        if r.at.space != core.MEMORY { continue }
+        // A second slot of an import that already has one stands for it just as well.
+        if r.value is .Import { import, addend }
+            && addend == 0 && r.bytes * 8 == im.arch.pointer_bits.to_u64() && import.to_u64() < im.imports.len() {
+            slots.push((r.at.offset, import))
+        }
+    }
+    by_address(mut stubs)
+    by_address(mut slots)
+    // A fragment is no start of a function, whatever else lists it.
+    let all = sorted(move starts)
+    let starts: Vec<u64> = [a for a in all if !inside_fragment(fragments, a, true)]
+    let p = Program {
+        starts, named: sorted(move named), fragments, stubs, slots, returns: Map.new(), said: Map.new(), stopping,
+        sizes, kept: Map.new(), targets: data_targets(im),
+    }
+    p.tell(known)
+    p
+}
+
+/// Add what known says, as prepare does. What had been worked out about which functions return is forgotten, since
+/// it may rest on what was not yet known.
+pub fn Program.tell(mut p: Program, known: core.Known) {
+    let more: Vec<u64> = []
+    for k in known.functions {
+        if k.at.space != core.MEMORY { continue }
+        more.push(k.at.offset)
+        if k.signature is .Some(s) {
+            p.said.insert(k.at.offset, !s.stops)
+            if !s.kept.is_empty() { p.kept.insert(k.at.offset, s.kept.clone()) }
+            else if p.kept.contains(k.at.offset) { let _ = p.kept.remove(k.at.offset) }
+        }
+    }
+    if more.is_empty() { return }
+    for i in 0..p.starts.len() { more.push(p.starts[i]) }
+    let all = sorted(move more)
+    p.starts = [a for a in all if !inside_fragment(p.fragments, a, true)]
+    p.returns.clear()
+}
+
+/// A copy to work with on its own: nothing done with one is seen by the other.
+pub fn Program.duplicate(p: Program) -> Program {
+    Program {
+        starts: p.starts.clone(), named: p.named.clone(), fragments: p.fragments.clone(), stubs: p.stubs.clone(),
+        slots: p.slots.clone(), returns: p.returns.clone(), said: p.said.clone(), stopping: p.stopping.clone(),
+        sizes: p.sizes.clone(), kept: p.kept.clone(), targets: p.targets.clone(),
+    }
+}
+
+/// The addresses of code that the program holds in its data when it starts: what the loader writes there, and in a
+/// program that cannot move also the words that simply are such an address.
+priv fn data_targets(im: core.Image) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for r in im.relocations {
+        if r.value is .Inside { to } && to.space == core.MEMORY && im.executable(to) {
+            out.push((to.offset, r.at.offset))
+        }
+    }
+    let width = im.arch.pointer_bits.to_u64() / 8
+    if !im.movable && width >= 1 && width <= 8 {
+        for g in 0..im.segments.len() {
+            if im.segments[g].access.execute || im.segments[g].start.space != core.MEMORY { continue }
+            let start = im.segments[g].start.offset
+            // The first aligned word.
+            let k = (width - start % width) % width
+            while k + width <= im.segments[g].bytes.len() {
+                let v: u64 = 0
+                for j in 0..width { v = v | (im.segments[g].bytes[k + j].to_u64() << (8 * j)) }
+                if v != 0 && im.executable(core.Addr.at(v)) { out.push((v, start + k)) }
+                k += width
+            }
+        }
+    }
+    out.sort_unstable_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering =>
+        match a.0.cmp(b.0) { .Equal => a.1.cmp(b.1), other => other }
+    }
+    out.dedup_by { a, b => a.0 == b.0 && a.1 == b.1 }
+    out
+}
+
+/// Where the function at start ends at the latest: by its size if the symbol table gives one, and else where the next
+/// function starts.
+fn Program.extent(p: Program, start: u64) -> u64 {
+    if p.sizes.get_view(start) is .Some(size) { return start.saturating_add(size.to_owned()) }
+    let next = first_from(p.starts, start.saturating_add(1))
+    if next < p.starts.len() { p.starts[next] } else { std.u64.MAX }
+}
+
+/// Whether the data holds the address of a place from start up to end, but for except, anywhere else than at the
+/// places of used, which are sorted.
+fn Program.pointed_into(p: Program, start: u64, end: u64, except: u64, used: Vec<u64>) -> bool {
+    let lo: u64 = 0
+    let hi = p.targets.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if p.targets[mid].0 < start { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < p.targets.len() && p.targets[lo].0 < end {
+        if p.targets[lo].0 != except && !holds(used, p.targets[lo].1) { return true }
+        lo += 1
+    }
+    false
+}
+
+/// Whether the address is the start of a fragment (at_start), or anywhere inside one.
+priv fn inside_fragment(v: Vec<(u64, u64)>, a: u64, at_start: bool) -> bool {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if v[mid].0 <= a { lo = mid + 1 } else { hi = mid }
+    }
+    lo > 0 && (v[lo - 1].0 == a || (!at_start && a - v[lo - 1].0 < v[lo - 1].1))
+}
+
+fn Program.is_start(p: Program, a: u64) -> bool { holds(p.starts, a) }
+
+/// Say that a function starts at a, as found by following the program.
+fn Program.add_start(mut p: Program, a: u64) {
+    let i = first_from(p.starts, a)
+    if (i < p.starts.len() && p.starts[i] == a) || inside_fragment(p.fragments, a, true) { return }
+    let _ = try p.starts.insert(i, a)
+}
+fn Program.is_named(p: Program, a: u64) -> bool { holds(p.named, a) }
+fn Program.is_fragment(p: Program, a: u64) -> bool { inside_fragment(p.fragments, a, true) }
+fn Program.stub(p: Program, a: u64) -> Option<u32> { lookup(p.stubs, a) }
+fn Program.slot(p: Program, a: u64) -> Option<u32> { lookup(p.slots, a) }
+
+/// What memory that cannot change holds at a, if the file says it: a number, or an address that the loader puts there.
+fn Program.constant(_p: Program, im: core.Image, a: u64, bytes: u64) -> Option<u64> {
+    if bytes < 1 || bytes > 8 || im.arch.big_endian { return .None }
+    let at = core.Addr.at(a)
+    if bytes * 8 == im.arch.pointer_bits.to_u64() && im.pointer(at) is .Some(to) {
+        return if to.space == core.MEMORY { .Some(to.offset) } else { .None }
+    }
+    im.constant(at, bytes)
+}

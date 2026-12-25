@@ -1,0 +1,314 @@
+namespace flow
+
+// A function in stage Machine from the code of a program.
+
+/// Rounds of following and looking again.
+priv const MOST_ROUNDS: u64 = 100
+
+/// The function at this address, as blocks in stage Machine. Jumps whose targets are not known stay JumpTo, with a
+/// warning that says why.
+pub fn build(im: core.Image, at: core.Addr, known: core.Known) -> core.Func
+    needs { core.Cpu } fails { core.Refused } {
+    let p = prepare(im, known)
+    build_in(mut p, im, at)?
+}
+
+/// The same with a program that is prepared already, for whoever builds many of its functions. What is learnt about
+/// which functions return is kept in p.
+pub fn build_in(mut p: Program, im: core.Image, at: core.Addr) -> core.Func
+    needs { core.Cpu } fails { core.Refused } {
+    if at.space != core.MEMORY || !im.executable(at) { refuse("there is no code at ${hex(at.offset)}")? }
+    if p.is_fragment(at.offset) {
+        refuse("a piece that the compiler split off another function, and no function of its own")?
+    }
+    let facts = Facts.new()
+    for _ in 0..MOST_ROUNDS {
+        let c = discover(mut p, im, at.offset, facts)?
+        let g = lift_code(p, im, at.offset, facts, c)?
+        if analyse(mut p, im, at.offset, c, mut g, mut facts)? {
+            let Graph { f, .. } = move g
+            return f
+        }
+    }
+    refuse("the control flow of the function does not settle")?
+    core.Func.new(at)
+}
+
+/// Look at what was lifted. True if nothing new was found, and g then holds the finished function.
+priv fn analyse(mut p: Program, im: core.Image, start: u64, c: Code, mut g: Graph, mut facts: Facts) -> bool
+    needs { core.Cpu } fails { core.Refused } {
+    let h = heights(im, g.f)
+    if im.arch.call_pushes > 0 {
+        for b in 0..g.f.blocks.len() {
+            if h.end(im, g.f, b).1 { refuse("writes over its own return address")? }
+        }
+    }
+    if !check_handovers(p, im, c, g, h, mut facts)? { return false }
+    if !name_calls(mut p, im, mut g, h, mut facts) { return false }
+    let solver = Solver { layout: Layout.new(im.arch), start }
+    let solutions: Vec<Solution> = []
+    let settled = true
+    for j in 0..g.jumps.len() {
+        let (site, b) = (g.jumps[j].0, g.jumps[j].1.to_u64())
+        if facts.dropped.get_view(site) is .Some(why) {
+            solutions.push(.Unknown { why: "its table did not hold up when the whole function was seen: $why" })
+            continue
+        }
+        let s = solver.solve(p, im, g, c, h, b)
+        if !record(mut facts, site, s) { settled = false }
+        solutions.push(move s)
+    }
+    if !settled { return false }
+    // Words of the data that are entries of a table are accounted for.
+    let used: Vec<u64> = []
+    for j in 0..solutions.len() {
+        if solutions[j] is .Table { words, .. } { for k in 0..words.len() { used.push(words[k]) } }
+    }
+    let used = sorted(move used)
+    for j in 0..g.jumps.len() {
+        let (site, b) = (g.jumps[j].0, g.jumps[j].1.to_u64())
+        finish_jump(p, im, c, mut g, h, site, b, solutions[j], used)?
+    }
+    true
+}
+
+/// Note what a jump turned out to do, for the next round. True if that is what this round was built on.
+priv fn record(mut facts: Facts, site: u64, s: Solution) -> bool {
+    let found: Option<Table> = match s {
+        .Table { table, .. } => .Some(table.duplicate())
+        .Direct { to } => .Some(Table { values: [], targets: [], other: to })
+        .Import { .. } | .Pointer | .Unknown { .. } => .None
+    }
+    match move found {
+        .Some(t) => {
+            let same = match facts.tables.get_view(site) { .Some(old) => old.equals(t), .None => false }
+            if !same { facts.tables.insert(site, move t) }
+            same
+        }
+        .None => {
+            if !facts.tables.contains(site) { return true }
+            let _ = facts.tables.remove(site)
+            let why: str = if s is .Unknown { why } { why.clone() } else { "it looked like something else" }
+            facts.dropped.insert(site, why)
+            false
+        }
+    }
+}
+
+priv fn sorted_items(s: std.Set<u64>) -> Vec<u64> { sorted([a for a in s.items_view()]) }
+
+/// Every place where the function hands over to another one must have the stack as it was at the start, and the
+/// other one must be a function. False if a place turned out to be none, and the code there is to be followed.
+priv fn check_handovers(p: Program, im: core.Image, c: Code, g: Graph, h: Heights, mut facts: Facts) -> bool
+    needs { core.Cpu } fails { core.Refused } {
+    let sites = sorted_items(c.tails)
+    for a in sorted_items(c.falls) { sites.push(a) }
+    let settled = true
+    for site in sites {
+        let Some(i) = c.at(site) else { continue }
+        let Some(b) = g.end_of.get_view(site) else { continue }
+        let level = h.end(im, g.f, b.to_owned().to_u64()).0 == .Some(0i64)
+        let targets: Vec<u64> = []
+        if c.falls.contains(site) { targets.push(site.wrapping_add(c.insns[i].length.to_u64())) }
+        if c.tails.contains(site) {
+            if c.insns[i].target is .Some(t) {
+                targets.push(t.offset)
+            } else if facts.tables.get_view(site) is .Some(t) {
+                targets.push(t.other)
+            }
+        }
+        for to in targets {
+            if p.stub(to) is .Some(_) {
+                if !level { refuse("jumps to an import at ${hex(site)} with the stack not as it was at the start")? }
+            } else if !level {
+                if c.falls.contains(site) && c.insns[i].flow is .Call {
+                    refuse("runs into the function at ${hex(to)} after a call that may never return")?
+                }
+                if facts.follow.insert(site) { settled = false }
+            } else if !p.is_named(to) && !conventional(im, to) {
+                if facts.follow.insert(site) { settled = false }
+            }
+        }
+    }
+    settled
+}
+
+/// Whether the code at an address takes no more from its caller than a function may: it reads no register that no
+/// argument is passed in before writing it, apart from saving it. A piece split off a function does.
+priv fn conventional(im: core.Image, at: u64) -> bool needs { core.Cpu } {
+    let f = core.Func.new(core.Addr.at(at))
+    let b = f.add_block(.None)
+    let a = at
+    for _ in 0..32u64 {
+        let Some(insn) = fetch(im, a) else { break }
+        let lifted = core.Cpu.lift(im, insn, mut f, b)
+        if lifted != .Next { break }
+        a = a.wrapping_add(insn.length.to_u64())
+    }
+    let written: std.Set<u32> = std.Set.new()
+    for id in 0..f.ops.len() {
+        match f.ops[id].kind {
+            .Get { loc } => {
+                if reads_early(im, loc, written) && !only_saved(f, id) { return false }
+            }
+            .Put { loc } => { for k in 0..loc.bytes() { written.insert(loc.offset + k) } }
+            .Intrinsic { index } => {
+                let i = index.to_u64()
+                for loc in f.intrinsics[i].reads { if reads_early(im, loc, written) { return false } }
+                for loc in f.intrinsics[i].writes { for k in 0..loc.bytes() { written.insert(loc.offset + k) } }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+priv fn reads_early(im: core.Image, loc: core.Loc, written: std.Set<u32>) -> bool {
+    if im.arch.stack.covers(loc) { return false }
+    if im.abi.variadic_count is .Some(v) && v.covers(loc) { return false }
+    let passed = im.abi.integer_args.any { r => r.covers(loc) }
+    if passed || (im.abi.float_args.any { r => r.covers(loc) }) { return false }
+    for k in 0..loc.bytes() { if !written.contains(loc.offset + k) { return true } }
+    false
+}
+
+/// Whether the value that operation read is only stored, or only cancelled against itself.
+priv fn only_saved(f: core.Func, read: u64) -> bool {
+    let from = f.ops[read].kind
+    for user in 0..f.ops.len() {
+        let args = f.ops[user].args.len()
+        for k in 0..args {
+            if f.ops[user].args[k].index() != read { continue }
+            let fine = match f.ops[user].kind {
+                .Store { .. } => k == 1
+                .Binary { op } => (op == .Xor || op == .Subtract) && args == 2
+                    && f.ops[f.ops[user].args[1 - k].index()].kind == from
+                _ => false
+            }
+            if !fine { return false }
+        }
+    }
+    true
+}
+
+/// Calls through a register whose value is plain from the code before them get their callee. False if one of them
+/// turned out never to return.
+priv fn name_calls(mut p: Program, im: core.Image, mut g: Graph, h: Heights, mut facts: Facts) -> bool
+    needs { core.Cpu } {
+    let settled = true
+    let solver = Solver { layout: Layout.new(im.arch), start: 0 }
+    for b in 0..g.f.blocks.len() {
+        let through_value = g.f.blocks[b].ops.any { id =>
+            if g.f.ops[id.index()].kind is .Call { index } { g.f.calls[index.to_u64()].to == .Value } else { false }
+        }
+        if !through_value { continue }
+        let path: Vec<u64> = [b]
+        lengthen(g.f, mut path)
+        let m = Run.new()
+        let _ = solver.walk(p, im, g, h, path, mut m)
+        for k in 0..g.f.blocks[b].ops.len() {
+            let id = g.f.blocks[b].ops[k]
+            let index = match g.f.ops[id.index()].kind { .Call { index } => index.to_u64(), _ => continue }
+            if g.f.calls[index].to != .Value || g.f.ops[id.index()].args.is_empty() { continue }
+            let target = m.arg(g.f, id, 0)
+            let callee: core.Callee = if m.values.term(target).kind is .Import { index: import } {
+                .Import { index: import }
+            } else if m.values.number(target) is .Some(a) && im.executable(core.Addr.at(a)) {
+                function_at(p, a)
+            } else {
+                continue
+            }
+            g.f.calls[index].to = callee
+            g.f.calls[index].preserved = preserved_by(p, im, callee)
+            g.f.ops[id.index()].args.clear()
+            let stops_there = k + 1 < g.f.blocks[b].ops.len()
+                && g.f.ops[g.f.blocks[b].ops[k + 1].index()].kind == .Stop
+            let source = g.f.ops[id.index()].source.raw.to_u64()
+            if !stops_there && p.never(im, callee) && !g.f.sources[source].is_empty() {
+                if facts.ends.insert(g.f.sources[source][0].offset) { settled = false }
+            }
+        }
+    }
+    settled
+}
+
+/// Take an operation out of its block.
+priv fn remove_op(mut f: core.Func, block: u64, id: core.OpId) {
+    f.blocks[block].ops.retain { x => x != id }
+    f.ops[id.index()].kind = .Dead
+    f.ops[id.index()].args.clear()
+}
+
+priv fn finish_jump(p: Program, im: core.Image, c: Code, mut g: Graph, h: Heights, site: u64, b: u64, s: Solution,
+    used: Vec<u64>)
+    fails { core.Refused } {
+    let count = g.f.blocks[b].ops.len()
+    let jump = g.f.blocks[b].ops[count - 1]
+    let source = g.f.ops[jump.index()].source
+    let block = core.BlockId { raw: b.to_u32() }
+    let level = h.end(im, g.f, b).0 == .Some(0i64)
+    match s {
+        .Table { table, source: from, .. } => {
+            let value: core.OpId = match from {
+                .Made { op } => core.OpId { raw: op }
+                .Held { loc } => g.f.push(block, .Get { loc }, loc.bits, [], source)
+            }
+            let index = g.f.switches.len().to_u32()
+            g.f.switches.push(table.values.clone())
+            let _ = g.f.push(block, .Switch { index }, 0, [value], source)
+            remove_op(mut g.f, b, jump)
+        }
+        .Direct { to } => {
+            if c.tails.contains(site) {
+                remove_op(mut g.f, b, jump)
+                call_and_return(mut g.f, p, im, block, function_at(p, to), .None, source)
+            } else {
+                g.f.ops[jump.index()].kind = .Jump
+                g.f.ops[jump.index()].args.clear()
+            }
+        }
+        .Import { index } => {
+            if !level { refuse("jumps to an import at ${hex(site)} with the stack not as it was at the start")? }
+            remove_op(mut g.f, b, jump)
+            call_and_return(mut g.f, p, im, block, .Import { index }, .None, source)
+        }
+        .Pointer => {
+            if level && !jumps_within(p, g.f, used) {
+                let target = g.f.ops[jump.index()].args[0]
+                remove_op(mut g.f, b, jump)
+                call_and_return(mut g.f, p, im, block, .Value, .Some(target), source)
+            } else {
+                unknown_jump(mut g.f, site, "it is not the end of the function and no jump table")
+            }
+        }
+        .Unknown { why } => { unknown_jump(mut g.f, site, why) }
+    }
+}
+
+priv fn unknown_jump(mut f: core.Func, site: u64, why: view str) {
+    f.warnings.push(core.Warning {
+        at: core.Addr.at(site)
+        text: "the targets of the jump at ${hex(site)} are not known: $why"
+    })
+}
+
+/// Whether the function or the data holds the address of a place inside the function: a sign of jumps to computed
+/// places. used are the places of the data that are entries of this function's tables.
+priv fn jumps_within(p: Program, f: core.Func, used: Vec<u64>) -> bool {
+    let entry = f.entry.offset
+    // Places only such a jump reaches are not followed, so the whole stretch that the function can take up counts.
+    if p.pointed_into(entry, p.extent(entry), entry, used) { return true }
+    for r in f.ranges {
+        if p.pointed_into(r.start.offset, r.start.offset + r.size, entry, used) { return true }
+    }
+    for i in 0..f.ops.len() {
+        let value: u64 = match f.ops[i].kind {
+            .Const { value } => if f.ops[i].bits == 64 { value } else { continue },
+            .Global { at } => at.offset
+            _ => continue
+        }
+        let a = core.Addr.at(value)
+        if a != f.entry && (f.ranges.any { r => r.holds(a) }) { return true }
+    }
+    false
+}

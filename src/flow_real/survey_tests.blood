@@ -1,0 +1,106 @@
+namespace flow_real
+
+// Every function of compiled programs, built and checked: how many come out, and why the others do not.
+
+struct Tally {
+    functions: u64
+    built: u64
+    /// Built, with a jump whose targets are not known.
+    open: u64
+    switches: u64
+    reasons: Map<str, u64>
+    /// What the checker found wrong, with where.
+    broken: Vec<str>
+    /// One place for each reason.
+    where_: Map<str, str>
+}
+
+fn Tally.new() -> Tally {
+    Tally { functions: 0, built: 0, open: 0, switches: 0, reasons: Map.new(), broken: [], where_: Map.new() }
+}
+
+fn Tally.count(mut t: Tally, reason: str, at: str) {
+    let n: u64 = 0
+    if t.reasons.get_view(reason) is .Some(v) { n = v.to_owned() }
+    t.reasons.insert(reason.clone(), n + 1)
+    if !t.where_.contains(reason) { t.where_.insert(reason.clone(), at.clone()) }
+}
+
+/// The reason without the numbers in it, so that alike ones add up.
+fn without_numbers(s: str) -> str {
+    let out = ""
+    let digits = false
+    let text: [u8] = s
+    for c in text {
+        let digit = c >= '0' && c <= '9'
+        if digits && (digit || c == 'x' || (c >= 'a' && c <= 'f')) { continue }
+        digits = digit
+        out.push_byte(if digit { '#' } else { c })
+    }
+    out
+}
+
+fn build_all(mut t: Tally, im: core.Image, name: str) needs { core.Cpu } {
+    let found = flow.functions(im)
+    let p = flow.prepare(im, core.Known.none())
+    for fun in found {
+        t.functions += 1
+        let at = "$name ${fun.name} at ${fun.at.offset}"
+        match try flow.build_in(mut p, im, fun.at) {
+            .Ok(f) => {
+                t.built += 1
+                t.switches += f.switches.len()
+                if !f.warnings.is_empty() {
+                    t.open += 1
+                    t.count("warning: ${without_numbers(f.warnings[0].text)}", at)
+                }
+                let wrong = core.verify(f, im.arch)
+                if !wrong.is_empty() { t.broken.push("$at: ${wrong[0]}") }
+            }
+            .Err(e) => { t.count(without_numbers(e.reason), at) }
+        }
+    }
+}
+
+fn Tally.show(t: Tally, title: str) needs { std.sys.Stdio } {
+    let head = "$title: ${t.functions} functions, ${t.built} built, ${t.open} with a jump left open"
+    std.sys.Stdio.eprintln("$head; ${t.switches} switches; ${t.broken.len()} fail the check")
+    let order: Vec<(u64, str)> = []
+    for reason in t.reasons.keys_view() {
+        if t.reasons.get_view(reason) is .Some(n) { order.push((n.to_owned(), reason.clone())) }
+    }
+    order.sort_unstable_by { (a: (u64, str), b: (u64, str)) -> std.Ordering =>
+        if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) }
+    }
+    for e in order {
+        let place: str = if t.where_.get_view(e.1) is .Some(w) { w.to_owned() } else { "" }
+        std.sys.Stdio.eprintln("  ${e.0}  ${e.1}   (first: $place)")
+    }
+    for k in 0..std.num.min(t.broken.len(), 10) { std.sys.Stdio.eprintln("  check: ${t.broken[k]}") }
+}
+
+test "every function of the sample programs passes the check or says why it cannot be built" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, x86.Zx,
+        x86.Cpu } {
+        // A folder of this run's own, so that runs side by side do not meet. It stays behind if the test fails.
+        let dir = std.r#test.TempDir.with_prefix("flow_real-")?.keep()
+        let broken: u64 = 0
+        for compiler in ["gcc", "clang"] {
+            for level in ["-O0", "-O2"] {
+                let t = Tally.new()
+                for program in ["basic", "switches"] {
+                    let out = "$dir/$program-$compiler$level"
+                    let source = "flow_real/programs/$program.c"
+                    std.test.assert_eq("compiles", compile(compiler, source, out, [level.clone()]), true)
+                    let file = std.sys.Fs.read(out)?
+                    let im = elf.load(file)?
+                    build_all(mut t, im, "$program")
+                }
+                t.show("$compiler $level")
+                broken += t.broken.len()
+            }
+        }
+        std.test.assert_eq("broken", broken, 0u64)
+        let _ = run("rm", ["-rf", dir.clone()])
+    }
+}

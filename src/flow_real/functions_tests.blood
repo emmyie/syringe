@@ -1,0 +1,82 @@
+namespace flow_real
+
+// The functions found in a stripped program against the symbol table it had before.
+
+struct Match {
+    /// Function symbols in code, without the pieces split off others.
+    named: u64
+    missed: Vec<str>
+    /// Found but not named, stubs left out: how many of them are guesses.
+    extra: Vec<str>
+    guessed: u64
+}
+
+fn is_piece(name: view str) -> bool {
+    let b: [u8] = name
+    for i in 0..b.len() {
+        if b[i] == '.' && i + 4 < b.len() && b[i + 1] == 'c' && b[i + 2] == 'o' && b[i + 3] == 'l' && b[i + 4] == 'd' {
+            return true
+        }
+    }
+    false
+}
+
+fn compare_functions(truth: core.Image, found: Vec<flow.Found>) -> Match {
+    let m = Match { named: 0, missed: [], extra: [], guessed: 0 }
+    let at: Map<u64, str> = Map.new()
+    for i in 0..truth.symbols.len() {
+        if truth.symbols[i].kind != .Function || !truth.executable(truth.symbols[i].at) { continue }
+        if is_piece(truth.symbols[i].name) { continue }
+        at.insert(truth.symbols[i].at.offset, truth.symbols[i].name.clone())
+    }
+    m.named = at.len()
+    let got: std.Set<u64> = std.Set.new()
+    for i in 0..found.len() {
+        let a = found[i].at.offset
+        let _ = got.insert(a)
+        if found[i].from.stub || at.contains(a) { continue }
+        if found[i].guess { m.guessed += 1 }
+        let why = found[i].from
+        m.extra.push("$a ${found[i].name} $why")
+    }
+    for a in at.keys_view() {
+        if got.contains(a) { continue }
+        if at.get_view(a) is .Some(name) { m.missed.push("${name.clone()} at $a") }
+    }
+    m.missed.sort_unstable()
+    m
+}
+
+fn show_match(m: Match, title: str) needs { std.sys.Stdio } {
+    let head = "$title: ${m.named} named, ${m.missed.len()} missed, ${m.extra.len()} more than named"
+    std.sys.Stdio.eprintln("$head (${m.guessed} of them guesses)")
+    for k in 0..std.num.min(m.missed.len(), 6) { std.sys.Stdio.eprintln("  missed ${m.missed[k]}") }
+    for k in 0..std.num.min(m.extra.len(), 4) { std.sys.Stdio.eprintln("  more ${m.extra[k]}") }
+}
+
+test "stripped programs: the functions that the symbol table named are found again" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, x86.Zx,
+        x86.Cpu } {
+        // A folder of this run's own, so that runs side by side do not meet. It stays behind if the test fails.
+        let dir = std.r#test.TempDir.with_prefix("flow_real-")?.keep()
+        let missed: u64 = 0
+        for compiler in ["gcc", "clang"] {
+            for level in ["-O0", "-O2"] {
+                for program in ["basic", "switches", "tables", "goto"] {
+                    let out = "$dir/f-$program-$compiler$level"
+                    let source = "flow_real/programs/$program.c"
+                    std.test.assert_eq("compiles", compile(compiler, source, out, [level.clone()]), true)
+                    std.test.assert_eq("strips", run("strip", ["-o", "$out.s", out.clone()]) is .Some(_), true)
+                    let truth = elf.load(std.sys.Fs.read(out)?)?
+                    let stripped = elf.load(std.sys.Fs.read("$out.s")?)?
+                    std.test.assert_eq("no symbols left", stripped.symbols.any { s => s.kind == .Function }, false)
+                    let m = compare_functions(truth, flow.functions(stripped))
+                    show_match(m, "$compiler $level $program")
+                    missed += m.missed.len()
+                }
+            }
+        }
+        std.test.assert_eq("missed", missed, 0u64)
+        let _ = run("rm", ["-rf", dir.clone()])
+    }
+}

@@ -1,0 +1,336 @@
+namespace flow
+
+// Which functions a program has, and why each is thought to be one.
+
+/// Why an address is taken for the start of a function.
+@derive(Copy, Eq, Show)
+pub struct Origins {
+    /// The symbol table says so.
+    symbol: bool = false
+    /// The symbol is visible to other programs.
+    global: bool = false
+    /// The file lists it, as in its tables for unwinding.
+    listed: bool = false
+    /// Where the program starts.
+    entry: bool = false
+    /// A piece of code that leads to an import.
+    stub: bool = false
+    /// The loader calls it: it stands in a table of constructors or destructors.
+    loaded: bool = false
+    /// A function that was found calls it.
+    called: bool = false
+    /// The C library's start function is given it as main.
+    main: bool = false
+    /// Only its address is taken somewhere. A guess.
+    pointer: bool = false
+    /// Another function jumps there from the far side of a third one. A guess.
+    jumped: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Found {
+    at: core.Addr
+    /// Empty if nothing gives it one.
+    name: str
+    /// In bytes, from the symbol table, or else how far its code reaches from its start without a gap. 0 if unknown.
+    size: u64
+    from: Origins
+    /// Nothing but a guess says that this is a function.
+    guess: bool
+}
+
+/// What is being collected.
+struct Search_ {
+    found: Vec<Found>
+    at: Map<u64, u32>
+    work: Vec<u32>
+    /// Addresses of code that instructions and data name, for guessing afterwards.
+    pointers: Vec<u64>
+    /// The stretches of code that belong to some function.
+    spans: Vec<(u64, u64)>
+    /// Jumps to what is not known to be a function: (start of the function that jumps, target).
+    jumps: Vec<(u64, u64)>
+    /// Starts of functions that jump to places that are not known.
+    open: Vec<u64>
+}
+
+fn Search_.add(mut s: Search_, a: u64, guess: bool) -> u64 {
+    if s.at.get_view(a) is .Some(i) {
+        let i = i.to_owned().to_u64()
+        if !guess { s.found[i].guess = false }
+        return i
+    }
+    let i = s.found.len()
+    s.found.push(Found { at: core.Addr.at(a), name: "", size: 0, from: Origins {}, guess })
+    s.at.insert(a, i.to_u32())
+    s.work.push(i.to_u32())
+    i
+}
+
+/// Symbols, what the file lists, the entry, imports' stubs and the loader's tables.
+fn Search_.seed(mut s: Search_, p: Program, im: core.Image) {
+    let order: Vec<u64> = [i for i in 0..im.symbols.len() if im.symbols[i].kind == .Function]
+    // Of several names for one place, a global one wins, then the one that sorts first.
+    order.sort_unstable_by { (a: u64, b: u64) -> std.Ordering =>
+        let x = im.symbols[a].at
+        let y = im.symbols[b].at
+        if x != y { x.offset.cmp(y.offset) }
+        else if im.symbols[a].global != im.symbols[b].global { if im.symbols[a].global { .Less } else { .Greater } }
+        else { im.symbols[a].name.cmp(im.symbols[b].name) }
+    }
+    for k in order {
+        let at = im.symbols[k].at
+        if at.space != core.MEMORY || !im.executable(at) || p.is_fragment(at.offset) { continue }
+        let i = s.add(at.offset, false)
+        s.found[i].from.symbol = true
+        if im.symbols[k].global { s.found[i].from.global = true }
+        if s.found[i].name.is_empty() {
+            s.found[i].name = im.symbols[k].name.clone()
+            s.found[i].size = im.symbols[k].size
+        }
+    }
+    for a in im.listed_starts {
+        if a.space != core.MEMORY || !im.executable(a) || inside_fragment(p.fragments, a.offset, true) { continue }
+        let i = s.add(a.offset, false)
+        s.found[i].from.listed = true
+    }
+    if im.entry is .Some(a) && a.space == core.MEMORY && im.executable(a) {
+        let i = s.add(a.offset, false)
+        s.found[i].from.entry = true
+    }
+    for n in 0..im.imports.len() {
+        for a in im.imports[n].stubs {
+            if a.space != core.MEMORY || !im.executable(a) { continue }
+            let i = s.add(a.offset, false)
+            s.found[i].from.stub = true
+            if s.found[i].name.is_empty() { s.found[i].name = im.imports[n].name.clone() }
+        }
+    }
+    s.seed_tables(im)
+}
+
+fn Search_.seed_tables(mut s: Search_, im: core.Image) {
+    let width = im.arch.pointer_bits.to_u64() / 8
+    for section in im.sections {
+        let name: view str = section.name
+        if !(name == ".init_array" || name == ".fini_array" || name == ".preinit_array") { continue }
+        if section.range.start.space != core.MEMORY { continue }
+        let count = std.num.min(section.range.size / std.num.max(width, 1), 100_000)
+        for k in 0..count {
+            let Some(at) = section.range.start.plus(k * width) else { break }
+            let Some(value) = word(im, at.offset, width) else { break }
+            if !im.executable(core.Addr.at(value)) { continue }
+            let i = s.add(value, false)
+            s.found[i].from.loaded = true
+        }
+    }
+}
+
+/// A little-endian number in the image, as the program finds it.
+fn word(im: core.Image, a: u64, width: u64) -> Option<u64> {
+    let bytes = im.read(core.Addr.at(a), width)
+    if bytes.len() != width || width > 8 { return .None }
+    let v: u64 = 0
+    for k in 0..width { v = v | (bytes[k].to_u64() << (8 * k)) }
+    .Some(v)
+}
+
+/// Walk the function at position i of the list and take note of what it calls and names.
+fn Search_.visit(mut s: Search_, mut p: Program, im: core.Image, i: u64) needs { core.Cpu } {
+    let start = s.found[i].at.offset
+    let guess = s.found[i].guess
+    let walked = walk(mut p, im, start)
+    if walked.open { s.open.push(start) }
+    let own: Vec<(u64, u64)> = []
+    let calls: Vec<u64> = []
+    for insn in move walked.insns {
+        let a = insn.at.offset
+        let end = a.wrapping_add(insn.length.to_u64())
+        s.spans.push((a, end))
+        own.push((a, end))
+        if insn.target is .Some(t) && t.space == core.MEMORY {
+            if insn.flow == .Call { calls.push(t.offset) }
+            if insn.flow == .Jump { s.jumps.push((start, t.offset)) }
+        }
+        for o in insn.operands {
+            if named_address(im, insn, o) is .Some(n) && im.executable(core.Addr.at(n.0)) { s.pointers.push(n.0) }
+        }
+    }
+    calls.sort_unstable()
+    calls.dedup()
+    for t in calls {
+        if p.stub(t) is .Some(_) || p.is_fragment(t) || fetch(im, t) is .None { continue }
+        let k = s.add(t, guess)
+        s.found[k].from.called = true
+    }
+    if s.found[i].size == 0 {
+        for r in merged(move own) { if r.0 == start { s.found[i].size = r.1 - r.0 } }
+    }
+}
+
+/// The C library's start function gets main as its first argument.
+fn find_main(mut p: Program, im: core.Image, entry: u64) -> Option<u64> needs { core.Cpu } {
+    let f = match try build_in(mut p, im, core.Addr.at(entry)) { .Ok(f) => f, .Err(_) => return .None }
+    if im.abi.integer_args.is_empty() { return .None }
+    for b in 0..f.blocks.len() {
+        for k in 0..f.blocks[b].ops.len() {
+            let id = f.blocks[b].ops[k]
+            let index = match f.ops[id.index()].kind { .Call { index } => index.to_u64(), _ => continue }
+            if !is_libc_start(p, im, f.calls[index].to) { continue }
+            let path: Vec<u64> = [b]
+            lengthen(f, mut path)
+            let m = Run.new()
+            let layout = Layout.new(im.arch)
+            let n = path.len()
+            while n > 0 {
+                n -= 1
+                for op in f.blocks[path[n]].ops {
+                    if op == id { break }
+                    m.step(p, im, layout, f, op)
+                }
+            }
+            let node = m.get(layout, im.abi.integer_args[0])
+            let value = m.values.number(node)
+            return match value {
+                .Some(a) => if im.executable(core.Addr.at(a)) { .Some(a) } else { .None },
+                .None => .None
+            }
+        }
+    }
+    .None
+}
+
+fn is_libc_start(p: Program, im: core.Image, to: core.Callee) -> bool {
+    match to {
+        .Import { index } => {
+            let n = index.to_u64()
+            n < im.imports.len() && im.imports[n].name == "__libc_start_main"
+        }
+        .Function { at } => im.symbols.any { s => s.at == at && s.name == "__libc_start_main" },
+        .Value => false
+    }
+}
+
+/// Every function start of the program, in address order.
+pub fn functions(im: core.Image) -> Vec<Found> needs { core.Cpu } {
+    let p = prepare(im, core.Known.none())
+    let s = Search_ { found: [], at: Map.new(), work: [], pointers: [], spans: [], jumps: [], open: [] }
+    s.seed(p, im)
+    if im.entry is .Some(a) && a.space == core.MEMORY && find_main(mut p, im, a.offset) is .Some(main) {
+        let i = s.add(main, false)
+        s.found[i].from.main = true
+        if s.found[i].name.is_empty() { s.found[i].name = "main" }
+    }
+    s.drain(mut p, im)
+    s.guess_jumped(mut p, im)
+    s.guess(mut p, im)
+    let out = std.mem.take(mut s.found)
+    out.sort_unstable_by { (a: Found, b: Found) -> std.Ordering => a.at.offset.cmp(b.at.offset) }
+    out
+}
+
+fn Search_.drain(mut s: Search_, mut p: Program, im: core.Image) needs { core.Cpu } {
+    let next: u64 = 0
+    while next < s.work.len() {
+        s.visit(mut p, im, s.work[next].to_u64())
+        next += 1
+    }
+    s.work.clear()
+}
+
+/// A jump that passes over the start of another function leads to a function and not to a part of the one it is in:
+/// how the last thing one does is often a jump to a neighbour that nothing calls.
+fn Search_.guess_jumped(mut s: Search_, mut p: Program, im: core.Image) needs { core.Cpu } {
+    let starts = s.starts()
+    for j in std.mem.take(mut s.jumps) {
+        let (from, to) = j
+        if s.at.contains(to) || p.is_fragment(to) || !im.executable(core.Addr.at(to)) { continue }
+        let between = first_from(starts, std.num.min(from, to) + 1)
+        if between >= starts.len() || starts[between] >= std.num.max(from, to) || !conventional(im, to) { continue }
+        let i = s.add(to, true)
+        s.found[i].from.jumped = true
+        s.drain(mut p, im)
+    }
+}
+
+/// The starts found so far, sorted.
+fn Search_.starts(s: Search_) -> Vec<u64> { sorted([f.at.offset for f in s.found]) }
+
+/// Addresses of code that are only named: functions, unless they lie inside code that is already accounted for.
+fn Search_.guess(mut s: Search_, mut p: Program, im: core.Image) needs { core.Cpu } {
+    for r in im.relocations {
+        if r.value is .Inside { to } && to.space == core.MEMORY && im.executable(to) { s.pointers.push(to.offset) }
+    }
+    if !im.movable { s.data_words(im) }
+    let pointers = std.mem.take(mut s.pointers)
+    pointers.sort_unstable()
+    pointers.dedup()
+    let covered = merged(s.spans.clone())
+    // Where a function jumps to places that are not known, what the data names up to the next function may be them.
+    let starts = s.starts()
+    let open: Vec<(u64, u64)> = []
+    for from in s.open {
+        let next = first_from(starts, from + 1)
+        open.push((from + 1, if next < starts.len() { starts[next] } else { std.u64.MAX }))
+    }
+    let open = merged(move open)
+    let align = std.num.max(im.arch.code_align, 1).to_u64()
+    for a in pointers {
+        if a % align != 0 || s.at.contains(a) || inside(covered, a) || inside(open, a) || p.is_fragment(a)
+            || !in_code(im, a) || fetch(im, a) is .None {
+            continue
+        }
+        let i = s.add(a, true)
+        s.found[i].from.pointer = true
+        s.drain(mut p, im)
+    }
+}
+
+/// Whether the address is in a section of code, where the file has sections. A segment that may be run can also
+/// hold the file's headers and constants.
+fn in_code(im: core.Image, a: u64) -> bool {
+    let at = core.Addr.at(a)
+    if !(im.sections.any { s => s.access.execute }) { return true }
+    im.sections.any { s => s.access.execute && s.range.holds(at) }
+}
+
+/// Words of data that hold the address of code: how a program that cannot move keeps function pointers.
+fn Search_.data_words(mut s: Search_, im: core.Image) {
+    let width = im.arch.pointer_bits.to_u64() / 8
+    if width == 0 { return }
+    for g in 0..im.segments.len() {
+        if im.segments[g].access.execute || im.segments[g].start.space != core.MEMORY { continue }
+        let count = im.segments[g].bytes.len() / width
+        for k in 0..count {
+            let v: u64 = 0
+            for j in 0..std.num.min(width, 8) { v = v | (im.segments[g].bytes[k * width + j].to_u64() << (8 * j)) }
+            if v != 0 && im.executable(core.Addr.at(v)) { s.pointers.push(v) }
+        }
+    }
+}
+
+/// Stretches in order, joined where they touch.
+fn merged(move spans: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let spans = spans
+    spans.sort_unstable_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => a.0.cmp(b.0) }
+    let out: Vec<(u64, u64)> = []
+    for s in spans {
+        let n = out.len()
+        if n > 0 && s.0 <= out[n - 1].1 {
+            if s.1 > out[n - 1].1 { out[n - 1].1 = s.1 }
+        } else {
+            out.push(s)
+        }
+    }
+    out
+}
+
+fn inside(spans: Vec<(u64, u64)>, a: u64) -> bool {
+    let lo: u64 = 0
+    let hi = spans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if spans[mid].0 <= a { lo = mid + 1 } else { hi = mid }
+    }
+    lo > 0 && a < spans[lo - 1].1
+}

@@ -1,0 +1,33 @@
+namespace flow_real
+
+test "a jump through a table of places in the data is not taken for the end of the function" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, x86.Zx,
+        x86.Cpu } {
+        // A folder of this run's own, so that runs side by side do not meet. It stays behind if the test fails.
+        let dir = std.r#test.TempDir.with_prefix("flow_real-")?.keep()
+        for compiler in ["gcc", "clang"] {
+            for movable in [true, false] {
+                let flags: Vec<str> = ["-O2"]
+                flags.push(if movable { "-fpie" } else { "-fno-pie" })
+                flags.push(if movable { "-pie" } else { "-no-pie" })
+                let out = "$dir/goto-$compiler-${if movable { 1u64 } else { 0 }}"
+                std.test.assert_eq("compiles", compile(compiler, "flow_real/programs/goto.c", out, flags), true)
+                std.test.assert_eq("runs", run(out, []) is .Some(_), true)
+                let file = std.sys.Fs.read(out)?
+                let im = elf.load(file)?
+                let Some(at) = address_of(im, "run") else {
+                    std.test.assert_eq("run is there", false, true)
+                    continue
+                }
+                let f = flow.build(im, at, core.Known.none())?
+                let name = "$compiler ${if movable { "pie" } else { "fixed" }}"
+                std.test.assert_eq("$name verifies", core.verify(f, im.arch).len(), 0u64)
+                let calls: u64 = 0
+                for i in 0..f.calls.len() { if f.calls[i].to == .Value { calls += 1 } }
+                std.test.assert_eq("$name: no call to a computed place", calls, 0u64)
+                std.test.assert_eq("$name: says what it does not know", f.warnings.is_empty(), false)
+            }
+        }
+        let _ = run("rm", ["-rf", dir.clone()])
+    }
+}

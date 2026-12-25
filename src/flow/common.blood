@@ -1,0 +1,61 @@
+namespace flow
+
+/// An address as people read it.
+priv fn hex(v: u64) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out: Vec<u8> = []
+    let rest = v
+    loop {
+        out.push(digits[rest & 15])
+        rest = rest >> 4
+        if rest == 0 { break }
+    }
+    out.reverse()
+    let s = "0x"
+    for b in out { s.push_byte(b) }
+    s
+}
+
+priv fn refuse(move reason: str) -> () fails { core.Refused } { fail core.Refused { reason: move reason } }
+
+/// The instruction at an address that the program is about to run.
+priv fn fetch(im: core.Image, a: u64) -> Option<core.Insn> needs { core.Cpu } {
+    let at = core.Addr.at(a)
+    if !im.executable(at) { return .None }
+    match core.Cpu.decode(im, at) {
+        .Ok(insn) => if insn.length == 0 { .None } else { .Some(insn) },
+        .Err(_) => .None
+    }
+}
+
+/// The address a call or jump reads its target from, if the instruction says it.
+priv fn fixed_slot(insn: core.Insn) -> Option<u64> {
+    for o in insn.operands {
+        if o.value is .Memory { address }
+            && address.fixed && address.base is .None && address.index is .None && !address.address_only
+            && address.space == core.MEMORY {
+            return .Some(address.displacement)
+        }
+    }
+    .None
+}
+
+/// Who a call or jump goes to, as far as the instruction alone says it.
+priv fn callee_of(p: Program, im: core.Image, insn: core.Insn) -> core.Callee {
+    if insn.target is .Some(t) {
+        if t.space == core.MEMORY && p.stub(t.offset) is .Some(index) { return .Import { index } }
+        return .Function { at: t }
+    }
+    let Some(slot) = fixed_slot(insn) else { return .Value }
+    callee_through(p, im, slot)
+}
+
+/// Who is called through the pointer at this address.
+priv fn callee_through(p: Program, im: core.Image, slot: u64) -> core.Callee {
+    if p.slot(slot) is .Some(index) { return .Import { index } }
+    let width = im.arch.pointer_bits.to_u64() / 8
+    if p.constant(im, slot, width) is .Some(a) && im.executable(core.Addr.at(a)) {
+        return .Function { at: core.Addr.at(a) }
+    }
+    .Value
+}

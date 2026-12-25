@@ -1,0 +1,346 @@
+namespace flow
+
+// A made-up processor for the tests, which shows that nothing here depends on a real one. Eight registers of 64 bits
+// (the last is the stack pointer), a call pushes nothing, and each instruction is an opcode byte and its operands:
+// registers are a byte each, numbers four bytes, and jumps are relative to the next instruction.
+
+priv const NOP: u8 = 1
+priv const SET: u8 = 2
+priv const ADD: u8 = 3
+priv const JMP: u8 = 4
+priv const JZ: u8 = 5
+priv const RET: u8 = 6
+priv const CALL: u8 = 7
+priv const JMPR: u8 = 8
+priv const CALLM: u8 = 9
+priv const JA: u8 = 10
+priv const LDX: u8 = 11
+priv const HALT: u8 = 12
+priv const JMPM: u8 = 13
+priv const STF: u8 = 14
+priv const LDF: u8 = 15
+priv const ADDR: u8 = 16
+priv const SUBSP: u8 = 17
+priv const ADDSP: u8 = 18
+priv const LDB: u8 = 19
+/// Three registers: where to, the value, how many.
+priv const FILL: u8 = 20
+
+priv const CODE: u64 = 0x1000
+priv const DATA: u64 = 0x10_0000
+priv const STACK: u8 = 7
+
+priv fn reg(n: u8) -> core.Loc { core.Loc { offset: 8 * (n & 7).to_u32(), bits: 64 } }
+
+/// How many bytes an instruction has: 0 for no instruction.
+priv fn length_of(op: u8) -> u64 {
+    match op {
+        1 | 6 | 12 => 1,
+        2 | 3 | 5 => 6,
+        4 | 7 | 9 | 13 => 5,
+        8 | 17 | 18 => 2,
+        10 => 10,
+        11 | 19 => 7,
+        20 => 4,
+        14 | 15 | 16 => 3,
+        _ => 0
+    }
+}
+
+priv fn number(b: Vec<u8>, at: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..4u64 { v = v | (b[at + k].to_u64() << (8 * k)) }
+    v
+}
+
+priv fn signed(v: u64) -> u64 { if v >= 0x8000_0000 { v | 0xffff_ffff_0000_0000 } else { v } }
+
+priv fn toy_decode(im: core.Image, at: core.Addr) -> Result<core.Insn, core.DecodeError> {
+    let b = im.read(at, 10)
+    if b.is_empty() { return .Err(.Truncated) }
+    let length = length_of(b[0])
+    if length == 0 { return .Err(.Invalid) }
+    if b.len() < length { return .Err(.Truncated) }
+    let next = at.offset.wrapping_add(length)
+    let operands: Vec<core.Operand> = []
+    let flow: core.Flow = match b[0] {
+        4 | 8 | 13 => .Jump,
+        5 | 10 => .Branch,
+        7 | 9 => .Call,
+        6 => .Return,
+        12 => .Stop,
+        _ => .Next
+    }
+    let target: Option<core.Addr> = match b[0] {
+        4 => .Some(core.Addr.at(next.wrapping_add(signed(number(b, 1))))),
+        5 => .Some(core.Addr.at(next.wrapping_add(signed(number(b, 2))))),
+        10 => .Some(core.Addr.at(next.wrapping_add(signed(number(b, 6))))),
+        7 => .Some(core.Addr.at(number(b, 1))),
+        _ => .None
+    }
+    if b[0] == CALLM || b[0] == JMPM { operands.push(memory(number(b, 1), .None)) }
+    if b[0] == LDX || b[0] == LDB { operands.push(memory(number(b, 3), .Some(reg(b[2])))) }
+    .Ok(core.Insn {
+        at, length: length.to_u8(), op: b[0].to_u16(), operands, flow, target,
+        operand_bits: 64, address_bits: 64, prefixes: core.Prefixes {}
+    })
+}
+
+priv fn memory(address: u64, index: Option<core.Loc>) -> core.Operand {
+    core.Operand {
+        value: .Memory {
+            address: core.MemoryOperand {
+                space: core.MEMORY, base: .None, index, scale: 1, displacement: address, fixed: true,
+                address_only: false
+            }
+        }
+        bits: 64, use: core.Use { read: true }, hidden: false
+    }
+}
+
+/// Where the operations of one instruction go.
+struct Lift_ { block: core.BlockId, source: core.SourceId }
+
+fn Lift_.get(l: Lift_, mut f: core.Func, n: u8) -> core.OpId {
+    f.push(l.block, .Get { loc: reg(n) }, 64, [], l.source)
+}
+
+fn Lift_.put(l: Lift_, mut f: core.Func, n: u8, value: core.OpId) {
+    let _ = f.push(l.block, .Put { loc: reg(n) }, 0, [value], l.source)
+}
+
+fn Lift_.value(l: Lift_, mut f: core.Func, v: u64) -> core.OpId {
+    f.push(l.block, .Const { value: v }, 64, [], l.source)
+}
+
+fn Lift_.binary(l: Lift_, mut f: core.Func, op: core.Binary, a: core.OpId, b: core.OpId) -> core.OpId {
+    f.push(l.block, .Binary { op }, 64, [a, b], l.source)
+}
+
+fn Lift_.load(l: Lift_, mut f: core.Func, at: core.OpId, bits: u16) -> core.OpId {
+    f.push(l.block, .Load { space: core.MEMORY }, bits, [at], l.source)
+}
+
+fn Lift_.call(l: Lift_, mut f: core.Func, im: core.Image, to: core.Callee, move args: Vec<core.OpId>)
+    -> core.Lifted {
+    let index = f.calls.len().to_u32()
+    f.calls.push(core.Call { to, signature: .None, preserved: im.abi.preserved.clone(), extra: 0 })
+    let _ = f.push(l.block, .Call { index }, 0, move args, l.source)
+    .Call { index }
+}
+
+/// The address base + index * 8, or with a scale of 1.
+fn Lift_.element(l: Lift_, mut f: core.Func, index: u8, scale: u64, base: u64) -> core.OpId {
+    let i = l.get(mut f, index)
+    let by = l.value(mut f, scale)
+    let scaled = l.binary(mut f, .Multiply, i, by)
+    let from = l.value(mut f, base)
+    l.binary(mut f, .Add, scaled, from)
+}
+
+priv fn toy_lift(im: core.Image, insn: core.Insn, mut f: core.Func, block: core.BlockId) -> core.Lifted {
+    let b = im.read(insn.at, insn.length.to_u64())
+    f.sources.push([insn.at])
+    let l = Lift_ { block, source: core.SourceId { raw: (f.sources.len() - 1).to_u32() } }
+    let target: core.Addr = insn.target ?? core.Addr.at(0)
+    match b[0] {
+        1 => .Next,
+        2 => { let v = l.value(mut f, number(b, 2)); l.put(mut f, b[1], v); .Next }
+        3 => {
+            let a = l.get(mut f, b[1])
+            let k = l.value(mut f, signed(number(b, 2)))
+            let sum = l.binary(mut f, .Add, a, k)
+            l.put(mut f, b[1], sum)
+            .Next
+        }
+        4 => .Jump { to: target },
+        5 => {
+            let a = l.get(mut f, b[1])
+            let zero = l.value(mut f, 0)
+            let when = f.push(block, .Compare { op: .Equal }, 1, [a, zero], l.source)
+            .Branch { when, to: target }
+        }
+        6 => .Return,
+        7 => l.call(mut f, im, .Function { at: target }, []),
+        8 => { let a = l.get(mut f, b[1]); .JumpTo { address: a } }
+        9 => {
+            let slot = l.value(mut f, number(b, 1))
+            let to = l.load(mut f, slot, 64)
+            l.call(mut f, im, .Value, [to])
+        }
+        10 => {
+            let a = l.get(mut f, b[1])
+            let k = l.value(mut f, number(b, 2))
+            let when = f.push(block, .Compare { op: .LessUnsigned }, 1, [k, a], l.source)
+            .Branch { when, to: target }
+        }
+        11 => {
+            let at = l.element(mut f, b[2], 8, number(b, 3))
+            let v = l.load(mut f, at, 64)
+            l.put(mut f, b[1], v)
+            .Next
+        }
+        12 => .Stop,
+        13 => {
+            let slot = l.value(mut f, number(b, 1))
+            let to = l.load(mut f, slot, 64)
+            .JumpTo { address: to }
+        }
+        14 | 15 => {
+            let sp = l.get(mut f, STACK)
+            let off = l.value(mut f, signed(b[2].to_u64() | (if b[2] >= 128 { 0xffff_ff00u64 } else { 0 })))
+            let at = l.binary(mut f, .Add, sp, off)
+            if b[0] == STF {
+                let v = l.get(mut f, b[1])
+                let _ = f.push(block, .Store { space: core.MEMORY }, 0, [at, v], l.source)
+            } else {
+                let v = l.load(mut f, at, 64)
+                l.put(mut f, b[1], v)
+            }
+            .Next
+        }
+        16 => {
+            let a = l.get(mut f, b[1])
+            let c = l.get(mut f, b[2])
+            let sum = l.binary(mut f, .Add, a, c)
+            l.put(mut f, b[1], sum)
+            .Next
+        }
+        17 | 18 => {
+            let sp = l.get(mut f, STACK)
+            let k = l.value(mut f, b[1].to_u64())
+            let moved = l.binary(mut f, if b[0] == SUBSP { .Subtract } else { .Add }, sp, k)
+            l.put(mut f, STACK, moved)
+            .Next
+        }
+        19 => {
+            let at = l.element(mut f, b[2], 1, number(b, 3))
+            let v = l.load(mut f, at, 8)
+            let wide = f.push(block, .ZeroExtend, 64, [v], l.source)
+            l.put(mut f, b[1], wide)
+            .Next
+        }
+        20 => {
+            let to = l.get(mut f, b[1])
+            let value = l.get(mut f, b[2])
+            let count = l.get(mut f, b[3])
+            let back = f.push(block, .Const { value: 0 }, 1, [], l.source)
+            let _ = f.push(block, .FillMemory, 0, [to, value, count, back], l.source)
+            .Next
+        }
+        _ => .Unsupported { why: "nothing" }
+    }
+}
+
+pub layer Toy: core.Cpu {
+    fn decode(im: core.Image, at: core.Addr) -> Result<core.Insn, core.DecodeError> { toy_decode(im, at) }
+    fn lift(im: core.Image, insn: core.Insn, mut f: core.Func, block: core.BlockId) -> core.Lifted {
+        toy_lift(im, insn, mut f, block)
+    }
+    fn text(insn: core.Insn) -> Vec<core.Token> {
+        [core.Token { text: "op ${insn.op}", kind: .Mnemonic, what: .None, source: 0 }]
+    }
+}
+
+priv fn toy_arch() -> core.Arch {
+    let names = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "sp"]
+    let registers: Vec<core.Register> = []
+    for n in 0..8u64 {
+        registers.push(core.Register { name: names[n].clone(), loc: reg(n.to_u8()) })
+    }
+    registers.push(core.Register { name: "z", loc: core.Loc { offset: 64, bits: 1 } })
+    core.Arch {
+        name: "toy", pointer_bits: 64, big_endian: false, register_bytes: 65, registers, stack: reg(STACK),
+        link: .None, call_pushes: 0, longest: 10, code_align: 1
+    }
+}
+
+priv fn toy_abi() -> core.Abi {
+    core.Abi {
+        name: "toy", integer_args: [reg(0), reg(1)], float_args: [], args_share_places: false, stack_args_at: 0,
+        stack_arg_step: 8, integer_results: [reg(0)], float_results: [], preserved: [reg(4), reg(5)],
+        variadic_count: .None, red_zone: 0
+    }
+}
+
+/// An image with the code at CODE and, if there is any, data that cannot change at DATA.
+priv fn toy_image(code: Vec<u8>, data: Vec<u8>) -> core.Image {
+    let segments: Vec<core.Segment> = [core.Segment {
+        start: core.Addr.at(CODE), size: code.len(), bytes: code.clone(),
+        access: core.Access { read: true, execute: true }
+    }]
+    if !data.is_empty() {
+        segments.push(core.Segment {
+            start: core.Addr.at(DATA), size: data.len(), bytes: data.clone(), access: core.Access { read: true }
+        })
+    }
+    core.Image {
+        arch: toy_arch(), abi: toy_abi(), moved_by: 0, movable: false, entry: .Some(core.Addr.at(CODE)), segments,
+        sections: [], symbols: [], imports: [], relocations: [], listed_starts: [], notes: []
+    }
+}
+
+/// Code being written. A jump to a label is filled in by finish.
+struct Asm {
+    bytes: Vec<u8>
+    /// (position of the four bytes, position after the instruction, label)
+    fixups: Vec<(u64, u64, u64)>
+    /// Position of each label, by its number.
+    labels: Map<u64, u64>
+}
+
+fn Asm.new() -> Asm { Asm { bytes: [], fixups: [], labels: Map.new() } }
+
+fn Asm.here(a: Asm) -> u64 { CODE + a.bytes.len() }
+
+fn Asm.label(mut a: Asm, n: u64) { a.labels.insert(n, a.here()) }
+
+fn Asm.byte(mut a: Asm, b: u8) { a.bytes.push(b) }
+
+fn Asm.number(mut a: Asm, v: u64) {
+    for k in 0..4u64 { a.bytes.push((v >> (8 * k)).to_u8()) }
+}
+
+/// An instruction of an opcode and register bytes.
+fn Asm.op(mut a: Asm, op: u8, regs: Vec<u8>) {
+    a.byte(op)
+    for r in regs { a.byte(r) }
+}
+
+fn Asm.with_number(mut a: Asm, op: u8, regs: Vec<u8>, v: u64) {
+    a.op(op, regs)
+    a.number(v)
+}
+
+/// An instruction that ends in a jump to a label.
+fn Asm.jump(mut a: Asm, op: u8, regs: Vec<u8>, extra: Option<u64>, label: u64) {
+    a.op(op, regs)
+    if extra is .Some(v) { a.number(v) }
+    let at = a.bytes.len()
+    a.number(0)
+    a.fixups.push((at, a.bytes.len(), label))
+}
+
+fn Asm.finish(mut a: Asm) -> Vec<u8> {
+    for f in a.fixups.clone() {
+        let to = a.address(f.2)
+        let v = to.wrapping_sub(CODE + f.1)
+        for k in 0..4u64 { a.bytes[f.0 + k] = (v >> (8 * k)).to_u8() }
+    }
+    a.bytes.clone()
+}
+
+fn Asm.address(a: Asm, label: u64) -> u64 {
+    if a.labels.get_view(label) is .Some(at) { return at.to_owned() }
+    0
+}
+
+/// Eight bytes for each address.
+priv fn words(addresses: Vec<u64>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for a in addresses { for k in 0..8u64 { out.push((a >> (8 * k)).to_u8()) } }
+    out
+}
+
+/// A number from 0 to below n that depends on the three.
+priv fn pick(seed: u64, step: u64, what: u64, n: u64) -> u64 { core.noise(seed, step, what) % std.num.max(n, 1) }
