@@ -1,6 +1,6 @@
 namespace x86
 
-// Addition, logic, multiplication, division and the two read-modify-write helpers of atomics, without lock.
+// Addition, logic, multiplication, division, cmpxchg and xadd, without a lock prefix.
 
 @derive(Copy)
 enum MathAct {
@@ -201,6 +201,10 @@ fn logic(mut b: Build, im: core.Image, insn: core.Insn, op: core.Binary, store: 
     let y = read(mut b, s, w)?
     let r = b.bin(op, x, y)
     if store { write(mut b, d, r)? }
+    logic_flags(mut b, r)
+}
+
+fn logic_flags(mut b: Build, r: core.OpId) {
     put_flag(mut b, CF, 0)
     put_flag(mut b, OF, 0)
     put_undefined(mut b, AF)
@@ -299,16 +303,7 @@ fn compare_exchange(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlif
     let old = read(mut b, d, w)?
     let new = read(mut b, s, w)?
     let expected = get_gpr(mut b, AX, w)
-    let same = b.eq(expected, old)
-    let difference = minus(mut b, expected, old, .None)
-    if w == 32 {
-        // Kept as it is, all 64 bits of it, when they are equal; else loaded with the upper half cleared.
-        let whole = get_gpr(mut b, AX, 64)
-        let loaded = b.zext(old, 64)
-        set_gpr(mut b, AX, b.select(same, whole, loaded))
-    } else {
-        set_gpr(mut b, AX, b.select(same, expected, old))
-    }
+    let same = compared_with_accumulator(mut b, expected, old)
     // After rax: if the destination is rax itself, the new value is what stays.
     if d is .Reg { loc } && w == 32 {
         let whole = core.Loc { offset: loc.offset, bits: 64 }
@@ -319,8 +314,25 @@ fn compare_exchange(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlif
         let stored = b.select(same, new, old)
         write(mut b, d, stored)?
     }
+}
+
+/// What cmpxchg does with the old value: the flags of comparing rax with it, and rax gets it if the two differ.
+/// The answer is whether they are equal.
+fn compared_with_accumulator(mut b: Build, expected: core.OpId, old: core.OpId) -> core.OpId {
+    let w = b.width(old)
+    let same = b.eq(expected, old)
+    let difference = minus(mut b, expected, old, .None)
+    if w == 32 {
+        // Kept as it is, all 64 bits of it, when they are equal; else loaded with the upper half cleared.
+        let whole = get_gpr(mut b, AX, 64)
+        let loaded = b.zext(old, 64)
+        set_gpr(mut b, AX, b.select(same, whole, loaded))
+    } else {
+        set_gpr(mut b, AX, b.select(same, expected, old))
+    }
     b.put(CF, difference.unsigned)
     sum_flags(mut b, expected, old, difference.result, difference.signed)
+    same
 }
 
 /// The source gets the old destination, then the destination the sum: the same register ends with the sum.

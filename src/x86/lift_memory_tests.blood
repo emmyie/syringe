@@ -1,0 +1,261 @@
+namespace x86
+
+// The repeated string instructions and the indivisible steps on memory.
+
+/// The kinds of the operations that touch memory, in order, by a letter: Load, Store, Fill, Copy, Atomic, and X for
+/// compare and exchange.
+fn memory_steps(l: Lifting) -> str {
+    let out = ""
+    for op in l.f.ops {
+        match op.kind {
+            .Load { .. } => out.push("L"),
+            .Store { .. } => out.push("S"),
+            .FillMemory => out.push("F"),
+            .CopyMemory { .. } => out.push("C"),
+            .Atomic { .. } => out.push("A"),
+            .CompareExchange { .. } => out.push("X"),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Bytes 1, 2, 3, ... from this address on, the number of each being its distance from the start plus one.
+fn counted(mut s: Sim, from: u64, count: u64) {
+    for i in 0..count { s.poke(from + i, 8, (i + 1) & 255) }
+}
+
+fn down_flag(mut s: Sim, down: bool) needs { std.test.Asserts } { s.set("df", if down { 1 } else { 0 }) }
+
+/// rep stos of one width, forwards and backwards, with the memory around it looked at.
+fn check_fill(hex: view str, bytes: u64) needs { Zx, std.test.Asserts } {
+    let l = lifting(hex)
+    assert memory_steps(l) == "F"
+    let value = 0x8877665544332211u64
+    for count in [0u64, 1u64, 5u64] {
+        for down in [false, true] {
+            let s = Sim.new()
+            counted(mut s, 0x2000, 128)
+            s.set("rax", value)
+            s.set("rcx", count)
+            let start: u64 = 0x2040
+            s.set("rdi", start)
+            down_flag(mut s, down)
+            s.set_flags("cpazso")
+            assert s.carry_out(l) == "next"
+            assert s.get("rcx") == 0 && s.flags() == "cpazso"
+            assert s.get("rdi") == (if down { start - count * bytes } else { start + count * bytes })
+            for i in 0..128u64 {
+                let at = 0x2000 + i
+                // Forwards the elements begin at start, backwards they end at start + bytes.
+                let low = if down { start + bytes - count * bytes } else { start }
+                let filled = at >= low && at < low + count * bytes
+                let want = if filled { (value >> (8 * ((at - low) % bytes))) & 255 } else { i + 1 }
+                if s.peek(at, 8) != want {
+                    std.test.fail_msg("$hex count $count down $down: byte $i is ${s.peek(at, 8)}, not $want")
+                }
+            }
+        }
+    }
+}
+
+test "rep stos fills, up or down by DF, and uses up rcx" {
+    provide { std.Unsafe, Zx } {
+        check_fill("f3 aa", 1)
+        check_fill("66 f3 ab", 2)
+        check_fill("f3 ab", 4)
+        check_fill("f3 48 ab", 8)
+    }
+}
+
+/// rep movs of one width between stretches that may overlap, against the same steps done here one by one.
+fn check_copy(hex: view str, bytes: u64) needs { Zx, std.test.Asserts } {
+    let l = lifting(hex)
+    assert memory_steps(l) == "C"
+    for count in [0u64, 1u64, 6u64] {
+        for down in [false, true] {
+            for apart in [0u64, 1u64, bytes, 64u64] {
+                for above in [false, true] {
+                    let s = Sim.new()
+                    let from: u64 = 0x2080
+                    let to: u64 = if above { from + apart } else { from - apart }
+                    let memory: Vec<u64> = []
+                    for i in 0..256u64 { memory.push((i + 1) & 255) }
+                    counted(mut s, 0x2000, 256)
+                    let a = from - 0x2000
+                    let z = to - 0x2000
+                    for _ in 0..count {
+                        let element: Vec<u64> = []
+                        for k in 0..bytes { element.push(memory[a + k]) }
+                        for k in 0..bytes { memory[z + k] = element[k] }
+                        if down { a = a - bytes; z = z - bytes } else { a = a + bytes; z = z + bytes }
+                    }
+                    s.set("rsi", from)
+                    s.set("rdi", to)
+                    s.set("rcx", count)
+                    down_flag(mut s, down)
+                    s.set_flags("cpazso")
+                    assert s.carry_out(l) == "next"
+                    assert s.get("rcx") == 0 && s.flags() == "cpazso"
+                    assert s.get("rsi") == 0x2000 + a && s.get("rdi") == 0x2000 + z
+                    for i in 0..256u64 {
+                        if s.peek(0x2000 + i, 8) != memory[i] {
+                            std.test.fail_msg("$hex count $count down $down apart $apart $above: byte $i")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "rep movs copies element by element, so that overlapping stretches smear" {
+    provide { std.Unsafe, Zx } {
+        check_copy("f3 a4", 1)
+        check_copy("66 f3 a5", 2)
+        check_copy("f3 a5", 4)
+        check_copy("f3 48 a5", 8)
+    }
+}
+
+test "movs and stos without rep are one load and one store, and leave rcx" {
+    provide { std.Unsafe, Zx } {
+        for case in [("a4", 1u64, "LS"), ("66 a5", 2u64, "LS"), ("a5", 4u64, "LS"), ("48 a5", 8u64, "LS"),
+            ("aa", 1u64, "S"), ("66 ab", 2u64, "S"), ("ab", 4u64, "S"), ("48 ab", 8u64, "S")] {
+            let l = lifting(case.0)
+            assert memory_steps(l) == case.2
+            for down in [false, true] {
+                let s = Sim.new()
+                s.set("rsi", 0x2000)
+                s.set("rdi", 0x3000)
+                s.set("rcx", 7)
+                s.set("rax", 0x8877665544332211u64)
+                s.poke(0x2000, 64, 0x0807060504030201)
+                down_flag(mut s, down)
+                assert s.carry_out(l) == "next"
+                assert s.get("rcx") == 7
+                assert s.get("rdi") == (if down { 0x3000 - case.1 } else { 0x3000 + case.1 })
+                if case.2 == "LS" { assert s.get("rsi") == (if down { 0x2000 - case.1 } else { 0x2000 + case.1 }) }
+                let source: u64 = if case.2 == "LS" { 0x0807060504030201 } else { 0x8877665544332211u64 }
+                assert s.peek(0x3000, 64) == source & core_mask(case.1.to_u32().to_u16() * 8)
+            }
+        }
+    }
+}
+
+/// The registers are moved on after the whole repetition, so at a fault in the middle they still hold what they held
+/// at the start. The processor has counted them down as far as it came.
+test "a rep that runs into unmapped memory faults with what was stored before" {
+    provide { std.Unsafe, Zx } {
+        let l = lifting("f3 48 ab")
+        let s = Sim.new()
+        s.set("rax", u64.MAX)
+        s.set("rdi", 0x1fff0)
+        s.set("rcx", 4)
+        let m = s.machine(l.f)
+        assert ran(mut m, l.f).faulted
+        for at in [0x1fff0u64, 0x1fff8u64] {
+            let v = m.read(unspaced(at), 8)
+            assert v is .Some(_)
+            if v is .Some(bits) { assert bits.low() == u64.MAX }
+        }
+        assert m.register(sim_loc("rcx")).low() == 4 && m.register(sim_loc("rdi")).low() == 0x1fff0
+    }
+}
+
+test "xchg with memory is one atomic exchange, with or without lock" {
+    provide { std.Unsafe, Zx } {
+        let old = 0x8877665544332211u64
+        let reg = 0xa1a2a3a4a5a6a7a8u64
+        // Instruction, width, and what rbx holds after.
+        for case in [("86 18", 8u16, 0xa1a2a3a4a5a6a711u64), ("66 87 18", 16u16, 0xa1a2a3a4a5a62211u64),
+            ("87 18", 32u16, 0x44332211u64), ("48 87 18", 64u16, old), ("f0 48 87 18", 64u16, old)] {
+            let l = lifting(case.0)
+            assert memory_steps(l) == "A"
+            let s = Sim.new()
+            s.set("rax", 0x2000)
+            s.set("rbx", reg)
+            s.poke(0x2000, 64, old)
+            s.set_flags("cpazso")
+            assert s.carry_out(l) == "next"
+            assert s.get("rbx") == case.2 && s.flags() == "cpazso"
+            let all = core_mask(case.1)
+            assert s.peek(0x2000, 64) == ((old & (u64.MAX ^ all)) | (reg & all))
+        }
+        // The address is taken from the register before it changes.
+        let s = Sim.new()
+        s.set("rax", 0x2000)
+        s.poke(0x2000, 64, 0x1234)
+        assert s.run("48 87 00") == "next"                  // xchg [rax], rax
+        assert s.get("rax") == 0x1234 && s.peek(0x2000, 64) == 0x2000
+    }
+}
+
+fn locked_start(x: u64, y: u64, accumulator: u64) -> Sim needs { std.test.Asserts } {
+    let s = Sim.new()
+    s.set("rcx", 0x2000)
+    s.set("rbx", y)
+    s.set("rax", accumulator)
+    s.set("cf", 1)
+    s.poke(0x2000, 64, x)
+    s
+}
+
+/// An instruction with a lock prefix against the same without it, which has been checked on its own: everything
+/// must come out the same, and memory must be touched by one step only.
+fn check_locked(plain: view str, step: view str) needs { Zx, std.test.Asserts } {
+    let one = lifting(plain)
+    let locked = lifting("f0 $plain")
+    assert memory_steps(locked) == step
+    let values: [u64; 6] = [0, 1, 0x7f, 0x80, 0xffffffffffffffff, 0x8000000080008000]
+    for x in values {
+        for y in values {
+            for accumulator in [x, y] {
+                let s = locked_start(x, y, accumulator)
+                let t = locked_start(x, y, accumulator)
+                assert s.carry_out(one) == "next"
+                assert t.carry_out(locked) == "next"
+                for name in ["rax", "rbx", "rcx"] { assert s.get(name) == t.get(name) }
+                let got = t.flags()
+                let want = s.flags()
+                if got != want { std.test.fail_msg("lock $plain of $x and $y: $got, not $want") }
+                assert s.peek(0x2000, 64) == t.peek(0x2000, 64)
+            }
+        }
+    }
+}
+
+test "lock add, sub, and, or, xor, inc, dec, xadd and cmpxchg do what they do without it, in one step" {
+    provide { std.Unsafe, Zx } {
+        // [rcx] with bl, bx, ebx or rbx: add, sub, and, or, xor.
+        for opcode in ["00", "28", "20", "08", "30"] {
+            check_locked("$opcode 19", "A")
+        }
+        for plain in ["01 19", "29 19", "21 19", "09 19", "31 19", "66 01 19", "66 31 19", "48 01 19", "48 29 19",
+            "48 21 19", "48 09 19", "48 31 19", "80 01 7f", "83 29 ff", "48 81 21 00 ff ff ff"] {
+            check_locked(plain, "A")
+        }
+        // inc and dec leave CF alone.
+        for plain in ["fe 01", "fe 09", "66 ff 01", "ff 01", "ff 09", "48 ff 01", "48 ff 09"] {
+            check_locked(plain, "A")
+        }
+        // xadd and cmpxchg.
+        for plain in ["0f c0 19", "66 0f c1 19", "0f c1 19", "48 0f c1 19"] { check_locked(plain, "A") }
+        for plain in ["0f b0 19", "66 0f b1 19", "0f b1 19", "48 0f b1 19"] { check_locked(plain, "X") }
+    }
+}
+
+test "a locked step on memory of another segment says so" {
+    provide { std.Unsafe, Zx } {
+        let l = lifting("64 f0 01 18")                       // lock add fs:[rax], ebx
+        assert memory_steps(l) == "A"
+        for op in l.f.ops {
+            if op.kind is .Atomic { space, .. } { assert space == core.FS }
+        }
+        let s = Sim.new()
+        s.set("rax", 0x100)
+        s.set("rbx", 1)
+        assert s.carry_out(l) == "next"
+        assert s.peek(spaced(core.FS, 0x100), 32) == 1
+    }
+}

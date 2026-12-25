@@ -73,6 +73,9 @@ fn condition(suffix: view str) -> str {
 }
 
 fn mnemonic(op: u16) -> str {
+    // The far forms are operations of their own here, and are written as assemblers write them.
+    if op == x86.op.CALLF { return "call" }
+    if op == x86.op.JMPF { return "jmp" }
     let name = x86.op.name(op)
     if name.starts_with("cmov") { return "cmov${condition(name[4..name.len()])}" }
     if name.starts_with("set") { return "set${condition(name[3..name.len()])}" }
@@ -125,11 +128,13 @@ fn counts_by_cl(op: u16) -> bool {
 }
 
 /// True if this operand's size says the size of a memory operand beside it.
-fn says_size(insn: core.Insn, o: core.Operand) -> bool {
+fn says_size(insn: core.Insn, o: core.Operand, bits: u16) -> bool {
     match o.value {
-        // cl as a shift count says nothing about what is shifted.
-        .Register { loc } => !(counts_by_cl(insn.op) && loc == core.Loc { offset: 8, bits: 8 }),
-        .Other { code } => (code & 0xff00) == x86.code.MMX || (code & 0xff00) == x86.code.SEGMENT,
+        // The register's width, not Operand.bits: addsd reads 64 bits of xmm0, and the reader of "addsd
+        // xmm0, [rax]" expects to be told the 64. cl as a shift count says nothing about what is shifted.
+        .Register { loc } => loc.bits == bits && !(counts_by_cl(insn.op) && loc == core.Loc { offset: 8, bits: 8 }),
+        .Other { code } => ((code & 0xff00) == x86.code.MMX && bits == 64)
+            || ((code & 0xff00) == x86.code.SEGMENT && bits == 16),
         .Immediate { .. } | .Relative { .. } | .Memory { .. } => false,
     }
 }
@@ -139,7 +144,7 @@ fn size_of_memory(insn: core.Insn, o: core.Operand) -> str {
     // These are listed with the size of the cache line they stand for.
     if insn.op == x86.op.CLFLUSH || insn.op == x86.op.CLFLUSHOPT || insn.op == x86.op.CLWB { return "byte" }
     for other in insn.operands {
-        if !other.hidden && other.bits == o.bits && says_size(insn, other) { return "" }
+        if !other.hidden && says_size(insn, other, o.bits) { return "" }
     }
     size_word(o.bits)
 }

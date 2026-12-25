@@ -222,6 +222,9 @@ test "hidden operands and what is read and written" {
             case("64 48 ad", "lodsq 3 Flow.Next 64/64 | h w64 rax | h r64 fs:[rsi 0] | h rw64 rsi"),
             // movsb alone always moves both pointers
             case("a4", "movsb 1 Flow.Next 8/64 | h w8 [rdi 0] | h r8 [rsi 0] | h rw64 rsi | h rw64 rdi"),
+            // movsxd with a 16-bit operand reads 16 bits
+            case("66 63 32", "movsxd 3 Flow.Next 16/64 | w16 si | r16 [rdx 0]"),
+            case("66 63 f7", "movsxd 3 Flow.Next 16/64 | w16 si | r16 di"),
             // nop with a memory operand touches nothing
             case("0f 1f 00", "nop 3 Flow.Next 32/64 | 32 [rax 0] | h 32 eax"),
             // prefetcht0
@@ -239,6 +242,10 @@ test "where the processor goes next" {
             case("e8 fb ff ff ff", "call 5 Flow.Call to 4096 64/64 | r32 @4096 | h rw64 rsp | h w64 [rsp 0]"),
             // jnz back to itself
             case("75 fe", "jnz 2 Flow.Branch to 4096 64/64 | r8 @4096"),
+            // data16 data16 rex.W call: the padding of a TLS sequence
+            case("66 66 48 e8 00 00 00 00", "call 8 Flow.Call to 4104 64/64 | r32 @4104 | h rw64 rsp | h w64 [rsp 0]"),
+            // 66 on a near branch is ignored, as Intel's processors do: the distance stays 32 bits
+            case("66 e9 00 01 00 00", "jmp 6 Flow.Jump to 4358 64/64 | r32 @4358"),
             case("e9 00 01 00 00", "jmp 5 Flow.Jump to 4357 64/64 | r32 @4357"),
             // jmp rax
             case("ff e0", "jmp 2 Flow.Jump 64/64 | r64 rax"),
@@ -246,6 +253,10 @@ test "where the processor goes next" {
             case("ff 10", "call 2 Flow.Call 64/64 | r64 [rax 0] | h rw64 rsp | h w64 [rsp 0]"),
             case("c3", "ret 1 Flow.Return 64/64 | h rw64 rsp | h r64 [rsp 0]"),
             case("c2 08 00", "ret 3 Flow.Return 64/64 | r16 #8 | h rw64 rsp | h r64 [rsp 0]"),
+            // The far forms are other operations: they change the code segment too.
+            case("cb", "retf 1 Flow.Return 32/64 | h rw64 rsp | h r64 [rsp 0]"),
+            case("ff 18", "callf 2 Flow.Call 32/64 | r48 [rax 0] | h rw64 rsp | h w64 [rsp 0]"),
+            case("ff 28", "jmpf 2 Flow.Jump 32/64 | r48 [rax 0]"),
             case("0f 0b", "ud2 2 Flow.Stop 32/64"),
             case("f4", "hlt 1 Flow.Stop 32/64"),
             case("0f 05", "syscall 2 Flow.System 64/64 | h w64 rcx | h w64 r11 | h w16 ?${x86.code.SEGMENT + 1} | h w16 ?${x86.code.SEGMENT + 2}"),
@@ -282,6 +293,11 @@ test "bytes that are no instruction" {
     provide { std.Unsafe, Zx } {
         run([
             case("06", "DecodeError.Invalid"),
+
+            // jknzd, which only Xeon Phi KNC has
+            case("c5 e0 85 80 4c ff 7f 00", "DecodeError.Invalid"),
+            // A 62 prefix with the bit clear that EVEX sets is the form of Xeon Phi KNC: no x86-64 of today.
+            case("62 02 41 20 40 79 a0", "DecodeError.Invalid"),
             case("f0 90", "DecodeError.Invalid"),
             // sixteen bytes would be one too many
             case("66 66 66 66 66 66 66 66 66 66 66 66 66 66 66 90", "DecodeError.Invalid"),
