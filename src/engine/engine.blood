@@ -6,6 +6,8 @@ pub struct Program {
     im: core.Image
     found: Vec<flow.Found>
     uses: flow.Uses
+    /// The addresses that the program refers to, and how.
+    places: core.Places
     listing: flow.Listing
     /// The functions that are more than a guess, as every stage is told of them.
     starts: core.Known
@@ -35,12 +37,13 @@ pub fn load(file: Vec<u8>) -> Program needs { core.Cpu } fails { Unreadable } {
     let im = try { elf.load(file)? } catch { elf.Bad { reason } => fail Unreadable { why: reason.clone() } }
     let found = flow.functions(im)
     let uses = flow.uses(im, found)
+    let places = flow.places(im, uses)
     let listing = flow.listing(im, found, flow.names_of(im, found))
     let starts = core.Known {
         functions: [core.KnownFunction { at: f.at, name: "", signature: .None } for f in found if !f.guess]
     }
     let prepared = flow.prepare(im, starts)
-    Program { im, found, uses, listing, starts, prepared }
+    Program { im, found, uses, places, listing, starts, prepared }
 }
 
 /// What is known of the program's functions, with what the caller knows about some of them.
@@ -100,7 +103,7 @@ pub fn Program.at_stage(p: Program, at: core.Addr, known: core.Known, stage: Sta
     ssa.convert(p.im, mut f, told, own)?
     sound(f, p.im.arch, "finding its variables")?
     if stage == .Ssa { return f }
-    opt.simplify(p.im, mut f, opt.Rules {})
+    opt.simplify(p.im, p.places, mut f, opt.Rules {})
     sound(f, p.im.arch, "simplifying")?
     f
 }
@@ -108,7 +111,7 @@ pub fn Program.at_stage(p: Program, at: core.Addr, known: core.Known, stage: Sta
 pub fn Program.decompile(p: Program, at: core.Addr, known: core.Known) -> core.Outcome needs { core.Cpu } {
     try {
         let f = p.at_stage(at, known, .Simple)?
-        .Code { code: cgen.write(p.im, move f, p.told(known))? }
+        .Code { code: cgen.write(p.im, move f, p.told(known), p.places)? }
     } catch {
         core.Refused { reason } => .Refused { reason: reason.clone() }
     }

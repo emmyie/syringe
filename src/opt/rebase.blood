@@ -264,8 +264,8 @@ struct Object {
     size: u64
 }
 
-priv fn object_at(im: core.Image, v: u64) -> Option<Object> {
-    let i = symbol_around(im, v, false)?
+priv fn object_at(im: core.Image, order: Vec<u32>, v: u64) -> Option<Object> {
+    let i = symbol_around(im, order, v, false)?
     .Some(Object { start: im.symbols[i].at.offset, size: im.symbols[i].size })
 }
 
@@ -283,7 +283,7 @@ struct Choice {
 }
 
 @overflow(wrap)
-priv fn choose(im: core.Image, accessed: Vec<core.Range>, r: Reach, bound: Option<u64>) -> Choice {
+priv fn choose(im: core.Image, order: Vec<u32>, places: core.Places, r: Reach, bound: Option<u64>) -> Choice {
     let keep = Choice { start: r.at, guessed: false, other: r.at }
     let off = match (r.offset.lo, r.offset.hi) {
         (.Some(lo), _) if lo > 0 => lo
@@ -292,9 +292,9 @@ priv fn choose(im: core.Image, accessed: Vec<core.Range>, r: Reach, bound: Optio
             // Nothing says where the index starts. One element before a named object is what a[i - 1] gives.
             if r.stride == 0 || r.offset.lo is .Some(_) { return keep }
             let next = r.at + r.stride
-            let Some(after) = object_at(im, next) else { return keep }
+            let Some(after) = object_at(im, order, next) else { return keep }
             if after.start != next { return keep }
-            return match object_at(im, r.at) {
+            return match object_at(im, order, r.at) {
                 // No symbol covers the number. Padding between two objects is the usual case, but a table of the
                 // compiler or of hand-written assembly that has no symbol of its own could lie there: say so.
                 .None => Choice { start: next, guessed: true, other: next }
@@ -303,16 +303,14 @@ priv fn choose(im: core.Image, accessed: Vec<core.Range>, r: Reach, bound: Optio
         }
     }
     let reached = r.at + off.to_u64()
-    let here = object_at(im, r.at)
-    if object_at(im, reached) is .Some(there) {
+    let here = object_at(im, order, r.at)
+    if object_at(im, order, reached) is .Some(there) {
         if here is .Some(h) && h.start == there.start { return keep }
         return Choice { start: there.start, guessed: false, other: r.at }
     }
-    // Ranges do not overlap: only the last one that begins before the reached place can hold it.
-    let n = ranges_up_to(accessed, reached)
-    if n > 0 {
-        let start = accessed[n - 1].start.offset
-        if start > r.at && reached - start < accessed[n - 1].size { return Choice { start, guessed: false, other: r.at } }
+    // The program itself refers to the reached place, or reads or writes something that holds it.
+    if referred_around(places, reached) is .Some(start) && start > r.at {
+        return Choice { start, guessed: false, other: r.at }
     }
     if here is .Some(_) { return keep }
     if off < 0 {
@@ -350,7 +348,66 @@ struct End {
     at: u64
 }
 
+/// What is stored into the frame: the offset and the value, sorted by offset.
+priv fn frame_stores(f: core.Func) -> Vec<(i64, core.OpId)> {
+    let out: Vec<(i64, core.OpId)> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let o = f.ops[id.index()]
+            let .Store { space } = o.kind else { continue }
+            if space != core.MEMORY { continue }
+            if kind(f, o.args[0]) is .Frame { offset } { out.push((offset, o.args[1])) }
+        }
+    }
+    out.sort_unstable_by { a, b => a.0.cmp(b.0).then(a.1.index().cmp(b.1.index())) }
+    out
+}
+
+/// Whether v is the eight bytes loaded from the frame at offset.
+priv fn loads_slot(f: core.Func, v: core.OpId, offset: i64) -> bool {
+    let o = f.ops[v.index()]
+    let .Load { space } = o.kind else { return false }
+    space == core.MEMORY && o.bits == 64 && kind(f, o.args[0]) is .Frame { offset: other } && other == offset
+}
+
+/// A pointer that a loop keeps in the frame, as code built without optimisation does: every store into the slot
+/// is one place of the program, or the slot's own value plus a step upwards.
+priv fn slot_walk(f: core.Func, stores: Vec<(i64, core.OpId)>, v: core.OpId) -> Option<Walk> {
+    let o = f.ops[v.index()]
+    let .Load { .. } = o.kind else { return .None }
+    let .Frame { offset } = kind(f, o.args[0]) else { return .None }
+    if !loads_slot(f, v, offset) { return .None }
+    let lo: u64 = 0
+    let hi = stores.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if stores[mid].0 < offset { lo = mid + 1 } else { hi = mid }
+    }
+    let found: Option<Walk> = .None
+    let up = false
+    let n = lo
+    while n < stores.len() && stores[n].0 == offset {
+        // So many stores into one slot are not a pointer of a loop.
+        if n - lo >= MOST_WALK.to_u64() { return .None }
+        let value = stores[n].1
+        n += 1
+        if width(f, value) != 64 { return .None }
+        if binary(f, value) is .Some((op, a, step)) && op == .Add && loads_slot(f, a, offset) {
+            if !(signed_of(f, step) is .Some(by) && by > 0) { return .None }
+            up = true
+            continue
+        }
+        let w = walk_of(f, value, MOST_WALK)?
+        if found is .Some(have) && have.at != w.at { return .None }
+        found = .Some(w)
+    }
+    let w = found?
+    if !up { return .None }
+    .Some(Walk { base: w.base, at: w.at, offset: Span { lo: w.offset.lo, hi: .None }, climbs: true })
+}
+
 priv fn ends_of(f: core.Func) -> Vec<End> {
+    let stores = frame_stores(f)
     let out: Vec<End> = []
     for b in 0..f.blocks.len() {
         for id in f.blocks[b].ops {
@@ -358,7 +415,12 @@ priv fn ends_of(f: core.Func) -> Vec<End> {
             if !(o.kind is .Compare { .. }) { continue }
             for k in 0..2u64 {
                 let .Global { at } = kind(f, o.args[k]) else { continue }
-                let Some(walk) = walk_of(f, o.args[1 - k], MOST_WALK) else { continue }
+                let pointer = o.args[1 - k]
+                let through: Option<Walk> = match walk_of(f, pointer, MOST_WALK) {
+                    .Some(w) => .Some(w)
+                    .None => slot_walk(f, stores, pointer)
+                }
+                let Some(walk) = through else { continue }
                 if walk.base == o.args[k] || at.space != core.MEMORY { continue }
                 if out.len() < MOST_NUMBERS { out.push(End { compare: id, k, walk, at: at.offset }) }
             }
@@ -372,18 +434,18 @@ priv fn walks_up(w: Walk) -> bool { w.climbs || (w.offset.lo is .Some(_) && w.of
 
 /// The comparisons of a pointer that walks up through a loop with the address behind its array.
 @overflow(wrap)
-priv fn name_ends(im: core.Image, mut f: core.Func, mut s: State, ends: Vec<End>, starts: Vec<(u64, u64)>) {
+priv fn name_ends(im: core.Image, order: Vec<u32>, mut f: core.Func, mut s: State, ends: Vec<End>, starts: Vec<(u64, u64)>) {
     for one in ends {
         if !walks_up(one.walk) { continue }
         let start = one.walk.at
         for moved in starts { if moved.0 == one.walk.at { start = moved.1 } }
         let e = one.at
         if e <= start || e - start > 0x100_0000 { continue }
-        if object_at(im, start) is .Some(object) {
+        if object_at(im, order, start) is .Some(object) {
             if e - start > object.size { continue }
         }
         // Named after the array already.
-        if object_at(im, e) is .Some(there) && there.start == start { continue }
+        if object_at(im, order, e) is .Some(there) && there.start == start { continue }
         let (op, args) = named_after(mut f, mut s, one.compare, start, e)
         let end = s.make(mut f, one.compare, .Binary { op }, 64, args)
         let _ = s.set_arg(mut f, one.compare, one.k, end)
@@ -391,7 +453,7 @@ priv fn name_ends(im: core.Image, mut f: core.Func, mut s: State, ends: Vec<End>
 }
 
 /// Names every address that is used for an array after that array.
-pub fn rebase_pass(im: core.Image, accessed: Vec<core.Range>, mut f: core.Func, mut s: State) {
+pub fn rebase_pass(im: core.Image, order: Vec<u32>, places: core.Places, mut f: core.Func, mut s: State) {
     if im.arch.pointer_bits != 64 { return }
     let found = reaches(f)
     let ends = ends_of(f)
@@ -405,7 +467,7 @@ pub fn rebase_pass(im: core.Image, accessed: Vec<core.Range>, mut f: core.Func, 
         for one in ends {
             if one.walk.base == r.base && one.at < r.at && !(bound is .Some(b) && b < one.at) { bound = .Some(one.at) }
         }
-        let choice = choose(im, accessed, r, bound)
+        let choice = choose(im, order, places, r, bound)
         if choice.start != r.at {
             moves.push((r.base, choice.start, r.at))
             starts.push((r.at, choice.start))
@@ -418,7 +480,7 @@ pub fn rebase_pass(im: core.Image, accessed: Vec<core.Range>, mut f: core.Func, 
             if said.len() < MOST_ADDRESS_WARNINGS { said.push(core.Warning { at: place_in_code(f, r.base), text }) }
         }
     }
-    name_ends(im, mut f, mut s, ends, starts)
+    name_ends(im, order, mut f, mut s, ends, starts)
     for move_ in moves {
         let (base, start, at) = move_
         let (op, args) = named_after(mut f, mut s, base, start, at)

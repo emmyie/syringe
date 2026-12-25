@@ -131,6 +131,8 @@ struct Uses {
     checks: Vec<Check>
     /// One minus the other, or xor: 0 where the two are equal. gcc leaves it in a register.
     zeros: Vec<core.OpId>
+    /// A return and the number of its operand: clang leaves the value in the register that a result would be in.
+    returned: Vec<(core.OpId, u64)>
 }
 
 priv fn among(args: Vec<core.OpId>, is: Vec<bool>) -> u64 {
@@ -150,7 +152,7 @@ priv fn uses_of(f: core.Func, s: State, v: Values, store: Option<core.OpId>) -> 
         }
     }
     branches.sort_unstable_by { a, b => a.0.index().cmp(b.0.index()) }
-    let out = Uses { checks: [], zeros: [] }
+    let out = Uses { checks: [], zeros: [], returned: [] }
     // For each value, how many of its uses are among these.
     let found = Vec.filled(f.ops.len(), 0u32)
     for b in 0..f.blocks.len() {
@@ -160,6 +162,14 @@ priv fn uses_of(f: core.Func, s: State, v: Values, store: Option<core.OpId>) -> 
             if count == 0 { continue }
             if store == .Some(id) {
                 found[o.args[1].index()] += 1
+                continue
+            }
+            if o.kind is .Return {
+                for k in 0..o.args.len() {
+                    if !v.is[o.args[k].index()] { continue }
+                    found[o.args[k].index()] += 1
+                    out.returned.push((id, k))
+                }
                 continue
             }
             let joins = o.kind == core.Kind.Phi && v.is[id.index()]
@@ -320,6 +330,19 @@ pub fn guard_pass(im: core.Image, mut f: core.Func, mut s: State) {
         if !s.become(mut f, check.compare, .Const { value }, 1, []) { return }
     }
     for id in pattern.uses.zeros { if !to_constant(mut f, mut s, id, 0) { return } }
+    // What is returned here is a secret of the thread, another one in every run: nothing can depend on it. It is
+    // written as 0, a number that the machine code never computes, so the reader is told.
+    if pattern.uses.returned.len() > 0 {
+        let at = place_in_code(f, pattern.uses.returned[0].0)
+        let text = "the result is what the stack protector left in the register; the function probably returns nothing"
+        f.warnings.push(core.Warning { at, text })
+    }
+    for one in pattern.uses.returned {
+        let (at, k) = one
+        let bits = width(f, f.ops[at.index()].args[k])
+        let zero = s.constant(mut f, at, bits, 0)
+        if !s.set_arg(mut f, at, k, zero) { return }
+    }
     if pattern.store is .Some(store) {
         s.kill(mut f, store)
         s.note()

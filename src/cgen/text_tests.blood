@@ -37,7 +37,7 @@ fn c_with(im: core.Image, text: str, options: Options) -> str {
     let .Ok(f) = r else { return "not a function: ${r.err()}" }
     let wrong = core.verify(f, core.x86_64())
     if wrong.len() > 0 { return "not right: ${wrong[0]}" }
-    let c: Result<core.Code, core.Refused> = try { .Ok(write_with(im, f.clone(), core.Known.none(), options)?) } catch { e => .Err(e) }
+    let c: Result<core.Code, core.Refused> = try { .Ok(write_with(im, f.clone(), core.Known.none(), core.Places.none(), options)?) } catch { e => .Err(e) }
     let out = ""
     match c {
         .Ok(code) => { for t in code.tokens { out.push(t.text) } }
@@ -205,6 +205,119 @@ b0:
     assert has(c_with(im, text, Options {}), ["extern volatile uint32_t a[];", "extern volatile uint32_t b[];"]) == ""
 }
 
+/// A number from an array, read one element in front of $at with an index from 1.
+fn next_door(at: str) -> str {
+    "func 0x401000 ssa
+  signature (rdi:64) -> rax:64
+b0:
+  v0:64 = param 0
+  v1:64 = const 3
+  v2:64 = shl v0 v1
+  v3:64 = global $at
+  v4:64 = const 8
+  v5:64 = sub v3 v4
+  v6:64 = add v5 v2
+  v7:64 = load v6
+  return v7
+"
+}
+
+test "an access in front of an array belongs to the array" {
+    let im = image()
+    assert has(c_with(im, next_door("0x600040"), Options {}), ["DAT_600040[a1 - 1]"]) == ""
+    named(mut im, "second", 0x60_0000, 64)
+    named(mut im, "first", 0x60_0040, 64)
+    assert has(c_with(im, next_door("0x600040"), Options {}), ["first[a1 - 1]"]) == ""
+    assert lacks(c_with(im, next_door("0x600040"), Options {}), ["second"]) == ""
+}
+
+test "a distance from a slot of the stack leads into no other slot" {
+    // b[i - 6] with b behind a: b - 48 is the start of a. And the end of a, which is the start of b.
+    let c = c_of("func 0x401000 ssa
+  signature (rdi:64) -> rax:64
+  slot -104 48
+  slot -56 48
+b0:
+  v0:64 = param 0
+  v1:64 = frame -56
+  v2:64 = const 48
+  v3:64 = sub v1 v2
+  v4:64 = const 3
+  v5:64 = shl v0 v4
+  v6:64 = add v3 v5
+  store v6 v0
+  v7:64 = frame -104
+  v8:64 = add v7 v2
+  v9:64 = const 8
+  v10:64 = sub v8 v9
+  store v10 v0
+  v11 = call 0x500000 (rdi:64, rsi:64) [v7 v1]
+  v12:64 = load v1
+  return v12
+")
+    assert has(c, ["buffer_38[a1 - 6] = ", "buffer_68[5] = "]) == ""
+}
+
+test "an access behind its place makes the object longer" {
+    let c = c_of("func 0x401000 ssa
+  signature () -> rax:64
+b0:
+  v0:64 = global 0x600020
+  v1:64 = const 8
+  v2:64 = add v0 v1
+  v3:64 = load v2
+  v4:64 = global 0x600028
+  v5:64 = load v4
+  v6:64 = add v3 v5
+  return v6
+")
+    assert has(c, ["DAT_600020[1] + DAT_600020[1]"]) == ""
+    assert lacks(c, ["DAT_600028"]) == ""
+}
+
+test "a place in front of its object may be another object" {
+    let im = image()
+    named(mut im, "second", 0x60_0000, 64)
+    named(mut im, "first", 0x60_0040, 64)
+    let c = c_with(im, "func 0x401000 ssa
+  signature (rdi:64) -> rax:64
+b0:
+  v0:64 = param 0
+  v1:64 = global 0x600040
+  v2:64 = const 8
+  v3:64 = sub v1 v2
+  store v3 v0
+  v4:64 = global 0x600038
+  v5:64 = load v4
+  return v5
+", Options {})
+    assert has(c, ["extern volatile uint64_t first[];", "extern volatile uint64_t second[];"]) == ""
+}
+
+test "the compiler's own function for counting ones is an operation" {
+    let im = image()
+    im.symbols.push(core.Symbol { name: "__popcountdi2", at: core.Addr.at(0x50_0000), size: 16, kind: .Function, global: false })
+    let c = c_with(im, "func 0x401000 ssa
+  signature (rdi:64) -> eax:32
+b0:
+  v0:64 = param 0
+  v1 = call 0x500000 (rdi:64) -> eax:32 [v0]
+  v2:32 = after v1 eax
+  return v2
+", Options {})
+    assert has(c, ["return __builtin_popcountl(a1);"]) == ""
+    assert lacks(c, ["__popcountdi2"]) == ""
+    let wide = c_with(im, "func 0x401000 ssa
+  signature (rdi:64) -> rax:64
+b0:
+  v0:64 = param 0
+  v1 = call 0x500000 (rdi:64) -> rax:64 [v0]
+  v2:64 = after v1 rax
+  return v2
+", Options {})
+    assert has(wide, ["return __builtin_popcountl(a1);"]) == ""
+}
+
 test "calls with more and fewer arguments share one declaration" {
     let c = c_of("func 0x401000 ssa
   signature (rdi:64, rsi:64)
@@ -350,7 +463,7 @@ b0:
   return
 ", core.x86_64())?) } catch { e => .Err(e) }
     let .Ok(f) = r else { assert false; return }
-    let c: Result<core.Code, core.Refused> = try { .Ok(write(image(), f.clone(), core.Known.none())?) } catch { e => .Err(e) }
+    let c: Result<core.Code, core.Refused> = try { .Ok(write(image(), f.clone(), core.Known.none(), core.Places.none())?) } catch { e => .Err(e) }
     let .Ok(code) = c else { assert false; return }
     assert [x.name.clone() for x in code.refs] == ["FUN_401000", "puts"]
 }

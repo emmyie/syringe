@@ -38,7 +38,83 @@ fn constants() -> core.Segment {
         let at = core.RANDOM_CONSTANTS + i
         bytes.push((core.noise(0, core.MEMORY.to_u64(), at >> 3) >> (8 * (at & 7))).to_u8())
     }
+    for (at, size, all) in pieces() { for n in 0..all.len() { bytes[at + n] = all[n] } }
     core.Segment { bytes, ..segment(core.RANDOM_CONSTANTS, core.RANDOM_DATA_SIZE, false, false) }
+}
+
+const PIECES_AT: u64 = 0x800
+const PIECES: u64 = 64
+
+/// Texts, lists of texts and small tables, one behind the other as compilers put them: where, how much of it counts, and
+/// the bytes with what fills up the space behind. Who gets the address may read all that counts, and cgen is not told.
+fn pieces() -> Vec<(u64, u64, Vec<u8>)> {
+    let rng = std.rand.seeded(0x7e87)
+    let out: Vec<(u64, u64, Vec<u8>)> = []
+    let at = PIECES_AT
+    for n in 0..PIECES {
+        let b: Vec<u8> = []
+        let kind = n % 6
+        let fill: u64 = 1
+        if kind < 2 || kind == 5 {
+            let count = if kind == 5 { 32 + rng.below(9) } else { 1 + rng.below(12) }
+            for _ in 0..count { b.push(0x61 + rng.below(26).to_u8()) }
+            b.push(0)
+            // char key[16] = "hello"
+            if kind == 1 { for _ in 0..rng.below(12) { b.push(0) } }
+            if kind == 5 { fill = 8 }
+        } else if kind == 2 {
+            for _ in 0..2 + rng.below(3) { for _ in 0..1 + rng.below(6) { b.push(0x41 + rng.below(26).to_u8()) }; b.push(0) }
+            b.push(0)
+        } else if kind == 3 {
+            // A number that looks like a character.
+            b.push(0x21 + rng.below(90).to_u8())
+            for _ in 0..3 { b.push(0) }
+            fill = 4
+        } else {
+            for _ in 0..4 + 4 * rng.below(6) { b.push(if rng.below(3) == 0 { 0 } else { rng.below(256).to_u8() }) }
+            fill = 4
+        }
+        let size = b.len()
+        while b.len() % fill != 0 || (n % 6 == 2 || n % 6 == 3) && (at + b.len()) % 4 != 0 { b.push(0) }
+        // What comes next may need an aligned place.
+        if n % 6 == 4 { while (at + b.len()) % 8 != 0 { b.push(0) } }
+        if n % 6 == 5 { while (at + b.len()) % 8 != 0 { b.push(0) } }
+        let next = at + b.len()
+        out.push((at, size, move b))
+        at = next
+    }
+    out
+}
+
+/// What the program refers to: the pieces, some only by a number that may be an address and some not at all, a few numbers
+/// that only look like the address of a zero in the middle, and what the function itself names.
+fn places_for(id: u64, f: core.Func) -> core.Places {
+    let list: Vec<core.Referred> = []
+    let n: u64 = 0
+    for (at, size, all) in pieces() {
+        let dice = core.noise(id, n, 0x91) % 20
+        let where = core.RANDOM_CONSTANTS + at
+        if dice > 1 { list.push(core.Referred { at: core.Addr.at(where), read: 0, write: 0, taken: dice > 10, maybe: dice <= 10 }) }
+        if n % 6 == 1 && size > 3 && all[size - 2] == 0 && dice % 3 == 0 {
+            list.push(core.Referred { at: core.Addr.at(where + size - 1), read: 0, write: 0, taken: false, maybe: true })
+        }
+        n += 1
+    }
+    for o in f.ops {
+        if o.kind is .Global { at } { list.push(core.Referred { at, read: 0, write: 0, taken: true, maybe: false }) }
+    }
+    list.sort_by { a, b => if a.at != b.at { a.at.cmp(b.at) } else { a.maybe.cmp(b.maybe) } }
+    list.dedup_by { a, b => a.at == b.at }
+    core.Places { list }
+}
+
+/// How much of the constants at an address counts for somebody who is given it.
+fn counts_from(places: core.Places, v: u64) -> u64 {
+    let at = v - core.RANDOM_CONSTANTS
+    for (start, size, _) in pieces() { if at >= start && at < start + size { return start + size - at } }
+    let end = core.RANDOM_CONSTANTS + core.RANDOM_DATA_SIZE
+    let next = match places.after(core.Addr.at(v)) { .Some(p) => p.at.offset, .None => end }
+    std.num.min(next, end) - v
 }
 
 fn machine(f: core.Func, im: core.Image, by: i64) -> core.Machine {
@@ -210,7 +286,132 @@ fn habits(mut f: core.Func, id: u64) {
             mixed_signs(mut f, b, given[rng.below(given.len())], given[rng.below(given.len())], rng.below(10000))
         }
         read_behind_call(mut f, b)
+        hand_constants(mut f, b, rng.below(1 << 20))
+        if f.slots.len() > 0 && rng.below(2) == 0 { out_of_slot(mut f, b, rng.below(1000)) }
+        // This stops the program for some inputs, so only in functions that may.
+        if options(id).faults && given.len() > 1 && rng.below(3) == 0 {
+            smallest_by_one(mut f, b, given[rng.below(given.len())], given[rng.below(given.len())], rng.below(1000))
+        }
+        if rng.below(4) == 0 { out_of_place(mut f, b, rng.below(1000)) }
     }
+}
+
+/// Write to a slot of the stack from an address in front of it or behind it, where another slot may be: only the index leads
+/// into the slot. Then read it back the short way.
+fn out_of_slot(mut f: core.Func, b: u64, dice: u64) {
+    let s = f.slots[dice % f.slots.len()]
+    // The other one, exactly.
+    let t = f.slots[(dice % f.slots.len() + 1) % f.slots.len()]
+    let behind = t.offset > s.offset
+    let far: u64 = if behind { (t.offset - s.offset).to_u64() } else { (s.offset - t.offset).to_u64() }
+    if s.size < 8 || far == 0 || far % 8 != 0 { return }
+    let new: Vec<core.OpId> = []
+    let start = push_op(mut f, mut new, .Frame { offset: s.offset }, 64, [])
+    let from = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + 0x38) }, 64, [])
+    let any = push_op(mut f, mut new, .Load { space: core.MEMORY }, 64, [from])
+    let mask = push_op(mut f, mut new, .Const { value: 7 }, 64, [])
+    let index = push_op(mut f, mut new, .Binary { op: .And }, 64, [any, mask])
+    let by = push_op(mut f, mut new, .Const { value: far }, 64, [])
+    let long = push_op(mut f, mut new, .Binary { op: .Or }, 64, [index, by])
+    let place = if behind {
+        // The index goes back: index - far, in a form that does not show it.
+        let there = push_op(mut f, mut new, .Binary { op: .Add }, 64, [start, by])
+        let all = push_op(mut f, mut new, .Const { value: u64.MAX }, 64, [])
+        let less = push_op(mut f, mut new, .Const { value: far - 1 }, 64, [])
+        let turned = push_op(mut f, mut new, .Binary { op: .Xor }, 64, [less, all])
+        let minus = push_op(mut f, mut new, .Binary { op: .Or }, 64, [index, turned])
+        push_op(mut f, mut new, .Binary { op: .Add }, 64, [there, minus])
+    } else {
+        let there = push_op(mut f, mut new, .Binary { op: .Subtract }, 64, [start, by])
+        push_op(mut f, mut new, .Binary { op: .Add }, 64, [there, long])
+    }
+    let byte = push_op(mut f, mut new, .Extract { from: 16 }, 8, [any])
+    let _ = push_op(mut f, mut new, .Store { space: core.MEMORY }, 0, [place, byte])
+    let same = push_op(mut f, mut new, .Frame { offset: s.offset }, 64, [])
+    let short = push_op(mut f, mut new, .Binary { op: .Add }, 64, [same, index])
+    let seen = push_op(mut f, mut new, .Load { space: core.MEMORY }, 8, [short])
+    let all = part_of(mut f, mut new, seen, 64)
+    keep(mut f, mut new, all, 26)
+    before_last(mut f, b, new)
+}
+
+/// The smallest number of a small width divided by -1, for some inputs. The processor stops there, C computes in int.
+fn smallest_by_one(mut f: core.Func, b: u64, v: core.OpId, w: core.OpId, dice: u64) {
+    let new: Vec<core.OpId> = []
+    let bits: u16 = [8u16, 16, 32, 64][dice % 4]
+    let top = 1u64 << (bits.to_u64() - 1)
+    let x = part_of(mut f, mut new, v, 64)
+    let y = part_of(mut f, mut new, w, 64)
+    let made: Vec<core.OpId> = []
+    for (from, by, special, plain) in [(x, 1u64, top, top + 1), (y, 2, core.low_mask(bits), 3)] {
+        let bit = push_op(mut f, mut new, .Extract { from: by.to_u16() }, 1, [from])
+        let one = push_op(mut f, mut new, .Const { value: special }, bits, [])
+        let other = push_op(mut f, mut new, .Const { value: plain }, bits, [])
+        made.push(push_op(mut f, mut new, .Select, bits, [bit, one, other]))
+    }
+    let what: core.Binary = if dice / 4 % 2 == 0 { .DivideSigned } else { .RemainderSigned }
+    let result = push_op(mut f, mut new, .Binary { op: what }, bits, [made[0], made[1]])
+    let all = part_of(mut f, mut new, result, 64)
+    keep(mut f, mut new, all, 30)
+    before_last(mut f, b, new)
+}
+
+/// Give a call in this block the address of constants, and read a byte of some near it.
+fn hand_constants(mut f: core.Func, b: u64, dice: u64) {
+    let all = pieces()
+    let (at, size, _) = all[dice % PIECES]
+    let (other, far, _) = all[(dice % PIECES + dice / 64 % 3) % PIECES]
+    let new: Vec<core.OpId> = []
+    let done = false
+    for o in f.blocks[b].ops.clone() {
+        let i = o.index()
+        let place: Option<u64> = if !done && f.ops[i].kind is .Call { index } {
+            let c = f.calls[index.to_u64()]
+            let found: Option<u64> = .None
+            if !(c.to is .Value) && c.signature is .Some(s) { for n in 0..s.params.len() { if s.params[n].bits == 64 { found = .Some(n) } } }
+            found
+        } else { .None }
+        if place is .Some(n) {
+            done = true
+            let more = if dice / 1024 % 4 == 0 { dice / 4096 % size } else { 0 }
+            f.ops[i].args[n] = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_CONSTANTS + at + more) }, 64, [])
+        }
+        new.push(o)
+    }
+    if !done { return }
+    for o in new { f.ops[o.index()].block = core.BlockId.of(b) }
+    f.blocks[b].ops = move new
+    if dice / 512 % 2 == 0 || far < 8 { return }
+    let read: Vec<core.OpId> = []
+    let base = push_op(mut f, mut read, .Global { at: core.Addr.at(core.RANDOM_CONSTANTS + other) }, 64, [])
+    let count = push_op(mut f, mut read, .Global { at: core.Addr.at(core.RANDOM_DATA + 0x38) }, 64, [])
+    let any = push_op(mut f, mut read, .Load { space: core.MEMORY }, 64, [count])
+    let mask = push_op(mut f, mut read, .Const { value: 7 }, 64, [])
+    let index = push_op(mut f, mut read, .Binary { op: .And }, 64, [any, mask])
+    let there = push_op(mut f, mut read, .Binary { op: .Add }, 64, [base, index])
+    let byte = push_op(mut f, mut read, .Load { space: core.MEMORY }, 8, [there])
+    let wide = part_of(mut f, mut read, byte, 64)
+    keep(mut f, mut read, wide, 28)
+    before_last(mut f, b, read)
+}
+
+/// Write to one place under its own name, and before and after read it as another place plus or minus a distance.
+fn out_of_place(mut f: core.Func, b: u64, dice: u64) {
+    let new: Vec<core.OpId> = []
+    let places: Vec<u64> = [0x10, 0x50, 0x400, 0x600, 0x800]
+    let x = places[dice % 5]
+    let y = places[dice / 5 % 5]
+    let far = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + x) }, 64, [])
+    let by = push_op(mut f, mut new, .Const { value: y.wrapping_sub(x) }, 64, [])
+    let same = push_op(mut f, mut new, .Binary { op: .Add }, 64, [far, by])
+    let old = push_op(mut f, mut new, .Load { space: core.MEMORY }, 64, [same])
+    let one = push_op(mut f, mut new, .Const { value: 0x1_0000_0001 }, 64, [])
+    let next = push_op(mut f, mut new, .Binary { op: .Add }, 64, [old, one])
+    let near = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + y) }, 64, [])
+    let _ = push_op(mut f, mut new, .Store { space: core.MEMORY }, 0, [near, next])
+    let seen = push_op(mut f, mut new, .Load { space: core.MEMORY }, 64, [same])
+    keep(mut f, mut new, seen, 24)
+    before_last(mut f, b, new)
 }
 
 /// The low bits of a value, or the value with zeros above.
@@ -460,7 +661,7 @@ fn slot_of(f: core.Func, m: core.Machine, a: u64) -> Option<u64> {
 }
 
 /// Run once and write down what the outside sees, one line for each event.
-fn trace(mut m: core.Machine, f: core.Func, input: u64, seed: u64) -> Vec<str> {
+fn trace(mut m: core.Machine, f: core.Func, places: core.Places, input: u64, seed: u64) -> Vec<str> {
     let picture = input % MEMORY_IMAGES
     m.set_input(picture)
     m.reset(seed)
@@ -513,6 +714,8 @@ fn trace(mut m: core.Machine, f: core.Func, input: u64, seed: u64) -> Vec<str> {
                         }
                         let give = std.num.min(all, 8)
                         after.push(" W $p $give ${hex(core.noise(input, calls, 7 + i))}")
+                    } else if args[i].width == 64 && v >= core.RANDOM_CONSTANTS && v < core.RANDOM_CONSTANTS + core.RANDOM_DATA_SIZE {
+                        line.push(" K $p ${counts_from(places, v)} ${hex(v)}")
                     } else { line.push(" A $p ${args[i].width} ${hex(v)}") }
                 }
                 line.push(" H ${hex(memory_hash(m))}")
@@ -562,10 +765,11 @@ fn renamed(c: core.Code, tail: str) -> str {
 
 fn one(mut out: str, id: u64, f: core.Func, im: core.Image, inputs: u64) {
     let made: Vec<str> = []
+    let places = places_for(id, f)
     let names = ""
     for way in 0..2u64 {
         let tail = "_$id${if way == 0 { "a" } else { "b" }}"
-        let r: Result<core.Code, core.Refused> = try { .Ok(cgen.write_with(im, f.clone(), core.Known.none(), cgen.Options { only_gotos: way == 0 })?) } catch { e => .Err(e) }
+        let r: Result<core.Code, core.Refused> = try { .Ok(cgen.write_with(im, f.clone(), core.Known.none(), places, cgen.Options { only_gotos: way == 0 })?) } catch { e => .Err(e) }
         match r {
             .Err(e) => { out.push("#N $id ${e.reason}\n"); return }
             .Ok(c) => {
@@ -586,12 +790,12 @@ fn one(mut out: str, id: u64, f: core.Func, im: core.Image, inputs: u64) {
     let left_out: u64 = 0
     for n in 0..inputs {
         let input = core.noise(id, n, 99)
-        let a = trace(mut first, f, input, 1)
+        let a = trace(mut first, f, places, input, 1)
         let same = !a[a.len() - 1].starts_with("U")
         // Something undefined can be the same by chance a few times, in one bit half of the time.
         let times: u64 = if options(id).undefined || id % 5 == 0 { 28 } else { others.len() }
-        for k in 0..times { if same { same = a == trace(mut machines[k % others.len()], others[k % others.len()], input, 2 + k) } }
-        for k in 0..numbers.len() { if same { same = a == trace(mut settlers[k], numbers[k], input, 1) } }
+        for k in 0..times { if same { same = a == trace(mut machines[k % others.len()], others[k % others.len()], places, input, 2 + k) } }
+        for k in 0..numbers.len() { if same { same = a == trace(mut settlers[k], numbers[k], places, input, 1) } }
         if !same { left_out += 1; continue }
         for l in a { out.push(l); out.push("\n") }
     }
@@ -601,9 +805,16 @@ fn one(mut out: str, id: u64, f: core.Func, im: core.Image, inputs: u64) {
 
 fn pictures(mut out: str) {
     out.push("#M\n")
+    let fixed = constants().bytes
     for i in 0..MEMORY_IMAGES {
         for start in [core.RANDOM_DATA, core.RANDOM_CONSTANTS] {
-            for w in 0..DATA_WORDS { out.push(hex(core.noise(if start == core.RANDOM_DATA { i } else { 0 }, core.MEMORY.to_u64(), (start >> 3) + w))); out.push(" ") }
+            for w in 0..DATA_WORDS {
+                let v: u64 = 0
+                if start == core.RANDOM_DATA { v = core.noise(i, core.MEMORY.to_u64(), (start >> 3) + w) }
+                else { for k in 0..8u64 { v = v | (fixed[8 * w + k].to_u64() << (8 * k)) } }
+                out.push(hex(v))
+                out.push(" ")
+            }
         }
         out.push("\n")
     }

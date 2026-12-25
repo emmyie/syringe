@@ -95,7 +95,7 @@ test "a protector whose value stays in a register goes, and only as a whole" {
     assert guards_left(out.f) == 0 && out.fired[Rule.StackGuard.index()] > 0
     let parts = [
         // The value is used for something else too.
-        kept_in_a_register("  v12:32 = extract v2 0\n", "v12"),
+        kept_in_a_register("  v13:64 = add v2 v2\n  v12:32 = extract v13 0\n", "v12"),
         // The other way does not report.
         std.text.replace(kept_in_a_register("", "v0"), "call import 0 () noreturn", "call import 1 () noreturn"),
         // Compared with something else.
@@ -106,4 +106,21 @@ test "a protector whose value stays in a register goes, and only as a whole" {
         let said = if out.fired[Rule.StackGuard.index()] == 0 { "" } else { "removed from:\n$text\n${shown(out.f)}" }
         assert said == ""
     }
+}
+
+/// clang leaves the value of the thread in rax, so that a function with no result seems to return it.
+test "a protector whose value a return seems to give away goes, and that is said" {
+    let im = guarded_image()
+    for result in ["v11", "v2"] {
+        let f = parsed(std.text.replace(kept_in_a_register("", result), "-> eax:32", "-> rax:64"))
+        let report = simplify_report(im, mut f, Rules.all(), true)
+        assert report.broken.len() == 0 && problems_of(f) == ""
+        let told = f.warnings.len() == 1 && std.text.contains(f.warnings[0].text.clone(), "probably returns nothing")
+        let said = if guards_left(f) == 0 && told && report.fired[Rule.StackGuard.index()] > 0 { "" } else { shown(f) }
+        assert said == ""
+    }
+    // Something computed from it is not the value itself: the protector stays.
+    let part = kept_in_a_register("  v12:32 = extract v11 0\n", "v12")
+    let out = checked_with(part, Rules.all(), im, 200)
+    assert out.fired[Rule.StackGuard.index()] == 0
 }

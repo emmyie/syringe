@@ -1,0 +1,173 @@
+// Where nameless constants end: what stands in the text for them, and when the reader is told that it is not certain.
+
+namespace cgen
+
+/// An image whose constants from 0x610000 on are these, and 6000 bytes of 7 behind them.
+fn constants(first: Vec<u8>) -> core.Image {
+    let im = image()
+    let all = first.clone()
+    for _ in 0..6000 { all.push(7) }
+    let size = all.len()
+    im.segments[3] = segment(0x61_0000, all, false, false)
+    im.sections[0].range.size = size
+    im.segments[3].size = size
+    im
+}
+
+fn bytes_of(parts: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { let b: [u8] = p; for c in b { out.push(if c == 0x7c { 0 } else { c }) } }
+    out
+}
+
+/// The C and its warnings. next: what the program refers to, counted from 0x610000.
+fn told(im: core.Image, text: str, next: Vec<u64>) -> str {
+    let r: Result<core.Func, core.SyntaxError> = try { .Ok(core.parse(text, core.x86_64())?) } catch { e => .Err(e) }
+    let .Ok(f) = r else { return "not a function: ${r.err()}" }
+    // From 1000 on: a number that may be an address.
+    let list: Vec<core.Referred> = []
+    for n in next {
+        list.push(core.Referred { at: core.Addr.at(0x61_0000 + n % 1000), read: 0, write: 0, taken: n < 1000, maybe: n >= 1000 })
+    }
+    let c: Result<core.Code, core.Refused> = try { .Ok(write(im, f.clone(), core.Known.none(), core.Places { list })?) } catch { e => .Err(e) }
+    let out = ""
+    match c {
+        .Ok(code) => {
+            for t in code.tokens { out.push(t.text) }
+            for w in code.warnings { out.push("WARNING ${w.text}\n") }
+        }
+        .Err(e) => out = "refused: ${e.reason}"
+    }
+    out
+}
+
+/// Hand the constants at 0x610000 to a function of which nothing is known.
+const HANDED: str = "func 0x401000 ssa
+  signature ()
+b0:
+  v0:64 = global 0x610000
+  v1 = call 0x500000 (rdi:64) [v0]
+  return
+"
+
+fn handed(parts: Vec<str>, next: Vec<u64>) -> str { told(constants(bytes_of(parts)), HANDED, next) }
+
+test "a text that something else follows is a literal" {
+    assert has(handed(["value|"], [0, 6]), ["(\"value\");"]) == ""
+    assert lacks(handed(["value|"], [0, 6]), ["WARNING", "static"]) == ""
+    // In the middle of it begins another one: compilers let texts share their ends.
+    assert has(handed(["value|"], [0, 3, 6]), ["(\"value\");"]) == ""
+    // gcc aligns what comes behind a long one.
+    let long = "a text that is long enough to be aligned"
+    assert has(handed([long.clone(), "||||||||"], [0, 48]), ["(\"$long\");"]) == ""
+    assert lacks(handed([long.clone(), "||||||||"], [0, 48]), ["WARNING"]) == ""
+}
+
+test "zeros behind a text may count" {
+    // char key[16] = "hello", handed to something that reads 16 bytes.
+    let key = handed(["hello|||||||||||"], [0, 16])
+    assert has(key, ["DAT_610000[16] = \"hello\";"]) == ""
+    assert lacks(key, ["(\"hello\")", "WARNING"]) == ""
+    // A number that may be an address does not make it shorter, but it does say where the next text begins.
+    assert has(handed(["hello|||||||||||"], [0, 1008, 16]), ["DAT_610000[16] = \"hello\";"]) == ""
+    assert has(handed(["hello|", "there|"], [1000, 1006, 1012]), ["(\"hello\");"]) == ""
+    // int x = 65
+    let x = handed(["A|||"], [0, 4])
+    assert has(x, ["DAT_610000[4] = {65, 0, 0, 0};"]) == ""
+}
+
+test "texts one behind the other are taken together, and the reader is told" {
+    let c = handed(["one|two|"], [0, 8])
+    assert has(c, ["DAT_610000[8] = ", "WARNING DAT_610000: more follows the text"]) == ""
+    assert lacks(c, ["(\"one\")"]) == ""
+}
+
+test "what only looks like a text is a table" {
+    let short = constants([0x41, 0, 3, 9, 0, 0, 1, 2])
+    let c = told(short, HANDED, [0, 8])
+    assert has(c, ["DAT_610000[8] = {65, 0, 3, 9, 0, 0, 1, 2};", "WARNING"]) == ""
+    // Not UTF-8, a character cut short, and a single control character.
+    for bytes in [[0x61u8, 0x62, 0xff, 0x63, 0], [0x61, 0x62, 0x63, 0xc3, 0], [9, 0, 0, 0, 0]] {
+        let d = told(constants([b for b in bytes]), HANDED, [0, 5])
+        assert has(d, ["DAT_610000[5] = {", "WARNING"]) == ""
+    }
+}
+
+test "without a place behind it a table that is too long stays outside" {
+    let c = told(constants([1, 2, 3]), HANDED, [0])
+    assert has(c, ["extern "]) == ""
+    assert lacks(c, ["static"]) == ""
+}
+
+test "an open text does not swallow a table whose size is known" {
+    let im = constants(bytes_of(["value|||", "abcdefgh"]))
+    let c = told(im, "func 0x401000 ssa
+  signature (rdi:64) -> eax:32
+b0:
+  v0:64 = param 0
+  v1:64 = global 0x610000
+  v2 = call 0x500000 (rdi:64) [v1]
+  v3:64 = const 7
+  v4:64 = and v0 v3
+  v5:64 = global 0x610008
+  v6:64 = add v5 v4
+  v7:8 = load v6
+  v8:32 = zext v7
+  return v8
+", [0, 8])
+    assert has(c, ["DAT_610000[8] = \"value\";", "DAT_610008[8] = {97, 98, 99, 100, 101, 102, 103, 104};"]) == ""
+    assert lacks(c, ["WARNING", "extern uint8_t"]) == ""
+}
+
+test "constants with an address of the program in them stay outside" {
+    let c = told(constants([0x10, 0, 0x61, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]), HANDED, [0, 16])
+    assert lacks(c, ["static"]) == ""
+}
+
+test "constants whose address is used as a number stay outside" {
+    let c = told(constants([1, 2, 3, 4, 5, 6, 7, 8]), "func 0x401000 ssa
+  signature (rdi:64) -> rax:64
+b0:
+  v0:64 = param 0
+  v1:64 = global 0x610000
+  v2:64 = xor v1 v0
+  return v2
+", [0, 8])
+    assert has(c, ["extern "]) == ""
+    assert lacks(c, ["static"]) == ""
+}
+
+test "in a program that can move a number is not an address" {
+    let im = constants([0x65, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0])
+    let all: Vec<core.Segment> = [segment(0, [0x7f], false, false)]
+    for s in im.segments { all.push(s.clone()) }
+    im.segments = all
+    assert lacks(told(im, HANDED, [0, 16]), ["static"]) == ""
+    im.movable = true
+    assert has(told(im, HANDED, [0, 16]), ["static"]) == ""
+}
+
+test "a pointer that walks up a table ends where the program compares it" {
+    let c = told(constants([3, 1, 4, 1, 5, 9, 2, 6]), "func 0x401000 ssa
+  signature () -> eax:32
+b0:
+  v0:64 = global 0x610000
+  v1:64 = global 0x610008
+  v2:32 = const 0
+  v3:64 = const 1
+  jump b1
+b1: preds b0 b1
+  v4:64 = phi v0 v8
+  v5:32 = phi v2 v9
+  v6:8 = load v4
+  v7:32 = zext v6
+  v9:32 = add v5 v7
+  v8:64 = add v4 v3
+  v10:1 = ne v8 v1
+  branch v10 b1 b2
+b2:
+  return v9
+", [0, 8])
+    assert has(c, ["DAT_610000[8] = {3, 1, 4, 1, 5, 9, 2, 6};"]) == ""
+    assert lacks(c, ["extern"]) == ""
+}

@@ -119,3 +119,16 @@ test "a number used as an address is a place of the program" {
     let movable = checked_with(text, Rules.only([.Address]), test_image(true), 100)
     assert count_ops(movable.f) { kind => kind is .Global { .. } } == 0
 }
+
+test "a sum on a frame address folds only inside its slot" {
+    let start = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\n  slot -72 48\n  slot -24 8\nb0:\n  v0:64 = param 0\n  v1:64 = frame -72\n"
+    let inside = checked_with("$start  v2:64 = const 16\n  v3:64 = add v1 v2\n  store v3 v0\n  return v3\n", Rules.all(), test_image(false), 50)
+    assert count_ops(inside.f) { kind => kind is .Binary { .. } } == 0
+    // Behind the slot, and at the start of the next one.
+    for by in [48u64, 49] {
+        let out = checked_with("$start  v2:64 = const $by\n  v3:64 = add v1 v2\n  return v3\n", Rules.all(), test_image(false), 50)
+        assert count_ops(out.f) { kind => kind is .Binary { .. } } == 1
+    }
+    let out = checked_with("$start  v2:64 = const 8\n  v3:64 = sub v1 v2\n  return v3\n", Rules.all(), test_image(false), 50)
+    assert count_ops(out.f) { kind => kind is .Binary { .. } } == 1
+}

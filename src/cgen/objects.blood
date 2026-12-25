@@ -3,9 +3,13 @@ namespace cgen
 /// One way in which an operation touches or passes on the address of a global or slot.
 @derive(Copy)
 priv struct Touch {
-    /// The Global or Frame, and the address as a number.
+    /// The Global or Frame.
     op: u32
+    /// The address as a number, without what an index adds.
     at: u64
+    /// The place whose object is meant: that of the Global or Frame itself, however far away the access is. a[i - 1] is at
+    /// a - 8, where another array may end, and still means a.
+    home: u64
     stack: bool
     /// Bytes, or 0 if the address itself is used.
     size: u64
@@ -79,6 +83,31 @@ priv fn plain_divisions(mut f: core.Func) {
         f.ops[i].kind = .Binary { op: what }
         f.ops[i].args[0] = new
     }
+}
+
+/// __popcountdi2 is what gcc calls to count the ones of a 64-bit number where the processor may have no instruction for
+/// it. The name belongs to the compiler. It is an operation and no part of the program, and other processors do not have
+/// the function, so it becomes the operation again. It returns an int, so that no caller may count on what is above 32 bits. The one for
+/// x86-64 leaves zeros there, as the operation does.
+priv fn helper_calls(im: core.Image, known: core.Known, mut f: core.Func) {
+    let is_it: Vec<bool> = []
+    for c in f.calls {
+        is_it.push(match c.to {
+            .Function { at } => known_name(im, known, at) == "__popcountdi2"
+            .Import { index } => index.to_u64() < im.imports.len() && im.imports[index.to_u64()].name == "__popcountdi2"
+            .Value => false
+        })
+    }
+    let used: Vec<bool> = Vec.filled(f.ops.len(), false)
+    for i in 0..f.ops.len() {
+        let .Call { index } = f.ops[i].kind else { continue }
+        used[i] = is_it[index.to_u64()] && f.ops[i].args.len() == 1 && f.ops[f.ops[i].args[0].index()].bits == 64
+    }
+    for o in f.ops { if o.kind is .After { .. } && o.bits > 64 { used[o.args[0].index()] = false } }
+    for i in 0..f.ops.len() {
+        if f.ops[i].kind is .After { .. } && used[f.ops[i].args[0].index()] { f.ops[i].kind = .Extract { from: 0 } }
+    }
+    for i in 0..used.len() { if used[i] { f.ops[i].kind = .Unary { op: .CountOnes }; f.ops[i].bits = 64 } }
 }
 
 /// Into the first block, behind the parameters.
@@ -162,7 +191,7 @@ priv fn touches_of(f: core.Func, g: Graph, k: Facts, p: Plan, text_of: Vec<u32>)
             let Some(at) = place_of(f.ops[id.index()].kind) else { continue }
             if text_of[id.index()] != NONE { continue }
             out.push(Touch {
-                op: id.raw, at, stack: f.ops[id.index()].kind is .Frame { .. }, size: 0, moving: false, even: true, write: false,
+                op: id.raw, at, home: at, stack: f.ops[id.index()].kind is .Frame { .. }, size: 0, moving: false, even: true, write: false,
                 extent: extent_of_address(f, k, id.raw),
             })
         }
@@ -184,8 +213,10 @@ priv fn touch(f: core.Func, k: Facts, p: Plan, address: core.OpId, bits: u16, wr
         let extent = extent_of(f, k, parts.terms, size * count)
         if back { extent = .Unknown }
         if extent is .Bytes { .. } && count == 0 { extent = .Forward { sure: true } }
+        let stack = f.ops[t.to_u64()].kind is .Frame { .. }
+        let there = at.wrapping_add(parts.disp.to_u64())
         out.push(Touch {
-            op: t, at: at.wrapping_add(parts.disp.to_u64()), stack: f.ops[t.to_u64()].kind is .Frame { .. }, size,
+            op: t, at: there, home: if stack && slot_at(f, at).is_none() { there } else { at }, stack, size,
             moving: stretch || parts.terms.len() > 0, even, write, extent,
         })
         direct[t.to_u64()] = true
@@ -210,7 +241,7 @@ priv fn first_spot(spots: Vec<Spot>, at: u64) -> u64 {
 
 priv fn spots_of(im: core.Image, touches: Vec<Touch>) -> Vec<Spot> {
     let spots: Vec<Spot> = []
-    for t in touches { if !t.stack { spots.push(Spot { at: t.at, start: t.at, size: 0, symbol: NONE }) } }
+    for t in touches { if !t.stack { spots.push(Spot { at: t.home, start: t.home, size: 0, symbol: NONE }) } }
     spots.sort_by_key { s => s.at }
     spots.dedup_by { a, b => a.at == b.at }
     if spots.len() == 0 { return spots }
@@ -273,10 +304,12 @@ priv struct Group {
     write: bool
     /// Goes into the text with its values.
     data: Vec<u8>
+    /// What nobody could find out about them.
+    why: str
 }
 
 /// Find the globals and stack slots that the text names, and say how they are declared.
-priv fn find_objects(im: core.Image, known: core.Known, mut m: Maker, mut n: Names) fails { core.Refused } {
+priv fn find_objects(im: core.Image, known: core.Known, places: core.Places, mut m: Maker, mut n: Names) fails { core.Refused } {
     let touches = touches_of(m.f, m.g, m.k, m.p, m.text_of)
     let ends = ends_of(m.f, m.g, m.p)
     let groups = group(im, m.f, touches, mut ends)?
@@ -285,11 +318,16 @@ priv fn find_objects(im: core.Image, known: core.Known, mut m: Maker, mut n: Nam
             let touch = touches[t.to_u64()]
             g.write = g.write || touch.write
             g.loose = g.loose || touch.moving
-            if touch.size == 0 && becomes_pointer(m.f, m.k, m.p, touch.op) { g.loose = true; g.write = true }
+            if touch.size == 0 && becomes_pointer(m.f, m.k, m.p, touch.op) {
+                g.loose = true
+                // Constants cannot be written, whatever becomes of their address. As a number it must not change.
+                let fixed = !g.stack && im.constant(core.Addr.at(g.start), 1).is_some() && stays_address(m.f, m.k, m.p, touch.op)
+                g.write = g.write || !fixed
+            }
         }
     }
     groups = join_tables(im, groups, touches)
-    for i in 0..groups.len() { if table_of(im, groups[i], touches) is .Some(data) { groups[i].data = data } }
+    for g in mut groups { fill_table(im, places, mut g, touches) }
     for i in 0..groups.len() {
         let kept = may_be_shared(groups, i)
         let object = declare(im, known, m, groups[i], touches, kept, mut n)
@@ -310,6 +348,36 @@ priv fn becomes_pointer(f: core.Func, k: Facts, p: Plan, op: u32) -> bool {
         }
     }
     false
+}
+
+/// Whether an address and all that is computed from it only lead to memory, are compared, or are handed on.
+priv fn stays_address(f: core.Func, k: Facts, p: Plan, op: u32) -> bool {
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [op]
+    while work.try_pop() is .Some(i) {
+        if !seen.insert(i) { continue }
+        if seen.len() > 200 { return false }
+        for u in users(k, i) {
+            if !p.needed[u.to_u64()] { continue }
+            let o = f.ops[u.to_u64()]
+            match o.kind {
+                .Load { .. } | .Store { .. } | .Compare { .. } | .Call { .. } | .Return => {}
+                .FillMemory | .CopyMemory { .. } => if o.args[2].raw == i { return false }
+                .Phi | .Binary { op: .Add } => work.push(u)
+                .Select => { if o.args[0].raw == i { return false }; work.push(u) }
+                .Binary { op: .Subtract } => {
+                    if o.args[1].raw != i { work.push(u); continue }
+                    // The distance from the start of the same constants.
+                    let from = origins(f, o.args[0])
+                    let at = place_of(f.ops[op.to_u64()].kind)
+                    if from.len() == 0 { return false }
+                    for x in from { if place_of(f.ops[x.to_u64()].kind) != at { return false } }
+                }
+                _ => return false
+            }
+        }
+    }
+    true
 }
 
 /// Compilers take two globals for two pieces of memory. An index may lead from one into the other: the file does not have to
@@ -354,10 +422,10 @@ priv fn group(im: core.Image, f: core.Func, touches: Vec<Touch>, mut ends: Vec<(
         let t = touches[n]
         if t.size == 0 && holds_end(im, f, t, ends) { continue }
         // Offsets on the stack in the order of signed numbers.
-        order.push((t.stack, if t.stack { t.at ^ (1u64 << 63) } else { t.at }, n.to_u32()))
+        order.push((t.stack, if t.stack { t.home ^ (1u64 << 63) } else { t.home }, n.to_u32()))
     }
     ends.retain { e => holds_end(im, f, Touch {
-        op: e.0, at: place_of(f.ops[e.0.to_u64()].kind) ?? 0, stack: f.ops[e.0.to_u64()].kind is .Frame { .. },
+        op: e.0, at: place_of(f.ops[e.0.to_u64()].kind) ?? 0, home: place_of(f.ops[e.0.to_u64()].kind) ?? 0, stack: f.ops[e.0.to_u64()].kind is .Frame { .. },
         size: 0, moving: false, even: true, write: false, extent: .Forward { sure: true } }, [e]) }
     order.sort_unstable()
     let groups: Vec<Group> = []
@@ -365,22 +433,34 @@ priv fn group(im: core.Image, f: core.Func, touches: Vec<Touch>, mut ends: Vec<(
     let until: u64 = 0
     for (_, _, n) in order {
         let t = touches[n.to_u64()]
-        let place: Option<Spot> = if t.stack { slot_at(f, t.at) } else { .Some(spots[first_spot(spots, t.at)]) }
+        let place: Option<Spot> = if t.stack { slot_at(f, t.home) } else { .Some(spots[first_spot(spots, t.home)]) }
         let .Some(s) = place else { fail refuse("an address on the stack that belongs to no known variable") }
         let last = groups.len()
         let same = last > 0 && groups[last - 1].stack == t.stack && (groups[last - 1].start == s.start
             || (s.symbol == NONE && !t.stack && groups[last - 1].symbol == NONE && s.start < until))
         if !same {
             groups.push(Group {
-                start: s.start, stack: t.stack, size: s.size, symbol: s.symbol, touches: [], loose: false, write: false, data: [],
+                start: s.start, stack: t.stack, size: s.size, symbol: s.symbol, touches: [], loose: false, write: false, data: [], why: "",
             })
             until = s.start
         }
-        until = std.num.max(until, t.at.wrapping_add(t.size))
+        // An access in front of its object is brought inside by its index. Nothing in front is claimed.
+        if !is_before(t.at, t.home) { until = std.num.max(until, t.at.wrapping_add(t.size)) }
         groups[groups.len() - 1].touches.push(n)
+    }
+    for n in 0..groups.len() {
+        for i in groups[n].touches {
+            let t = touches[i.to_u64()]
+            // Out of its object, and so perhaps in another one that has a name of its own.
+            let behind = n + 1 < groups.len() && !groups[n + 1].stack && t.at.wrapping_add(t.size) > groups[n + 1].start
+            if !t.stack && (is_before(t.at, groups[n].start) || behind) { groups[n].loose = true }
+        }
     }
     groups
 }
+
+/// Addresses are numbers that go around. The nearer way tells which one is in front.
+priv fn is_before(a: u64, b: u64) -> bool { a.wrapping_sub(b) >= 1u64 << 63 }
 
 /// Whether an address is the end of the object that its partner points into, and not a place inside another one that
 /// happens to be compared. Without symbols the only sign is that it lies behind.
@@ -394,7 +474,7 @@ priv fn holds_end(im: core.Image, f: core.Func, t: Touch, ends: Vec<(u32, u32)>)
             let .Some(s) = slot_at(f, at) else { return false }
             return t.at.wrapping_sub(s.start) <= s.size
         }
-        let one: Vec<Touch> = [Touch { at, stack: false, ..t }]
+        let one: Vec<Touch> = [Touch { at, home: at, stack: false, ..t }]
         let s = spots_of(im, one)[0]
         if s.symbol == NONE || s.size == 0 { return t.at > at }
         return t.at > s.start && t.at - s.start <= s.size
@@ -437,7 +517,7 @@ priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: 
     Object {
         start: g.start, stack: g.stack, size: g.size, elem, array, code, cleared: g.stack && read && !write && !passed, name,
         aligned: if g.stack && !plain && size > 1 { stack_alignment(im, g.start) } else { 0 },
-        data: g.data.clone(), only_read: !passed, doubt: g.data.len() > 0 && in_doubt(g, touches),
+        data: g.data.clone(), only_read: !passed, why: g.why.clone(),
     }
 }
 
