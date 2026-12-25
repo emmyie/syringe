@@ -1,0 +1,356 @@
+// Single functions written by hand, and what their C has to have in it or must not have. That the C does the same as the
+// function is not looked at here but by tests/against_machine.py, on many more of them.
+
+namespace cgen
+
+fn segment(start: u64, bytes: Vec<u8>, write: bool, execute: bool) -> core.Segment {
+    core.Segment { start: core.Addr.at(start), size: 0x1000, bytes: bytes.clone(), access: core.Access { read: true, write, execute } }
+}
+
+/// Code at 0x401000 and 0x500000, data at 0x600000, constants at 0x610000: a text, then numbers.
+fn image() -> core.Image {
+    let constants: Vec<u8> = []
+    let text: [u8] = "hello\n"
+    for c in text { constants.push(c) }
+    while constants.len() < 16 { constants.push(0) }
+    for n in 0..16u8 { constants.push(n * 3); constants.push(0); constants.push(0); constants.push(0) }
+    let im = core.Image {
+        arch: core.x86_64(), abi: core.sysv_x86_64(), moved_by: 0, movable: false, entry: .None,
+        segments: [segment(0x40_1000, [], false, true), segment(0x50_0000, [], false, true), segment(0x60_0000, [], true, false),
+            segment(0x61_0000, constants, false, false)],
+        sections: [core.Section { name: ".rodata", range: core.Range { start: core.Addr.at(0x61_0000), size: 80 }, access: core.Access { read: true } }],
+        symbols: [], imports: [], relocations: [], listed_starts: [], notes: [],
+    }
+    let names: Vec<str> = ["memcpy", "puts", "strchr", "operator.new", "int"]
+    for n in names {
+        im.imports.push(core.Import { name: n.clone(), version: "", kind: .Function, slot: .None, stubs: [core.Addr.at(0x50_0200 + 16 * im.imports.len())] })
+    }
+    im
+}
+
+fn named(mut im: core.Image, name: str, at: u64, size: u64) {
+    im.symbols.push(core.Symbol { name: name.clone(), at: core.Addr.at(at), size, kind: .Object, global: true })
+}
+
+fn c_with(im: core.Image, text: str, options: Options) -> str {
+    let r: Result<core.Func, core.SyntaxError> = try { .Ok(core.parse(text, core.x86_64())?) } catch { e => .Err(e) }
+    let .Ok(f) = r else { return "not a function: ${r.err()}" }
+    let wrong = core.verify(f, core.x86_64())
+    if wrong.len() > 0 { return "not right: ${wrong[0]}" }
+    let c: Result<core.Code, core.Refused> = try { .Ok(write_with(im, f.clone(), core.Known.none(), options)?) } catch { e => .Err(e) }
+    let out = ""
+    match c {
+        .Ok(code) => { for t in code.tokens { out.push(t.text) } }
+        .Err(e) => out = "refused: ${e.reason}"
+    }
+    out
+}
+
+fn c_of(text: str) -> str { c_with(image(), text, Options {}) }
+
+/// c has all of these pieces, or the whole text is shown.
+fn has(c: str, pieces: Vec<str>) -> str {
+    for p in pieces { if !std.text.contains(c, p) { return "no `$p` in:\n$c" } }
+    ""
+}
+
+fn lacks(c: str, pieces: Vec<str>) -> str {
+    for p in pieces { if std.text.contains(c, p) { return "`$p` is in:\n$c" } }
+    ""
+}
+
+const SUM: str = "func 0x401000 ssa
+  signature (rdi:64, rsi:64) -> eax:32
+b0:
+  v0:64 = param 0
+  v1:64 = param 1
+  v2:64 = const 0
+  v3:32 = const 0
+  jump b1
+b1:
+  v5:64 = phi v2 v14
+  v6:32 = phi v3 v12
+  v7:1 = lessu v5 v1
+  branch v7 b2 b3
+b2:
+  v9:64 = const 2
+  v10:64 = shl v5 v9
+  v15:64 = add v0 v10
+  v11:32 = load v15
+  v12:32 = add v6 v11
+  v13:64 = const 1
+  v14:64 = add v5 v13
+  jump b1
+b3:
+  return v6
+"
+
+test "a counting loop is a for" {
+    let c = c_of(SUM)
+    assert has(c, ["for (uint64_t i = 0; i < a2; i++)", "+= a1[i];"]) == ""
+    assert lacks(c, ["goto", "while"]) == ""
+}
+
+test "gotos only is still there" {
+    let c = c_with(image(), SUM, Options { only_gotos: true })
+    assert has(c, ["goto "]) == ""
+    assert lacks(c, ["for (", "while ("]) == ""
+}
+
+test "shifts of 128 bits read their amount" {
+    let c = c_of("func 0x401000 ssa
+  signature (rdi:64, rsi:64) -> rax:64
+b0:
+  v0:64 = param 0
+  v1:64 = param 1
+  v2:128 = zext v0
+  v3:128 = zext v1
+  v4:128 = mul v2 v3
+  v5:128 = const 0x25
+  v6:128 = shr v4 v5
+  v7:64 = extract v6 0
+  return v7
+")
+    assert has(c, ["return ((unsigned __int128)a1 * a2) >> 37;"]) == ""
+}
+
+test "library functions are declared as the library does" {
+    let c = c_of("func 0x401000 ssa
+  signature (rdi:64, rsi:64)
+b0:
+  v0:64 = param 0
+  v1:64 = param 1
+  v2:64 = const 24
+  call import 0 (rdi:64, rsi:64, rdx:64) -> rax:64 [v0 v1 v2]
+  v4:64 = global 0x610000
+  call import 1 (rdi:64) -> eax:32 [v4]
+  return
+")
+    assert has(c, ["extern void *memcpy(void *, const void *, size_t);", "extern int puts(const char *);", "puts(\"hello\\n\");"]) == ""
+    assert lacks(c, ["DAT_"]) == ""
+}
+
+test "a text whose address comes back is no literal" {
+    let c = c_of("func 0x401000 ssa
+  signature (rdi:32) -> rax:64
+b0:
+  v0:32 = param 0
+  v1:64 = global 0x610000
+  v2 = call import 2 (rdi:64, rsi:32) -> rax:64 [v1 v0]
+  v3:64 = after v2 rax
+  v4:64 = global 0x610000
+  v5:64 = sub v3 v4
+  return v5
+")
+    assert has(c, ["strchr("]) == ""
+    assert lacks(c, ["strchr(\""]) == ""
+}
+
+test "a table goes into the text as far as it is read, and data that can change does not" {
+    let c = c_of("func 0x401000 ssa
+  signature (rdi:64) -> eax:32
+b0:
+  v0:64 = param 0
+  v1:64 = const 3
+  v2:64 = and v0 v1
+  v3:64 = const 2
+  v4:64 = shl v2 v3
+  v5:64 = global 0x610010
+  v6:64 = add v5 v4
+  v7:32 = load v6
+  v8:64 = global 0x600010
+  v9:64 = add v8 v4
+  v10:32 = load v9
+  v11:32 = add v7 v10
+  return v11
+")
+    assert has(c, ["static const uint32_t DAT_610010[4] = {0, 3, 6, 9};", "extern uint32_t DAT_600010[];"]) == ""
+}
+
+test "a table of unknown length goes to the end of its section" {
+    let c = c_of("func 0x401000 ssa
+  signature (rdi:64) -> eax:32
+b0:
+  v0:64 = param 0
+  v3:64 = const 2
+  v4:64 = shl v0 v3
+  v5:64 = global 0x610010
+  v6:64 = add v5 v4
+  v7:32 = load v6
+  return v7
+")
+    assert has(c, ["DAT_610010[16] = {", "42, 45"]) == ""
+}
+
+test "an index may lead from one named array into the next" {
+    let text = "func 0x401000 ssa
+  signature (rdi:64) -> eax:32
+b0:
+  v0:64 = param 0
+  v1:64 = global 0x600010
+  v2:32 = const 1
+  store v1 v2
+  v4:64 = const 2
+  v5:64 = shl v0 v4
+  v6:64 = global 0x600000
+  v7:64 = add v6 v5
+  v8:32 = const 7
+  store v7 v8
+  v10:32 = load v1
+  return v10
+"
+    let im = image()
+    named(mut im, "a", 0x60_0000, 16)
+    named(mut im, "b", 0x60_0010, 32)
+    assert has(c_with(im, text, Options {}), ["extern volatile uint32_t a[];", "extern volatile uint32_t b[];"]) == ""
+}
+
+test "calls with more and fewer arguments share one declaration" {
+    let c = c_of("func 0x401000 ssa
+  signature (rdi:64, rsi:64)
+b0:
+  v0:64 = param 0
+  v1:64 = param 1
+  call 0x500000 (rdi:64) [v0]
+  call 0x500000 (rdi:64, rsi:64) [v0 v1]
+  return
+")
+    assert has(c, ["extern void FUN_500000(uint64_t, ...);", "FUN_500000(a1);", "FUN_500000(a1, a2);"]) == ""
+}
+
+test "a step of what a pointer points to is not a step of the pointer" {
+    let c = c_of("func 0x401000 ssa
+  signature (rdi:64)
+b0:
+  v0:64 = param 0
+  v1:32 = load v0
+  v2:32 = const 1
+  v3:32 = add v1 v2
+  store v0 v3
+  return
+")
+    assert has(c, ["(*a1)++;"]) == ""
+}
+
+/// One operation on a 32-bit number without a sign and one with a sign, both made 64 bits wide.
+fn mixed(what: str, bits: u64) -> str {
+    c_of("func 0x401000 ssa
+  signature (rdi:32, rsi:32) -> rax:$bits
+b0:
+  v0:32 = param 0
+  v1:32 = param 1
+  v2:64 = zext v0
+  v3:64 = sext v1
+  v4:$bits = $what v2 v3
+  return v4
+")
+}
+
+test "a number without a sign gets a type that holds all of it before it meets one with a sign" {
+    let names: Vec<str> = ["lesss", "lesseqs", "divs", "rems", "eq", "ne"]
+    for n in names {
+        let c = mixed(n, if n == "divs" || n == "rems" { 64 } else { 1 })
+        assert has(c, ["(int64_t)a1"]) == ""
+        assert lacks(c, ["(int32_t)a1", "not "]) == ""
+    }
+}
+
+test "names that C does not allow are changed" {
+    let c = c_of("func 0x401000 ssa
+  signature ()
+b0:
+  call import 3 () []
+  call import 4 () []
+  return
+")
+    assert has(c, ["operator_new();", "int_2();"]) == ""
+}
+
+test "what is not written yet is refused by name" {
+    let c = c_of("func 0x401000 ssa
+  signature (rdi:64) -> eax:32
+b0:
+  v0:64 = param 0
+  v1:32 = const 1
+  v2:32 = atomicadd v0 v1
+  return v2
+")
+    assert has(c, ["refused: not supported yet: an atomic operation"]) == ""
+}
+
+test "a wide division of a constant that fits is an ordinary one" {
+    let c = c_of("func 0x401000 ssa
+  signature (rdi:32) -> eax:32
+b0:
+  v0:32 = param 0
+  v1:64 = const 7
+  v2:32 = divwides v1 v0
+  return v2
+")
+    assert has(c, ["return 7 / a1;"]) == ""
+}
+
+test "two values that change places need a third" {
+    let c = c_of("func 0x401000 ssa
+  signature (rdi:32, rsi:32, rdx:32) -> eax:32
+b0:
+  v0:32 = param 0
+  v1:32 = param 1
+  v2:32 = param 2
+  jump b1
+b1:
+  v4:32 = phi v0 v5
+  v5:32 = phi v1 v4
+  v6:32 = phi v2 v8
+  v7:32 = const 1
+  v8:32 = sub v6 v7
+  v9:32 = const 0
+  v10:1 = ne v8 v9
+  branch v10 b1 b2
+b2:
+  return v4
+")
+    assert lacks(c, ["refused", "not right", "not a function"]) == ""
+    assert has(c, ["uint32_t v1 = a1;", "a1 = a2;", "a2 = v1;"]) == ""
+}
+
+test "a pointer that walks down keeps its table outside" {
+    let c = c_of("func 0x401000 ssa
+  signature (rdi:64) -> eax:32
+b0:
+  v0:64 = param 0
+  v1:64 = global 0x610030
+  v2:32 = const 0
+  jump b1
+b1:
+  v4:64 = phi v1 v8
+  v5:32 = phi v2 v7
+  v6:32 = load v4
+  v7:32 = add v5 v6
+  v9:64 = const 0xfffffffffffffffc
+  v8:64 = add v4 v9
+  v10:1 = ne v8 v0
+  branch v10 b1 b2
+b2:
+  return v7
+")
+    assert has(c, ["DAT_610030[]"]) == ""
+    assert lacks(c, ["static"]) == ""
+}
+
+test "four names need no address" {
+    let r: Result<core.Func, core.SyntaxError> = try { .Ok(core.parse("func 0x401000 ssa
+  signature (rdi:64, rsi:64)
+b0:
+  v0:64 = param 0
+  v1:64 = param 1
+  v2:64 = const 24
+  call import 0 (rdi:64, rsi:64, rdx:64) -> rax:64 [v0 v1 v2]
+  call import 1 (rdi:64) -> eax:32 [v0]
+  return
+", core.x86_64())?) } catch { e => .Err(e) }
+    let .Ok(f) = r else { assert false; return }
+    let c: Result<core.Code, core.Refused> = try { .Ok(write(image(), f.clone(), core.Known.none())?) } catch { e => .Err(e) }
+    let .Ok(code) = c else { assert false; return }
+    assert [x.name.clone() for x in code.refs] == ["FUN_401000", "puts"]
+}

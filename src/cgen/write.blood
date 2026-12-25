@@ -1,0 +1,124 @@
+namespace cgen
+
+pub struct Options {
+    /// Print every block with a label and jumps between them, and look for no ifs and loops. The same meaning, but nobody
+    /// wants to read it: a check on the other way.
+    only_gotos: bool = false
+}
+
+/// The C for a function in stage Ssa that core.verify accepts. It does exactly what the function does, or it is refused
+/// with a reason.
+pub fn write(im: core.Image, move f: core.Func, known: core.Known) -> core.Code fails { core.Refused } {
+    write_with(im, move f, known, Options {})?
+}
+
+pub fn write_with(im: core.Image, move f: core.Func, known: core.Known, options: Options) -> core.Code fails { core.Refused } {
+    if f.blocks.len() == 0 { fail refuse("the function has no code") }
+    if f.ops.len() > 2_000_000 { fail refuse(TOO_LARGE) }
+    let g = graph_of(f)
+    check(im, f, g)?
+    plain_divisions(mut f)
+    let bare = bare_divisions(mut f, g)
+    separate(mut f)
+    let k = facts_of(f, g, move bare)
+    let p = plan_of(f, g, k)
+    let h = homes_of(mut f, mut g, mut p, k)?
+    let n = f.ops.len()
+    let m = Maker {
+        f, g, k, p, h, nodes: [], names: no_names(), words: [], texts: [], protos: [], externs: [], objects: [],
+        object: Vec.filled(n, NONE), base: Vec.filled(n, NONE), types: [], called: [], printed: Vec.filled(n, 0),
+        text_of: Vec.filled(n, NONE), known: [], library: [], source: 0,
+    }
+    let names = no_names()
+    let own = function_name(im, known, mut names, m.f.entry)
+    find_library(im, known, mut m)
+    find_texts(im, mut m)
+    find_objects(im, known, mut m, mut names)?
+    find_types(mut m)
+    let parameters = name_variables(mut m, mut names)
+    m.externs.push(Extern { at: .Function { at: m.f.entry }, name: own, proto: own_proto(m) })
+    find_externs(im, known, mut m, mut names)?
+    m.names = move names
+    let t: Vec<Statement> = []
+    let tree = shape_for(m, options)
+    let root = build(mut m, tree, mut t)?
+    all_printed(m, tree)?
+    shorten_returns(mut m, mut t, root)
+    make_for_loops(m, mut t)
+    let top = place_declarations(m, mut t, root, tree.labels.len() > 0)
+    let labels: Map<u32, u32> = Map.new()
+    for l in tree.labels {
+        let place = m.f.blocks[l.index()].start
+        let what: core.Entity = match place { .Some(at) => .Place { at }, .None => .None }
+        let base = match place { .Some(at) => "L_${hex(at.offset)}", .None => "L_${l.raw}" }
+        let index = add_name(mut m.names, base, .Label, what)
+        let _ = labels.insert(l.raw, index)
+    }
+    finish(m, t, root, top, parameters, labels)?
+}
+
+priv fn shape_for(m: Maker, options: Options) -> core.Shape {
+    let g = control(m)
+    if !options.only_gotos { return shape.structure(g) }
+    let order = m.g.order.clone()
+    // Blocks made for moves come last.
+    for b in 0..m.f.blocks.len() { if m.g.rank[b] == 0 && b != 0 { order.push(b.to_u32()) } }
+    only_gotos(g, order)
+}
+
+/// Every operation that does something, or whose place matters, has to be in the text exactly once. The plan promises it.
+/// Only the ending of a block that returns may stand in several places, each on a way of its own.
+priv fn all_printed(m: Maker, tree: core.Shape) fails { core.Refused } {
+    let endings: Vec<u32> = Vec.filled(m.f.blocks.len(), 0)
+    for n in tree.nodes { if n is .End { block } { endings[block.index()] += 1 } }
+    for b in 0..m.f.blocks.len() {
+        if m.g.rank[b] == NONE { continue }
+        let again = endings[b] > 1 && m.f.ops[last_op(m.f, core.BlockId.of(b)).index()].kind is .Return
+        for id in m.f.blocks[b].ops {
+            let i = id.index()
+            let kind = m.f.ops[i].kind
+            if !m.p.needed[i] || kind is .Phi | .Param { .. } | .Jump { continue }
+            let once = m.p.mode[i] == .Own || can_fault(kind) || kind is .Call { .. }
+            let count = if i < m.printed.len() { m.printed[i] } else { 1 }
+            let right = if again && m.p.mode[i] != .Own || again && kind is .Return { endings[b] } else { 1 }
+            if once && count.to_u32() != right { fail refuse("fault in Syringe: operation v$i is printed $count times") }
+        }
+    }
+}
+
+/// The function's own declaration, by the types that its parameters and results got.
+priv fn own_proto(m: Maker) -> Proto {
+    let out = Proto { result: .None, params: [], words: [], variadic: false, stops: false }
+    let Some(s) = m.f.signature else { return out }
+    out.stops = s.stops
+    for n in 0..s.params.len() {
+        let t = carrier_type(s.params[n])
+        for v in 0..m.h.variables.len() { if m.h.variables[v].param == .Some(n.to_u32()) { t = m.types[v] } }
+        out.params.push(t)
+    }
+    if s.result is .Some(r) {
+        let t = carrier_type(r)
+        let pointer: Option<Ty> = .None
+        let mixed = false
+        let votes: i64 = 0
+        for b in m.g.order {
+            let ops = m.f.blocks[b.to_u64()].ops
+            let last = m.f.ops[ops[ops.len() - 1].index()]
+            if !(last.kind is .Return) || last.args.len() == 0 { continue }
+            let v = m.h.of[last.args[0].index()]
+            if constant(m.f, last.args[0].raw) is .Some(c) { if signed_value(c, r.bits) < 0 { votes += 1 }; continue }
+            if v == NONE { votes += made_votes(m.f.ops[last.args[0].index()].kind); mixed = true; continue }
+            let y = m.types[v.to_u64()]
+            if is_pointer(y) { if pointer.is_some() && pointer != .Some(y) { mixed = true }; pointer = .Some(y) } else {
+                mixed = true
+                votes += if is_signed(y) { 1 } else { -1 }
+            }
+        }
+        if t is .Int { bits, .. } {
+            t = .Int { bits, signed: votes > 0 }
+            if bits == 64 && !mixed { if pointer is .Some(y) { t = y } }
+        }
+        out.result = .Some(t)
+    }
+    out
+}

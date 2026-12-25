@@ -1,0 +1,190 @@
+namespace cgen
+
+// Loops that never end.
+//
+// C lets a compiler assume that a loop ends if it calls nothing and touches nothing volatile, unless its test is a
+// constant: it may then leave out a loop whose result nobody wants, or go on behind it. A machine stays in the loop. So a
+// loop without calls is printed with its test in the head only if it is plain that it ends; otherwise as for (;;)
+// with a break, for which C makes no such assumption.
+
+priv fn a_loop(mut m: Maker, mut t: Vec<Statement>, s: core.Shape, id: u64, when: core.Test, body: u32, top: bool) -> u32 fails { core.Refused } {
+    if when is .Always { return state(mut m, mut t, .Forever, [body]) }
+    if loop_ends(m, s, id) || (!top && has_continue(t, body)) {
+        let e = test_node(mut m, when)?
+        return state(mut m, mut t, if top { .While { when: e } } else { .DoWhile { when: e } }, [body])
+    }
+    let no = test_ex(mut m, when, true)?
+    let out = state(mut m, mut t, .Break, [])
+    let leave = state(mut m, mut t, .If { when: no }, [out])
+    let items: Vec<u32> = []
+    if top { items.push(leave) }
+    flatten(t, body, mut items)
+    if !top { items.push(leave) }
+    let all = state(mut m, mut t, .Group, move items)
+    state(mut m, mut t, .Forever, [all])
+}
+
+/// Whether a continue inside would go to the test of the loop with this body.
+priv fn has_continue(t: Vec<Statement>, body: u32) -> bool {
+    let work: Vec<u32> = [body]
+    while work.try_pop() is .Some(x) {
+        let s = t[x.to_u64()]
+        match s.kind {
+            .Continue => return true
+            .While { .. } | .DoWhile { .. } | .Forever | .For { .. } => {}
+            _ => for k in s.kids { work.push(k) }
+        }
+    }
+    false
+}
+
+/// The blocks that are printed as part of a loop.
+priv fn blocks_in(s: core.Shape, id: u64, count: u64) -> Vec<bool> {
+    let inside: Vec<bool> = Vec.filled(count, false)
+    let work: Vec<u64> = [id]
+    while work.try_pop() is .Some(x) {
+        match s.nodes[x] {
+            .Block { block } | .Switch { block, .. } | .End { block } => inside[block.index()] = true
+            .If { when, .. } | .While { when, .. } | .DoWhile { when, .. } => {
+                for (what, block, _) in parts_of_test(when, false) { if what == 0 { inside[block.to_u64()] = true } }
+            }
+            _ => {}
+        }
+        for k in kids_of(s.nodes[x]) { work.push(k.index()) }
+    }
+    inside
+}
+
+priv fn loop_ends(m: Maker, s: core.Shape, id: u64) -> bool {
+    let inside = blocks_in(s, id, m.f.blocks.len())
+    for b in 0..inside.len() {
+        if !inside[b] { continue }
+        for o in m.f.blocks[b].ops { if m.f.ops[o.index()].kind is .Call { .. } { return true } }
+    }
+    for b in 0..inside.len() {
+        if !inside[b] { continue }
+        for o in m.f.blocks[b].ops {
+            if !(m.f.ops[o.index()].kind is .Phi) { break }
+            if goes_somewhere(m, inside, b, o) { return true }
+        }
+    }
+    false
+}
+
+/// Whether a phi at the head of the loop takes a step in every round that cannot go on for ever.
+priv fn goes_somewhere(m: Maker, inside: Vec<bool>, head: u64, phi: core.OpId) -> bool {
+    let op = m.f.ops[phi.index()]
+    let next = NONE
+    let back: Vec<u32> = []
+    for n in 0..op.args.len() {
+        let p = m.f.blocks[head].preds[n]
+        if !inside[p.index()] { continue }
+        if next != NONE && next != op.args[n].raw { return false }
+        next = op.args[n].raw
+        back.push(p.raw)
+    }
+    if next == NONE || next == phi.raw { return false }
+    let y = m.f.ops[next.to_u64()]
+    // Smaller in every round, down to 0: shifted, divided, a remainder of itself, or without its lowest bit.
+    let shrinks = match y.kind {
+        .Binary { op: .ShiftRight } => y.args[0] == phi && (constant(m.f, y.args[1].raw) ?? 0) > 0
+        .Binary { op: .DivideUnsigned } | .Binary { op: .DivideSigned } => {
+            let c = constant(m.f, y.args[1].raw) ?? 0
+            y.args[0] == phi && c > 1 && signed_value(c, y.bits) > 1
+        }
+        .Binary { op: .RemainderUnsigned } | .Binary { op: .RemainderSigned } => y.args[1] == phi
+        .Binary { op: .And } => {
+            let z = m.f.ops[y.args[1].index()]
+            y.args[0] == phi && z.kind is .Binary { op: .Add } && z.args[0] == phi
+                && constant(m.f, z.args[1].raw) is .Some(c) && signed_value(c, y.bits) == -1
+        }
+        _ => false
+    }
+    let step: i64 = match y.kind {
+        .Binary { op: .Add } if y.args[0] == phi => signed_value(constant(m.f, y.args[1].raw) ?? 0, y.bits)
+        .Binary { op: .Subtract } if y.args[0] == phi => 0i64.wrapping_sub(signed_value(constant(m.f, y.args[1].raw) ?? 0, y.bits))
+        _ => 0
+    }
+    if !shrinks && step == 0 { return false }
+    for b in m.g.order {
+        let i = b.to_u64()
+        if !inside[i] || !each_round(m, b, back) { continue }
+        if step != 0 && op.bits == 64 && moves_through_memory(m, i, phi, next) { return true }
+        let last = m.f.ops[m.f.blocks[i].ops[m.f.blocks[i].ops.len() - 1].index()]
+        if !(last.kind is .Branch) { continue }
+        let block = m.f.blocks[i]
+        let on_true = inside[block.succs[0].index()]
+        if on_true && inside[block.succs[1].index()] { continue }
+        if ends_by_test(m, inside, last.args[0], on_true, phi, next, step, shrinks) { return true }
+    }
+    false
+}
+
+/// Whether a loop that goes on only while the condition is as stay says must end. It looks at x: phi or the next value.
+priv fn ends_by_test(m: Maker, inside: Vec<bool>, condition: core.OpId, stay: bool, phi: core.OpId, next: u32, step: i64,
+    shrinks: bool) -> bool {
+    let c = m.f.ops[condition.index()]
+    let yes = stay
+    if c.kind is .Unary { op: .Not } { c = m.f.ops[c.args[0].index()]; yes = !yes }
+    let .Compare { op: how } = c.kind else { return false }
+    let bits = m.f.ops[phi.index()].bits
+    for n in 0..2u64 {
+        let x = c.args[n]
+        let other = c.args[1 - n]
+        if x != phi && x.raw != next { continue }
+        let limit = constant(m.f, other.raw)
+        // The other side has to be the same in every round.
+        if limit.is_none() && inside[m.f.ops[other.index()].block.index()] { continue }
+        if shrinks {
+            if limit is .Some(0) { if yes == (how == .NotEqual) && how is .Equal | .NotEqual { return true } }
+            continue
+        }
+        // Steps of one meet every number.
+        if how is .Equal | .NotEqual { if step == 1 || step == -1 { return true } else { continue } }
+        let sign = how is .LessSigned | .LessEqualSigned
+        if !sign && !(how is .LessUnsigned | .LessEqualUnsigned) { continue }
+        // It stays while x is below the other side, or above it, with or without being equal.
+        let below = (n == 0) == yes
+        let equal = (how is .LessEqualUnsigned | .LessEqualSigned) == yes
+        if below != (step > 0) { continue }
+        // Going one by one it arrives at the other side; if it stays there too, that must not be the last number there is.
+        if step == 1 || step == -1 {
+            if !equal { return true }
+            let Some(v) = limit else { continue }
+            let last = if below { if sign { core.low_mask(bits) >> 1 } else { core.low_mask(bits) } }
+                else if sign { (core.low_mask(bits) >> 1) + 1 } else { 0 }
+            if v != last { return true }
+            continue
+        }
+        // Longer steps must not jump from the last number that stays past the end of all numbers.
+        let Some(v) = limit else { continue }
+        if !sign || bits < 8 || bits > 64 || step > 100 || step < -100 { continue }
+        let far = signed_value(v, bits)
+        if bits == 8 { continue }
+        let room: i64 = (1i64 << (bits.to_i64() - 2))
+        if far < room && far > -room { return true }
+    }
+    false
+}
+
+/// Whether every round passes a block: it lies on all ways to the ends of the round.
+priv fn each_round(m: Maker, b: u32, back: Vec<u32>) -> bool {
+    for x in back {
+        // Blocks made for moves have no place in the order; the block before them has.
+        let e = if m.g.rank[x.to_u64()] == 0 && x != 0 { m.g.idom[x.to_u64()] } else { x }
+        if !dominates(m.g, b, e) { return false }
+    }
+    true
+}
+
+/// A load or store at an address that moves on in every round. It leaves the memory that there is.
+priv fn moves_through_memory(m: Maker, b: u64, phi: core.OpId, next: u32) -> bool {
+    for o in m.f.blocks[b].ops {
+        let op = m.f.ops[o.index()]
+        if !(op.kind is .Load { .. } | .Store { .. }) { continue }
+        for (t, by) in parts_of(m.f, m.p, op.args[0]).terms {
+            if by != 0 && (t == phi.raw || t == next) { return true }
+        }
+    }
+    false
+}

@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""Holds the C that cgen writes against the interpreter.
+
+usage: against_machine.py [--first N] [--count N] [--inputs N] [--batch N] [--ways LIST] [--keep]
+       against_machine.py --show N        the function with this number, and its C
+       against_machine.py --plant all     break cgen in each of the ways of PLANTS and see whether the runs notice
+       against_machine.py --file FILE     a function in the text form of core.parse, run like the random ones
+
+Random functions become C twice, with gotos only and with ifs and loops. Both are compiled by gcc and clang and run
+on random and boundary inputs beside a stand-in for everything they call. Every call with its arguments and the
+memory that its callee can see, the result, the memory left behind and faults have to be what core.Machine saw.
+
+What the generator writes: #M and one line of memory for each of 16 pictures of it; #N ID REASON for a function that
+was refused; #T ID, then S NAME ADDRESS for each name in its C, then runs; L N for the inputs that were left out,
+because what happens depends on something that nobody has said; #C ID WAY and C. A run is
+  R PICTURE WORD*12                                      registers, then the stack
+  C CALLEE (A PLACE BITS VALUE | P PLACE COUNT BYTES)* H MEMORY (X | V RESULT (W PLACE COUNT VALUE)* M OFFSET VALUE)
+  Z (r|s|f) BITS VALUE H MEMORY                          returned, stopped, fault
+"""
+import argparse
+import collections
+import contextlib
+import io
+import os
+import pathlib
+import re
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+WORKSPACE = ROOT / "build" / "ws"
+OUT = ROOT / "build" / "against_machine"
+NAME = "against_machine"
+CLANG = os.environ.get("SYRINGE_CLANG", str(ROOT / ".tools" / "cc"))
+FLAGS = ["-std=gnu17", "-fno-pie", "-mcmodel=small", "-Wall", "-Wextra", "-c"]
+TRAPS = ["-fsanitize=undefined", "-fsanitize-trap=undefined"]
+WAYS = {
+    "gcc-O0": ["gcc", "-O0"], "gcc-O2": ["gcc", "-O2"], "clang-O0": [CLANG, "-O0"], "clang-O2": [CLANG, "-O2"],
+    "gcc-ubsan": ["gcc", "-O1", *TRAPS], "clang-ubsan": [CLANG, "-O1", *TRAPS],
+}
+PRELUDE = """#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
+"""
+CHUNKS = 2
+# Mistakes to put into cgen: what kind, then file, old text and new text. Each has to be noticed.
+PLANTS = {
+    "signed comparison without a sign": ("conditions.blood", "let sign = op == .LessSigned || op == .LessEqualSigned", "let sign = false"),
+    "cast to a signed type dropped": ("maker.blood", "if natural(w) { return cast(mut m, e, signed(w)) }", "if natural(w) { return e }"),
+    "cast to an unsigned type dropped": ("maker.blood", "if natural(w) { return cast(mut m, e, unsigned(w)) }", "if natural(w) { return e }"),
+    "neighbouring stores swapped": ("structure.blood", "            for x in items { before.push(x) }", """            let order = move items
+            for n in 1..order.len() {
+                let a = t[order[n - 1].to_u64()]
+                let b = t[order[n].to_u64()]
+                if a.kind is .Set { .. } && b.kind is .Set { .. } && a.sets == NONE && b.sets == NONE { order.swap(n - 1, n); break }
+            }
+            for x in order { before.push(x) }"""),
+    "shift by the width taken as in range": ("fold.blood", "(1u32 << high) <= bits.to_u32()", "(1u32 << high) <= 2 * bits.to_u32()"),
+    "else left out": ("structure.blood", "if otherwise is .Some(o) { kids.push(made[o.index()]) }", "let _ = otherwise"),
+    "signed overflow": ("compute.blood", "!(bits >= w && (on_bits || !is_signed(ty)))", "!(bits >= w)"),
+    "product of small numbers as int": ("compute.blood", "reach: a.reach + b.reach + (if a.below && b.below { 1 } else { 0 })", "reach: std.num.min(a.reach + b.reach, 31)"),
+    "signed shift by the width": ("express.blood", "let last = literal(mut m, (w - 1).to_u64(), false)", "let last = literal(mut m, w.to_u64(), false)"),
+    "smallest number by -1 in int": ("fold.blood", "k.spread[op.args[0].index()] >= op.bits - 1", "false"),
+    "comparison of mixed signs": ("compute.blood", "if is_signed(common(a.ty, b.ty)) || (!a.below && !b.below) { return (a, b) }", "if a.reach < 1000 { return (a, b) }"),
+    "load moved over a store": ("fold.blood", "p.barrier[id.to_u64()] >= k.place[m] && ", ""),
+    "phis one after the other": ("merge.blood", "if (readers.lookup(m.to) ?? 0) > 0 { waiting.push(m); continue }", ""),
+    "leading zeros of 0": ("express.blood", "let some = compared(mut m, .NotEqual, x, zero)", "let some = compared(mut m, .GreaterEqual, x, zero)"),
+    "left shift of a negative number": ("compute.blood", "let exact = !e.below && holds(ty, false, e.reach + most) && most < ty_bits(ty)", "let exact = most < ty_bits(ty) && is_signed(ty)"),
+    "ordinary types for all memory": ("address.blood", "loose: bits > 8, kept }", "loose: false, kept }"),
+    "wide division that does not stop": ("statements.blood", "    out.push(trap_if(mut m, mut t, when))\n    let v = m.h.of[i]", "    let _ = when\n    let v = m.h.of[i]"),
+    "constants of more than 64 bits not read": ("express.blood", "        let c = constant(m.f, b.raw) ?? std.u64.MAX\n", "        let c = if w > 64 { std.u64.MAX } else { constant(m.f, b.raw) ?? std.u64.MAX }\n"),
+    "symbols say where an index stays": ("objects.blood", "if j == n || b.stack || b.data.len() > 0 {", "if j == n || b.stack || b.data.len() > 0 || (a.symbol != NONE && b.symbol != NONE) {"),
+    "table with a wrong byte": ("tables.blood", "out.push(v.to_u8())\n    }\n    .Some(out)\n}\n\n/// Two places", "out.push(if n == 1 { v.to_u8() ^ 1 } else { v.to_u8() })\n    }\n    .Some(out)\n}\n\n/// Two places"),
+    "table too short": ("tables.blood", ".Bytes { count: c } => count = std.num.max(count, from.wrapping_add(c))", ".Bytes { count: c } => count = std.num.max(count, std.num.min(from.wrapping_add(c), 16))"),
+    "call moved behind what follows it": ("fold.blood", "    if near && may_move(", "    if (near || !near) && may_move("),
+    "lives that overlap": ("live.blood", "j += 1 } else { return true }", "j += 1 } else { return a.len() > 1 }"),
+}
+
+
+def build(plant=None):
+    """The generator, from generate.blood.txt and the packages of the workspace, with or without a mistake in cgen."""
+    OUT.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, TMPDIR=os.environ.get("TMPDIR") or str(OUT))
+    subprocess.run([sys.executable, str(ROOT / "tools" / "build.py"), "assemble"], check=True, env=env)
+    package, workspace, binary = WORKSPACE / NAME, WORKSPACE / "workspace.blood", OUT / "generate"
+    listed = workspace.read_text()
+    if plant:
+        # The workspace is made anew from src/ every time.
+        name, old, new = PLANTS[plant]
+        source = WORKSPACE / "cgen" / name
+        text = source.read_text()
+        if text.count(old) != 1:
+            sys.exit(f"{plant}: the text to replace is there {text.count(old)} times")
+        source.write_text(text.replace(old, new))
+        binary = OUT / "generate-broken"
+    try:
+        package.mkdir(exist_ok=True)
+        (package / "package.blood").write_text(
+            f'Package {{\n    name: "{NAME}"\n    entry: "{NAME}.main"\n    deps: [Dep {{ name: "core" }}, Dep {{ name: "cgen" }}]\n}}\n')
+        (package / "main.blood").write_text((HERE / "generate.blood.txt").read_text())
+        workspace.write_text(listed.replace("members: [", f'members: ["{NAME}", '))
+        subprocess.run(["sh", "-c", '. "$1"; cd "$2"; exec blood build --release "$3" -o "$4"', "sh",
+                        str(ROOT / ".tools" / "env.sh"), str(WORKSPACE), NAME, str(binary)], check=True, env=env)
+    finally:
+        workspace.write_text(listed)
+        for f in package.glob("*"):
+            if f.is_file():
+                f.unlink()
+        if package.is_dir() and not any(package.iterdir()):
+            package.rmdir()
+    return binary
+
+
+def split(text):
+    """Memory, {id: runs}, {(id, way): C}, names, refusals."""
+    memory, runs, code, names, refused, left_out = "", {}, {}, {}, {}, 0
+    for part in re.split(r"^#", text, flags=re.M)[1:]:
+        head, _, body = part.partition("\n")
+        kind, _, rest = head.partition(" ")
+        if kind == "M":
+            memory = body
+        elif kind == "N":
+            number, _, why = rest.partition(" ")
+            refused[int(number)] = why
+        elif kind == "C":
+            number, way = rest.split()
+            code[int(number), way] = body
+        else:
+            lines = body.splitlines()
+            names |= {l.split()[1]: l.split()[2] for l in lines if l.startswith("S ")}
+            left_out += sum(int(l.split()[1]) for l in lines if l.startswith("L "))
+            runs[int(rest)] = "".join(l + "\n" for l in lines if l[0] in "RCZ")
+    return memory, runs, code, names, refused, left_out
+
+
+NARROW = {"bool": "b", "uint8_t": "b", "int8_t": "B", "uint16_t": "w", "int16_t": "W"}
+
+
+def narrow(code, name):
+    """One letter for each parameter: how a caller widens it. Clang counts on that, although no document says so."""
+    head = re.search(rf"^\S.*\b{name}\((.*)\) \{{$", code, re.M)[1]
+    return "".join("-" if "*" in p else NARROW.get(p.rsplit(" ", 1)[0], "-") for p in head.split(", "))
+
+
+def compile_way(way, folder, parts):
+    """The runner with every function, or None. Warnings are returned as text."""
+    objects, said = [], ""
+    for n in range(parts):
+        out = folder / f"{way}-{n}.o"
+        done = subprocess.run([*WAYS[way], *FLAGS, str(folder / f"part{n}.c"), "-o", str(out)], capture_output=True, text=True)
+        said += done.stderr
+        if done.returncode:
+            return None, said
+        objects.append(str(out))
+    binary = folder / way
+    done = subprocess.run(["gcc", "-no-pie", "-Wl,-Ttext-segment=0x10000000", *objects, str(folder / "runner.o"),
+                           str(folder / "table.o"), str(folder / "names.o"), "-o", str(binary)], capture_output=True, text=True)
+    if done.returncode:
+        return None, said + done.stderr
+    return binary, said
+
+
+def batch(command, ways, totals, folder):
+    folder.mkdir(parents=True, exist_ok=True)
+    done = subprocess.run([str(c) for c in command], capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(f"the generator ended with {done.returncode}: {done.stderr}")
+    text = done.stdout
+    memory, runs, code, names, refused, left_out = split(text)
+    totals["functions"] += len(runs)
+    totals["left out"] += left_out
+    count = sum(("\n" + r).count("\nR ") for r in runs.values())
+    totals["runs"] += count
+    for i, why in refused.items():
+        if "fault in Syringe" in why:
+            print(f"{i}: {why}")
+            totals["refused by mistake"] += 1
+        totals["refused: " + re.sub(r"( at)? 0x[0-9a-f]+|\d+", "", why)] += 1
+    keys = sorted(code)
+    if not keys:
+        return False
+    parts = [keys[n::CHUNKS] for n in range(CHUNKS)]
+    for n, part in enumerate(parts):
+        (folder / f"part{n}.c").write_text(PRELUDE + "\n".join(code[k] for k in part))
+    own = [f"FUN_401000_{i}{w}" for i, w in keys]
+    (folder / "table.c").write_text("".join(f"extern char {n}[];\n" for n in own) + "char *const table[] = {"
+                                    + ",".join(own) + "};\nconst char *const narrow[] = {"
+                                    + ",".join(f'"{narrow(code[k], n)}"' for k, n in zip(keys, own)) + "};\n")
+    (folder / "names.s").write_text("".join(f".globl {n}\n.set {n}, 0x{a}\n" for n, a in names.items() if n not in set(own))
+                                    + '.section .note.GNU-stack,"",@progbits\n')
+    (folder / "cases.txt").write_text(memory + "".join(f"T {i}\n{runs[i]}" for i in sorted(runs)))
+    for source in [HERE / "runner.c", folder / "table.c", folder / "names.s"]:
+        subprocess.run(["gcc", "-O1", "-fno-pie", "-c", str(source), "-o", str(folder / (source.stem + ".o"))], check=True)
+    failed = False
+    with ThreadPoolExecutor(2) as pool:
+        for way, (binary, said) in zip(ways, pool.map(lambda w: compile_way(w, folder, len(parts)), ways)):
+            for w in re.findall(r"\[(-W[a-z0-9=+-]+)\]", said):
+                totals[f"warning {way.split('-')[0]} {w}"] += 1
+            if binary is None:
+                print(f"{way} does not compile:\n" + "\n".join(l for l in said.splitlines() if "error" in l)[:3000])
+                failed = True
+                continue
+            done = subprocess.run([str(binary), str(folder / "cases.txt"), "ubsan" if "ubsan" in way else way[-2:]], capture_output=True, text=True)
+            ran = [int(l.split()[1]) for l in done.stdout.splitlines() if l.startswith("ran ")]
+            if ran != [2 * count]:
+                print(f"{way}: {ran} runs, not {2 * count}")
+                failed = True
+            for line in done.stdout.splitlines():
+                if line.startswith("ran "):
+                    totals[f"runs of C, {way}"] += int(line.split()[1])
+                    continue
+                if line.startswith("skipped "):
+                    totals[f"faults not compared, {way}"] += int(line.split()[1])
+                else:
+                    print(way, line)
+                    failed = True
+            if done.returncode not in (0, 1):
+                print(f"{way}: the runner ended with {done.returncode} {done.stderr[-500:]}")
+                failed = True
+    return failed
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--first", type=int, default=0)
+    p.add_argument("--count", type=int, default=1000)
+    p.add_argument("--inputs", type=int, default=20)
+    p.add_argument("--batch", type=int, default=1000)
+    p.add_argument("--ways", default=",".join(WAYS))
+    p.add_argument("--show", type=int)
+    p.add_argument("--file")
+    p.add_argument("--plant")
+    p.add_argument("--no-build", action="store_true")
+    o = p.parse_args()
+    if o.plant:
+        missed = 0
+        for name in PLANTS if o.plant == "all" else [o.plant]:
+            totals, seen = collections.Counter(), io.StringIO()
+            with contextlib.redirect_stdout(seen):
+                noticed = batch([build(name), "run", o.first, o.count, o.inputs], o.ways.split(","), totals, OUT / "plant")
+            lines = [l for l in seen.getvalue().splitlines() if " input " in l or "are wrong" in l or "fault in" in l or "compile" in l]
+            print(f"{'noticed' if noticed else 'MISSED '}  {name}: {lines[0][:150] if lines else ''} ({totals['functions']} functions)", flush=True)
+            missed += not noticed
+        return 1 if missed else 0
+    generate = OUT / "generate" if o.no_build else build()
+    if o.show is not None:
+        subprocess.run([str(generate), "show", str(o.show)], check=True)
+        text = subprocess.run([str(generate), "run", str(o.show), "1", str(o.inputs)], check=True, capture_output=True, text=True).stdout
+        for way, c in split(text)[2].items():
+            print(f"// {way[1]}\n{c}")
+        return 0
+    totals, bad, ways = collections.Counter(), 0, o.ways.split(",")
+    if o.file:
+        command = [generate, "text", pathlib.Path(o.file).read_text(), "plain", o.inputs]
+        text = subprocess.run([str(c) for c in command], check=True, capture_output=True, text=True).stdout
+        for (_, way), c in split(text)[2].items():
+            print(f"// {way}\n{c}")
+        bad = batch(command, ways, totals, OUT / "file")
+        o.count = 0
+    for first in range(o.first, o.first + o.count, o.batch):
+        bad += batch([generate, "run", first, min(o.batch, o.first + o.count - first), o.inputs], ways, totals, OUT / "batch")
+        print(f"up to {min(first + o.batch, o.first + o.count)}: {totals['functions']} functions, {totals['runs']} runs, "
+              f"{bad} batches with something wrong", flush=True)
+        if bad >= 3:
+            break
+    for name, n in sorted(totals.items()):
+        print(f"{n:10} {name}")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

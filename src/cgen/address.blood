@@ -1,0 +1,283 @@
+namespace cgen
+
+// Addresses: what a load or store names in C.
+//
+// * A pointer to an ordinary type must be aligned for it, and may only reach memory of that type. Nothing in machine code
+//   says that an address is aligned or what else is there, so everything that is reached through a computed address has
+//   a loose type (see Elem), which promises neither. Only globals and stack slots that are always used in one way
+//   have ordinary types: all accesses to them are visible here, or go through loose types.
+// * C defines pointer arithmetic only inside one object, and compilers assume that it does not wrap. An address that is
+//   used right here to load or store is inside whatever object is there. All other sums of addresses are computed as
+//   numbers, unless the pointer has been used on the way.
+// * An index is read with a sign, so that p[-1] stays close to p. This assumes that nobody reaches memory by an index whose
+//   distance does not fit 64 bits, so that the machine's sum wraps all the way around.
+
+/// An address as a sum: disp, and each term times its factor, modulo 2^64.
+priv struct Parts { terms: Vec<(u32, i64)>, disp: i64 }
+
+const MOST_TERMS: u64 = 12
+
+/// Take an address apart, as far as it is printed in one piece.
+priv fn parts_of(f: core.Func, p: Plan, op: core.OpId) -> Parts {
+    let out = Parts { terms: [], disp: 0 }
+    let work: Vec<(u32, i64)> = [(op.raw, 1)]
+    let count: u64 = 0
+    while work.try_pop() is .Some(w) {
+        let (id, by) = w
+        let i = id.to_u64()
+        let args = f.ops[i].args
+        count += 1
+        let open = p.mode[i] == .Fold && f.ops[i].bits == 64 && count < MOST_TERMS
+        match f.ops[i].kind {
+            .Const { value } => out.disp = out.disp.wrapping_add(by.wrapping_mul(value.to_i64()))
+            .Binary { op: .Add } if open => { work.push((args[1].raw, by)); work.push((args[0].raw, by)) }
+            .Binary { op: .Subtract } if open => {
+                work.push((args[1].raw, 0i64.wrapping_sub(by)))
+                work.push((args[0].raw, by))
+            }
+            .Binary { op: .ShiftLeft } if open && small_constant(f, args[1], 31) =>
+                work.push((args[0].raw, by.wrapping_mul(1i64 << (constant(f, args[1].raw) ?? 0).to_i64())))
+            .Binary { op: .Multiply } if open && small_constant(f, args[1], 0x7fff_ffff) =>
+                work.push((args[0].raw, by.wrapping_mul((constant(f, args[1].raw) ?? 0).to_i64())))
+            _ => out.terms.push((id, by))
+        }
+    }
+    out
+}
+
+priv fn small_constant(f: core.Func, op: core.OpId, most: u64) -> bool {
+    if constant(f, op.raw) is .Some(c) { c <= most } else { false }
+}
+
+/// Where a Global or Frame points to.
+priv fn place_of(kind: core.Kind) -> Option<u64> {
+    match kind {
+        .Global { at } => .Some(at.offset)
+        .Frame { offset } => .Some(offset.to_u64())
+        _ => .None
+    }
+}
+
+priv fn loose(bits: u16, sign: bool, kept: bool) -> Elem { Elem { bits, signed: sign, loose: bits > 8, kept } }
+
+/// Whether everything in an address is a multiple of size.
+priv fn whole(parts: Parts, size: i64) -> bool {
+    for t in parts.terms { if t.1 % size != 0 { return false } }
+    parts.disp % size == 0
+}
+
+/// A sum or product of numbers with a sign, for an index. Where 32 bits may be too few it is computed in 64.
+priv fn index_step(mut m: Maker, op: Infix, a: Ex, b: Ex) -> Ex {
+    let ty = common(a.ty, b.ty)
+    let span = span_of(op, a, b)
+    if is_signed(ty) && (ty_bits(ty) == 64 || holds(ty, span.below, span.reach)) {
+        let node = add(mut m, .Infix { op }, [a.node, b.node])
+        return Ex { node, ty, below: span.below, reach: std.num.min(span.reach, 63) }
+    }
+    if m.nodes[b.node.to_u64()].form is .Number { value, hex, .. } {
+        if ty_bits(ty) <= 32 {
+            m.nodes[b.node.to_u64()].form = .Number { value, hex, suffix: 3 }
+            return index_step(mut m, op, a, Ex { ty: signed(64), ..b })
+        }
+    }
+    let x = cast(mut m, a, signed(64))
+    let y = if is_signed(promoted(b.ty)) { b } else { cast(mut m, b, signed(64)) }
+    index_step(mut m, op, x, y)
+}
+
+/// The address divided by size, as one number, or nothing if it is 0.
+priv fn index_ex(mut m: Maker, parts: Parts, size: i64) -> Option<Ex> fails { core.Refused } {
+    let sum: Option<Ex> = .None
+    for (id, by) in parts.terms {
+        let factor = by / size
+        if factor == 0 { continue }
+        let e = wanted(mut m, core.OpId { raw: id }, .Signed)?
+        let minus = factor < 0 && sum.is_some()
+        let times = if minus { -factor } else { factor }
+        let term = if times == 1 { e } else {
+            let n = if times < 0 { negative(mut m, (-times).to_u64()) } else { literal(mut m, times.to_u64(), false) }
+            index_step(mut m, .Multiply, e, n)
+        }
+        sum = .Some(match sum {
+            .Some(s) => index_step(mut m, if minus { .Subtract } else { .Add }, s, term)
+            .None => term
+        })
+    }
+    let disp = parts.disp / size
+    if disp == 0 { return sum }
+    let far = if disp < 0 { 0u64.wrapping_sub(disp.to_u64()) } else { disp.to_u64() }
+    match sum {
+        .Some(s) => {
+            let n = literal(mut m, far, hex_looks_better(far))
+            .Some(index_step(mut m, if disp < 0 { .Subtract } else { .Add }, s, n))
+        }
+        .None => .Some(if disp < 0 { negative(mut m, far) } else { literal(mut m, far, hex_looks_better(far)) })
+    }
+}
+
+/// An address as a pointer to elem.
+priv fn as_pointer(mut m: Maker, e: Ex, elem: Elem) -> Ex {
+    if e.ty is .Pointer { to } { if to == elem { return e } } else if ty_bits(e.ty) != 64 {
+        let wide = cast(mut m, e, .Int { bits: 64, signed: e.below })
+        return cast(mut m, wide, .Pointer { to: elem })
+    }
+    cast(mut m, e, .Pointer { to: elem })
+}
+
+/// base[index] or *base
+priv fn element(mut m: Maker, base: Ex, elem: Elem, index: Option<Ex>) -> Ex {
+    let node = match index {
+        .Some(n) => add(mut m, .Index, [base.node, n.node])
+        .None => add(mut m, .Prefix { op: .Follow }, [base.node])
+    }
+    of_type(node, .Int { bits: elem.bits, signed: elem.signed })
+}
+
+/// The object that the first Global or Frame of an address points into. It is taken out of the terms, and disp counts
+/// from the start of the object then.
+priv fn take_object(m: Maker, mut parts: Parts) -> Option<u32> {
+    for n in 0..parts.terms.len() {
+        let (id, by) = parts.terms[n]
+        let o = m.object[id.to_u64()]
+        if by != 1 || o == NONE { continue }
+        let Some(at) = place_of(m.f.ops[id.to_u64()].kind) else { continue }
+        parts.disp = parts.disp.wrapping_add(at.wrapping_sub(m.objects[o.to_u64()].start).to_i64())
+        let _ = parts.terms.try_remove(n)
+        return .Some(o)
+    }
+    .None
+}
+
+/// An object as a pointer to its first element.
+priv fn object_pointer(mut m: Maker, o: u32) -> Ex {
+    let name = add(mut m, .Name { index: m.objects[o.to_u64()].name }, [])
+    let node = if m.objects[o.to_u64()].array { name } else { add(mut m, .Prefix { op: .Address }, [name]) }
+    of_type(node, .Pointer { to: m.objects[o.to_u64()].elem })
+}
+
+/// The memory that load or store i touches, as something that can stand on both sides of =.
+priv fn access(mut m: Maker, i: u64, address: core.OpId, bits: u16) -> Ex fails { core.Refused } {
+    let size = (bits / 8).to_i64()
+    let parts = parts_of(m.f, m.p, address)
+    if take_object(m, mut parts) is .Some(o) {
+        let object = o.to_u64()
+        let elem = m.objects[object].elem
+        if elem.bits == bits && whole(parts, size) {
+            if m.objects[object].array {
+                let index = index_ex(mut m, parts, size)?
+                let base = object_pointer(mut m, o)
+                let at: Option<Ex> = if index is .None { .Some(literal(mut m, 0, false)) } else { index }
+                return element(mut m, base, elem, at)
+            }
+            if parts.terms.len() == 0 && parts.disp == 0 {
+                let name = add(mut m, .Name { index: m.objects[object].name }, [])
+                return of_type(name, .Int { bits, signed: elem.signed })
+            }
+        }
+        let base = object_pointer(mut m, o)
+        return reached(mut m, base, parts, bits, elem.kept)?
+    }
+    let b = m.base[i]
+    if b != NONE {
+        for n in 0..parts.terms.len() {
+            if parts.terms[n].0 == b && parts.terms[n].1 == 1 {
+                let _ = parts.terms.try_remove(n)
+                let base = value(mut m, core.OpId { raw: b })?
+                return reached(mut m, base, parts, bits, false)?
+            }
+        }
+    }
+    // No part of it is known to be a pointer: a number.
+    let all = value(mut m, address)?
+    let none = Parts { terms: [], disp: 0 }
+    reached(mut m, all, none, bits, false)?
+}
+
+/// The bits at base + parts.
+priv fn reached(mut m: Maker, base: Ex, parts: Parts, bits: u16, kept: bool) -> Ex fails { core.Refused } {
+    let size = (bits / 8).to_i64()
+    if whole(parts, size) {
+        if base.ty is .Pointer { to } {
+            // A stack slot or global with an ordinary type can be named only as a whole, not through its address.
+            if to.bits == bits && (to.loose || bits == 8) && (to.kept || !kept) {
+                let index = index_ex(mut m, parts, size)?
+                return element(mut m, base, to, index)
+            }
+        }
+        let elem = loose(bits, false, kept || (base.ty is .Pointer { to } && to.kept))
+        let index = index_ex(mut m, parts, size)?
+        let p = as_pointer(mut m, base, elem)
+        return element(mut m, p, elem, index)
+    }
+    let index = index_ex(mut m, parts, 1)?
+    let bytes = as_pointer(mut m, base, BYTE)
+    let there = match index {
+        .Some(n) => of_type(add(mut m, .Infix { op: .Add }, [bytes.node, n.node]), .Pointer { to: BYTE })
+        .None => bytes
+    }
+    let elem = loose(bits, false, kept || (base.ty is .Pointer { to } && to.kept))
+    let p = as_pointer(mut m, there, elem)
+    element(mut m, p, elem, .None)
+}
+
+/// The address of a global or of a piece of the stack, where it is used as a value.
+priv fn object_address(mut m: Maker, i: u64) -> Ex fails { core.Refused } {
+    if m.text_of[i] != NONE {
+        let node = add(mut m, .Text { index: m.text_of[i] }, [])
+        return of_type(node, .Pointer { to: Elem { bits: 8, signed: true, loose: false, kept: false } })
+    }
+    let o = m.object[i]
+    let Some(at) = place_of(m.f.ops[i].kind) else { fail refuse("fault in Syringe: an address without a place") }
+    if o == NONE { fail refuse("fault in Syringe: an address without an object") }
+    let base = object_pointer(mut m, o)
+    // A function's name is a pointer to a function, which goes nowhere without a cast.
+    if m.objects[o.to_u64()].code { return of_type(add(mut m, .Cast { to: .Pointer { to: VOID } }, [base.node]), .Pointer { to: VOID }) }
+    let off = at.wrapping_sub(m.objects[o.to_u64()].start).to_i64()
+    if off == 0 { return base }
+    let elem = m.objects[o.to_u64()].elem
+    let size = std.num.max(elem.bits / 8, 1).to_i64()
+    if m.objects[o.to_u64()].array && off % size == 0 && off > 0 {
+        let n = literal(mut m, (off / size).to_u64(), false)
+        let there = add(mut m, .Index, [base.node, n.node])
+        return of_type(add(mut m, .Prefix { op: .Address }, [there]), .Pointer { to: elem })
+    }
+    let bytes = as_pointer(mut m, base, BYTE)
+    let far = if off < 0 { negative(mut m, (0i64.wrapping_sub(off)).to_u64()) } else { literal(mut m, off.to_u64(), false) }
+    of_type(add(mut m, .Infix { op: .Add }, [bytes.node, far.node]), .Pointer { to: BYTE })
+}
+
+/// Whether the program has loaded or stored at least count bytes at the address a whenever it comes to operation i.
+/// Then a + count is inside the same object or right behind it, where C allows a pointer to be.
+priv fn was_reached(m: Maker, a: core.OpId, i: u64, count: u64) -> bool {
+    if reached_before(m, a, m.f.ops[i].block.raw, m.k.place[i], count) { return true }
+    let op = m.f.ops[a.index()]
+    if !(op.kind is .Phi) { return false }
+    let preds = m.f.blocks[op.block.index()].preds
+    for n in 0..op.args.len() {
+        if m.g.rank[preds[n].index()] == NONE { continue }
+        // A block made for moves has no place in the order. The one before it has.
+        let p = if m.g.rank[preds[n].index()] == 0 { m.g.idom[preds[n].index()] } else { preds[n].raw }
+        if !reached_before(m, op.args[n], p, NONE, count) { return false }
+    }
+    true
+}
+
+priv fn reached_before(m: Maker, a: core.OpId, block: u32, place: u32, count: u64) -> bool {
+    if a.index() + 1 >= m.k.use_from.len() { return false }
+    let list = users(m.k, a.raw)
+    // Only for looks, so it need not look for long.
+    for n in 0..std.num.min(list.len(), 64) {
+        let u = list[n]
+        let op = m.f.ops[u.to_u64()]
+        let bits = match op.kind {
+            .Load { .. } => op.bits
+            .Store { .. } if op.args[0] == a => m.f.ops[op.args[1].index()].bits
+            _ => 0u16
+        }
+        if (bits / 8).to_u64() < count { continue }
+        let b = op.block.raw
+        if b == block { if m.k.place[u.to_u64()] < place { return true } }
+        else if dominates(m.g, b, block) { return true }
+    }
+    false
+}

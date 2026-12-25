@@ -1,0 +1,245 @@
+namespace cgen
+
+/// What is known about each value, by op id.
+priv struct Facts {
+    /// Read without a sign, the value is less than 2 to the power of this.
+    high: Vec<u16>
+    /// Read with a sign, the value is at least -(2^n) and less than 2^n.
+    spread: Vec<u16>
+    /// For additions and subtractions: the result fits when both sides are read with a sign.
+    fits: Vec<bool>
+    /// The users of op n are use_list[use_from[n]..use_from[n + 1]]. A user is listed once for each operand.
+    use_from: Vec<u32>
+    use_list: Vec<u32>
+    /// Position of the op in its block.
+    place: Vec<u32>
+    /// Divisions whose result nobody uses.
+    bare: Vec<bool>
+}
+
+priv fn users(k: Facts, op: u32) -> [u32] {
+    k.use_list.view_of()[k.use_from[op.to_u64()].to_u64()..k.use_from[op.to_u64() + 1].to_u64()]
+}
+
+priv fn bit_length(v: u64) -> u16 {
+    let n: u16 = 0
+    let x = v
+    while x != 0 { x = x >> 1; n += 1 }
+    n
+}
+
+/// The value of a constant. One of more than 64 bits is a kind of its own, and counts only below 2^63: then the number is
+/// the same with and without a sign. For larger ones there is no answer, which never means that op is no constant.
+priv fn constant(f: core.Func, op: u32) -> Option<u64> {
+    match f.ops[op.to_u64()].kind {
+        .Const { value } => .Some(value)
+        .Wide { index } => {
+            let words = f.wide[index.to_u64()]
+            for n in 1..words.len() { if words[n] != 0 { return .None } }
+            if words[0] >> 63 == 0 { .Some(words[0]) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// The number that a constant stands for when its top bit is a sign.
+priv fn signed_value(value: u64, bits: u16) -> i64 {
+    if bits >= 64 { return value.to_i64() }
+    let shift = (64 - bits).to_u32()
+    let up = value << shift
+    up.to_i64() >> shift.to_i64()
+}
+
+priv fn signed_length(v: i64) -> u16 {
+    bit_length(if v < 0 { (-(v + 1)).to_u64() } else { v.to_u64() })
+}
+
+priv fn facts_of(f: core.Func, g: Graph, move bare: Vec<bool>) -> Facts {
+    while bare.len() < f.ops.len() { bare.push(false) }
+    let n = f.ops.len()
+    let k = Facts {
+        high: [op.bits for op in f.ops], spread: Vec.filled(n, 0), fits: Vec.filled(n, false),
+        use_from: Vec.filled(n + 1, 0), use_list: [], place: Vec.filled(n, 0), bare: move bare,
+    }
+    collect_uses(f, g, mut k)
+    for b in g.order {
+        for id in f.blocks[b.to_u64()].ops {
+            let i = id.index()
+            let bits = f.ops[i].bits
+            if bits == 0 { continue }
+            k.high[i] = std.num.min(high_of(f, k, i), bits)
+            let wide = bits - 1
+            k.spread[i] = std.num.min(if k.high[i] < bits { k.high[i] } else { spread_of(f, k, i) }, wide)
+            k.fits[i] = sum_fits(f, g, i)
+        }
+    }
+    k
+}
+
+priv fn collect_uses(f: core.Func, g: Graph, mut k: Facts) {
+    let count: Vec<u32> = Vec.filled(f.ops.len() + 1, 0)
+    for b in g.order {
+        let position: u32 = 0
+        for id in f.blocks[b.to_u64()].ops {
+            k.place[id.index()] = position
+            position += 1
+            for a in f.ops[id.index()].args { count[a.index()] += 1 }
+        }
+    }
+    let sum: u32 = 0
+    for i in 0..count.len() { k.use_from[i] = sum; sum += count[i] }
+    k.use_list = Vec.filled(sum.to_u64(), 0)
+    let next = k.use_from.clone()
+    for b in g.order {
+        for id in f.blocks[b.to_u64()].ops {
+            for a in f.ops[id.index()].args {
+                k.use_list[next[a.index()].to_u64()] = id.raw
+                next[a.index()] += 1
+            }
+        }
+    }
+}
+
+/// The answer may be larger than the width: the caller cuts it.
+priv fn high_of(f: core.Func, k: Facts, i: u64) -> u16 {
+    let op = f.ops[i]
+    let bits = op.bits
+    match op.kind {
+        .Const { value } => bit_length(value)
+        .Wide { .. } => if constant(f, i.to_u32()) is .Some(c) { bit_length(c) } else { bits }
+        .ZeroExtend => k.high[op.args[0].index()]
+        .SignExtend => if k.high[op.args[0].index()] < f.ops[op.args[0].index()].bits { k.high[op.args[0].index()] } else { bits }
+        .Extract { from } => if k.high[op.args[0].index()] > from { k.high[op.args[0].index()] - from } else { 0 }
+        .Concat => {
+            let low = f.ops[op.args[1].index()].bits
+            if k.high[op.args[0].index()] == 0 { k.high[op.args[1].index()] } else { low + k.high[op.args[0].index()] }
+        }
+        .Select => std.num.max(k.high[op.args[1].index()], k.high[op.args[2].index()])
+        .Phi => counted(f, k, i)
+        .Unary { op: what } => match what {
+            .CountOnes | .LeadingZeros | .TrailingZeros => bit_length(bits.to_u64())
+            .Not | .Negate | .ReverseBytes => bits
+        }
+        .Binary { op: what } => match what {
+            .Add => std.num.max(k.high[op.args[0].index()], k.high[op.args[1].index()]) + 1
+            .Multiply => k.high[op.args[0].index()] + k.high[op.args[1].index()]
+            .And => std.num.min(k.high[op.args[0].index()], k.high[op.args[1].index()])
+            .Or | .Xor => std.num.max(k.high[op.args[0].index()], k.high[op.args[1].index()])
+            .DivideUnsigned => k.high[op.args[0].index()]
+            .RemainderUnsigned => std.num.min(k.high[op.args[0].index()], k.high[op.args[1].index()])
+            .ShiftRight => match constant(f, op.args[1].raw) {
+                .Some(c) => if c < k.high[op.args[0].index()].to_u64() { k.high[op.args[0].index()] - c.to_u16() } else { 0 }
+                .None => k.high[op.args[0].index()]
+            }
+            .ShiftLeft => match constant(f, op.args[1].raw) {
+                .Some(c) => if c < bits.to_u64() { k.high[op.args[0].index()] + c.to_u16() } else { 0 }
+                .None => bits
+            }
+            .Subtract | .DivideSigned | .RemainderSigned | .ShiftRightSigned | .RotateLeft | .RotateRight => bits
+        }
+        _ => bits
+    }
+}
+
+priv fn spread_of(f: core.Func, k: Facts, i: u64) -> u16 {
+    let op = f.ops[i]
+    let bits = op.bits
+    match op.kind {
+        .Const { value } => signed_length(signed_value(value, bits))
+        .Wide { .. } => if constant(f, i.to_u32()) is .Some(c) { bit_length(c) } else { bits }
+        .SignExtend => k.spread[op.args[0].index()]
+        .Select => std.num.max(k.spread[op.args[1].index()], k.spread[op.args[2].index()])
+        .Unary { op: .Not } => k.spread[op.args[0].index()]
+        .Unary { op: .Negate } => k.spread[op.args[0].index()] + 1
+        .Binary { op: what } => match what {
+            .Add | .Subtract => std.num.max(k.spread[op.args[0].index()], k.spread[op.args[1].index()]) + 1
+            .Multiply => k.spread[op.args[0].index()] + k.spread[op.args[1].index()] + 1
+            .And | .Or | .Xor => std.num.max(k.spread[op.args[0].index()], k.spread[op.args[1].index()])
+            .DivideSigned => k.spread[op.args[0].index()] + 1
+            .RemainderSigned => std.num.min(k.spread[op.args[0].index()], k.spread[op.args[1].index()])
+            .ShiftRightSigned => match constant(f, op.args[1].raw) {
+                .Some(c) => if c < k.spread[op.args[0].index()].to_u64() { k.spread[op.args[0].index()] - c.to_u16() } else { 0 }
+                .None => k.spread[op.args[0].index()]
+            }
+            .ShiftLeft => match constant(f, op.args[1].raw) {
+                .Some(c) => if c < bits.to_u64() { k.spread[op.args[0].index()] + c.to_u16() } else { 0 }
+                .None => bits
+            }
+            _ => bits
+        }
+        _ => bits
+    }
+}
+
+/// A 64-bit value that starts below 2^48 and only grows, by at most 16 each time, would need more than 2^57 steps to
+/// reach 2^62: years. So no run of the program sees it there.
+priv fn counted(f: core.Func, k: Facts, i: u64) -> u16 {
+    let op = f.ops[i]
+    if op.bits != 64 { return op.bits }
+    let steps = false
+    for a in op.args {
+        if a.index() == i { continue }
+        let from = f.ops[a.index()]
+        if from.kind is .Binary { op: .Add } {
+            if from.args[0].index() == i && constant(f, from.args[1].raw) is .Some(c) {
+                if c <= 16 { steps = true; continue }
+            }
+        }
+        // Only values that stand before this one have been looked at. The others still have their full width here.
+        if k.high[a.index()] > 48 { return op.bits }
+    }
+    if steps { 62 } else { 48 }
+}
+
+/// x + 1 fits if the way here passed a test that x is less than something, and x - 1 if it is more than something.
+priv fn sum_fits(f: core.Func, g: Graph, i: u64) -> bool {
+    let op = f.ops[i]
+    let what = match op.kind { .Binary { op } => op, _ => return false }
+    if what != .Add && what != .Subtract { return false }
+    let Some(c) = constant(f, op.args[1].raw) else { return false }
+    let by = signed_value(c, op.bits)
+    if (by != 1 && by != -1) || op.bits < 2 { return false }
+    let up = (by == 1) == (what == .Add)
+    let x = op.args[0]
+    let b = op.block.raw
+    for _ in 0..64 {
+        if b == 0 { return false }
+        let block = f.blocks[b.to_u64()]
+        if block.preds.len() == 1 {
+            let p = f.blocks[block.preds[0].index()]
+            let last = f.ops[p.ops[p.ops.len() - 1].index()]
+            if last.kind is .Branch && p.succs[0] != p.succs[1] {
+                if less_known(f, last.args[0], p.succs[0].raw == b, x, up) { return true }
+            }
+        }
+        b = g.idom[b.to_u64()]
+    }
+    false
+}
+
+/// Whether the condition being holds tells that x is less than its largest number (up), or more than its smallest.
+priv fn less_known(f: core.Func, condition: core.OpId, holds: bool, x: core.OpId, up: bool) -> bool {
+    let c = condition
+    let yes = holds
+    for _ in 0..8 {
+        let op = f.ops[c.index()]
+        if op.kind is .Unary { op: .Not } { c = op.args[0]; yes = !yes; continue }
+        let strict = match op.kind {
+            .Compare { op: .LessSigned } => yes
+            .Compare { op: .LessEqualSigned } => !yes
+            _ => return false
+        }
+        // What is known is small < large, or small <= large. Not a < b is b <= a.
+        let small = if yes { op.args[0] } else { op.args[1] }
+        let large = if yes { op.args[1] } else { op.args[0] }
+        if (if up { small } else { large }) != x { return false }
+        if strict { return true }
+        // Up to a limit that is not the last number itself.
+        let other = if up { large } else { small }
+        let Some(v) = constant(f, other.raw) else { return false }
+        let bits = f.ops[x.index()].bits
+        let edge = 1u64 << (bits - 1).to_u32()
+        return v != (if up { edge - 1 } else { edge })
+    }
+    false
+}

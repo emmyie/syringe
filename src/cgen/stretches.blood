@@ -1,0 +1,98 @@
+namespace cgen
+
+// FillMemory and CopyMemory: stretches of memory, element by element.
+//
+// The machine goes one element at a time, so that a copy onto itself, or a fault on the way, leaves what the elements
+// before it have left. A loop does the same. Only the element itself is ever pointed to: backwards, a pointer that
+// moves along would end in front of its object, where C allows none.
+//
+// memset and memcpy are taken where they cannot be told from the loop: a constant number of bytes that is not 0 (compilers
+// conclude from a call that the pointer is not null, even for 0 bytes), all bytes alike, and for a copy two
+// different objects that are large enough.
+
+priv fn stretch(mut m: Maker, mut t: Vec<Statement>, i: u64, mut out: Vec<u32>) fails { core.Refused } {
+    let args = m.f.ops[i].args.clone()
+    let copy = m.f.ops[i].kind is .CopyMemory { .. }
+    let w = match m.f.ops[i].kind { .CopyMemory { bits } => bits, _ => m.f.ops[args[1].index()].bits }
+    m.printed[i] += 1
+    let count = constant(m.f, args[2].raw)
+    let forward = constant(m.f, args[3].raw) is .Some(0)
+    if count is .Some(0) { return }
+    if forward { if count is .Some(c) { if c < 1 << 40 {
+        if by_name(mut m, mut t, i, args, copy, w, c * (w / 8).to_u64(), mut out)? { return }
+    } } }
+    let h = helper(mut m, 64)
+    let zero = literal(mut m, 0, false)
+    let first = set_variable(mut m, mut t, h, zero, 64)
+    let all = wanted(mut m, args[2], .Unsigned)?
+    let now = read_variable(mut m, h, 64, 64, 63)
+    let when = compared(mut m, .Less, now, all)
+    let to = stretch_element(mut m, args[0], args[3], h, w)?
+    let value = if copy { stretch_element(mut m, args[1], args[3], h, w)? } else { given(mut m, args[1], to.ty)? }
+    let x = number(mut m, value)
+    let inner = state(mut m, mut t, .Set { to: to.node, value: x.node }, [])
+    let old = read_variable(mut m, h, 64, 64, 63)
+    let one = literal(mut m, 1, false)
+    let next = ring(mut m, .Add, old, one, 64, false)
+    let step = set_variable(mut m, mut t, h, next, 64)
+    let inside = state(mut m, mut t, .Group, [inner])
+    out.push(state(mut m, mut t, .For { when: when.node }, [inside, first, step]))
+}
+
+/// p[i], or p[-i] on the way back.
+priv fn stretch_element(mut m: Maker, address: core.OpId, back: core.OpId, h: u32, w: u16) -> Ex fails { core.Refused } {
+    let e = value(mut m, address)?
+    let kept = if e.ty is .Pointer { to } { to.kept } else { false }
+    let elem = loose(w, false, kept)
+    let p = as_pointer(mut m, e, elem)
+    let i = read_variable(mut m, h, 64, 64, 63)
+    if constant(m.f, back.raw) is .Some(0) { return element(mut m, p, elem, .Some(i)) }
+    let j = read_variable(mut m, h, 64, 64, 63)
+    let s = cast(mut m, j, signed(64))
+    let minus = of_type(add(mut m, .Prefix { op: .Minus }, [s.node]), signed(64))
+    if constant(m.f, back.raw) is .Some(1) { return element(mut m, p, elem, .Some(minus)) }
+    let which = bit(mut m, back, false)?
+    let plus = cast(mut m, i, signed(64))
+    let index = of_type(add(mut m, .Choose, [which.node, minus.node, plus.node]), signed(64))
+    element(mut m, p, elem, .Some(index))
+}
+
+/// memset or memcpy, if one of them does exactly this. Says whether it did.
+priv fn by_name(mut m: Maker, mut t: Vec<Statement>, i: u64, args: Vec<core.OpId>, copy: bool, w: u16, size: u64,
+    mut out: Vec<u32>) -> bool fails { core.Refused } {
+    if copy && !apart(m, args[0], args[1], size) { return false }
+    let byte: Option<u64> = .None
+    if !copy && w > 8 {
+        let Some(v) = constant(m.f, args[1].raw) else { return false }
+        let one = v & 0xff
+        for n in 0..(w / 8).to_u64() { if (v >> (8 * n)) & 0xff != one { return false } }
+        byte = .Some(one)
+    }
+    let to = value(mut m, args[0])?
+    let first = fit(mut m, to, 64, .Pointer { to: VOID })
+    let second = if copy {
+        let from = value(mut m, args[1])?
+        fit(mut m, from, 64, .Pointer { to: VOID })
+    } else if byte is .Some(b) { literal(mut m, b, false) } else {
+        let v = given(mut m, args[1], unsigned(8))?
+        number(mut m, v)
+    }
+    let bytes = literal(mut m, size, false)
+    let node = call_word(mut m, if copy { "__builtin_memcpy" } else { "__builtin_memset" }, [first.node, second.node, bytes.node])
+    out.push(state(mut m, mut t, .Do { node }, []))
+    true
+}
+
+/// Whether two stretches of this many bytes cannot meet: they lie in different known objects, and in them entirely.
+priv fn apart(m: Maker, a: core.OpId, b: core.OpId, size: u64) -> bool {
+    let x = m.object[a.index()]
+    let y = m.object[b.index()]
+    if x == NONE || y == NONE || x == y { return false }
+    inside_object(m, a, x, size) && inside_object(m, b, y, size)
+}
+
+priv fn inside_object(m: Maker, a: core.OpId, o: u32, size: u64) -> bool {
+    let Some(at) = place_of(m.f.ops[a.index()].kind) else { return false }
+    let far = at.wrapping_sub(m.objects[o.to_u64()].start)
+    far <= m.objects[o.to_u64()].size && size <= m.objects[o.to_u64()].size - far
+}

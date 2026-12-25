@@ -1,0 +1,267 @@
+namespace cgen
+
+@derive(Copy)
+priv enum Kind {
+    /// to = value;
+    Set { to: u32, value: u32 }
+    /// An expression for what it does.
+    Do { node: u32 }
+    /// kids, one after the other.
+    Group
+    /// kids: then, and perhaps else.
+    If { when: u32 }
+    While { when: u32 }
+    DoWhile { when: u32 }
+    Forever
+    /// kids: the body, the statement before the loop, the one after each round.
+    For { when: u32 }
+    /// kids: a body for each entry of arms.
+    Switch { value: u32 }
+    Break
+    Continue
+    Goto { to: u32 }
+    Label { of: u32 }
+    Return { node: u32 }
+}
+
+priv struct Statement {
+    kind: Kind
+    kids: Vec<u32>
+    /// The variable that a Set writes, or NONE if it writes memory.
+    sets: u32
+    /// Is also the declaration of what it sets.
+    declares: bool
+    /// The values of each case of a Switch, as expressions. NONE stands for default.
+    arms: Vec<Vec<u32>>
+    source: u32
+}
+
+priv fn state(mut m: Maker, mut t: Vec<Statement>, kind: Kind, move kids: Vec<u32>) -> u32 {
+    t.push(Statement { kind, kids, sets: NONE, declares: false, arms: [], source: m.source })
+    (t.len() - 1).to_u32()
+}
+
+/// v = e, in the type of v.
+priv fn set_variable(mut m: Maker, mut t: Vec<Statement>, v: u32, e: Ex, w: u16) -> u32 {
+    let x = fit(mut m, e, w, m.types[v.to_u64()])
+    let to = add(mut m, .Name { index: m.called[v.to_u64()] }, [])
+    let s = state(mut m, mut t, .Set { to, value: x.node }, [])
+    t[s.to_u64()].sets = v
+    s
+}
+
+priv fn do_moves(mut m: Maker, mut t: Vec<Statement>, moves: Vec<Move>, mut out: Vec<u32>) fails { core.Refused } {
+    for x in moves {
+        let w = m.h.variables[x.to.to_u64()].bits
+        let e = if x.from != NONE { read_variable(mut m, x.from, w, w, w - 1) } else {
+            m.source = m.f.ops[x.op.to_u64()].source.raw
+            given(mut m, core.OpId { raw: x.op }, m.types[x.to.to_u64()])?
+        }
+        out.push(set_variable(mut m, mut t, x.to, e, w))
+    }
+}
+
+/// if (when) __builtin_trap();
+priv fn trap_if(mut m: Maker, mut t: Vec<Statement>, when: Ex) -> u32 {
+    let stop = trap(mut m, mut t)
+    state(mut m, mut t, .If { when: when.node }, [stop])
+}
+
+priv fn trap(mut m: Maker, mut t: Vec<Statement>) -> u32 {
+    let node = call_word(mut m, "__builtin_trap", [])
+    state(mut m, mut t, .Do { node }, [])
+}
+
+priv fn either(mut m: Maker, a: Ex, b: Ex) -> Ex { truth(add(mut m, .Infix { op: .Either }, [a.node, b.node])) }
+priv fn both(mut m: Maker, a: Ex, b: Ex) -> Ex { truth(add(mut m, .Infix { op: .Both }, [a.node, b.node])) }
+
+/// What a block does, without its ending.
+priv fn block_statements(mut m: Maker, mut t: Vec<Statement>, b: u64) -> Vec<u32> fails { core.Refused } {
+    let out: Vec<u32> = []
+    do_moves(mut m, mut t, m.h.head[b].clone(), mut out)?
+    for id in m.f.blocks[b].ops.clone() {
+        let i = id.index()
+        if m.p.mode[i] != .Own || !m.p.needed[i] || ends_block(m.f.ops[i].kind) { continue }
+        m.source = m.f.ops[i].source.raw
+        operation(mut m, mut t, id, mut out)?
+    }
+    do_moves(mut m, mut t, m.h.tail[b].clone(), mut out)?
+    out
+}
+
+priv fn operation(mut m: Maker, mut t: Vec<Statement>, id: core.OpId, mut out: Vec<u32>) fails { core.Refused } {
+    let i = id.index()
+    let args = m.f.ops[i].args.clone()
+    let bits = m.f.ops[i].bits
+    let v = m.h.of[i]
+    match m.f.ops[i].kind {
+        .Phi | .Param { .. } => return
+        .Store { .. } => { store(mut m, mut t, id, mut out)?; return }
+        .FillMemory | .CopyMemory { .. } => { stretch(mut m, mut t, i, mut out)?; return }
+        .DivideWide { op } => { divide_wide(mut m, mut t, op, i, mut out)?; return }
+        .Call { .. } => {
+            let e = express(mut m, id)?
+            if v == NONE { out.push(state(mut m, mut t, .Do { node: e.node }, [])) }
+            else { out.push(set_variable(mut m, mut t, v, e, value_bits(m.f, i))) }
+            return
+        }
+        .Load { .. } => {
+            if v == NONE {
+                // Nobody wants the value, but it may stop the program: volatile keeps the compiler from leaving it out.
+                m.printed[i] += 1
+                let all = value(mut m, args[0])?
+                let elem = Elem { kept: true, ..loose(if natural(bits) { bits } else { 8 }, false, true) }
+                let p = as_pointer(mut m, all, elem)
+                let e = element(mut m, p, elem, .None)
+                out.push(state(mut m, mut t, .Do { node: e.node }, []))
+                return
+            }
+            if !natural(bits) { load_odd(mut m, mut t, i, args[0], v, mut out)?; return }
+        }
+        .Binary { op } if can_fault(m.f.ops[i].kind) => {
+            let sign = op == .DivideSigned || op == .RemainderSigned
+            if v == NONE || needs_trap(m.f, m.k, i) {
+                let want: Want = if sign { .Signed } else { .Unsigned }
+                // In int, division by zero is an error by itself; only the other case is not. A result that nobody wants
+                // is no division at all.
+                let y = wanted(mut m, args[1], want)?
+                let zero = literal(mut m, 0, false)
+                let nothing = compared(mut m, .Equal, y, zero)
+                if !sign { out.push(trap_if(mut m, mut t, nothing)) } else {
+                    let low = smallest(mut m, args[0], args[1], bits)?
+                    let when = if v == NONE || folds_away(m.f, i) { either(mut m, nothing, low) } else { low }
+                    out.push(trap_if(mut m, mut t, when))
+                }
+            }
+            if v == NONE { m.printed[i] += 1; return }
+        }
+        _ => {}
+    }
+    if v == NONE { return }
+    let e = express(mut m, id)?
+    out.push(set_variable(mut m, mut t, v, e, bits))
+}
+
+/// a is the smallest number of w bits, and b is -1.
+priv fn smallest(mut m: Maker, a: core.OpId, b: core.OpId, w: u16) -> Ex fails { core.Refused } {
+    let x = wanted(mut m, a, .Unsigned)?
+    let least = if w <= 64 { literal(mut m, 1u64 << (w - 1).to_u32(), true) } else { wide_literal(mut m, 1u64 << (w - 65).to_u32(), 0) }
+    let l = compared(mut m, .Equal, x, least)
+    let y = wanted(mut m, b, .Signed)?
+    let one = negative(mut m, 1)
+    let r = compared(mut m, .Equal, y, one)
+    both(mut m, l, r)
+}
+
+/// A variable that only the text needs.
+priv fn helper(mut m: Maker, bits: u16) -> u32 {
+    let v = m.h.variables.len().to_u32()
+    m.h.variables.push(Variable { bits, members: [], param: .None })
+    m.types.push(if bits == 1 { .Bool } else { unsigned(container(bits)) })
+    let key = (4u64 << 56) | v.to_u64()
+    m.called.push(add_name(mut m.names, "part", .Local, .Local { of: m.f.entry, key }))
+    v
+}
+
+priv fn address_of_variable(mut m: Maker, v: u32) -> u32 {
+    let name = add(mut m, .Name { index: m.called[v.to_u64()] }, [])
+    add(mut m, .Prefix { op: .Address }, [name])
+}
+
+/// A width that no C type has goes through a wider variable, byte by byte. The bytes above are 0: memory is little-endian.
+priv fn load_odd(mut m: Maker, mut t: Vec<Statement>, i: u64, address: core.OpId, v: u32, mut out: Vec<u32>) fails { core.Refused } {
+    let bits = m.f.ops[i].bits
+    m.printed[i] += 1
+    let h = helper(mut m, bits)
+    let zero = literal(mut m, 0, false)
+    out.push(set_variable(mut m, mut t, h, zero, bits))
+    let to = address_of_variable(mut m, h)
+    let all = value(mut m, address)?
+    let from = as_pointer(mut m, all, BYTE)
+    let size = literal(mut m, (bits / 8).to_u64(), false)
+    let node = call_word(mut m, "__builtin_memcpy", [to, from.node, size.node])
+    out.push(state(mut m, mut t, .Do { node }, []))
+    let e = read_variable(mut m, h, bits, bits, bits - 1)
+    out.push(set_variable(mut m, mut t, v, e, bits))
+}
+
+priv fn store(mut m: Maker, mut t: Vec<Statement>, id: core.OpId, mut out: Vec<u32>) fails { core.Refused } {
+    let i = id.index()
+    let args = m.f.ops[i].args.clone()
+    let bits = m.f.ops[args[1].index()].bits
+    m.printed[i] += 1
+    if natural(bits) {
+        let to = access(mut m, i, args[0], bits)?
+        let e = given(mut m, args[1], to.ty)?
+        let x = number(mut m, e)
+        out.push(state(mut m, mut t, .Set { to: to.node, value: x.node }, []))
+        return
+    }
+    let h = helper(mut m, bits)
+    let e = value(mut m, args[1])?
+    out.push(set_variable(mut m, mut t, h, e, bits))
+    let all = value(mut m, args[0])?
+    let to = as_pointer(mut m, all, BYTE)
+    let from = address_of_variable(mut m, h)
+    let size = literal(mut m, (bits / 8).to_u64(), false)
+    let node = call_word(mut m, "__builtin_memcpy", [to.node, from, size.node])
+    out.push(state(mut m, mut t, .Do { node }, []))
+}
+
+/// Division of a number twice as wide, which stops the program if the quotient does not fit. C would cut it.
+priv fn divide_wide(mut m: Maker, mut t: Vec<Statement>, op: core.WideDivision, i: u64, mut out: Vec<u32>) fails { core.Refused } {
+    let a = m.f.ops[i].args[0]
+    let b = m.f.ops[i].args[1]
+    let w = m.f.ops[i].bits
+    m.printed[i] += 1
+    let sign = op == .QuotientSigned || op == .RemainderSigned
+    let when = if !sign {
+        // It fits if the upper half is less than b. So does not b = 0.
+        let x = wanted(mut m, a, .Unsigned)?
+        let by = literal(mut m, w.to_u64(), false)
+        let high = shift_right(mut m, x, by, w, 2 * w)
+        let y = wanted(mut m, b, .Unsigned)?
+        compared(mut m, .GreaterEqual, high, y)
+    } else { signed_misfit(mut m, a, b, w)? }
+    out.push(trap_if(mut m, mut t, when))
+    let v = m.h.of[i]
+    if v == NONE { return }
+    let want: Want = if sign { .Signed } else { .Unsigned }
+    let x = wanted(mut m, a, want)?
+    let y = wanted(mut m, b, want)?
+    let quotient = op == .QuotientSigned || op == .QuotientUnsigned
+    let e = divide(mut m, if quotient { .Divide } else { .Remainder }, x, y, 2 * w, sign)
+    out.push(set_variable(mut m, mut t, v, e, w))
+}
+
+/// b is 0, or a / b does not fit w bits. The division itself must not overflow: a / -1 is looked at without it.
+priv fn signed_misfit(mut m: Maker, a: core.OpId, b: core.OpId, w: u16) -> Ex fails { core.Refused } {
+    let y = wanted(mut m, b, .Signed)?
+    let none = literal(mut m, 0, false)
+    let zero = compared(mut m, .Equal, y, none)
+    let again = wanted(mut m, b, .Signed)?
+    let one = negative(mut m, 1)
+    let minus = compared(mut m, .Equal, again, one)
+    // -a fits if -(2^(w-1)) < a <= 2^(w-1).
+    let half = 1u64 << (w - 1).to_u32()
+    let x = wanted(mut m, a, .Signed)?
+    let least = if half == 1 { literal(mut m, 0, false) } else { negative(mut m, half - 1) }
+    let below = compared(mut m, .Less, x, least)
+    let z = wanted(mut m, a, .Signed)?
+    let most = literal(mut m, half, true)
+    let above = compared(mut m, .Greater, z, most)
+    let special = either(mut m, below, above)
+    let n = wanted(mut m, a, .Signed)?
+    let d = wanted(mut m, b, .Signed)?
+    let q = divide(mut m, .Divide, n, d, 2 * w, false)
+    // q is in the range of w bits if q + 2^(w-1), read without a sign, has nothing above them.
+    let up = literal(mut m, half, true)
+    let moved = ring(mut m, .Add, Ex { reach: std.num.min(q.reach, 2 * w - 1), ..q }, up, 2 * w, false)
+    let all = as_unsigned(mut m, moved, 2 * w)
+    let by = literal(mut m, w.to_u64(), false)
+    let over = shift_right(mut m, all, by, w, 2 * w)
+    let nothing = literal(mut m, 0, false)
+    let other = compared(mut m, .NotEqual, over, nothing)
+    let rest = choose(mut m, minus, special, other, 1)
+    Ex { below: false, reach: 1, ..either(mut m, zero, rest) }
+}

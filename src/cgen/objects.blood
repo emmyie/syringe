@@ -1,0 +1,478 @@
+namespace cgen
+
+/// One way in which an operation touches or passes on the address of a global or slot.
+@derive(Copy)
+priv struct Touch {
+    /// The Global or Frame, and the address as a number.
+    op: u32
+    at: u64
+    stack: bool
+    /// Bytes, or 0 if the address itself is used.
+    size: u64
+    /// Through an index, so that it may be anywhere near.
+    moving: bool
+    /// Everything that is added to at is a multiple of size.
+    even: bool
+    write: bool
+    extent: Extent
+}
+
+/// Give every use of a global's or slot's address an operation of its own. The end of one array can be the start of
+/// the next: the same number then means two things, which have to get different names.
+priv fn separate(mut f: core.Func) {
+    let count = f.ops.len()
+    let seen: Vec<bool> = Vec.filled(count, false)
+    // By operation: the copies that go behind it.
+    let copies: Map<u32, Vec<core.OpId>> = Map.new()
+    for i in 0..count {
+        for n in 0..f.ops[i].args.len() {
+            let a = f.ops[i].args[n]
+            if a.index() >= count || !(f.ops[a.index()].kind is .Global { .. } | .Frame { .. }) { continue }
+            if !seen[a.index()] { seen[a.index()] = true; continue }
+            let copy = core.OpId.of(f.ops.len())
+            let from = f.ops[a.index()]
+            let (kind, bits, block, source) = (from.kind, from.bits, from.block, from.source)
+            f.ops.push(core.Op { kind, bits, args: [], block, source })
+            let list = copies.lookup(a.raw) ?? []
+            list.push(copy)
+            let _ = copies.insert(a.raw, move list)
+            f.ops[i].args[n] = copy
+        }
+    }
+    insert_behind(mut f, copies)
+}
+
+priv fn insert_behind(mut f: core.Func, copies: Map<u32, Vec<core.OpId>>) {
+    for b in 0..f.blocks.len() {
+        let some = false
+        for o in f.blocks[b].ops { some = some || copies.lookup(o.raw).is_some() }
+        if !some { continue }
+        let new: Vec<core.OpId> = []
+        for o in f.blocks[b].ops {
+            new.push(o)
+            if copies.lookup(o.raw) is .Some(list) { for c in list { new.push(c) } }
+        }
+        f.blocks[b].ops = move new
+    }
+}
+
+/// The division of a double-width constant that fits in one width is an ordinary one, which stops the program by itself.
+priv fn plain_divisions(mut f: core.Func) {
+    let source = core.NO_SOURCE
+    for i in 0..f.ops.len() {
+        let .DivideWide { op } = f.ops[i].kind else { continue }
+        let w = f.ops[i].bits
+        if w != 32 && w != 64 { continue }
+        let Some(v) = constant(f, f.ops[i].args[0].raw) else { continue }
+        let sign = op == .QuotientSigned || op == .RemainderSigned
+        let n = if w == 32 { signed_value(v, 64) } else { v.to_i64() }
+        // The smallest number stays out: whether it divided by -1 is an error may not be left to C.
+        if sign && w == 32 && (n >= 0x8000_0000 || n <= -0x8000_0000) { continue }
+        if !sign && w == 32 && v > 0xffff_ffff { continue }
+        let what: core.Binary = match op {
+            .QuotientSigned => .DivideSigned, .QuotientUnsigned => .DivideUnsigned,
+            .RemainderSigned => .RemainderSigned, .RemainderUnsigned => .RemainderUnsigned,
+        }
+        f.ops.push(core.Op { kind: .Const { value: v & core.low_mask(w) }, bits: w, args: [], block: core.BlockId.of(0), source })
+        let new = core.OpId.of(f.ops.len() - 1)
+        put_first(mut f, new)
+        f.ops[i].kind = .Binary { op: what }
+        f.ops[i].args[0] = new
+    }
+}
+
+/// Into the first block, behind the parameters.
+priv fn put_first(mut f: core.Func, op: core.OpId) {
+    let old = f.blocks[0].ops.clone()
+    let new: Vec<core.OpId> = []
+    let done = false
+    for id in old {
+        if !done && !(f.ops[id.index()].kind is .Param { .. } | .Entry { .. }) { new.push(op); done = true }
+        new.push(id)
+    }
+    f.blocks[0].ops = new
+}
+
+/// A division that nobody uses is only there because it stops the program if it divides by 0. Without a sign the other
+/// number does not matter: put 0 there, so that the plan does not wait for a place where it is printed.
+/// The answer marks all such divisions.
+priv fn bare_divisions(mut f: core.Func, g: Graph) -> Vec<bool> {
+    let bare: Vec<bool> = Vec.filled(f.ops.len(), false)
+    let needed = needed_ops(f, g)
+    let uses: Vec<u32> = Vec.filled(f.ops.len(), 0)
+    for i in 0..f.ops.len() { if needed[i] { for a in f.ops[i].args { uses[a.index()] += 1 } } }
+    let work: Vec<u32> = []
+    for i in 0..f.ops.len() { if needed[i] && uses[i] == 0 { work.push(i.to_u32()) } }
+    let zeros: Vec<core.OpId> = []
+    while work.try_pop() is .Some(i) {
+        bare[i.to_u64()] = true
+        if !(f.ops[i.to_u64()].kind is .Binary { op: .DivideUnsigned } | .Binary { op: .RemainderUnsigned }) { continue }
+        let old = f.ops[i.to_u64()].args[0]
+        let bits = f.ops[i.to_u64()].bits
+        let kind = f.constant_kind(core.Bits.zero(bits))
+        let zero = core.OpId.of(f.ops.len())
+        f.ops.push(core.Op { kind, bits, args: [], block: core.BlockId.of(0), source: f.ops[i.to_u64()].source })
+        zeros.push(zero)
+        f.ops[i.to_u64()].args[0] = zero
+        // What only led to that number is not needed any more, unless it can stop the program itself.
+        let left: Vec<core.OpId> = [old]
+        while left.try_pop() is .Some(a) {
+            uses[a.index()] -= 1
+            if uses[a.index()] > 0 { continue }
+            if can_fault(f.ops[a.index()].kind) { work.push(a.raw) }
+            else if !happens(f.ops[a.index()].kind) { for x in f.ops[a.index()].args { left.push(x) } }
+        }
+    }
+    // Every block sees what the first one makes. Parameters come before anything else.
+    let new: Vec<core.OpId> = []
+    let there = false
+    for o in f.blocks[0].ops {
+        if !there && !(f.ops[o.index()].kind is .Param { .. }) { there = true; for z in zeros { new.push(z) } }
+        new.push(o)
+    }
+    f.blocks[0].ops = move new
+    bare
+}
+
+priv fn touches_of(f: core.Func, g: Graph, k: Facts, p: Plan, text_of: Vec<u32>) -> Vec<Touch> {
+    let out: Vec<Touch> = []
+    // Those that a load or store takes as its address, by the operation that names the place.
+    let direct: Vec<bool> = Vec.filled(f.ops.len(), false)
+    for b in g.order {
+        for id in f.blocks[b.to_u64()].ops {
+            let op = f.ops[id.index()]
+            if !p.needed[id.index()] { continue }
+            match op.kind {
+                .Store { .. } => touch(f, k, p, op.args[0], f.ops[op.args[1].index()].bits, true, 1, false, false, mut out, mut direct)
+                .Load { .. } => touch(f, k, p, op.args[0], op.bits, false, 1, false, false, mut out, mut direct)
+                .FillMemory => touch(f, k, p, op.args[0], f.ops[op.args[1].index()].bits, true, 0, false, true, mut out, mut direct)
+                .CopyMemory { bits } => {
+                    touch(f, k, p, op.args[0], bits, true, 0, false, true, mut out, mut direct)
+                    let many = std.num.min(constant(f, op.args[2].raw) ?? 0, 0x1_0000)
+                    let back = constant(f, op.args[3].raw) is .Some(0)
+                    touch(f, k, p, op.args[1], bits, false, many, !back, true, mut out, mut direct)
+                }
+                _ => {}
+            }
+        }
+    }
+    for b in g.order {
+        for id in f.blocks[b.to_u64()].ops {
+            if !p.needed[id.index()] || direct[id.index()] || !p.used[id.index()] { continue }
+            let Some(at) = place_of(f.ops[id.index()].kind) else { continue }
+            if text_of[id.index()] != NONE { continue }
+            out.push(Touch {
+                op: id.raw, at, stack: f.ops[id.index()].kind is .Frame { .. }, size: 0, moving: false, even: true, write: false,
+                extent: extent_of_address(f, k, id.raw),
+            })
+        }
+    }
+    out
+}
+
+/// Note how a load, a store or a stretch reaches the global or slot in its address. stretch: it goes on from there, for
+/// count elements (0: nobody knows), back: or to the other side.
+priv fn touch(f: core.Func, k: Facts, p: Plan, address: core.OpId, bits: u16, write: bool, count: u64, back: bool, stretch: bool, mut out: Vec<Touch>, mut direct: Vec<bool>) {
+    let size = (bits / 8).to_u64()
+    let parts = parts_of(f, p, address)
+    for n in 0..parts.terms.len() {
+        let (t, by) = parts.terms[n]
+        let Some(at) = place_of(f.ops[t.to_u64()].kind) else { continue }
+        if by != 1 { continue }
+        let _ = parts.terms.try_remove(n)
+        let even = whole(Parts { terms: parts.terms.clone(), disp: 0 }, size.to_i64())
+        let extent = extent_of(f, k, parts.terms, size * count)
+        if back { extent = .Unknown }
+        if extent is .Bytes { .. } && count == 0 { extent = .Forward { sure: true } }
+        out.push(Touch {
+            op: t, at: at.wrapping_add(parts.disp.to_u64()), stack: f.ops[t.to_u64()].kind is .Frame { .. }, size,
+            moving: stretch || parts.terms.len() > 0, even, write, extent,
+        })
+        direct[t.to_u64()] = true
+        return
+    }
+}
+
+/// Where the memory around an address begins and ends, if the program's symbols say so.
+@derive(Copy)
+priv struct Spot { at: u64, start: u64, size: u64, symbol: u32 }
+
+/// The first spot at or behind an address.
+priv fn first_spot(spots: Vec<Spot>, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = spots.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if spots[mid].at < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn spots_of(im: core.Image, touches: Vec<Touch>) -> Vec<Spot> {
+    let spots: Vec<Spot> = []
+    for t in touches { if !t.stack { spots.push(Spot { at: t.at, start: t.at, size: 0, symbol: NONE }) } }
+    spots.sort_by_key { s => s.at }
+    spots.dedup_by { a, b => a.at == b.at }
+    if spots.len() == 0 { return spots }
+    for n in 0..im.symbols.len() {
+        let y = im.symbols[n]
+        if y.at.space != core.MEMORY || y.kind == .Other || y.name.len() == 0 { continue }
+        let i = first_spot(spots, y.at.offset)
+        while i < spots.len() && (spots[i].at == y.at.offset || spots[i].at - y.at.offset < y.size) {
+            let old = spots[i]
+            // The smallest one around it, and of several names the first in the alphabet.
+            let better = old.symbol == NONE || y.size < old.size
+                || (y.size == old.size && y.name < im.symbols[old.symbol.to_u64()].name)
+            if better { spots[i] = Spot { at: old.at, start: y.at.offset, size: y.size, symbol: n.to_u32() } }
+            i += 1
+        }
+    }
+    spots
+}
+
+/// The slot that holds an address of the stack.
+priv fn slot_at(f: core.Func, at: u64) -> Option<Spot> {
+    for s in f.slots {
+        let start = s.offset.to_u64()
+        if at.wrapping_sub(start) < s.size { return .Some(Spot { at, start, size: s.size, symbol: NONE }) }
+    }
+    .None
+}
+
+/// The Globals and Frames that a value may have been computed from: through sums, phis and choices. Empty if there are too
+/// many to follow.
+priv fn origins(f: core.Func, op: core.OpId) -> Vec<u32> {
+    let found: Vec<u32> = []
+    let seen: Vec<u32> = [op.raw]
+    let i: u64 = 0
+    while i < seen.len() {
+        let o = f.ops[seen[i].to_u64()]
+        if place_of(o.kind) is .Some(_) { found.push(seen[i]) }
+        i += 1
+        let from: Vec<core.OpId> = match o.kind {
+            .Binary { op: .Add } | .Phi => o.args.clone()
+            .Binary { op: .Subtract } => [o.args[0]]
+            .Select => [o.args[1], o.args[2]]
+            _ => []
+        }
+        for a in from { if !seen.contains(a.raw) { seen.push(a.raw) } }
+        if seen.len() > 200 { return [] }
+    }
+    found
+}
+
+/// What becomes one Object.
+priv struct Group {
+    start: u64
+    stack: bool
+    size: u64
+    symbol: u32
+    touches: Vec<u32>
+    /// Reached through an index or a pointer, so that it may be next to what the address says.
+    loose: bool
+    write: bool
+    /// Goes into the text with its values.
+    data: Vec<u8>
+}
+
+/// Find the globals and stack slots that the text names, and say how they are declared.
+priv fn find_objects(im: core.Image, known: core.Known, mut m: Maker, mut n: Names) fails { core.Refused } {
+    let touches = touches_of(m.f, m.g, m.k, m.p, m.text_of)
+    let ends = ends_of(m.f, m.g, m.p)
+    let groups = group(im, m.f, touches, mut ends)?
+    for g in mut groups {
+        for t in g.touches {
+            let touch = touches[t.to_u64()]
+            g.write = g.write || touch.write
+            g.loose = g.loose || touch.moving
+            if touch.size == 0 && becomes_pointer(m.f, m.k, m.p, touch.op) { g.loose = true; g.write = true }
+        }
+    }
+    groups = join_tables(im, groups, touches)
+    for i in 0..groups.len() { if table_of(im, groups[i], touches) is .Some(data) { groups[i].data = data } }
+    for i in 0..groups.len() {
+        let kept = may_be_shared(groups, i)
+        let object = declare(im, known, m, groups[i], touches, kept, mut n)
+        for t in groups[i].touches { m.object[touches[t.to_u64()].op.to_u64()] = m.objects.len().to_u32() }
+        m.objects.push(move object)
+    }
+    for (end, of) in ends { m.object[end.to_u64()] = m.object[of.to_u64()] }
+}
+
+/// Whether the address goes on into something that is followed as a pointer here. A called function does not count: the
+/// compiler expects it to change any global.
+priv fn becomes_pointer(f: core.Func, k: Facts, p: Plan, op: u32) -> bool {
+    for u in users(k, op) {
+        if !p.needed[u.to_u64()] { continue }
+        match f.ops[u.to_u64()].kind {
+            .Call { .. } | .Return | .Compare { .. } | .Store { .. } => {}
+            _ => return true
+        }
+    }
+    false
+}
+
+/// Compilers take two globals for two pieces of memory. An index may lead from one into the other: the file does not have to
+/// say where one ends, and even if it does, b[i - 4] is an address inside of whatever lies before b. That matters if one of
+/// them is written. No type keeps a compiler from this, but volatile does.
+priv fn may_be_shared(groups: Vec<Group>, n: u64) -> bool {
+    let a = groups[n]
+    if a.stack || a.data.len() > 0 { return false }
+    if groups.len() > 2000 { return true }
+    for j in 0..groups.len() {
+        let b = groups[j]
+        if j == n || b.stack || b.data.len() > 0 { continue }
+        if (a.loose || b.loose) && (a.write || b.write) { return true }
+    }
+    false
+}
+
+/// Addresses that are only compared with a pointer into another object, or subtracted from it: the end of an array is also
+/// the start of what lies behind it. Pairs of the operation and one that names the object it is the end of.
+priv fn ends_of(f: core.Func, g: Graph, p: Plan) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for b in g.order {
+        for id in f.blocks[b.to_u64()].ops {
+            let op = f.ops[id.index()]
+            if !p.needed[id.index()] || !(op.kind is .Compare { .. } | .Binary { op: .Subtract }) { continue }
+            for n in 0..2u64 {
+                let other = op.args[1 - n]
+                if place_of(f.ops[op.args[n].index()].kind).is_none() || place_of(f.ops[other.index()].kind).is_some() { continue }
+                let from = origins(f, other)
+                if from.len() > 0 { out.push((op.args[n].raw, from[0])) }
+            }
+        }
+    }
+    out
+}
+
+/// Sort the touches into objects. ends keeps only those pairs that hold.
+priv fn group(im: core.Image, f: core.Func, touches: Vec<Touch>, mut ends: Vec<(u32, u32)>) -> Vec<Group> fails { core.Refused } {
+    let spots = spots_of(im, touches)
+    let order: Vec<(bool, u64, u32)> = []
+    for n in 0..touches.len() {
+        let t = touches[n]
+        if t.size == 0 && holds_end(im, f, t, ends) { continue }
+        // Offsets on the stack in the order of signed numbers.
+        order.push((t.stack, if t.stack { t.at ^ (1u64 << 63) } else { t.at }, n.to_u32()))
+    }
+    ends.retain { e => holds_end(im, f, Touch {
+        op: e.0, at: place_of(f.ops[e.0.to_u64()].kind) ?? 0, stack: f.ops[e.0.to_u64()].kind is .Frame { .. },
+        size: 0, moving: false, even: true, write: false, extent: .Forward { sure: true } }, [e]) }
+    order.sort_unstable()
+    let groups: Vec<Group> = []
+    // How far the fixed accesses of the last group without a symbol go.
+    let until: u64 = 0
+    for (_, _, n) in order {
+        let t = touches[n.to_u64()]
+        let place: Option<Spot> = if t.stack { slot_at(f, t.at) } else { .Some(spots[first_spot(spots, t.at)]) }
+        let .Some(s) = place else { fail refuse("an address on the stack that belongs to no known variable") }
+        let last = groups.len()
+        let same = last > 0 && groups[last - 1].stack == t.stack && (groups[last - 1].start == s.start
+            || (s.symbol == NONE && !t.stack && groups[last - 1].symbol == NONE && s.start < until))
+        if !same {
+            groups.push(Group {
+                start: s.start, stack: t.stack, size: s.size, symbol: s.symbol, touches: [], loose: false, write: false, data: [],
+            })
+            until = s.start
+        }
+        until = std.num.max(until, t.at.wrapping_add(t.size))
+        groups[groups.len() - 1].touches.push(n)
+    }
+    groups
+}
+
+/// Whether an address is the end of the object that its partner points into, and not a place inside another one that
+/// happens to be compared. Without symbols the only sign is that it lies behind.
+priv fn holds_end(im: core.Image, f: core.Func, t: Touch, ends: Vec<(u32, u32)>) -> bool {
+    for (end, of) in ends {
+        if end != t.op { continue }
+        let kind = f.ops[of.to_u64()].kind
+        let at = place_of(kind) ?? 0
+        if (kind is .Frame { .. }) != t.stack || at == t.at { return false }
+        if t.stack {
+            let .Some(s) = slot_at(f, at) else { return false }
+            return t.at.wrapping_sub(s.start) <= s.size
+        }
+        let one: Vec<Touch> = [Touch { at, stack: false, ..t }]
+        let s = spots_of(im, one)[0]
+        if s.symbol == NONE || s.size == 0 { return t.at > at }
+        return t.at > s.start && t.at - s.start <= s.size
+    }
+    false
+}
+
+/// How an object is declared. It gets an ordinary type if every access is a whole element of one size in its right place;
+/// else it is bytes, and each access says what it reads.
+priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: Vec<Touch>, kept: bool, mut n: Names) -> Object {
+    let size: u64 = 0
+    let even = true
+    let many = false
+    let sign: i64 = 0
+    let write = false
+    let read = false
+    let passed = false
+    for i in g.touches {
+        let t = touches[i.to_u64()]
+        if t.size == 0 { passed = true; if t.at != g.start { many = true }; continue }
+        if size != 0 && size != t.size { even = false }
+        size = std.num.max(size, t.size)
+        even = even && t.even && t.at.wrapping_sub(g.start) % t.size == 0
+        if t.moving || t.at != g.start { many = true }
+        write = write || t.write
+        read = read || !t.write
+    }
+    let place = core.Addr { space: core.MEMORY, offset: g.start }
+    let code = g.data.len() == 0 && !g.stack && size == 0 && im.executable(place)
+    let aligned = size != 0 && g.start % size == 0 && (g.size == 0 || g.size % size == 0)
+    // C has no way to write a number of 128 bits.
+    let plain = even && aligned && natural((size * 8).to_u16()) && !(g.data.len() > 0 && size > 8)
+    let elem = if code { VOID } else if plain {
+        Elem { bits: (size * 8).to_u16(), signed: element_sign(m, g, touches) > 0, loose: false, kept }
+    } else { Elem { kept, ..BYTE } }
+    let array = g.data.len() > 0 || !plain || many || (g.size > size && g.size > 0) || (passed && size == 0)
+    let name = if g.stack { stack_name(mut n, m.f.entry, g.start.to_i64(), array) } else {
+        if code { function_name(im, known, mut n, place) } else if g.data.len() > 0 { table_name(mut n, place) } else { global_name(im, mut n, place, g.symbol) }
+    }
+    Object {
+        start: g.start, stack: g.stack, size: g.size, elem, array, code, cleared: g.stack && read && !write && !passed, name,
+        aligned: if g.stack && !plain && size > 1 { stack_alignment(im, g.start) } else { 0 },
+        data: g.data.clone(), only_read: !passed, doubt: g.data.len() > 0 && in_doubt(g, touches),
+    }
+}
+
+/// Where the arguments on the stack begin, the stack is aligned to 16 bytes.
+priv fn stack_alignment(im: core.Image, start: u64) -> u64 {
+    let at = start.wrapping_sub(im.abi.stack_args_at.to_u64())
+    let by: u64 = 16
+    while by > 1 && at % by != 0 { by = by / 2 }
+    by
+}
+
+/// Above 0 if more of what is loaded from an object is used with a sign than without.
+priv fn element_sign(m: Maker, g: Group, touches: Vec<Touch>) -> i64 {
+    let sum: i64 = 0
+    for i in g.touches {
+        let t = touches[i.to_u64()]
+        if t.write || t.size == 0 { continue }
+        for u in address_loads(m, t.op) { sum += sign_votes(m.f, m.k, m.p, u) }
+    }
+    sum
+}
+
+/// The loads that read through an address, as far as it is printed in one piece.
+priv fn address_loads(m: Maker, op: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let work: Vec<u32> = [op]
+    let count: u64 = 0
+    while work.try_pop() is .Some(o) {
+        count += 1
+        if count > 32 { break }
+        for u in users(m.k, o) {
+            let i = u.to_u64()
+            if m.f.ops[i].kind is .Load { .. } { out.push(u) }
+            else if m.p.mode[i] == .Fold && m.p.address[i] { work.push(u) }
+        }
+    }
+    out
+}

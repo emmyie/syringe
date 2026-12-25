@@ -1,0 +1,345 @@
+namespace cgen
+
+/// A C type. Pointers go to an Elem.
+@derive(Copy, Eq, Show)
+priv enum Ty {
+    Bool
+    Int { bits: u16, signed: bool }
+    Pointer { to: Elem }
+}
+
+/// What a pointer or an array holds. bits 0 is void.
+@derive(Copy, Eq, Show)
+priv struct Elem {
+    bits: u16
+    signed: bool
+    /// May lie at any address and be the same memory as something of another type. C allows neither for ordinary types,
+    /// and compilers use that: it is a type of its own, u32 instead of uint32_t. Bytes need no such type.
+    loose: bool
+    /// volatile: two names may stand for the same memory, and the compiler, which takes different globals for different
+    /// memory, must not change the order of accesses.
+    kept: bool
+}
+
+const VOID: Elem = Elem { bits: 0, signed: false, loose: false, kept: false }
+const BYTE: Elem = Elem { bits: 8, signed: false, loose: false, kept: false }
+const INT: Ty = .Int { bits: 32, signed: true }
+
+@derive(Copy, Eq, Show)
+priv enum Prefix { Not, Complement, Minus, Address, Follow }
+
+@derive(Copy, Eq, Show)
+priv enum Infix {
+    Multiply, Divide, Remainder, Add, Subtract, Left, Right, Less, LessEqual, Greater, GreaterEqual, Equal, NotEqual,
+    And, Xor, Or, Both, Either
+}
+
+/// A piece of a C expression.
+@derive(Copy)
+priv enum Form {
+    /// Maker.names.list[index]
+    Name { index: u32 }
+    /// A builtin function or macro.
+    Word { index: u32 }
+    Number { value: u64, hex: bool, suffix: u8 }
+    Character { value: u8 }
+    /// Maker.texts[index], as a string.
+    Text { index: u32 }
+    Prefix { op: Prefix }
+    Infix { op: Infix }
+    Cast { to: Ty }
+    /// A cast to a type that Maker.words[index] spells out.
+    CastWord { index: u32 }
+    /// A cast of a called address to the type of a function: Maker.protos[index].
+    CastFunction { index: u32 }
+    Index
+    Choose
+    /// The function, then its arguments.
+    Call
+    /// An unnamed variable of this type, by its address: where a builtin puts what nobody reads.
+    Scratch { of: Ty }
+}
+
+priv struct Node { form: Form, args: Vec<u32>, source: u32 }
+
+/// An expression, its type, and what is known about its value.
+///
+/// Everything rests on one rule. An operation makes a bit pattern x of w bits. The expression for it has, in C, some
+/// number v as its value, and v - x is a multiple of 2^w. Nothing is said about the bits of v above w, unless the range
+/// says it:
+/// * v read without a sign is x itself if 0 <= v < 2^w;
+/// * it is x with its top bit as a sign if -2^(w-1) <= v < 2^(w-1).
+/// Where a use needs one of these two, as_unsigned and as_signed add a conversion, but only if the range does not already
+/// say so. So a missing conversion is a proof and not a hope.
+@derive(Copy)
+priv struct Ex {
+    node: u32
+    ty: Ty
+    /// -(2^reach) <= v < 2^reach if below, else 0 <= v < 2^reach.
+    below: bool
+    reach: u16
+}
+
+/// How a use reads its operand.
+@derive(Copy, Eq)
+priv enum Want { Any, Unsigned, Signed }
+
+priv struct Named { text: str, kind: core.TokenKind, what: core.Entity }
+
+/// Memory of the program that the text gives a name: a global, or a piece of the stack.
+priv struct Object {
+    /// The address of its first byte, or for the stack the offset.
+    start: u64
+    stack: bool
+    /// In bytes. 0 if it is not known.
+    size: u64
+    elem: Elem
+    array: bool
+    /// Its address is all that is used: a function.
+    code: bool
+    /// Read, but never written: starts as zeros.
+    cleared: bool
+    /// What its address is a multiple of, if its type does not say it.
+    aligned: u64
+    name: u32
+    /// Its bytes, if they go into the text.
+    data: Vec<u8>
+    /// Only loads look at them.
+    only_read: bool
+    /// An index that may be negative would lead out of these bytes.
+    doubt: bool
+}
+
+/// A function that the text declares or casts to.
+priv struct Proto {
+    result: Option<Ty>
+    params: Vec<Ty>
+    /// The types of the result and the parameters as the C library declares them, or empty.
+    words: Vec<str>
+    variadic: bool
+    stops: bool
+}
+
+priv struct Extern { at: core.Callee, name: u32, proto: Proto }
+
+priv struct Maker {
+    f: core.Func
+    g: Graph
+    k: Facts
+    p: Plan
+    h: Homes
+    nodes: Vec<Node>
+    names: Names
+    words: Vec<str>
+    texts: Vec<Vec<u8>>
+    protos: Vec<Proto>
+    externs: Vec<Extern>
+    objects: Vec<Object>
+    /// For each Global and Frame: the object it points into, or NONE.
+    object: Vec<u32>
+    /// For each load and store: the operation whose value is the pointer, or NONE.
+    base: Vec<u32>
+    /// By variable.
+    types: Vec<Ty>
+    called: Vec<u32>
+    /// How often each operation was printed.
+    printed: Vec<u16>
+    /// The text constant that a Global points to, where it is printed as such.
+    text_of: Vec<u32>
+    /// What the C library has under the names called here, and which of it each call means, or NONE.
+    known: Vec<core.LibraryFunction>
+    library: Vec<u32>
+    source: u32
+}
+
+priv fn refuse(why: view str) -> core.Refused { core.Refused { reason: why.to_owned() } }
+
+priv fn add(mut m: Maker, form: Form, move args: Vec<u32>) -> u32 {
+    m.nodes.push(Node { form, args, source: m.source })
+    (m.nodes.len() - 1).to_u32()
+}
+
+/// The smallest C integer that holds a value of this width.
+priv fn container(bits: u16) -> u16 {
+    if bits <= 8 { 8 } else if bits <= 16 { 16 } else if bits <= 32 { 32 } else if bits <= 64 { 64 } else { 128 }
+}
+
+priv fn unsigned(bits: u16) -> Ty { .Int { bits, signed: false } }
+priv fn signed(bits: u16) -> Ty { .Int { bits, signed: true } }
+
+priv fn is_pointer(t: Ty) -> bool { t is .Pointer { .. } }
+
+priv fn ty_bits(t: Ty) -> u16 {
+    match t { .Bool => 1, .Int { bits, .. } => bits, .Pointer { .. } => 64 }
+}
+
+/// What C computes in when it sees an integer of this type: everything smaller than int becomes int.
+priv fn promoted(t: Ty) -> Ty {
+    match t { .Int { bits, .. } if bits >= 32 => t, _ => INT }
+}
+
+/// The type in which C computes with two operands.
+priv fn common(a: Ty, b: Ty) -> Ty {
+    match (promoted(a), promoted(b)) {
+        (.Int { bits: x, signed: s }, .Int { bits: y, signed: t }) =>
+            if x == y { .Int { bits: x, signed: s && t } } else if x > y { .Int { bits: x, signed: s } }
+            else { .Int { bits: y, signed: t } }
+        _ => INT
+    }
+}
+
+priv fn is_signed(t: Ty) -> bool { match t { .Int { signed, .. } => signed, _ => false } }
+
+/// A value of this type about which nothing else is known.
+priv fn of_type(node: u32, ty: Ty) -> Ex {
+    match ty {
+        .Bool => Ex { node, ty, below: false, reach: 1 }
+        .Int { bits, signed } => Ex { node, ty, below: signed, reach: if signed { bits - 1 } else { bits } }
+        .Pointer { .. } => Ex { node, ty, below: false, reach: 64 }
+    }
+}
+
+/// Whether every value of the range has the same value in this type.
+priv fn holds(t: Ty, below: bool, reach: u16) -> bool {
+    match t {
+        .Bool => !below && reach <= 1
+        .Int { bits, signed } => if signed { reach <= bits - 1 } else { !below && reach <= bits }
+        .Pointer { .. } => !below && reach <= 64
+    }
+}
+
+/// Convert to a type. Every conversion between integers keeps the value modulo 2^bits; both compilers define this for
+/// signed types as well.
+priv fn cast(mut m: Maker, e: Ex, ty: Ty) -> Ex {
+    if e.ty == ty { return e }
+    let node = e.node
+    // (T)(U)x is (T)x if U is at least as wide as T, and both are integers.
+    if ty is .Int { bits: outer, .. } {
+        if m.nodes[node.to_u64()].form is .Cast { to: .Int { bits: inner, .. } } {
+            if inner >= outer && !holds(ty, e.below, e.reach) { node = m.nodes[node.to_u64()].args[0] }
+        }
+    }
+    let made = of_type(add(mut m, .Cast { to: ty }, [node]), ty)
+    if holds(ty, e.below, e.reach) { Ex { below: e.below, reach: e.reach, ..made } } else { made }
+}
+
+/// A pointer as the number it is.
+priv fn number(mut m: Maker, e: Ex) -> Ex {
+    if is_pointer(e.ty) { cast(mut m, e, unsigned(64)) } else { e }
+}
+
+priv fn reads_unsigned(e: Ex, w: u16) -> bool { !e.below && e.reach <= w }
+priv fn reads_signed(e: Ex, w: u16) -> bool { e.reach <= w - 1 }
+
+/// The same w-bit pattern, read without a sign.
+priv fn as_unsigned(mut m: Maker, x: Ex, w: u16) -> Ex {
+    let e = number(mut m, x)
+    if reads_unsigned(e, w) { return e }
+    if natural(w) { return cast(mut m, e, unsigned(w)) }
+    // The mask is as wide as the type it is needed in, so no bit below w is lost.
+    let wide = if ty_bits(promoted(e.ty)) < w { cast(mut m, e, unsigned(container(w))) } else { e }
+    let mask = if w < 64 { literal(mut m, (1u64 << w.to_u32()) - 1, w > 3) } else { ones(mut m, w) }
+    let node = add(mut m, .Infix { op: .And }, [wide.node, mask.node])
+    Ex { node, ty: common(wide.ty, mask.ty), below: false, reach: w }
+}
+
+/// The same w-bit pattern, read with its top bit as a sign.
+priv fn as_signed(mut m: Maker, x: Ex, w: u16) -> Ex {
+    let e = number(mut m, x)
+    if reads_signed(e, w) { return e }
+    if natural(w) { return cast(mut m, e, signed(w)) }
+    // Up to the top of a type and back. The compilers copy the sign when a negative number is shifted right.
+    let c = std.num.max(container(w), 32)
+    let by = literal(mut m, (c - w).to_u64(), false)
+    let up = cast(mut m, e, unsigned(c))
+    let top = of_type(add(mut m, .Infix { op: .Left }, [up.node, by.node]), unsigned(c))
+    let turned = cast(mut m, top, signed(c))
+    let again = literal(mut m, (c - w).to_u64(), false)
+    let node = add(mut m, .Infix { op: .Right }, [turned.node, again.node])
+    Ex { node, ty: signed(c), below: true, reach: w - 1 }
+}
+
+priv fn as_wanted(mut m: Maker, e: Ex, w: u16, want: Want) -> Ex {
+    match want {
+        .Any => e
+        .Unsigned => as_unsigned(mut m, e, w)
+        .Signed => as_signed(mut m, e, w)
+    }
+}
+
+/// 2^w - 1 for 64 bits and more.
+priv fn ones(mut m: Maker, w: u16) -> Ex {
+    if w == 64 { return literal(mut m, std.u64.MAX, true) }
+    wide_literal(mut m, (1u64 << (w - 64).to_u32()) - 1, std.u64.MAX)
+}
+
+/// A number that is not negative. Its suffix gives it a type that C and this function agree on: int up to 2^31 - 1, then
+/// unsigned int, long up to 2^63 - 1 for decimal ones, unsigned long.
+priv fn literal(mut m: Maker, value: u64, hex: bool) -> Ex {
+    let (suffix, ty) = if value <= 0x7fff_ffff { (0u8, INT) } else if value <= 0xffff_ffff { (1u8, unsigned(32)) }
+        else { (2u8, unsigned(64)) }
+    let node = add(mut m, .Number { value, hex, suffix }, [])
+    Ex { node, ty, below: false, reach: bit_length(value) }
+}
+
+/// -size
+priv fn negative(mut m: Maker, size: u64) -> Ex {
+    // 2147483648 is a long, and minus 9223372036854775808 has no literal at all.
+    if size > 0x7fff_ffff_ffff_ffff {
+        let top = literal(mut m, size, true)
+        return cast(mut m, top, signed(64))
+    }
+    let ty = if size <= 0x7fff_ffff { INT } else { signed(64) }
+    let suffix = if size <= 0x7fff_ffff { 0u8 } else { 3u8 }
+    let plain = add(mut m, .Number { value: size, hex: false, suffix }, [])
+    let node = add(mut m, .Prefix { op: .Minus }, [plain])
+    Ex { node, ty, below: true, reach: bit_length(size - 1) }
+}
+
+/// high * 2^64 + low
+priv fn wide_literal(mut m: Maker, high: u64, low: u64) -> Ex {
+    if high == 0 { return literal(mut m, low, true) }
+    let h = literal(mut m, high, true)
+    let c = cast(mut m, h, unsigned(128))
+    let by = literal(mut m, 64, false)
+    let up = add(mut m, .Infix { op: .Left }, [c.node, by.node])
+    let reach = 64 + bit_length(high)
+    if low == 0 { return Ex { node: up, ty: unsigned(128), below: false, reach } }
+    let l = literal(mut m, low, true)
+    let node = add(mut m, .Infix { op: .Or }, [up, l.node])
+    Ex { node, ty: unsigned(128), below: false, reach }
+}
+
+/// The base in which people expect a number: hexadecimal for masks, addresses and round binary numbers.
+priv fn hex_looks_better(value: u64) -> bool {
+    if value < 256 { return false }
+    if value & value.wrapping_add(1) == 0 { return value > 0xffff }
+    let zeros: u32 = 0
+    let v = value
+    while v & 1 == 0 { v = v >> 1; zeros += 1 }
+    value > 0xffff && (zeros >= 12 || value > 0xffff_ffff) && value % 1000 != 0
+}
+
+/// A constant of w bits, in the reading that is wanted. mask: it stands in an operation on bits.
+priv fn constant_ex(mut m: Maker, op: core.OpId, want: Want, mask: bool) -> Ex {
+    let w = m.f.ops[op.index()].bits
+    let (high, low) = match m.f.ops[op.index()].kind {
+        .Const { value } => (0u64, value)
+        .Wide { index } => {
+            let words = m.f.wide[index.to_u64()]
+            (if words.len() > 1 { words[1] } else { 0u64 }, words[0])
+        }
+        _ => (0u64, 0u64)
+    }
+    if w > 64 {
+        // Negative if all bits from bit 63 on are ones: then the low word says it all.
+        let top = if w >= 128 { std.u64.MAX } else { (1u64 << (w - 64).to_u32()) - 1 }
+        if want != .Unsigned && high == top && low >> 63 == 1 { return negative(mut m, 0u64.wrapping_sub(low)) }
+        let e = wide_literal(mut m, high, low)
+        return as_wanted(mut m, e, w, want)
+    }
+    let v = signed_value(low, w)
+    let size = if v < 0 { 0u64.wrapping_sub(v.to_u64()) } else { 0u64 }
+    if v < 0 && (want == .Signed || (want == .Any && !mask && size <= 0x10000)) { return negative(mut m, size) }
+    literal(mut m, low, if mask { low > 9 } else { hex_looks_better(low) })
+}

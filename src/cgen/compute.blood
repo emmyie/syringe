@@ -1,0 +1,180 @@
+namespace cgen
+
+// How C computes, and what that costs. Each function here makes an expression from expressions and keeps the rule at Ex.
+//
+// * Small integers become int before anything is computed: common() gives the type of every result.
+// * Signed overflow is undefined. A sum, difference or product is computed in a signed type only if its range fits;
+//   otherwise one side is made unsigned first, and unsigned arithmetic is what the machine does.
+// * A shift by the width of its type or more is undefined, and so is shifting a negative number, or a bit into the sign,
+//   to the left: left shifts are done without a sign unless the range fits, and amounts that may be too large are
+//   tested.
+// * Shifting a negative number right copies the sign in both compilers.
+// * Division: 0 below and the smallest number by -1 are undefined in C where the machine stops. In widths that C
+//   computes as int the second one would quietly give a number: see needs_trap.
+// * If one side of a comparison or of a division is unsigned, a negative other side becomes a large number: both are
+//   brought to one reading, and to types that keep it.
+
+@derive(Copy)
+priv struct Span { below: bool, reach: u16 }
+
+/// The range of the exact result of two ranges.
+priv fn span_of(op: Infix, a: Ex, b: Ex) -> Span {
+    let most = std.num.max(a.reach, b.reach)
+    let below = a.below || b.below
+    match op {
+        .Add => Span { below, reach: most + 1 }
+        .Subtract => Span { below: true, reach: if below { most + 1 } else { most } }
+        .Multiply => Span { below, reach: a.reach + b.reach + (if a.below && b.below { 1 } else { 0 }) }
+        .And => if !a.below && !b.below { Span { below: false, reach: std.num.min(a.reach, b.reach) } }
+            else if !a.below { Span { below: false, reach: a.reach } }
+            else if !b.below { Span { below: false, reach: b.reach } }
+            else { Span { below: true, reach: most } }
+        _ => Span { below, reach: most }
+    }
+}
+
+priv fn is_number(m: Maker, e: Ex) -> bool { m.nodes[e.node.to_u64()].form is .Number { .. } }
+
+/// Make an operand unsigned with this many bits. For a literal a suffix does it.
+priv fn unsign(mut m: Maker, e: Ex, bits: u16) -> Ex {
+    let form = m.nodes[e.node.to_u64()].form
+    if form is .Number { value, hex, .. } {
+        if bits <= 64 && holds(unsigned(bits), false, e.reach) {
+            m.nodes[e.node.to_u64()].form = .Number { value, hex, suffix: if bits == 32 { 1 } else { 2 } }
+            return Ex { ty: unsigned(bits), ..e }
+        }
+    }
+    cast(mut m, e, unsigned(bits))
+}
+
+/// a op b for + - * & | ^ in w bits. fits: read with a sign, the result is known to fit w bits.
+priv fn ring(mut m: Maker, op: Infix, x: Ex, y: Ex, w: u16, fits: bool) -> Ex {
+    let a = number(mut m, x)
+    let b = number(mut m, y)
+    let on_bits = op == .And || op == .Or || op == .Xor
+    let span = span_of(op, a, b)
+    let ty = common(a.ty, b.ty)
+    let bits = ty_bits(ty)
+    let keeps = holds(ty, a.below, a.reach) && holds(ty, b.below, b.reach)
+    // Exact: both sides keep their value on the way to the common type, and the result fits it.
+    let exact = keeps && holds(ty, span.below, span.reach)
+    let known = fits && is_signed(ty) && bits >= w && reads_signed(a, w) && reads_signed(b, w)
+    if !exact && !known && !(bits >= w && (on_bits || !is_signed(ty))) {
+        // Computed without a sign, in a type as wide as the value, only the bits above the width can be wrong.
+        let t = std.num.max(if bits >= w { bits } else { container(w) }, 32)
+        if is_number(m, b) && t <= 64 {
+            let c = unsign(mut m, b, t)
+            return ring(mut m, op, a, c, w, false)
+        }
+        let c = unsign(mut m, a, t)
+        return ring(mut m, op, c, b, w, false)
+    }
+    let node = add(mut m, .Infix { op }, [a.node, b.node])
+    if exact { return Ex { node, ty, below: span.below, reach: span.reach } }
+    if known { return Ex { node, ty, below: true, reach: w - 1 } }
+    of_type(node, ty)
+}
+
+/// x << by, with by <= most and by < w.
+priv fn shift_left(mut m: Maker, x: Ex, by: Ex, most: u16, w: u16) -> Ex {
+    let e = number(mut m, x)
+    let ty = promoted(e.ty)
+    let exact = !e.below && holds(ty, false, e.reach + most) && most < ty_bits(ty)
+    let wide = std.num.max(container(w), 32)
+    if !exact && (is_signed(ty) || ty_bits(ty) < w) {
+        let c = unsign(mut m, e, std.num.max(wide, ty_bits(ty)))
+        return shift_left(mut m, c, by, most, w)
+    }
+    let node = add(mut m, .Infix { op: .Left }, [e.node, by.node])
+    if exact { Ex { node, ty, below: false, reach: e.reach + most } } else { of_type(node, ty) }
+}
+
+/// x >> by, with by < w and at least least. The value of x counts, whatever it is, and is rounded down.
+priv fn shift_right(mut m: Maker, x: Ex, by: Ex, least: u16, w: u16) -> Ex {
+    let e = number(mut m, x)
+    let ty = promoted(e.ty)
+    if ty_bits(ty) < w {
+        let wide = std.num.max(container(w), 32)
+        let c = cast(mut m, e, .Int { bits: wide, signed: e.below })
+        return shift_right(mut m, c, by, least, w)
+    }
+    let node = add(mut m, .Infix { op: .Right }, [e.node, by.node])
+    Ex { node, ty, below: e.below, reach: if e.reach > least { e.reach - least } else { 0 } }
+}
+
+/// Both sides in types that keep their values when C makes them one type. They are in the same reading of w bits.
+///
+/// C compares and divides without a sign if the wider type has none, or both are as wide and one has none. A side that
+/// can be negative does not survive that. Then both sides go to types with a sign, and each to one that holds all its
+/// values: a uint32_t up to 0xffffffff needs an int64_t, and as int32_t would be negative from 0x80000000 on.
+priv fn same_type(mut m: Maker, a: Ex, b: Ex) -> (Ex, Ex) {
+    if is_signed(common(a.ty, b.ty)) || (!a.below && !b.below) { return (a, b) }
+    let x = with_sign(mut m, a)
+    let y = with_sign(mut m, b)
+    // One of them may still be the wider one, but none is without a sign.
+    (x, y)
+}
+
+/// The same value in a type with a sign.
+priv fn with_sign(mut m: Maker, e: Ex) -> Ex {
+    if is_signed(promoted(e.ty)) { return e }
+    let bits = ty_bits(e.ty)
+    while bits < 128 && !holds(signed(bits), e.below, e.reach) { bits = bits * 2 }
+    cast(mut m, e, signed(bits))
+}
+
+priv fn compared(mut m: Maker, op: Infix, a: Ex, b: Ex) -> Ex {
+    let (x, y) = same_type(mut m, a, b)
+    truth(add(mut m, .Infix { op }, [x.node, y.node]))
+}
+
+/// What a comparison, !, && or || gives: an int that is 0 or 1.
+priv fn truth(node: u32) -> Ex { Ex { node, ty: INT, below: false, reach: 1 } }
+
+/// a / b or a % b. Both sides are already in the reading that the operation asks for.
+priv fn divide(mut m: Maker, op: Infix, a: Ex, b: Ex, w: u16, sign: bool) -> Ex {
+    let (x, y) = same_type(mut m, a, b)
+    // The smallest number divided by -1 has to stay an error: not in a type where it fits.
+    if sign && w >= 32 && natural(w) && ty_bits(common(x.ty, y.ty)) > w && x.reach >= w - 1 && y.below {
+        x = cast(mut m, x, signed(w))
+        y = cast(mut m, y, signed(w))
+    }
+    let node = add(mut m, .Infix { op }, [x.node, y.node])
+    let reach = if op == .Divide { x.reach } else { std.num.min(x.reach, y.reach) }
+    let below = x.below || (op == .Divide && y.below)
+    Ex { node, ty: common(x.ty, y.ty), below, reach }
+}
+
+/// -x and ~x
+priv fn turned(mut m: Maker, op: Prefix, x: Ex, w: u16) -> Ex {
+    let e = number(mut m, x)
+    let ty = promoted(e.ty)
+    let reach = if op == .Minus && e.below { e.reach + 1 } else { e.reach }
+    // In a signed type both are exact if the result fits: ~v is -v - 1.
+    let exact = is_signed(ty) && holds(ty, true, reach)
+    if !exact && (is_signed(ty) || ty_bits(ty) < w) {
+        let c = cast(mut m, e, unsigned(std.num.max(std.num.max(container(w), 32), ty_bits(ty))))
+        return turned(mut m, op, c, w)
+    }
+    let node = add(mut m, .Prefix { op }, [e.node])
+    if exact { Ex { node, ty, below: true, reach } } else { of_type(node, ty) }
+}
+
+/// c ? a : b. Both have the wanted value modulo 2^w.
+priv fn choose(mut m: Maker, c: Ex, x: Ex, y: Ex, w: u16) -> Ex {
+    if x.ty == y.ty && is_pointer(x.ty) {
+        return of_type(add(mut m, .Choose, [c.node, x.node, y.node]), x.ty)
+    }
+    let a = number(mut m, x)
+    let b = number(mut m, y)
+    let ty = common(a.ty, b.ty)
+    let keeps = holds(ty, a.below, a.reach) && holds(ty, b.below, b.reach)
+    if !keeps && ty_bits(ty) < w {
+        let t = std.num.max(container(w), 32)
+        let wide = cast(mut m, a, unsigned(t))
+        return choose(mut m, c, wide, b, w)
+    }
+    let node = add(mut m, .Choose, [c.node, a.node, b.node])
+    if keeps { return Ex { node, ty, below: a.below || b.below, reach: std.num.max(a.reach, b.reach) } }
+    of_type(node, ty)
+}

@@ -1,0 +1,158 @@
+namespace cgen
+
+// Types make the text nicer and never change what it does: whatever they are, each use gets the conversions that it needs.
+// So everything here may guess.
+
+/// How the users of a value read it: above 0 with a sign, below 0 without.
+priv fn sign_votes(f: core.Func, k: Facts, p: Plan, id: u32) -> i64 {
+    let sum: i64 = 0
+    let last = NONE
+    for u in users(k, id) {
+        if u == last || !p.needed[u.to_u64()] { continue }
+        last = u
+        let op = f.ops[u.to_u64()]
+        let first = op.args[0].raw == id
+        sum += match op.kind {
+            .Compare { op: what } => match what {
+                .LessSigned | .LessEqualSigned | .AddOverflowsSigned | .SubtractOverflowsSigned | .MultiplyOverflowsSigned => 2
+                .LessUnsigned | .LessEqualUnsigned | .AddOverflowsUnsigned | .MultiplyOverflowsUnsigned => -2
+                .Equal | .NotEqual => if constant(f, op.args[1].raw) is .Some(c) {
+                    if signed_value(c, f.ops[id.to_u64()].bits) < 0 { 1 } else { 0 }
+                } else { 0 }
+            }
+            .SignExtend => 2
+            .ZeroExtend => -2
+            .Binary { op: what } => match what {
+                .DivideSigned | .RemainderSigned => 2
+                .DivideUnsigned | .RemainderUnsigned => -2
+                .ShiftRightSigned => if first { 2 } else { -1 }
+                .ShiftRight => if first { -2 } else { -1 }
+                .And | .Or | .Xor => -1
+                .Multiply | .ShiftLeft => if first && p.address[u.to_u64()] { 1 } else { 0 }
+                _ => 0
+            }
+            .Unary { op: .CountOnes } | .Unary { op: .LeadingZeros } | .Unary { op: .TrailingZeros } => -1
+            _ => 0
+        }
+    }
+    sum
+}
+
+/// The sign that an operation's result has by itself.
+priv fn made_votes(kind: core.Kind) -> i64 {
+    match kind {
+        .SignExtend | .Binary { op: .DivideSigned } | .Binary { op: .RemainderSigned } | .Binary { op: .ShiftRightSigned } => 1
+        .ZeroExtend | .Binary { op: .DivideUnsigned } | .Binary { op: .RemainderUnsigned } | .Binary { op: .ShiftRight } => -1
+        _ => 0
+    }
+}
+
+/// What the accesses through a variable say about it.
+@derive(Copy)
+priv struct Pointed { bits: u16 = 0, mixed: bool = false, votes: i64 = 0, kept: bool = false }
+
+/// Choose the pointer in every address, and a type for every variable.
+priv fn find_types(mut m: Maker) {
+    let count = m.h.variables.len()
+    let pointed: Vec<Pointed> = Vec.filled(count, Pointed {})
+    let open: Vec<u32> = []
+    for b in m.g.order {
+        for id in m.f.blocks[b.to_u64()].ops {
+            let op = m.f.ops[id.index()]
+            if !m.p.needed[id.index()] || !(op.kind is .Load { .. } | .Store { .. }) { continue }
+            let parts = parts_of(m.f, m.p, op.args[0])
+            if take_object(m, mut parts) is .Some(_) { continue }
+            let near: Vec<u32> = [t.0 for t in parts.terms if t.1 == 1]
+            if near.len() == 1 { m.base[id.index()] = near[0]; point(m, mut pointed, id, near[0]) }
+            else if near.len() > 1 { open.push(id.raw) }
+        }
+    }
+    // Where two terms could be the pointer, one that is a pointer elsewhere is it, or the first argument, or the first.
+    for id in open {
+        let parts = parts_of(m.f, m.p, m.f.ops[id.to_u64()].args[0])
+        let best = NONE
+        let most: i64 = -100
+        for (t, by) in parts.terms {
+            if by != 1 { continue }
+            let v = m.h.of[t.to_u64()]
+            let score: i64 = if v == NONE { if m.f.ops[t.to_u64()].kind is .Load { .. } | .After { .. } { 3 } else { 0 } }
+                else if pointed[v.to_u64()].bits != 0 { 5 }
+                else if m.k.high[t.to_u64()] < 64 || m.k.spread[t.to_u64()] < 63 { -1 }
+                else if m.f.ops[t.to_u64()].kind is .Param { .. } { 2 } else { 1 }
+            if score > most { best = t; most = score }
+        }
+        if best != NONE { m.base[id.to_u64()] = best; point(m, mut pointed, core.OpId { raw: id }, best) }
+    }
+    m.types = []
+    for v in 0..count { m.types.push(type_of_variable(m, pointed[v], v)) }
+    spread_pointers(mut m)
+}
+
+priv fn point(m: Maker, mut pointed: Vec<Pointed>, access: core.OpId, base: u32) {
+    let v = m.h.of[base.to_u64()]
+    if v == NONE { return }
+    let op = m.f.ops[access.index()]
+    let write = op.kind is .Store { .. }
+    let bits = if write { m.f.ops[op.args[1].index()].bits } else { op.bits }
+    let old = pointed[v.to_u64()]
+    let votes = if write { 0 } else { sign_votes(m.f, m.k, m.p, access.raw) }
+    let kept = old.kept
+    if !kept { for o in origins(m.f, core.OpId { raw: base }) {
+        let n = m.object[o.to_u64()]
+        if n != NONE { if m.objects[n.to_u64()].elem.kept { kept = true } }
+    } }
+    pointed[v.to_u64()] = Pointed {
+        bits, mixed: old.mixed || (old.bits != 0 && old.bits != bits), votes: old.votes + votes, kept,
+    }
+}
+
+priv fn type_of_variable(m: Maker, p: Pointed, v: u64) -> Ty {
+    let bits = m.h.variables[v].bits
+    if bits == 1 { return .Bool }
+    if bits == 64 && p.bits != 0 {
+        let elem = if p.mixed || !natural(p.bits) { Elem { kept: p.kept, ..BYTE } } else { loose(p.bits, p.votes > 0, p.kept) }
+        return .Pointer { to: elem }
+    }
+    // The values of an odd width stand in a wider type with zeros above, so they have no sign.
+    if !natural(bits) { return unsigned(container(bits)) }
+    let sum: i64 = 0
+    for o in m.h.variables[v].members {
+        if m.f.ops[o.to_u64()].kind is .Call { .. } { continue }
+        sum += sign_votes(m.f, m.k, m.p, o) + made_votes(m.f.ops[o.to_u64()].kind)
+    }
+    .Int { bits, signed: sum > 0 }
+}
+
+/// A variable that is only compared with a pointer, or takes its value from one, is a pointer of the same type.
+priv fn spread_pointers(mut m: Maker) {
+    for _ in 0..3 {
+        for b in m.g.order {
+            for id in m.f.blocks[b.to_u64()].ops {
+                let op = m.f.ops[id.index()]
+                if !m.p.needed[id.index()] || !(op.kind is .Compare { .. }) { continue }
+                if m.f.ops[op.args[0].index()].bits != 64 { continue }
+                let x = m.h.of[op.args[0].index()]
+                let y = m.h.of[op.args[1].index()]
+                if x == NONE || y == NONE { continue }
+                let s = m.types[x.to_u64()]
+                let t = m.types[y.to_u64()]
+                if is_pointer(s) && !is_pointer(t) && only_compared(m, y) { m.types[y.to_u64()] = s }
+                else if is_pointer(t) && !is_pointer(s) && only_compared(m, x) { m.types[x.to_u64()] = t }
+            }
+        }
+    }
+}
+
+priv fn only_compared(m: Maker, v: u32) -> bool {
+    for o in m.h.variables[v.to_u64()].members {
+        for u in users(m.k, o) {
+            if !m.p.needed[u.to_u64()] { continue }
+            match m.f.ops[u.to_u64()].kind {
+                .Compare { op } => if op is .LessSigned | .LessEqualSigned { return false }
+                .Phi => {}
+                _ => return false
+            }
+        }
+    }
+    true
+}

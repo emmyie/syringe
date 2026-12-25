@@ -1,0 +1,307 @@
+namespace cgen
+
+// From the shape of the control flow to C statements.
+
+/// The control flow for whoever finds the ifs and loops in it. A block is silent if no statement would be printed for it.
+priv fn control(m: Maker) -> core.Graph {
+    let out = core.Graph { blocks: [] }
+    for b in 0..m.f.blocks.len() {
+        let block = m.f.blocks[b]
+        let n = block.ops.len()
+        let ending: core.Ending = if n == 0 { .Stop } else {
+            match m.f.ops[block.ops[n - 1].index()].kind {
+                .Jump => .Jump
+                .Branch => .Branch
+                .Switch { .. } => .Switch
+                .Return => .Return
+                _ => .Stop
+            }
+        }
+        let silent = m.h.head[b].len() == 0 && m.h.tail[b].len() == 0
+        for id in block.ops {
+            let i = id.index()
+            if m.p.mode[i] != .Own || !m.p.needed[i] || ends_block(m.f.ops[i].kind) { continue }
+            if !(m.f.ops[i].kind is .Phi | .Param { .. }) { silent = false }
+        }
+        out.blocks.push(core.GraphBlock { succs: block.succs.clone(), ending, silent })
+    }
+    out
+}
+
+/// Every block with a label, in the order of g, and gotos between them: the simplest right answer.
+priv fn only_gotos(g: core.Graph, order: Vec<u32>) -> core.Shape {
+    let s = core.Shape { nodes: [], root: core.NodeId { raw: 0 }, labels: [] }
+    let items: Vec<core.NodeId> = []
+    for b in order {
+        let block = core.BlockId { raw: b }
+        items.push(put(mut s, .Block { block }))
+        let to: Vec<core.NodeId> = []
+        for x in g.blocks[b.to_u64()].succs {
+            to.push(put(mut s, .Goto { to: x }))
+            if !s.labels.contains(x) { s.labels.push(x) }
+        }
+        items.push(match g.blocks[b.to_u64()].ending {
+            .Jump => to[0]
+            .Branch => put(mut s, .If { when: .Of { block, negated: false }, then: to[0], otherwise: .Some(to[1]) })
+            .Switch => {
+                let cases: Vec<core.Case> = []
+                for n in 0..to.len() { cases.push(core.Case { arms: [n.to_u32()], body: to[n] }) }
+                put(mut s, .Switch { block, cases })
+            }
+            .Return | .Stop => put(mut s, .End { block })
+        })
+    }
+    s.root = put(mut s, .Sequence { items })
+    s
+}
+
+priv fn put(mut s: core.Shape, move n: core.Node) -> core.NodeId {
+    s.nodes.push(n)
+    core.NodeId.of(s.nodes.len() - 1)
+}
+
+priv fn kids_of(n: core.Node) -> Vec<core.NodeId> {
+    match n {
+        .Sequence { items } => items.clone()
+        .If { then, otherwise, .. } => if otherwise is .Some(o) { [then, o] } else { [then] }
+        .While { body, .. } | .DoWhile { body, .. } | .Forever { body } => [body]
+        .Switch { cases, .. } => [c.body for c in cases]
+        .Block { .. } | .Break | .Continue | .Goto { .. } | .End { .. } => []
+    }
+}
+
+/// Make the statements of the whole function. The answer is the outermost group.
+priv fn build(mut m: Maker, s: core.Shape, mut t: Vec<Statement>) -> u32 fails { core.Refused } {
+    let made: Vec<u32> = Vec.filled(s.nodes.len(), NONE)
+    let entered: Vec<bool> = Vec.filled(s.nodes.len(), false)
+    let has_block: Vec<bool> = Vec.filled(m.f.blocks.len(), false)
+    for n in s.nodes { if n is .Block { block } { has_block[block.index()] = true } }
+    let label: Vec<bool> = Vec.filled(m.f.blocks.len(), false)
+    for l in s.labels { label[l.index()] = true }
+    let stack: Vec<core.NodeId> = [s.root]
+    while stack.len() > 0 {
+        let id = stack[stack.len() - 1].index()
+        if made[id] != NONE { fail refuse("fault in Syringe: a statement stands in two places") }
+        if !entered[id] {
+            entered[id] = true
+            let kids = kids_of(s.nodes[id])
+            for n in 0..kids.len() { stack.push(kids[kids.len() - 1 - n]) }
+            continue
+        }
+        stack.truncate(stack.len() - 1)
+        made[id] = make(mut m, s, id, made, has_block, mut label, mut t)?
+    }
+    for l in 0..label.len() { if label[l] { fail refuse("fault in Syringe: a jump to nowhere") } }
+    made[s.root.index()]
+}
+
+priv fn make(mut m: Maker, s: core.Shape, id: u64, made: Vec<u32>, has_block: Vec<bool>, mut label: Vec<bool>,
+    mut t: Vec<Statement>) -> u32 fails { core.Refused } {
+    // A label stands before the block's statements, or before the test if it has none.
+    let before: Vec<u32> = []
+    let own: Option<core.BlockId> = match s.nodes[id] {
+        .Block { block } => .Some(block)
+        .Switch { block, .. } if !has_block[block.index()] => .Some(block)
+        .If { when, .. } | .While { when, .. } | .DoWhile { when, .. } => match first_block(when) {
+            .Some(b) if !has_block[b.index()] => .Some(b)
+            _ => .None
+        }
+        .End { block } if !has_block[block.index()] => .Some(block)
+        _ => .None
+    }
+    if own is .Some(b) { if label[b.index()] {
+        label[b.index()] = false
+        before.push(state(mut m, mut t, .Label { of: b.raw }, []))
+    } }
+    let main = match s.nodes[id] {
+        .Block { block } => {
+            let items = block_statements(mut m, mut t, block.index())?
+            for x in items { before.push(x) }
+            return state(mut m, mut t, .Group, move before)
+        }
+        .Sequence { items } => {
+            let all: Vec<u32> = []
+            for x in items { flatten(t, made[x.index()], mut all) }
+            state(mut m, mut t, .Group, move all)
+        }
+        .If { when, then, otherwise } => {
+            let e = test_node(mut m, when)?
+            let kids: Vec<u32> = [made[then.index()]]
+            if otherwise is .Some(o) { kids.push(made[o.index()]) }
+            state(mut m, mut t, .If { when: e }, move kids)
+        }
+        .While { when, body } => a_loop(mut m, mut t, s, id, when, made[body.index()], true)?
+        .DoWhile { when, body } => {
+            // Whoever jumps to the test of such a loop goes to the end of its body.
+            let inside = made[body.index()]
+            for l in std.mem.take(mut before) {
+                let group = state(mut m, mut t, .Group, [inside, l])
+                inside = group
+            }
+            a_loop(mut m, mut t, s, id, when, inside, false)?
+        }
+        .Forever { body } => state(mut m, mut t, .Forever, [made[body.index()]])
+        .Switch { block, cases } => a_switch(mut m, mut t, block, cases, made)?
+        .Break => state(mut m, mut t, .Break, [])
+        .Continue => state(mut m, mut t, .Continue, [])
+        .Goto { to } => state(mut m, mut t, .Goto { to: to.raw }, [])
+        .End { block } => ending(mut m, mut t, block)?
+    }
+    if before.len() == 0 { return main }
+    before.push(main)
+    state(mut m, mut t, .Group, move before)
+}
+
+/// The statements of a group in place of the group.
+priv fn flatten(t: Vec<Statement>, s: u32, mut out: Vec<u32>) {
+    let work: Vec<u32> = [s]
+    while work.try_pop() is .Some(x) {
+        if t[x.to_u64()].kind is .Group {
+            let kids = t[x.to_u64()].kids
+            for n in 0..kids.len() { work.push(kids[kids.len() - 1 - n]) }
+        } else { out.push(x) }
+    }
+}
+
+priv fn first_block(when: core.Test) -> Option<core.BlockId> {
+    for (what, block, _) in parts_of_test(when, false) { if what == 0 { return .Some(core.BlockId { raw: block }) } }
+    .None
+}
+
+/// A test in reverse Polish order: 0 is the condition of a block or its opposite, 1 is &&, 2 is ||, 3 is always.
+priv fn parts_of_test(when: core.Test, negated: bool) -> Vec<(u8, u32, bool)> {
+    let out: Vec<(u8, u32, bool)> = []
+    add_parts(when, negated, mut out, 0)
+    out
+}
+
+/// Tests deeper than this come out as "never": test_ex refuses them.
+const DEEPEST_TEST: u32 = 400
+
+priv fn add_parts(when: core.Test, negated: bool, mut out: Vec<(u8, u32, bool)>, depth: u32) {
+    if depth > DEEPEST_TEST { out.push((4, 0, false)); return }
+    match when {
+        .Of { block, negated: n } => out.push((0, block.raw, n != negated))
+        .And { a, b } => {
+            add_parts(a.view(), negated, mut out, depth + 1)
+            add_parts(b.view(), negated, mut out, depth + 1)
+            out.push((if negated { 2 } else { 1 }, 0, false))
+        }
+        .Or { a, b } => {
+            add_parts(a.view(), negated, mut out, depth + 1)
+            add_parts(b.view(), negated, mut out, depth + 1)
+            out.push((if negated { 1 } else { 2 }, 0, false))
+        }
+        .Always => out.push((3, 0, negated))
+    }
+}
+
+/// A value for something of this type. The type tells how a constant is written.
+priv fn given(mut m: Maker, op: core.OpId, ty: Ty) -> Ex fails { core.Refused } {
+    if is_fixed(m.f, op) { return constant_ex(mut m, op, if is_signed(ty) { .Signed } else { .Unsigned }, false) }
+    value(mut m, op)?
+}
+
+/// The operation at the end of a block.
+priv fn last_op(f: core.Func, b: core.BlockId) -> core.OpId {
+    let ops = f.blocks[b.index()].ops
+    ops[ops.len() - 1]
+}
+
+/// A test as an expression.
+priv fn test_node(mut m: Maker, when: core.Test) -> u32 fails { core.Refused } {
+    test_ex(mut m, when, false)?
+}
+
+priv fn test_ex(mut m: Maker, when: core.Test, negated: bool) -> u32 fails { core.Refused } {
+    let order = parts_of_test(when, negated)
+    let stack: Vec<u32> = []
+    for n in 0..order.len() {
+        let (what, block, no) = order[n]
+        if what == 4 { fail refuse("not supported yet: a condition with this many parts") }
+        if what == 0 {
+            let branch = last_op(m.f, core.BlockId { raw: block })
+            m.printed[branch.index()] += 1
+            m.source = m.f.ops[branch.index()].source.raw
+            let c = m.f.ops[branch.index()].args[0]
+            let e = bit(mut m, c, no)?
+            stack.push(e.node)
+        } else if what == 3 {
+            let e = literal(mut m, if no { 0 } else { 1 }, false)
+            stack.push(e.node)
+        } else {
+            let b = stack.try_pop() ?? NONE
+            let a = stack.try_pop() ?? NONE
+            if a == NONE || b == NONE { fail refuse("fault in Syringe: a test that is not whole") }
+            stack.push(add(mut m, .Infix { op: if what == 1 { .Both } else { .Either } }, [a, b]))
+        }
+    }
+    if stack.len() != 1 { fail refuse("fault in Syringe: a test that is not whole") }
+    stack[0]
+}
+
+priv fn a_switch(mut m: Maker, mut t: Vec<Statement>, block: core.BlockId, cases: Vec<core.Case>, made: Vec<u32>) -> u32 fails { core.Refused } {
+    let last = last_op(m.f, block)
+    m.source = m.f.ops[last.index()].source.raw
+    m.printed[last.index()] += 1
+    let .Switch { index } = m.f.ops[last.index()].kind else { fail refuse("fault in Syringe: a switch without values") }
+    let v = m.f.ops[last.index()].args[0]
+    let w = m.f.ops[v.index()].bits
+    let plain = value(mut m, v)?
+    let n = number(mut m, plain)
+    // Read with a sign if that costs nothing: then -1 is written as such.
+    let sign = !reads_unsigned(n, w) && reads_signed(n, w)
+    let e = if sign { n } else { as_unsigned(mut m, n, w) }
+    let values = m.f.switches[index.to_u64()].clone()
+    let arms: Vec<Vec<u32>> = []
+    let kids: Vec<u32> = []
+    for c in cases {
+        let list: Vec<u32> = []
+        for a in c.arms {
+            if a.to_u64() == values.len() { list.push(NONE); continue }
+            let value = values[a.to_u64()]
+            let number = signed_value(value, w)
+            let x = if sign && number < 0 { negative(mut m, 0u64.wrapping_sub(number.to_u64())) } else if w == 8 && letter(value) {
+                Ex { node: add(mut m, .Character { value: value.to_u8() }, []), ty: INT, below: false, reach: 7 }
+            } else { literal(mut m, value, hex_looks_better(value)) }
+            list.push(x.node)
+        }
+        arms.push(move list)
+        kids.push(made[c.body.index()])
+    }
+    let s = state(mut m, mut t, .Switch { value: e.node }, move kids)
+    t[s.to_u64()].arms = move arms
+    s
+}
+
+/// The Return or Stop at the end of a block.
+priv fn ending(mut m: Maker, mut t: Vec<Statement>, block: core.BlockId) -> u32 fails { core.Refused } {
+    let last = last_op(m.f, block)
+    m.source = m.f.ops[last.index()].source.raw
+    m.printed[last.index()] += 1
+    if m.f.ops[last.index()].kind is .Stop {
+        // Behind a call that never returns there is nothing to do.
+        let ops = m.f.blocks[block.index()].ops
+        for n in 0..ops.len() {
+            let i = ops[ops.len() - 1 - n].index()
+            match m.f.ops[i].kind {
+                .Stop | .After { .. } => {}
+                .Call { index } => {
+                    let stops = if m.f.calls[index.to_u64()].signature is .Some(s) { s.stops } else { false }
+                    if stops { return state(mut m, mut t, .Group, []) }
+                    break
+                }
+                _ => if m.p.needed[i] { break }
+            }
+        }
+        return trap(mut m, mut t)
+    }
+    let args = m.f.ops[last.index()].args.clone()
+    let result = m.externs[0].proto.result
+    if args.len() == 0 || result.is_none() { return state(mut m, mut t, .Return { node: NONE }, []) }
+    let Some(ty) = result else { fail refuse("fault in Syringe: a result without a type") }
+    let w = m.f.ops[args[0].index()].bits
+    let e = given(mut m, args[0], ty)?
+    let x = fit(mut m, e, w, ty)
+    state(mut m, mut t, .Return { node: x.node }, [])
+}
