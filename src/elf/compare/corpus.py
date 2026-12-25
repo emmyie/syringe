@@ -146,13 +146,17 @@ def same_without_sections(dumper, path):
     for image in (full, bare):
         image["segments"] = [s[:-1] if n == 0 else s for n, s in enumerate(image["segments"])]
     searchable = any(h[0] == "GNU_EH_FRAME" for h in elf.headers)
-    for key in ("entry", "movable", "starts", "imports", "segments", "relocations"):
+    for key in ("entry", "movable", "starts", "pieces", "imports", "segments", "relocations"):
         if static and key in ("segments", "relocations"):
             continue
         if static and key == "starts":
             # Without the search table the unwind tables are found by their section only.
             if not bare[key] <= full[key] or (searchable and not bare[key]):
                 out.append(("without sections: function starts differ", (full[key] - bare[key], bare[key] - full[key])))
+            continue
+        if static and key == "pieces":
+            if not bare[key] <= full[key]:
+                out.append(("without sections: pieces differ", bare[key] - full[key]))
             continue
         if full[key] != bare[key]:
             out.append((f"without sections: {key} differ", (str(full[key])[:200], str(bare[key])[:200])))

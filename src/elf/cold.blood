@@ -1,0 +1,42 @@
+namespace elf
+
+// GCC moves code that rarely runs out of a function and calls it "name.cold". The unwind tables say so better than
+// the name does, so the name counts only where they have no entry. "name.part.0" is a function of its own.
+
+priv fn is_cold(name: view str) -> bool {
+    let n = name.len()
+    // Digits at the end may number it: ".cold.3".
+    let end = n
+    while end > 0 && name.byte(end - 1) >= 0x30 && name.byte(end - 1) <= 0x39 { end = end - 1 }
+    if end < n {
+        if end == 0 || name.byte(end - 1) != 0x2e { return false }
+        end = end - 1
+    }
+    let suffix = b".cold"
+    if end < 5 { return false }
+    for i in 0..5u64 { if name.byte(end - 5 + i) != suffix[i] { return false } }
+    true
+}
+
+/// Add to inside the split-off parts that only their names show. starts and inside are what the unwind tables say.
+fn add_cold_symbols(symbols: Vec<core.Symbol>, starts: Vec<u64>, mut inside: Vec<u64>) {
+    let listed = starts.clone()
+    listed.sort()
+    let found: Vec<u64> = []
+    for s in symbols {
+        if s.kind != core.SymbolKind.Function || !is_cold(s.name) { continue }
+        if !holds(listed, s.at.offset) { found.push(s.at.offset) }
+    }
+    for a in found { inside.push(a) }
+}
+
+/// Whether a sorted list has a value.
+fn holds(sorted: Vec<u64>, value: u64) -> bool {
+    let lo: u64 = 0
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if sorted[mid] < value { lo = mid + 1 } else { hi = mid }
+    }
+    lo < sorted.len() && sorted[lo] == value
+}

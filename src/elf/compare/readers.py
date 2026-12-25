@@ -289,21 +289,54 @@ class Elf:
             previous = [at, text]
         return out
 
+    def unwind_entries(self):
+        """(the starts of the entries that begin as a function does, of those that do not), from readelf's
+        interpreted frames: a function begins with CFA = rsp+8 and no register but the return address saved."""
+        whole, inside = set(), set()
+        if not (any(h[0] == "GNU_EH_FRAME" for h in self.headers) or any(s[0] == ".eh_frame" for s in self.sections)):
+            return whole, inside
+        text = run("readelf", "--debug-dump=frames-interp", "--debug-dump=no-follow-links", self.path)
+        common, entries, current, columns, wanted = {}, [], None, [], False
+        for line in text.splitlines():
+            if line.startswith("Contents of the"):
+                wanted, current = ".eh_frame " in line, None
+                continue
+            if not wanted:
+                continue
+            cie = re.match(r"^([0-9a-f]{8}) [0-9a-f]+ [0-9a-f]{8} CIE", line)
+            fde = re.match(r"^[0-9a-f]{8} [0-9a-f]+ [0-9a-f]{8} FDE cie=([0-9a-f]{8}) pc=([0-9a-f]+)\.\.([0-9a-f]+)", line)
+            if cie:
+                current = common[cie.group(1)] = dict(row=None)
+            elif fde:
+                current = dict(row=None, cie=fde.group(1), start=int(fde.group(2), 16),
+                               length=int(fde.group(3), 16) - int(fde.group(2), 16))
+                entries.append(current)
+            elif line.strip().startswith("LOC"):
+                columns = line.split()[1:]
+            elif current is not None and current["row"] is None and re.match(r"^[0-9a-f]{16} ", line):
+                values = re.sub(r" \([a-z0-9]+\)", "", line).split()[1:]
+                current["row"] = dict(zip(columns, values))
+        for entry in entries:
+            if entry["length"] == 0:
+                continue
+            row = entry["row"] or common.get(entry["cie"], {}).get("row")
+            as_called = row is None or (row.get("CFA") == "rsp+8" and all(
+                value in ("u", "s") for name, value in row.items() if name not in ("CFA", "ra")))
+            (whole if as_called else inside).add(entry["start"])
+        return whole, inside
+
     def starts(self):
-        """The function starts of the unwind tables, and the other code the file names."""
-        out = set(self.init_fini)
-        out |= {addend for kind, _, addend in self.relocations.values() if kind == "IRELATIVE"}
-        if any(h[0] == "GNU_EH_FRAME" for h in self.headers) or any(s[0] == ".eh_frame" for s in self.sections):
-            text = run("readelf", "--debug-dump=frames", "--debug-dump=no-follow-links", self.path)
-            inside = False
-            for line in text.splitlines():
-                if line.startswith("Contents of the"):
-                    inside = ".eh_frame " in line
-                elif inside:
-                    m = re.search(r" FDE .*pc=([0-9a-f]+)\.\.([0-9a-f]+)", line)
-                    if m and int(m.group(2), 16) != int(m.group(1), 16):
-                        out.add(int(m.group(1), 16))
-        return {a for a in out if self.executable(a)}
+        """(function starts, pieces): the unwind tables, the other code the file names, and the names of split-off
+        parts that the tables say nothing about."""
+        whole, inside = self.unwind_entries()
+        for s in list(self.dynsym.values()) + self.symtab:
+            if (s["kind"] == "FUNC" and self.defined(s) and re.search(r"\.cold(\.\d+)?$", s["name"])
+                    and s["value"] not in whole):
+                inside.add(s["value"])
+        named = set(self.init_fini)
+        named |= {addend for kind, _, addend in self.relocations.values() if kind == "IRELATIVE"}
+        inside = {a for a in inside if self.executable(a)}
+        return {a for a in whole | named if self.executable(a)} - inside, inside
 
     def nm_symbols(self):
         """(address, name without version) of what nm lists as defined, by both nm."""

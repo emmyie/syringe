@@ -1,0 +1,173 @@
+namespace elf
+
+// How the stack stands where the code of an unwind entry begins: the call frame instructions up to the first one
+// that moves on.
+
+/// x86-64 as DWARF numbers it.
+const RSP: u64 = 7
+/// The most states that can be kept aside at once.
+const MOST_KEPT: u64 = 16
+
+/// Where the frame's address is (a register plus an offset, or worked out by an expression) and which registers
+/// are saved somewhere: 0 to 63, 64 to 127, and whether any above.
+@derive(Copy)
+struct Frame {
+    register: u64 = 0
+    offset: u64 = 0
+    computed: bool = false
+    low: u64 = 0
+    high: u64 = 0
+    above: bool = false
+}
+
+priv fn Frame.save(mut f: Frame, register: u64, saved: bool) {
+    if register < 64 {
+        f.low = if saved { f.low | (1u64 << register) } else { f.low & (0xffffffffffffffffu64 ^ (1u64 << register)) }
+    } else if register < 128 {
+        let bit = 1u64 << (register - 64)
+        f.high = if saved { f.high | bit } else { f.high & (0xffffffffffffffffu64 ^ bit) }
+    } else if saved {
+        f.above = true
+    }
+}
+
+priv fn Frame.saved(f: Frame, register: u64) -> bool {
+    if register < 64 { (f.low >> register) & 1 != 0 }
+    else if register < 128 { (f.high >> (register - 64)) & 1 != 0 }
+    else { false }
+}
+
+/// True if this is what a function finds when it is called: the return address on top of the stack and no
+/// register saved but, possibly, that address.
+fn Frame.as_at_a_call(f: Frame, return_register: u64) -> bool {
+    let rest = f
+    rest.save(return_register, false)
+    !rest.computed && rest.register == RSP && rest.offset == 8 && rest.low == 0 && rest.high == 0 && !rest.above
+}
+
+/// Where a block of bytes ends that says its own length.
+priv fn after_block(d: [u8], at: u64) -> Option<u64> {
+    let Some((length, data)) = leb(d, at, false) else { return .None }
+    if data > d.len() || length > d.len() - data { return .None }
+    .Some(data + length)
+}
+
+/// The instructions that are a register and one more number or block.
+priv fn register_rule(d: [u8], code: u8, at: u64, mut f: Frame, initial: Frame) -> Option<u64> {
+    let Some((register, next)) = leb(d, at, false) else { return .None }
+    match code {
+        // offset_extended, val_offset, GNU_negative_offset_extended: saved at a place the number gives.
+        0x05 | 0x14 | 0x2f | 0x09 => {
+            let Some((_, end)) = leb(d, next, false) else { return .None }
+            f.save(register, true)
+            .Some(end)
+        },
+        0x11 | 0x15 => {
+            let Some((_, end)) = leb(d, next, true) else { return .None }
+            f.save(register, true)
+            .Some(end)
+        },
+        0x10 | 0x16 => {
+            let Some(end) = after_block(d, next) else { return .None }
+            f.save(register, true)
+            .Some(end)
+        },
+        0x06 => {
+            if register >= 128 { return .None }
+            f.save(register, initial.saved(register))
+            .Some(next)
+        },
+        // undefined, same_value
+        _ => {
+            f.save(register, false)
+            .Some(next)
+        },
+    }
+}
+
+/// The instructions that say where the frame's address is.
+priv fn frame_rule(d: [u8], code: u8, at: u64, mut f: Frame, data_align: u64) -> Option<u64> {
+    if code == 0x0f {
+        f.computed = true
+        return after_block(d, at)
+    }
+    let signed = code == 0x12 || code == 0x13
+    let Some((first, next)) = leb(d, at, false) else { return .None }
+    if code == 0x0c || code == 0x12 {
+        let Some((offset, end)) = leb(d, next, signed) else { return .None }
+        f.register = first
+        f.offset = if signed { offset.wrapping_mul(data_align) } else { offset }
+        f.computed = false
+        return .Some(end)
+    }
+    if code == 0x0d {
+        f.register = first
+        f.computed = false
+    } else if code == 0x0e {
+        f.offset = first
+    } else {
+        let Some((offset, end)) = leb(d, at, true) else { return .None }
+        f.offset = offset.wrapping_mul(data_align)
+        return .Some(end)
+    }
+    .Some(next)
+}
+
+/// Run the instructions from at to the end of d, or to the first that advances the location. Nothing if one is
+/// unknown or cut off. initial is the state that "restore" goes back to. Every step takes at least one byte.
+fn run_frame(d: [u8], from: u64, start: Frame, initial: Frame, data_align: u64) -> Option<Frame> {
+    let f = start
+    let kept: Vec<Frame> = []
+    let at = from
+    while at < d.len() {
+        let byte = d[at]
+        at = at + 1
+        let low = (byte & 0x3f).to_u64()
+        match byte >> 6 {
+            1 => { if low != 0 { return .Some(f) } },
+            2 => {
+                let Some((_, next)) = leb(d, at, false) else { return .None }
+                f.save(low, true)
+                at = next
+            },
+            3 => f.save(low, initial.saved(low)),
+            _ => match byte {
+                // nop, and GNU_window_save, which changes nothing here.
+                0x00 | 0x2d => {},
+                // set_loc, advance_loc1, 2 and 4: the first row ends here.
+                0x01 => return .Some(f),
+                0x02 | 0x03 | 0x04 => {
+                    let width: u64 = if byte == 0x02 { 1 } else if byte == 0x03 { 2 } else { 4 }
+                    let Some(delta) = le(d, at, width) else { return .None }
+                    if delta != 0 { return .Some(f) }
+                    at = at + width
+                },
+                0x0a => {
+                    if kept.len() >= MOST_KEPT { return .None }
+                    kept.push(f)
+                },
+                0x0b => {
+                    if kept.len() == 0 { return .None }
+                    let last = kept.len() - 1
+                    f = kept[last]
+                    kept.truncate(last)
+                },
+                0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x10 | 0x11 | 0x14 | 0x15 | 0x16 | 0x2f => {
+                    let Some(next) = register_rule(d, byte, at, mut f, initial) else { return .None }
+                    at = next
+                },
+                0x0c | 0x0d | 0x0e | 0x0f | 0x12 | 0x13 => {
+                    let Some(next) = frame_rule(d, byte, at, mut f, data_align) else { return .None }
+                    at = next
+                },
+                // GNU_args_size
+                0x2e => {
+                    let Some((_, next)) = leb(d, at, false) else { return .None }
+                    at = next
+                },
+                _ => return .None,
+            },
+        }
+    }
+    .Some(f)
+}

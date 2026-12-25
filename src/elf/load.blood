@@ -53,6 +53,17 @@ priv fn loaded_by_another(headers: Vec<Phdr>, d: Dynamic) -> bool {
     d.present && (d.needs_libraries || header_of(headers, PT_INTERP) is .Some(_))
 }
 
+/// Both are sorted.
+priv fn without(move from: Vec<core.Addr>, taken: Vec<core.Addr>) -> Vec<core.Addr> {
+    let out: Vec<core.Addr> = []
+    let n: u64 = 0
+    for a in move from {
+        while n < taken.len() && taken[n] < a { n = n + 1 }
+        if n >= taken.len() || taken[n] != a { out.push(a) }
+    }
+    out
+}
+
 priv fn entry_point(mem: Mem, h: Header, mut notes: Notes) -> Option<core.Addr> {
     if h.entry == 0 { return .None }
     if !mem.executable(h.entry) {
@@ -102,12 +113,14 @@ pub fn load(file: [u8]) -> core.Image fails { Bad } {
     give_slots(applied.slots, mut imported)
     let unwound = unwind_starts(file, mem, headers, sections, mut notes)
     find_stubs(mem, applied.slots, symbols, unwound.own, text_ranges(file, sections), mut imported)
-    let Unwound { starts, .. } = move unwound
+    let Unwound { starts, pieces: inside, .. } = move unwound
+    add_cold_symbols(symbols, starts, mut inside)
+    let pieces = starts_in_code(mem, mut inside)
     // Code that the file names in other ways than through the unwind tables.
     for a in applied.resolvers { starts.push(a) }
     if dynamic.init != 0 { starts.push(dynamic.init) }
     if dynamic.fini != 0 { starts.push(dynamic.fini) }
-    let listed_starts = starts_in_code(mem, mut starts)
+    let listed_starts = without(starts_in_code(mem, mut starts), pieces)
     let sections_out = memory_sections(file, sections, mem, mut names, mut notes)
     let entry = entry_point(mem, header, mut notes)
     let relro: Option<Phdr> = if loader { header_of(headers, PT_GNU_RELRO) } else { .None }
@@ -116,6 +129,6 @@ pub fn load(file: [u8]) -> core.Image fails { Bad } {
     let Notes { list: said } = move notes
     core.Image {
         arch: core.x86_64(), abi: core.sysv_x86_64(), moved_by: 0, movable, entry,
-        segments, sections: sections_out, symbols, imports: imported, relocations, listed_starts, notes: said,
+        segments, sections: sections_out, symbols, imports: imported, relocations, listed_starts, pieces, notes: said,
     }
 }
