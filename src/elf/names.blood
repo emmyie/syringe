@@ -1,0 +1,38 @@
+namespace elf
+
+/// The longest name that is read.
+const LONGEST_NAME: u64 = 65536
+
+/// How many bytes of names may still be read. A string table can be pointed into any number of times, so without
+/// this a small file could ask for gigabytes of names.
+struct Names { left: u64 }
+
+fn Names.new(file_bytes: u64) -> Names { Names { left: 4 * file_bytes + 65536 } }
+
+/// Each further copy of a text counts against the same allowance.
+fn Names.copy_of(mut n: Names, text: str, mut notes: Notes) -> str {
+    if text.len() > n.left {
+        notes.add("some names are too long, or there are too many of them, and are left out")
+        return ""
+    }
+    n.left = n.left - text.len()
+    text.clone()
+}
+
+/// The text that starts at at in a string table and ends before the next zero byte. Nothing, with a note, if there
+/// is no such end or the allowance for names is used up.
+fn Names.read(mut n: Names, table: [u8], at: u64, mut notes: Notes) -> Option<str> {
+    if at >= table.len() {
+        notes.add("some names point outside their string table and are left out")
+        return .None
+    }
+    let most = std.num.min(table.len() - at, std.num.min(LONGEST_NAME, n.left))
+    let len: u64 = 0
+    while len < most && table[at + len] != 0 { len = len + 1 }
+    n.left = n.left - len
+    if len == most {
+        notes.add("some names are too long, or there are too many of them, and are left out")
+        return .None
+    }
+    .Some(std.text.from_utf8_lossy(table[at..at + len]))
+}

@@ -1,0 +1,89 @@
+namespace elf
+
+// Names of what this program itself holds.
+
+/// Nothing if the entry names no place in this program.
+priv fn symbol_of(mem: Mem, s: Sym, move name: str) -> Option<core.Symbol> {
+    let kind = s.kind()
+    // Thread-local values are offsets into a thread's storage, and absolute ones are not addresses at all.
+    if !s.defined() || s.section == SHN_ABS || kind == STT_SECTION || kind == STT_FILE || kind == STT_TLS {
+        return .None
+    }
+    if name.len() == 0 || !mem.near(s.value) { return .None }
+    // The value of an indirect function is the code that chooses the function, not the function, so it must not
+    // pass for a function of that name.
+    let shown = match kind {
+        2 => core.SymbolKind.Function,
+        1 | 5 => core.SymbolKind.Object,
+        _ => core.SymbolKind.Other,
+    }
+    .Some(core.Symbol {
+        name, at: core.Addr.at(s.value), size: s.size, kind: shown, global: s.bind() != STB_LOCAL,
+    })
+}
+
+/// "memcpy@@GLIBC_2.14" in the full table is the default version of memcpy, which the dynamic table calls memcpy.
+/// An older version keeps its "@VERSION".
+priv fn without_default(move name: str) -> str {
+    for i in 1..name.len() {
+        if i + 1 < name.len() && name.byte(i) == 0x40 && name.byte(i + 1) == 0x40 {
+            return std.text.from_utf8_lossy(std.bytes.of_str(name)[0..i])
+        }
+    }
+    name
+}
+
+priv fn add_dynamic(mem: Mem, dynsyms: Vec<DynSym>, mut out: Vec<core.Symbol>) {
+    for d in dynsyms {
+        let name = if d.hidden && d.version.len() > 0 && d.name.len() > 0 {
+            "${d.name}@${d.version}"
+        } else {
+            d.name.clone()
+        }
+        if symbol_of(mem, d.sym, name) is .Some(s) { out.push(s) }
+    }
+}
+
+priv fn add_full(file: [u8], sections: Sections, mem: Mem, mut names: Names, mut notes: Notes, mut out: Vec<core.Symbol>) {
+    for sec in sections.list {
+        if sec.kind != SHT_SYMTAB { continue }
+        let table = contents(file, sec)
+        let link = sec.link.to_u64()
+        if table.len() == 0 || link >= sections.list.len() {
+            notes.add("the symbol table is damaged and is not used")
+            return
+        }
+        let strings = contents(file, sections.list[link])
+        for i in 1..table.len() / 24 {
+            let Some(sym) = sym_at(table, i) else { break }
+            if sym.name == 0 || !sym.defined() { continue }
+            let name = names.read(strings, sym.name.to_u64(), mut notes) ?? ""
+            if symbol_of(mem, sym, without_default(name)) is .Some(s) { out.push(s) }
+        }
+        return
+    }
+}
+
+priv fn rank(k: core.SymbolKind) -> u8 {
+    match k { .Function => 2, .Object => 1, .Other => 0 }
+}
+
+/// Every name once for each address, sorted by address and name.
+fn all_symbols(file: [u8], sections: Sections, mem: Mem, dynsyms: Vec<DynSym>, mut names: Names, mut notes: Notes) -> Vec<core.Symbol> {
+    let found: Vec<core.Symbol> = []
+    add_dynamic(mem, dynsyms, mut found)
+    add_full(file, sections, mem, mut names, mut notes, mut found)
+    found.sort_by(|a: core.Symbol, b: core.Symbol| -> std.Ordering { a.at.cmp(b.at).then(a.name.cmp(b.name)) })
+    let out: Vec<core.Symbol> = []
+    for s in move found {
+        if out.len() > 0 && out[out.len() - 1].at == s.at && out[out.len() - 1].name == s.name {
+            let last = out.len() - 1
+            out[last].size = std.num.max(out[last].size, s.size)
+            out[last].global = out[last].global || s.global
+            if rank(s.kind) > rank(out[last].kind) { out[last].kind = s.kind }
+        } else {
+            out.push(move s)
+        }
+    }
+    out
+}

@@ -1,0 +1,141 @@
+namespace elf
+
+// Reading the relocation tables, all of them before any is applied.
+
+const R_NONE: u32 = 0
+const R_64: u32 = 1
+const R_PC32: u32 = 2
+const R_COPY: u32 = 5
+const R_GLOB_DAT: u32 = 6
+const R_JUMP_SLOT: u32 = 7
+const R_RELATIVE: u32 = 8
+const R_32: u32 = 10
+const R_32S: u32 = 11
+const R_DTPMOD64: u32 = 16
+const R_DTPOFF64: u32 = 17
+const R_TPOFF64: u32 = 18
+const R_DTPOFF32: u32 = 21
+const R_TPOFF32: u32 = 23
+const R_PC64: u32 = 24
+const R_SIZE32: u32 = 32
+const R_SIZE64: u32 = 33
+const R_TLSDESC: u32 = 36
+const R_IRELATIVE: u32 = 37
+const R_RELATIVE64: u32 = 38
+
+/// One entry of a table. symbol is a position in the dynamic symbol table, 0 for none. addend wraps.
+@derive(Copy)
+struct Raw { at: u64, kind: u32, symbol: u64, addend: u64 }
+
+/// A program relocates a word once, so there cannot be many more entries than the file has words. most stops a
+/// packed table from asking for more.
+struct Raws { list: Vec<Raw>, most: u64 }
+
+fn Raws.new(file_bytes: u64) -> Raws { Raws { list: [], most: file_bytes / 8 + 65536 } }
+
+priv fn Raws.add(mut r: Raws, entry: Raw, mut notes: Notes) -> bool {
+    if r.list.len() >= r.most {
+        notes.add("the file has absurdly many relocations: the rest are ignored")
+        return false
+    }
+    r.list.push(entry)
+    true
+}
+
+priv fn read_rela(table: [u8], mut out: Raws, mut notes: Notes) {
+    for i in 0..table.len() / 24 {
+        let at = u64_at(table, 24 * i) ?? 0
+        let info = u64_at(table, 24 * i + 8) ?? 0
+        let addend = u64_at(table, 24 * i + 16) ?? 0
+        let entry = Raw { at, kind: (info & 0xffffffffu64).to_u32(), symbol: info >> 32, addend }
+        if !out.add(entry, mut notes) { return }
+    }
+}
+
+/// The form without addends: the addend is what the place holds.
+priv fn read_rel(mem: Mem, table: [u8], mut out: Raws, mut notes: Notes) {
+    for i in 0..table.len() / 16 {
+        let at = u64_at(table, 16 * i) ?? 0
+        let info = u64_at(table, 16 * i + 8) ?? 0
+        let kind = (info & 0xffffffffu64).to_u32()
+        let wide: u64 = if kind == R_32 || kind == R_32S || kind == R_PC32 { 4 } else { 8 }
+        // The loader takes no addend for the two kinds that only fill a slot.
+        let slot = kind == R_GLOB_DAT || kind == R_JUMP_SLOT
+        let addend = if slot { 0 } else { le(mem.from(at), 0, wide) ?? 0 }
+        if !out.add(Raw { at, kind, symbol: info >> 32, addend }, mut notes) { return }
+    }
+}
+
+priv fn add_relative(mem: Mem, at: u64, mut out: Raws, mut notes: Notes) -> bool {
+    out.add(Raw { at, kind: R_RELATIVE, symbol: 0, addend: u64_at(mem.from(at), 0) ?? 0 }, mut notes)
+}
+
+/// The packed form: an even word is the address of a place to relocate, an odd one is a map of which of the 63
+/// words that follow the last place need it too.
+fn read_relr(mem: Mem, table: [u8], mut out: Raws, mut notes: Notes) {
+    let next: u64 = 0
+    for i in 0..table.len() / 8 {
+        let word = u64_at(table, 8 * i) ?? 0
+        if word & 1 == 0 {
+            if !add_relative(mem, word, mut out, mut notes) { return }
+            next = word.wrapping_add(8)
+        } else {
+            for bit in 1..64 {
+                if (word >> bit) & 1 == 0 { continue }
+                let at = next.wrapping_add(8 * (bit - 1))
+                if !add_relative(mem, at, mut out, mut notes) { return }
+            }
+            next = next.wrapping_add(63 * 8)
+        }
+    }
+}
+
+/// A table that is named but cannot be read in full is a note, not silence.
+priv fn check_whole(mem: Mem, at: u64, size: u64, mut notes: Notes) {
+    if mem.table(at, size).len() < size { notes.add("a relocation table is cut off: some relocations are missing") }
+}
+
+priv fn read_dynamic_tables(mem: Mem, d: Dynamic, mut out: Raws, mut notes: Notes) {
+    if d.relr != 0 {
+        check_whole(mem, d.relr, d.relr_size, mut notes)
+        read_relr(mem, mem.table(d.relr, d.relr_size), mut out, mut notes)
+    }
+    if d.rela != 0 {
+        check_whole(mem, d.rela, d.rela_size, mut notes)
+        read_rela(mem.table(d.rela, d.rela_size), mut out, mut notes)
+    }
+    if d.rel != 0 {
+        check_whole(mem, d.rel, d.rel_size, mut notes)
+        read_rel(mem, mem.table(d.rel, d.rel_size), mut out, mut notes)
+    }
+    if d.plt_relocations != 0 {
+        check_whole(mem, d.plt_relocations, d.plt_size, mut notes)
+        let table = mem.table(d.plt_relocations, d.plt_size)
+        if d.plt_kind == DT_REL { read_rel(mem, table, mut out, mut notes) }
+        else { read_rela(table, mut out, mut notes) }
+    }
+}
+
+fn read_relocations(file_bytes: u64, mem: Mem, d: Dynamic, sections: Sections, mut notes: Notes) -> Vec<Raw> {
+    let out = Raws.new(file_bytes)
+    if d.present {
+        read_dynamic_tables(mem, d, mut out, mut notes)
+    } else {
+        // A static program at a fixed address applies what few it has itself, and only the section table says
+        // where they are.
+        for s in sections.list {
+            if s.kind == SHT_RELA && s.flags & SHF_ALLOC != 0 {
+                read_rela(mem.table(s.address, s.size), mut out, mut notes)
+            }
+        }
+    }
+    let Raws { list, .. } = move out
+    list
+}
+
+/// One past the highest symbol that a relocation uses.
+fn symbols_used(raws: Vec<Raw>) -> u64 {
+    let n: u64 = 0
+    for r in raws { n = std.num.max(n, r.symbol + 1) }
+    n
+}

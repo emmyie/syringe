@@ -1,0 +1,109 @@
+namespace elf
+
+// The section headers. They are hints that may be missing or wrong: nothing about memory depends on them.
+
+const SHT_SYMTAB: u32 = 2
+const SHT_STRTAB: u32 = 3
+const SHT_RELA: u32 = 4
+const SHT_NOBITS: u32 = 8
+const SHT_DYNSYM: u32 = 11
+
+const SHF_WRITE: u64 = 1
+const SHF_ALLOC: u64 = 2
+const SHF_EXEC: u64 = 4
+const SHF_TLS: u64 = 0x400
+
+const MOST_SECTIONS: u64 = 65536
+
+@derive(Copy)
+struct Shdr { name: u32, kind: u32, flags: u64, address: u64, offset: u64, size: u64, link: u32 }
+
+/// The section headers and the position of the one that holds their names. Empty if there is no usable table.
+struct Sections { list: Vec<Shdr>, names: u64 }
+
+priv fn section_at(file: [u8], at: u64) -> Option<Shdr> {
+    let Some(d) = part(file, at, 64) else { return .None }
+    .Some(Shdr {
+        name: u32_at(d, 0) ?? 0
+        kind: u32_at(d, 4) ?? 0
+        flags: u64_at(d, 8) ?? 0
+        address: u64_at(d, 16) ?? 0
+        offset: u64_at(d, 24) ?? 0
+        size: u64_at(d, 32) ?? 0
+        link: u32_at(d, 40) ?? 0
+    })
+}
+
+fn read_sections(file: [u8], h: Header, mut notes: Notes) -> Sections {
+    let out = Sections { list: [], names: 0 }
+    if h.section_table == 0 { return out }
+    let damaged = "the section table is damaged and is not used: names of functions that are only in it are lost"
+    let first = match section_at(file, h.section_table) {
+        .Some(s) => s,
+        .None => {
+            notes.add(damaged)
+            return out
+        },
+    }
+    // With too many sections for the header's fields, the first section header holds the numbers.
+    let count = if h.section_count == 0 { first.size } else { h.section_count.to_u64() }
+    let names = if h.section_names == 0xffff { first.link.to_u64() } else { h.section_names.to_u64() }
+    let inside = h.section_table <= file.len() && count <= (file.len() - h.section_table) / 64
+    if h.section_entry != 64 || !inside || count > MOST_SECTIONS {
+        notes.add(damaged)
+        return out
+    }
+    for i in 0..count {
+        if section_at(file, h.section_table + 64 * i) is .Some(s) { out.list.push(s) }
+    }
+    out.names = names
+    out
+}
+
+/// The bytes of a section in the file, or nothing if it has none or they are not all there.
+fn contents(file: [u8], s: Shdr) -> [u8] {
+    if s.kind != SHT_NOBITS {
+        if part(file, s.offset, s.size) is .Some(d) { return d }
+    }
+    b""
+}
+
+fn Sections.name_table(s: Sections, file: [u8]) -> [u8] {
+    if s.names < s.list.len() && s.list[s.names].kind == SHT_STRTAB { return contents(file, s.list[s.names]) }
+    b""
+}
+
+/// The address range of the section of that name, if it lies in memory.
+fn Sections.named(s: Sections, file: [u8], wanted: view str) -> Option<Shdr> {
+    let table = s.name_table(file)
+    let w = wanted.len()
+    for sec in s.list {
+        let at = sec.name.to_u64()
+        if sec.flags & SHF_ALLOC == 0 || part(table, at, w + 1) is .None { continue }
+        if table[at + w] != 0 { continue }
+        let same = true
+        for i in 0..w { if table[at + i] != wanted.byte(i) { same = false } }
+        if same { return .Some(sec) }
+    }
+    .None
+}
+
+/// The sections that lie in memory, for the image.
+fn memory_sections(file: [u8], s: Sections, mem: Mem, mut names: Names, mut notes: Notes) -> Vec<core.Section> {
+    let table = s.name_table(file)
+    let out: Vec<core.Section> = []
+    for sec in s.list {
+        if sec.flags & SHF_ALLOC == 0 || sec.size == 0 { continue }
+        // Zeroed thread-local storage takes no room: its addresses belong to what follows.
+        if sec.flags & SHF_TLS != 0 && sec.kind == SHT_NOBITS { continue }
+        if !mem.spans(sec.address, sec.size) {
+            notes.add("some sections do not match what is loaded and are left out")
+            continue
+        }
+        let name = names.read(table, sec.name.to_u64(), mut notes) ?? ""
+        let access = core.Access { read: true, write: sec.flags & SHF_WRITE != 0, execute: sec.flags & SHF_EXEC != 0 }
+        out.push(core.Section { name, range: core.Range { start: core.Addr.at(sec.address), size: sec.size }, access })
+    }
+    out.sort_by(|a: core.Section, b: core.Section| -> std.Ordering { a.range.cmp(b.range) })
+    out
+}

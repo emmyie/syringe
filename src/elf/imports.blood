@@ -1,0 +1,65 @@
+namespace elf
+
+// What other libraries supply.
+
+/// list holds each name and version once. of_symbol leads from a position in the dynamic symbol table to it.
+struct Imports { list: Vec<core.Import>, of_symbol: Vec<Option<u32>> }
+
+fn Imports.of(i: Imports, symbol: u64) -> Option<u32> {
+    if symbol < i.of_symbol.len() { i.of_symbol[symbol] } else { .None }
+}
+
+priv fn import_kind(s: Sym) -> core.SymbolKind {
+    match s.kind() {
+        2 | 10 => core.SymbolKind.Function,
+        1 | 5 | 6 => core.SymbolKind.Object,
+        _ => core.SymbolKind.Other,
+    }
+}
+
+/// A copy relocation means that the program holds a copy of a library's variable: the name is defined here and
+/// still comes from the library.
+priv fn supplied_from_outside(dynsyms: Vec<DynSym>, raws: Vec<Raw>) -> Vec<bool> {
+    let out = [false for _ in 0..dynsyms.len()]
+    for i in 1..dynsyms.len() {
+        let s = dynsyms[i].sym
+        out[i] = !s.defined() && s.bind() != STB_LOCAL && dynsyms[i].name.len() > 0
+    }
+    for r in raws {
+        if r.kind == R_COPY && r.symbol > 0 && r.symbol < dynsyms.len() && dynsyms[r.symbol].name.len() > 0 {
+            out[r.symbol] = true
+        }
+    }
+    out
+}
+
+fn find_imports(dynsyms: Vec<DynSym>, raws: Vec<Raw>) -> Imports {
+    let wanted = supplied_from_outside(dynsyms, raws)
+    let order: Vec<u64> = []
+    for i in 0..dynsyms.len() { if wanted[i] { order.push(i) } }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        dynsyms[a].name.cmp(dynsyms[b].name).then(dynsyms[a].version.cmp(dynsyms[b].version)).then(a.cmp(b))
+    })
+    // For each entry, the first entry with the same name and version.
+    let first = [0u64 for _ in 0..dynsyms.len()]
+    let head: u64 = 0
+    for n in 0..order.len() {
+        let i = order[n]
+        if n == 0 || dynsyms[i].name != dynsyms[head].name || dynsyms[i].version != dynsyms[head].version { head = i }
+        first[i] = head
+    }
+    let out = Imports { list: [], of_symbol: [Option.None for _ in 0..dynsyms.len()] }
+    for i in 0..dynsyms.len() {
+        if !wanted[i] { continue }
+        if first[i] == i {
+            out.of_symbol[i] = .Some(out.list.len().to_u32())
+            out.list.push(core.Import {
+                name: dynsyms[i].name.clone(), version: dynsyms[i].version.clone(),
+                kind: import_kind(dynsyms[i].sym), slot: .None, stubs: [],
+            })
+        } else {
+            out.of_symbol[i] = out.of_symbol[first[i]]
+        }
+    }
+    out
+}

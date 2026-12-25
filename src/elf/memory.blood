@@ -1,0 +1,74 @@
+namespace elf
+
+/// One loaded segment. bytes is at most size long: the rest is zero.
+struct Piece { start: u64, size: u64, bytes: Vec<u8>, access: core.Access }
+
+/// The program's memory. spare is how many zero bytes may still be made real to hold relocated values.
+struct Mem { pieces: Vec<Piece>, spare: u64 }
+
+/// The position of the segment that holds an address.
+fn Mem.find(m: Mem, a: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = m.pieces.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if m.pieces[mid].start <= a { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    if a - m.pieces[lo - 1].start < m.pieces[lo - 1].size { .Some(lo - 1) } else { .None }
+}
+
+fn Mem.holds(m: Mem, a: u64) -> bool { m.find(a) is .Some(_) }
+
+/// True for an address in a segment or just behind it, where linkers put symbols such as _end.
+fn Mem.near(m: Mem, a: u64) -> bool { m.holds(a) || (a > 0 && m.holds(a - 1)) }
+
+fn Mem.executable(m: Mem, a: u64) -> bool {
+    match m.find(a) { .Some(n) => m.pieces[n].access.execute, .None => false }
+}
+
+/// True if len bytes from a on lie in one segment.
+fn Mem.spans(m: Mem, a: u64, len: u64) -> bool {
+    match m.find(a) { .Some(n) => len <= m.pieces[n].size - (a - m.pieces[n].start), .None => false }
+}
+
+/// The bytes that come from the file from a to the end of its segment. Empty if there are none. Tables are read
+/// through this, so that no loop over one can be longer than the file.
+fn Mem.from(m: Mem, a: u64) -> [u8] {
+    if m.find(a) is .Some(n) {
+        let at = a - m.pieces[n].start
+        if at < m.pieces[n].bytes.len() { return m.pieces[n].bytes[at..m.pieces[n].bytes.len()] }
+    }
+    b""
+}
+
+/// Like from, but no more than len bytes.
+fn Mem.table(m: Mem, a: u64, len: u64) -> [u8] {
+    let all = m.from(a)
+    all[0..std.num.min(len, all.len())]
+}
+
+/// Set count bytes (at most 8) at a to a value, as the loader would. False if they are not all inside one
+/// segment, or if reaching them would take more memory than a file of this size may ask for.
+fn Mem.put(mut m: Mem, a: u64, count: u64, value: u64) -> bool {
+    if count > 8 || !m.spans(a, count) { return false }
+    let Some(n) = m.find(a) else { return false }
+    let at = a - m.pieces[n].start
+    let have = m.pieces[n].bytes.len()
+    if at + count > have {
+        let more = at + count - have
+        if more > m.spare { return false }
+        m.spare = m.spare - more
+        for _ in 0..more { m.pieces[n].bytes.push(0) }
+    }
+    for i in 0..count { m.pieces[n].bytes[at + i] = ((value >> (8 * i)) & 0xff).to_u8() }
+    true
+}
+
+/// Zero what the file gave for len bytes from a on. The caller has checked that they are in one segment.
+fn Mem.clear(mut m: Mem, a: u64, len: u64) {
+    let Some(n) = m.find(a) else { return }
+    let at = a - m.pieces[n].start
+    let have = m.pieces[n].bytes.len()
+    for i in 0..len { if at + i < have { m.pieces[n].bytes[at + i] = 0 } }
+}

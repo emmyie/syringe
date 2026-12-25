@@ -1,0 +1,199 @@
+namespace elf
+
+// What the loader fills in, and writing it into the memory as the loader would with the program at the addresses
+// of the image. Everything is collected first, so that no two entries of the list share a byte.
+
+/// Kinds of core.RelocationValue.Other that are not numbers of the file format. LAZY_BINDING: the words of the GOT
+/// through which a symbol is bound on first use. OVERLAP: the file asks for two values in the same bytes.
+/// LOADER_DATA: the loader keeps something of its own in the dynamic segment.
+pub const LAZY_BINDING: u32 = 0x10000
+pub const OVERLAP: u32 = 0x10001
+pub const LOADER_DATA: u32 = 0x10002
+
+/// A place that the loader fills with the address of an import: a GOT entry. plt: the kind made for PLT entries.
+@derive(Copy)
+struct Slot { at: u64, import: u32, plt: bool }
+
+/// list: for the image. slots: sorted by address. resolvers: the code that indirect relocations run.
+struct Applied { list: Vec<core.Relocation>, slots: Vec<Slot>, resolvers: Vec<u64> }
+
+/// What the symbol of a relocation stands for.
+@derive(Copy)
+enum Means {
+    Nothing
+    Here { value: u64 }
+    There { import: u32 }
+    /// Something whose value is only known when the program runs.
+    Unknown
+}
+
+priv fn meaning(dynsyms: Vec<DynSym>, imports: Imports, symbol: u64, mut notes: Notes) -> Means {
+    if symbol == 0 { return .Nothing }
+    if symbol >= dynsyms.len() {
+        notes.add("some relocations refer to symbols that are not there")
+        return .Unknown
+    }
+    let s = dynsyms[symbol].sym
+    if !s.defined() {
+        return match imports.of(symbol) { .Some(import) => .There { import }, .None => .Unknown }
+    }
+    let kind = s.kind()
+    if kind == STT_GNU_IFUNC || kind == STT_TLS || s.section == SHN_ABS { .Unknown } else { .Here { value: s.value } }
+}
+
+priv fn outside(mut notes: Notes) {
+    notes.add("some relocations point outside the loaded memory and are ignored")
+}
+
+priv fn Applied.add(mut a: Applied, at: u64, bytes: u64, move value: core.RelocationValue) {
+    a.list.push(core.Relocation { at: core.Addr.at(at), bytes, value })
+}
+
+/// The common kinds: the address of the symbol plus the addend.
+priv fn Applied.address(mut a: Applied, mem: Mem, r: Raw, bytes: u64, means: Means, mut notes: Notes) {
+    if !mem.spans(r.at, bytes) {
+        outside(mut notes)
+        return
+    }
+    match means {
+        .Here { value } => {
+            let to = value.wrapping_add(r.addend)
+            a.add(r.at, bytes, core.RelocationValue.Inside { to: core.Addr.at(to) })
+        },
+        .There { import } => {
+            a.add(r.at, bytes, core.RelocationValue.Import { import, addend: r.addend.to_i64() })
+            if r.kind == R_GLOB_DAT || r.kind == R_JUMP_SLOT {
+                a.slots.push(Slot { at: r.at, import, plt: r.kind == R_JUMP_SLOT })
+            }
+        },
+        .Nothing | .Unknown => a.unknown(mem, r.at, bytes, r.kind, mut notes),
+    }
+}
+
+/// A value nobody can know before the program runs.
+priv fn Applied.unknown(mut a: Applied, mem: Mem, at: u64, bytes: u64, kind: u32, mut notes: Notes) {
+    if !mem.spans(at, bytes) {
+        outside(mut notes)
+        return
+    }
+    a.add(at, bytes, core.RelocationValue.Other { kind })
+}
+
+/// The loader copies a whole variable here.
+priv fn Applied.copied(mut a: Applied, mem: Mem, r: Raw, dynsyms: Vec<DynSym>, mut notes: Notes) {
+    let size = if r.symbol < dynsyms.len() { dynsyms[r.symbol].sym.size } else { 0 }
+    if size == 0 { return }
+    let Some(n) = mem.find(r.at) else {
+        outside(mut notes)
+        return
+    }
+    let room = mem.pieces[n].size - (r.at - mem.pieces[n].start)
+    if size > room { notes.add("a variable copied from a library does not fit where it is copied to") }
+    a.add(r.at, std.num.min(size, room), core.RelocationValue.Other { kind: r.kind })
+}
+
+priv fn Applied.one(mut a: Applied, mem: Mem, r: Raw, dynsyms: Vec<DynSym>, imports: Imports, mut notes: Notes) {
+    match r.kind {
+        0 => {},
+        8 | 38 => a.address(mem, r, 8, Means.Here { value: 0 }, mut notes),
+        1 | 6 | 7 => a.address(mem, r, 8, meaning(dynsyms, imports, r.symbol, mut notes), mut notes),
+        10 | 11 => a.address(mem, r, 4, meaning(dynsyms, imports, r.symbol, mut notes), mut notes),
+        5 => a.copied(mem, r, dynsyms, mut notes),
+        37 => {
+            a.resolvers.push(r.addend)
+            a.unknown(mem, r.at, 8, r.kind, mut notes)
+        },
+        16 | 17 | 18 | 24 | 33 => a.unknown(mem, r.at, 8, r.kind, mut notes),
+        2 | 21 | 23 | 32 => a.unknown(mem, r.at, 4, r.kind, mut notes),
+        36 => a.unknown(mem, r.at, 16, r.kind, mut notes),
+        _ => {
+            notes.add("some relocations are of a kind that is not known (${r.kind})")
+            a.unknown(mem, r.at, 8, r.kind, mut notes)
+        },
+    }
+}
+
+/// What the loader writes without a relocation asking for it.
+priv fn Applied.by_the_loader(mut a: Applied, mem: Mem, d: Dynamic, overwritten: Overwritten, movable: bool) {
+    if d.plt_got != 0 && d.plt_relocations != 0 && !d.bind_now {
+        for n in 1..3u64 {
+            let at = d.plt_got.wrapping_add(8 * n)
+            if mem.spans(at, 8) { a.add(at, 8, core.RelocationValue.Other { kind: LAZY_BINDING }) }
+        }
+    }
+    for at in overwritten.debug {
+        if mem.spans(at, 8) { a.add(at, 8, core.RelocationValue.Other { kind: LOADER_DATA }) }
+    }
+    if !movable { return }
+    for at in overwritten.tables {
+        if mem.spans(at, 8) { a.add(at, 8, core.RelocationValue.Other { kind: LOADER_DATA }) }
+    }
+}
+
+priv fn same(a: core.Relocation, b: core.Relocation) -> bool {
+    if a.at != b.at || a.bytes != b.bytes { return false }
+    match a.value {
+        .Inside { to } => b.value is .Inside { to: other } && other == to,
+        .Import { import, addend } => b.value is .Import { import: i, addend: n } && i == import && n == addend,
+        .Other { kind } => b.value is .Other { kind: k } && k == kind,
+    }
+}
+
+/// Sorted, and entries that share bytes become one whose value is unknown: which of the two the loader writes last
+/// is not something to guess. The same entry twice, as overlapping tables give it, is one entry.
+priv fn without_overlaps(move list: Vec<core.Relocation>, mut notes: Notes) -> Vec<core.Relocation> {
+    list.sort_by(|x: core.Relocation, y: core.Relocation| -> std.Ordering { x.at.cmp(y.at) })
+    let out: Vec<core.Relocation> = []
+    for r in move list {
+        if out.len() > 0 {
+            let last = out.len() - 1
+            // Both lie in a segment, so neither end wraps.
+            let end = out[last].at.offset + out[last].bytes
+            if r.at.offset < end {
+                if !same(out[last], r) {
+                    notes.add("some relocations overlap: what lies there is treated as unknown")
+                    out[last].bytes = std.num.max(end, r.at.offset + r.bytes) - out[last].at.offset
+                    out[last].value = core.RelocationValue.Other { kind: OVERLAP }
+                }
+                continue
+            }
+        }
+        out.push(move r)
+    }
+    out
+}
+
+/// Put each value into the memory: an address or addend where there is one, else zeros, so that nothing takes the
+/// file's bytes for the value.
+priv fn write_values(mut mem: Mem, mut list: Vec<core.Relocation>, mut notes: Notes) {
+    for i in 0..list.len() {
+        let at = list[i].at.offset
+        let bytes = list[i].bytes
+        match list[i].value {
+            .Inside { to } => {
+                if !mem.put(at, bytes, to.offset) {
+                    notes.add("some relocated values lie far inside zeroed memory and are not known")
+                    list[i].value = core.RelocationValue.Other { kind: R_RELATIVE }
+                }
+            },
+            // The bytes of these say nothing, so a place too far into zeroed memory can stay as it is.
+            .Import { addend, .. } => { let _ = mem.put(at, bytes, addend.to_u64()) },
+            .Other { .. } => mem.clear(at, bytes),
+        }
+    }
+}
+
+/// loader: the program is relocated by another, which then also writes what no relocation asks for.
+fn apply(
+    mut mem: Mem, raws: Vec<Raw>, dynsyms: Vec<DynSym>, imports: Imports, d: Dynamic, overwritten: Overwritten,
+    loader: bool, movable: bool, mut notes: Notes,
+) -> Applied {
+    let a = Applied { list: [], slots: [], resolvers: [] }
+    for r in raws { a.one(mem, r, dynsyms, imports, mut notes) }
+    if loader { a.by_the_loader(mem, d, overwritten, movable) }
+    let found = std.mem.take(mut a.list)
+    a.list = without_overlaps(move found, mut notes)
+    write_values(mut mem, mut a.list, mut notes)
+    a.slots.sort_by(|x: Slot, y: Slot| -> std.Ordering { x.at.cmp(y.at) })
+    a
+}

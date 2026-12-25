@@ -1,0 +1,73 @@
+namespace elf
+
+/// The fields of the file header that matter here.
+@derive(Copy)
+struct Header {
+    /// ET_EXEC or ET_DYN.
+    kind: u16
+    entry: u64
+    program_table: u64
+    program_count: u16
+    section_table: u64
+    section_count: u16
+    section_entry: u16
+    section_names: u16
+}
+
+const ET_REL: u16 = 1
+const ET_EXEC: u16 = 2
+const ET_DYN: u16 = 3
+const ET_CORE: u16 = 4
+const EM_X86_64: u16 = 62
+
+priv fn processor(machine: u16) -> str {
+    match machine {
+        3 => "32-bit x86",
+        40 => "32-bit ARM",
+        183 => "ARM64",
+        243 => "RISC-V",
+        8 => "MIPS",
+        20 => "32-bit PowerPC",
+        21 => "64-bit PowerPC",
+        22 => "IBM Z",
+        _ => "number $machine",
+    }
+}
+
+fn read_header(file: [u8]) -> Header fails { Bad } {
+    if file.len() < 4 || file[0] != 0x7f || file[1] != 0x45 || file[2] != 0x4c || file[3] != 0x46 {
+        fail Bad { reason: "this is not an ELF file (a Linux program or library)" }
+    }
+    if file.len() < 64 { fail Bad { reason: "the file is cut off inside the ELF header" } }
+    if file[4] == 1 { fail Bad { reason: "32-bit programs are not supported: only 64-bit x86 is" } }
+    if file[4] != 2 { fail Bad { reason: "the header says neither 32-bit nor 64-bit: the file is damaged" } }
+    if file[5] == 2 { fail Bad { reason: "big-endian programs are not supported: only little-endian x86-64 is" } }
+    if file[5] != 1 { fail Bad { reason: "the header does not say a byte order: the file is damaged" } }
+    // The header is 64 bytes long and they are all there, so none of these reads can miss.
+    let kind = u16_at(file, 16) ?? 0
+    let machine = u16_at(file, 18) ?? 0
+    if machine != EM_X86_64 {
+        fail Bad { reason: "this program is for another processor (${processor(machine)}): only x86-64 is supported" }
+    }
+    if kind == ET_REL {
+        fail Bad { reason: "this is an object file (.o), not a program or library: link it first" }
+    }
+    if kind == ET_CORE { fail Bad { reason: "this is a core dump, not a program or library" } }
+    if kind != ET_EXEC && kind != ET_DYN {
+        fail Bad { reason: "this ELF file is neither a program nor a shared library (type $kind)" }
+    }
+    let program_count = u16_at(file, 56) ?? 0
+    if program_count != 0 && (u16_at(file, 54) ?? 0) != 56 {
+        fail Bad { reason: "the program headers have the wrong size: the file is damaged" }
+    }
+    Header {
+        kind
+        entry: u64_at(file, 24) ?? 0
+        program_table: u64_at(file, 32) ?? 0
+        program_count
+        section_table: u64_at(file, 40) ?? 0
+        section_count: u16_at(file, 60) ?? 0
+        section_entry: u16_at(file, 58) ?? 0
+        section_names: u16_at(file, 62) ?? 0
+    }
+}

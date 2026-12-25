@@ -1,0 +1,63 @@
+namespace elf
+
+// The packed numbers and pointers of the unwind tables.
+
+const DW_EH_PE_OMIT: u8 = 0xff
+
+/// A number of variable length, and where what follows it starts. Signed ones are extended to 64 bits.
+fn leb(d: [u8], at: u64, signed: bool) -> Option<(u64, u64)> {
+    let value: u64 = 0
+    let shift: u64 = 0
+    let i = at
+    while shift < 64 {
+        let Some(b) = u8_at(d, i) else { return .None }
+        i = i + 1
+        value = value | ((b & 0x7f).to_u64() << shift)
+        shift = shift + 7
+        if b & 0x80 == 0 {
+            if signed && b & 0x40 != 0 && shift < 64 { value = value | (0xffffffffffffffffu64 << shift) }
+            return .Some((value, i))
+        }
+    }
+    .None
+}
+
+priv fn extend(value: u64, bits: u64) -> u64 {
+    if (value >> (bits - 1)) & 1 == 0 { value } else { value | (0xffffffffffffffffu64 << bits) }
+}
+
+priv fn fixed(d: [u8], at: u64, bytes: u64, signed: bool) -> Option<(u64, u64)> {
+    let Some(v) = le(d, at, bytes) else { return .None }
+    let value = if signed && bytes < 8 { extend(v, 8 * bytes) } else { v }
+    .Some((value, at + bytes))
+}
+
+/// The number at at, in the form that the low half of an encoding byte says.
+fn plain_number(d: [u8], at: u64, encoding: u8) -> Option<(u64, u64)> {
+    match encoding & 0x0f {
+        0 => fixed(d, at, 8, false),
+        1 => leb(d, at, false),
+        2 => fixed(d, at, 2, false),
+        3 => fixed(d, at, 4, false),
+        4 => fixed(d, at, 8, false),
+        9 => leb(d, at, true),
+        10 => fixed(d, at, 2, true),
+        11 => fixed(d, at, 4, true),
+        12 => fixed(d, at, 8, true),
+        _ => .None,
+    }
+}
+
+/// A pointer. here is the address of d's byte number at. base is what "relative to the data" means, which only
+/// the search table has. Forms that need more than that, or memory behind the pointer, give nothing.
+fn pointer(d: [u8], at: u64, encoding: u8, here: u64, base: Option<u64>) -> Option<(u64, u64)> {
+    if encoding == DW_EH_PE_OMIT || encoding & 0x80 != 0 { return .None }
+    let Some((v, next)) = plain_number(d, at, encoding) else { return .None }
+    let value = match encoding & 0x70 {
+        0x00 => v,
+        0x10 => v.wrapping_add(here),
+        0x30 => match base { .Some(b) => v.wrapping_add(b), .None => return .None },
+        _ => return .None,
+    }
+    .Some((value, next))
+}

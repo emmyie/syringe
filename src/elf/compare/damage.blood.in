@@ -1,0 +1,211 @@
+/// Loads many damaged copies of some files in one process, so that a single trap ends it, and checks what each
+/// loaded image promises.
+///
+/// usage: damage VARIANTS SEED FILE...     FILE.regions may list "start length" lines where damage hurts most.
+namespace damage
+
+struct Base { path: str, file: Vec<u8>, regions: Vec<(u64, u64)> }
+
+struct Random { state: u64 }
+
+@overflow(wrap) priv fn Random.next(mut r: Random) -> u64 {
+    r.state = r.state + 0x9e3779b97f4a7c15u64
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31)
+}
+
+priv fn Random.below(mut r: Random, n: u64) -> u64 { if n == 0 { 0 } else { r.next() % n } }
+
+priv fn regions_of(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let numbers: Vec<u64> = []
+    let n: u64 = 0
+    let seen = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 0x30 && c <= 0x39 {
+            n = 10 * n + (c - 0x30).to_u64()
+            seen = true
+        } else if seen {
+            numbers.push(n)
+            n = 0
+            seen = false
+        }
+    }
+    for i in 0..numbers.len() / 2 { out.push((numbers[2 * i], numbers[2 * i + 1])) }
+    out
+}
+
+priv fn value(mut r: Random, size: u64, old: u64) -> u64 {
+    match r.below(10) {
+        0 => 0,
+        1 => 0xffffffffffffffffu64,
+        2 => 0x8000000000000000u64,
+        3 => size.wrapping_add(r.below(32)).wrapping_sub(16),
+        4 => old.wrapping_add(r.below(64)).wrapping_sub(32),
+        5 => r.below(size),
+        6 => r.below(256),
+        7 => 1u64 << r.below(64),
+        8 => 0x00ffffffffffffffu64 - r.below(4096),
+        _ => r.next(),
+    }
+}
+
+/// One change to the bytes.
+priv fn harm(mut file: Vec<u8>, regions: Vec<(u64, u64)>, mut r: Random) {
+    if file.len() == 0 { return }
+    let size = file.len()
+    let at = r.below(size)
+    if regions.len() > 0 && r.below(10) < 8 {
+        let n = r.below(regions.len())
+        let start = regions[n].0
+        at = start.wrapping_add(r.below(regions[n].1))
+        if at >= size { at = r.below(size) }
+    }
+    match r.below(12) {
+        0 | 1 => file[at] = (r.next() & 0xff).to_u8(),
+        2 => file[at] = file[at] ^ (1u8 << r.below(8).to_u8()),
+        3 | 4 | 5 | 6 | 7 => {
+            let widths: [u64; 3] = [2, 4, 8]
+            let width = widths[r.below(3)]
+            at = at - at % width
+            if at + width > size { return }
+            let old: u64 = 0
+            for i in 0..width { old = old | (file[at + i].to_u64() << (8 * i)) }
+            let new = value(mut r, size, old)
+            for i in 0..width { file[at + i] = ((new >> (8 * i)) & 0xff).to_u8() }
+        },
+        8 => {
+            let from = r.below(size)
+            let count = r.below(128) + 1
+            for i in 0..count {
+                if at + i < size && from + i < size { file[at + i] = file[from + i] }
+            }
+        },
+        9 => {
+            let fill = if r.below(2) == 0 { 0u8 } else { 0xffu8 }
+            for i in 0..r.below(256) + 1 { if at + i < size { file[at + i] = fill } }
+        },
+        10 => if r.below(10) == 0 { file.truncate(at) },
+        _ => {
+            // The same few bytes over a long stretch: chains and counts that never end.
+            let stride = 1 + r.below(24)
+            for i in stride..r.below(4096) {
+                if at + i < size { file[at + i] = file[at + i - stride] }
+            }
+        },
+    }
+}
+
+priv fn wrong(what: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("a promise is broken: $what")
+    false
+}
+
+priv fn word(im: core.Image, a: core.Addr) -> u64 {
+    let read = im.read(a, 8)
+    let v: u64 = 0
+    for i in 0..read.len() { v = v | (read[i].to_u64() << (8 * i)) }
+    v
+}
+
+/// What every user of an Image relies on.
+priv fn sound(im: core.Image, file_size: u64) -> bool needs { std.sys.Stdio } {
+    let end: u64 = 0
+    let held: u64 = 0
+    for s in im.segments {
+        if s.size == 0 || s.start.offset < end { return wrong("segments overlap or are empty") }
+        if s.start.offset > 0xffffffffffffffffu64 - s.size { return wrong("a segment wraps") }
+        if s.bytes.len() > s.size { return wrong("a segment has more bytes than size") }
+        end = s.start.offset + s.size
+        held = held + s.bytes.len()
+    }
+    if held > 3 * file_size + 2097152 { return wrong("the segments hold too much: $held for $file_size") }
+    let filled: u64 = 0
+    for i in 0..im.relocations.len() {
+        let at = im.relocations[i].at
+        if at.offset < filled { return wrong("relocations share bytes or are not sorted") }
+        if im.relocations[i].bytes == 0 { return wrong("an empty relocation") }
+        filled = at.offset + im.relocations[i].bytes
+        if im.segment_of(at) is .None { return wrong("a relocation outside memory") }
+        if im.relocations[i].value is .Inside { to } {
+            if im.relocations[i].bytes == 8 && im.executable(at) == false && word(im, at) != to.offset {
+                return wrong("the bytes of an address inside do not hold it")
+            }
+        }
+        if im.relocations[i].value is .Import { import, .. } {
+            if import.to_u64() >= im.imports.len() { return wrong("a relocation names no import") }
+        }
+    }
+    for i in 0..im.listed_starts.len() {
+        if i > 0 && im.listed_starts[i].offset <= im.listed_starts[i - 1].offset { return wrong("starts not sorted") }
+        if !im.executable(im.listed_starts[i]) { return wrong("a start outside code") }
+    }
+    for imported in im.imports {
+        for a in imported.stubs { if !im.executable(a) { return wrong("a stub outside code") } }
+    }
+    for i in 1..im.symbols.len() {
+        if im.symbols[i].at.offset < im.symbols[i - 1].at.offset { return wrong("symbols not sorted") }
+    }
+    if im.entry is .Some(e) { if !im.executable(e) { return wrong("the entry is not code") } }
+    im.notes.len() <= 40
+}
+
+struct Tally { loaded: u64 = 0, refused: u64 = 0, noted: u64 = 0, slowest: u64 = 0, broken: bool = false }
+
+priv fn one(base: view Base, seed: u64, mut t: Tally) needs { std.sys.Stdio, std.sys.Clock } {
+    let r = Random { state: seed }
+    let file = base.file.clone()
+    for _ in 0..1 + r.below(8) { harm(mut file, base.regions, mut r) }
+    let before = std.sys.Clock.now()
+    try {
+        let im = elf.load(file)?
+        t.loaded = t.loaded + 1
+        if im.notes.len() > 0 { t.noted = t.noted + 1 }
+        if !sound(im, file.len()) { t.broken = true }
+    } catch {
+        elf.Bad { .. } => t.refused = t.refused + 1,
+    }
+    t.slowest = std.num.max(t.slowest, std.sys.Clock.now() - before)
+}
+
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails {
+    std.sys.IoError, std.Malformed, std.Overflow,
+} {
+    let variants = std.text.parse_u64(std.sys.Env.arg(0) ?? "")?
+    let seed = std.text.parse_u64(std.sys.Env.arg(1) ?? "")?
+    let bases: Vec<Base> = []
+    let n: u64 = 2
+    while std.sys.Env.arg(n) is .Some(path) {
+        let file = std.sys.Fs.read(path)?
+        let text = std.sys.Fs.read_text("$path.regions") ?? ""
+        bases.push(Base { path, file, regions: regions_of(text) })
+        n = n + 1
+    }
+    let t = Tally {}
+    for b in 0..bases.len() {
+        std.sys.Stdio.eprintln("${bases[b].path}: ${bases[b].file.len()} bytes, ${bases[b].regions.len()} regions")
+        for i in 0..variants {
+            let own = (seed.wrapping_mul(1000003) ^ (b << 40)).wrapping_add(i)
+            one(bases[b], own, mut t)
+            if t.broken {
+                std.sys.Stdio.eprintln("broken at variant $i of ${bases[b].path}")
+                return 1
+            }
+        }
+    }
+    std.sys.Stdio.eprintln(
+        "variants ${variants * bases.len()} loaded ${t.loaded} with-notes ${t.noted} refused ${t.refused} slowest-ns ${t.slowest}")
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    try { run()? } catch {
+        e => {
+            std.sys.Stdio.eprintln("damage: cannot run")
+            2
+        },
+    }
+}
