@@ -57,13 +57,24 @@ priv fn divided(v: Values, product: u32, k: u64) -> Option<Quotient> {
     .Some(Quotient { x: wide.a, d, m: 1 })
 }
 
+/// Some bits from the middle of a product, shifted right by shift more. That is the quotient where the part reaches
+/// the product's top, so that nothing above it is lost, or where every quotient fits below the part's own top.
+priv fn part_of_product(v: Values, part: u32, shift: u64) -> Option<Quotient> {
+    let t = v.term(part)
+    let from: u64 = match t.kind { .Extract { from } => from.to_u64(), _ => return .None }
+    if shift >= t.bits.to_u64() { return .None }
+    let q = divided(v, t.a, from + shift)?
+    if from + t.bits.to_u64() >= v.width(t.a).to_u64() { return .Some(q) }
+    kept(q, v, t.bits - shift.to_u16())
+}
+
 /// The node as a multiple of a quotient, if it is one.
 priv fn quotient_of(v: Values, node: u32, depth: u64) -> Option<Quotient> {
     if depth > QUOTIENT_DEPTH || node == NONE { return .None }
     let t = v.term(node)
     match t.kind {
         .Extract { from } => {
-            if from != 0 { return divided(v, t.a, from.to_u64()) }
+            if from != 0 { return part_of_product(v, node, 0) }
             kept(quotient_of(v, t.a, depth + 1)?, v, t.bits)
         }
         .ZeroExtend => quotient_of(v, t.a, depth + 1)
@@ -87,9 +98,7 @@ priv fn quotient_step(v: Values, t: Term, op: core.Binary, depth: u64) -> Option
             if k >= 64 { return .None }
             // A shift of the product, of its upper half, or of a quotient.
             let inner = v.term(t.a)
-            if inner.kind is .Extract { from } && from != 0 {
-                if divided(v, inner.a, from.to_u64() + k) is .Some(q) { return .Some(q) }
-            }
+            if inner.kind is .Extract { from } && from != 0 { return part_of_product(v, t.a, k) }
             if divided(v, t.a, k) is .Some(q) { return .Some(q) }
             let q = quotient_of(v, t.a, depth + 1)?
             if q.m != 1 || q.d > (std.u64.MAX >> k) { return .None }

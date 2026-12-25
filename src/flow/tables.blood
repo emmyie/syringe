@@ -59,7 +59,8 @@ struct Shown {
 
 enum End {
     Table { shown: Shown }
-    Direct { to: u64 }
+    /// at_hand: the places that hold a number on this way, for where other ways show a table.
+    Direct { to: u64, at_hand: Vec<Choice> }
     Import { index: u32 }
     /// seen: the pointer is loaded or produced on this way, not merely there at its beginning.
     Pointer { seen: bool }
@@ -161,6 +162,41 @@ priv fn only_from_the_chain(f: core.Func, block: u64, move end: End) -> End {
     }
 }
 
+/// Registers that hold the same get the same value: that of the one with the tightest bound, and where that is what
+/// an argument register held at the entry, a name that says so.
+priv fn make_equal(layout: Layout, k: Level, bits: u16, mut m: Run) {
+    let paired: std.Set<u32> = std.Set.new()
+    for e in k.same {
+        let _ = paired.insert(e.0)
+        if e.1 < AT_ENTRY { let _ = paired.insert(e.1) }
+    }
+    for r in sorted([x.to_u64() for x in paired.items_view()]) {
+        let offset = r.to_u32()
+        if k.find(offset) is .Some(_) || k.number(offset) is .Some(_) { continue }
+        let best = offset
+        let least: u64 = k.most(offset) ?? std.u64.MAX
+        let entry: Option<u32> = .None
+        for other in k.equals_of(offset) {
+            if other >= AT_ENTRY {
+                entry = .Some(other - AT_ENTRY)
+                continue
+            }
+            let most: u64 = k.most(other) ?? std.u64.MAX
+            if most < least || (most == least && other < best) {
+                best = other
+                least = most
+            }
+        }
+        if best != offset {
+            let node = m.get(layout, core.Loc { offset: best, bits })
+            m.put(core.Loc { offset, bits }, node)
+        } else if entry is .Some(argument) && least == std.u64.MAX {
+            let node = m.values.named(AT_ENTRY_NAMES | argument.to_u64(), bits)
+            m.put(core.Loc { offset, bits }, node)
+        }
+    }
+}
+
 /// Run the blocks of a way and record what its branches say. path has the block of the jump first.
 fn Solver.walk(s: Solver, p: Program, im: core.Image, g: Graph, h: Heights, path: Vec<u64>, mut m: Run)
     -> Vec<Constraint> {
@@ -188,6 +224,7 @@ fn Solver.walk(s: Solver, p: Program, im: core.Image, g: Graph, h: Heights, path
             let node = m.values.binary(op, bits, any, by)
             m.put(loc, node)
         }
+        make_equal(s.layout, k, bits, mut m)
     }
     let constraints: Vec<Constraint> = []
     let i = path.len()
@@ -224,7 +261,8 @@ fn Solver.along(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Hei
         if to == 0 || (to < 0x1000 && im.segment_of(core.Addr.at(to)) is .None) { return .Never }
         // A table of addresses the loader fills in holds nothing in the file.
         if !im.executable(core.Addr.at(to)) { return .Fail { why: "it goes to ${hex(to)}, where there is no code" } }
-        return .Direct { to }
+        let at_hand = s.numbers_at_hand(im, g, path, mut m)
+        return .Direct { to, at_hand }
     }
     if m.values.term(target).kind is .Import { index } { return .Import { index } }
     match s.table(p, im, g, c, mut m, constraints, target) {
@@ -232,10 +270,52 @@ fn Solver.along(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Hei
         .Err(why) => {
             match pointer_like(p, im, m.values, target, 0) {
                 .Some(seen) => .Pointer { seen }
-                .None => .Fail { why }
+                .None => {
+                    // What is loaded and jumped to as it is, after the frame was given back, is a function to go on
+                    // in, wherever it was loaded from. A table of places in this function is noticed later.
+                    let word = m.values.term(target)
+                    let loaded = word.kind is .Memory { .. } && word.bits == im.arch.pointer_bits
+                    if loaded && gave_back(im, g.f, h, path) { .Pointer { seen: true } } else { .Fail { why } }
+                }
             }
         }
     }
+}
+
+/// Where a number can be found on a way, as choices of a table with one entry: in a register at the jump or as the
+/// jump's block begins, and in the result of an operation that every way passes. A switch on one of these is right on
+/// this way too.
+fn Solver.numbers_at_hand(s: Solver, im: core.Image, g: Graph, path: Vec<u64>, mut m: Run) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    let chain: Vec<u64> = [path[0]]
+    lengthen(g.f, mut chain)
+    let c = chain.len()
+    while c > 0 {
+        c -= 1
+        for id in g.f.blocks[chain[c]].ops {
+            let Some(node) = m.of_op.get_view(id.raw) else { continue }
+            let Some(number) = m.values.number(node.to_owned()) else { continue }
+            out.push(Choice { values: [number], made: .Some(id.raw), held: [], early: [] })
+        }
+    }
+    let after = m.regs.clone()
+    for r in im.arch.registers {
+        if r.loc == im.arch.stack || r.loc.bits < 8 || r.loc.bits > im.arch.pointer_bits { continue }
+        let node = m.get(s.layout, r.loc)
+        if m.values.number(node) is .Some(number) {
+            out.push(Choice { values: [number], made: .None, held: [r.loc], early: [] })
+        }
+    }
+    m.regs = m.before.clone()
+    for r in im.arch.registers {
+        if r.loc == im.arch.stack || r.loc.bits < 8 || r.loc.bits > im.arch.pointer_bits { continue }
+        let node = m.get(s.layout, r.loc)
+        if m.values.number(node) is .Some(number) {
+            out.push(Choice { values: [number], made: .None, held: [], early: [r.loc] })
+        }
+    }
+    m.regs = move after
+    out
 }
 
 /// The parts of an expression, in the order of the list of nodes. Nothing if there are too many.
@@ -597,12 +677,19 @@ priv fn pointer_address(p: Program, im: core.Image, v: Values, address: u32) -> 
 priv fn combine(move ends: Vec<End>) -> Solution {
     let tables: Vec<Shown> = []
     let direct: Vec<u64> = []
+    // Ways that lead to one place, as tables of one entry.
+    let singles: Vec<Shown> = []
     let imports: Vec<u64> = []
     let pointers: u64 = 0
     for end in move ends {
         match move end {
             .Table { shown } => { tables.push(move shown) }
-            .Direct { to } => { direct.push(to) }
+            .Direct { to, at_hand } => {
+                direct.push(to)
+                singles.push(Shown {
+                    choices: at_hand, targets: [to], other: .None, checked: true, words: []
+                })
+            }
             .Import { index } => { imports.push(index.to_u64()) }
             .Pointer { .. } => { pointers += 1 }
             .Never => {}
@@ -614,13 +701,18 @@ priv fn combine(move ends: Vec<End>) -> Solution {
     let kinds = (if tables.is_empty() { 0u64 } else { 1 }) + (if direct.is_empty() { 0u64 } else { 1 })
         + (if imports.is_empty() { 0u64 } else { 1 }) + (if pointers == 0 { 0u64 } else { 1 })
     if kinds == 0 { return .Nowhere }
+    // A way on which the index is a number goes to one place; it is an entry of the table that the others show.
+    if !tables.is_empty() && imports.is_empty() && pointers == 0 {
+        let shown = tables.len()
+        for t in move singles { tables.push(move t) }
+        return merge(tables, shown)
+    }
     if kinds != 1 || direct.len() > 1 || imports.len() > 1 {
         return .Unknown { why: "the ways to it do not agree on what it is" }
     }
     if direct.len() == 1 { return .Direct { to: direct[0] } }
     if imports.len() == 1 { return .Import { index: imports[0].to_u32() } }
-    if pointers > 0 { return .Pointer }
-    merge(tables)
+    .Pointer
 }
 
 /// The position of the choice of a table that a register holds, the furthest down, and how much of the register:
@@ -699,7 +791,8 @@ priv fn agree(tables: Vec<Shown>) -> Option<(Source_, Vec<u64>)> {
 }
 
 /// One table out of what each way showed.
-priv fn merge(tables: Vec<Shown>) -> Solution {
+/// The first shown of them were seen as tables; the rest have one entry each.
+priv fn merge(tables: Vec<Shown>, shown: u64) -> Solution {
     let Some(agreed_on) = agree(tables) else {
         return .Unknown { why: "the table index is not in one place on every way to the jump" }
     }
@@ -719,7 +812,8 @@ priv fn merge(tables: Vec<Shown>) -> Solution {
         }
     }
     let other = tables[0].other
-    let same = tables.all { t => t.other == other }
+    let same = true
+    for t in 0..shown { if tables[t].other != other { same = false } }
     let default = match (same, other) {
         (true, .Some(a)) => a
         _ => most_common([e.1 for e in entries])

@@ -8,7 +8,8 @@ struct Closing {
     moved: bool
     /// The file lists what follows the padding.
     listed: bool
-    /// What is called: 0 an import's slot, 1 a slot of nobody's, 2 a function that returns.
+    /// What is called: 0 an import's slot, 1 a slot of nobody's, 2 a function that returns, 3 one of which that is
+    /// not known, as it ends in a call like that of 1.
     to: u64
     /// The name of the import.
     import: str
@@ -22,10 +23,11 @@ struct Seen {
     stops: bool
 }
 
-priv fn closing_image(c: Closing) -> core.Image {
+/// The code, with the function that is called at h.
+priv fn closing_code(c: Closing, h: u64) -> Asm {
     let a = Asm.new()
     if c.moved { a.op(SUBSP, [8u8]) }
-    if c.to == 2 { a.jump(CALL, [], .None, 2) } else { a.with_number(CALLM, [], DATA) }
+    if c.to >= 2 { a.with_number(CALL, [], h) } else { a.with_number(CALLM, [], DATA) }
     a.op(NOP, [])
     a.op(NOP, [])
     a.label(1)
@@ -33,10 +35,21 @@ priv fn closing_image(c: Closing) -> core.Image {
     if c.moved { a.op(ADDSP, [8u8]) }
     a.byte(RET)
     a.label(2)
+    if c.to == 3 { a.with_number(CALLM, [], DATA) } else { a.byte(RET) }
+    a.label(3)
     a.byte(RET)
+    a
+}
+
+priv fn closing_image(c: Closing) -> core.Image {
+    // Where the called one lies does not depend on the address written in the call.
+    let h = closing_code(c, 0).address(2)
+    let a = closing_code(c, h)
     let code = a.finish()
     let im = toy_image(code, words([0u64]))
-    im.symbols = [function_symbol("f", CODE, 0), function_symbol("h", a.address(2), 1)]
+    im.symbols = [
+        function_symbol("f", CODE, 0), function_symbol("h", a.address(2), 0), function_symbol("i", a.address(3), 1)
+    ]
     if c.listed { im.listed_starts = [core.Addr.at(a.address(1))] }
     if c.to == 0 {
         im.imports.push(core.Import {
@@ -74,9 +87,9 @@ priv fn expect(label: str, c: Closing, runs_on: bool, warnings: u64, stops_: boo
 
 test "a call of which nothing is known ends the function if only padding follows" {
     provide { Toy } {
-        expect("through a value", shape(true, true, 1, ""), false, 0, true)
-        expect("to an import of no table", shape(true, true, 0, "die_of_some_library"), false, 0, true)
-        // With the stack as at the start it is no call a compiler makes: the user is told.
+        expect("through a value", shape(true, true, 1, ""), false, 1, true)
+        expect("to an import of no table", shape(true, true, 0, "die_of_some_library"), false, 1, true)
+        // The user is told either way: hand-written code may run on behind it.
         expect("stack not moved", shape(false, true, 1, ""), false, 1, true)
         // What the file does not list may be where the call comes back to.
         expect("not listed", shape(true, false, 1, ""), true, 0, false)
@@ -85,10 +98,13 @@ test "a call of which nothing is known ends the function if only padding follows
 
 test "a call of what returns runs on only where the stack lets it" {
     provide { Toy } {
-        // Nothing runs into a function with words still pushed.
-        expect("function, stack moved", shape(true, true, 2, ""), false, 0, false)
+        // What is known to return is not said never to. With words still pushed what follows the padding is no
+        // other function, so the code is followed into it.
+        expect("function, stack moved", shape(true, true, 2, ""), true, 0, false)
+        // Of a function that ends in a call of which nothing is known, that is not known either.
+        expect("unknown function, stack moved", shape(true, true, 3, ""), false, 1, true)
         expect("function, stack level", shape(false, true, 2, ""), true, 0, false)
-        expect("library, stack moved", shape(true, true, 0, "puts"), false, 0, false)
+        expect("library, stack moved", shape(true, true, 0, "puts"), true, 0, false)
         expect("library, stack level", shape(false, true, 0, "puts"), true, 0, false)
     }
 }
@@ -114,6 +130,6 @@ test "a call at the end of a section of code ends the function" {
         ]
         let f = build(im, core.Addr.at(CODE), core.Known.none())?
         std.test.assert_eq("ends at the call", f.ranges[0].size, a.address(1) - CODE)
-        std.test.assert_eq("no warning", f.warnings.len(), 0u64)
+        std.test.assert_eq("one warning", f.warnings.len(), 1u64)
     }
 }

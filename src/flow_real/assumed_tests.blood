@@ -1,0 +1,111 @@
+namespace flow_real
+
+// Where a plain rule would be silently wrong: a call behind which only padding stands, a library function that stops
+// only sometimes, a jump through a register to a label, and a part of a product that is not a quotient.
+
+/// Compile a program beside this file and load it.
+fn built(dir: str, program: str) -> core.Image
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts, std.Unsafe } fails { std.sys.IoError, elf.Bad } {
+    let out = "$dir/${program.clone()}.out"
+    std.test.assert_eq("compiles", compile("gcc", "flow_real/programs/$program", out, []), true)
+    elf.load(std.sys.Fs.read(out)?)?
+}
+
+/// Whether the function can be built, has a way back to its caller, warns, and calls through a value.
+struct Shape { refused: bool, returns: bool, warns: bool, value_calls: u64 }
+
+fn shape_of(im: core.Image, name: str, known: core.Known) -> Shape needs { core.Cpu, std.test.Asserts } {
+    let none = Shape { refused: true, returns: false, warns: false, value_calls: 0 }
+    let Some(at) = address_of(im, name) else { return none }
+    let f = match try flow.build(im, at, known) { .Ok(f) => f, .Err(_) => return none }
+    std.test.assert_eq("verifies", core.verify(f, im.arch).len(), 0u64)
+    let calls: u64 = 0
+    for i in 0..f.calls.len() { if f.calls[i].to == .Value { calls += 1 } }
+    let returns = f.ops.any { o => o.kind == .Return }
+    Shape { refused: false, returns, warns: !f.warnings.is_empty(), value_calls: calls }
+}
+
+/// What a caller knows that was told of these functions that they never return.
+fn told_to_stop(im: core.Image, names: Vec<str>) -> core.Known {
+    let all: Vec<core.KnownFunction> = []
+    for name in names {
+        let Some(at) = address_of(im, name) else { continue }
+        let signature = core.Signature {
+            params: [], result: .None, variadic: false, stops: true, kept: [], origin: .Inferred
+        }
+        all.push(core.KnownFunction { at, name: "", signature: .Some(move signature) })
+    }
+    all.sort_unstable_by { (a: core.KnownFunction, b: core.KnownFunction) -> std.Ordering =>
+        a.at.offset.cmp(b.at.offset)
+    }
+    core.Known { functions: all }
+}
+
+test "what only the padding behind a call says is warned of, there and in every caller" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, x86.Zx,
+        x86.Cpu } {
+        let dir = std.r#test.TempDir.with_prefix("flow_real-")?.keep()
+        let im = built(dir, "valuecall_end.s")?
+        let told = told_to_stop(im, ["level", "framed", "use_level", "use_framed"])
+        for name in ["level", "framed", "use_level", "use_framed", "main"] {
+            std.test.assert_eq("$name warns", shape_of(im, name, core.Known.none()).warns, true)
+            std.test.assert_eq("$name warns when told", shape_of(im, name, told).warns, true)
+        }
+        std.test.assert_eq("over warns", shape_of(im, "over", core.Known.none()).warns, true)
+        // A callee that is known to come back: the code runs on where it must not, and is refused.
+        let im = built(dir, "directcall_end.s")?
+        std.test.assert_eq("framed is refused", shape_of(im, "framed", core.Known.none()).refused, true)
+        let main = shape_of(im, "main", core.Known.none())
+        std.test.assert_eq("main goes on", main.returns && !main.warns, true)
+        let _ = run("rm", ["-rf", dir.clone()])
+    }
+}
+
+test "error_at_line comes back where the program can make it" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, x86.Zx,
+        x86.Cpu } {
+        let dir = std.r#test.TempDir.with_prefix("flow_real-")?.keep()
+        let im = built(dir, "error_at_line.c")?
+        std.test.assert_eq("report returns", shape_of(im, "report", core.Known.none()).returns, true)
+        let _ = run("rm", ["-rf", dir.clone()])
+    }
+}
+
+test "a jump to a label is not taken for a call after the frame is given back" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, x86.Zx,
+        x86.Cpu } {
+        let dir = std.r#test.TempDir.with_prefix("flow_real-")?.keep()
+        let im = built(dir, "goto_after_frame.s")?
+        let pick = shape_of(im, "pick", core.Known.none())
+        std.test.assert_eq("no call to a label", pick.value_calls, 0u64)
+        std.test.assert_eq("says what it does not know", pick.warns, true)
+        let _ = run("rm", ["-rf", dir.clone()])
+    }
+}
+
+test "a part from the middle of a product is not taken for a quotient" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, x86.Zx,
+        x86.Cpu } {
+        let dir = std.r#test.TempDir.with_prefix("flow_real-")?.keep()
+        let im = built(dir, "quotient_high_byte.s")?
+        let Some(at) = address_of(im, "pick") else {
+            std.test.assert_eq("pick is there", false, true)
+            return
+        }
+        let f = flow.build(im, at, core.Known.none())?
+        let m = core.Machine.new(f, im.arch)
+        // Worked out from the instructions: entry x - 3 * (bit 15 of x * 10923), and every entry from 3 on is 13.
+        for pair in [(0u64, 10u64), (1, 11), (2, 12), (4, 11), (6, 13), (7, 13), (200, 13), (255, 13)] {
+            let (value, wanted) = pair
+            m.reset(value)
+            m.load_image(im)
+            for r in im.arch.registers { if r.loc.bits == 1 { m.set_register(r.loc, core.Bits.from_u64(0, 1)) } }
+            m.set_register(im.abi.integer_args[0], core.Bits.from_u64(value, 64))
+            let ended = m.step_until(f, 100_000) is .Returned { .. }
+            std.test.assert_eq("pick($value) returns", ended, true)
+            let got = m.register(im.abi.integer_results[0]).low() & 0xffff_ffff
+            std.test.assert_eq("pick($value)", got, wanted)
+        }
+        let _ = run("rm", ["-rf", dir.clone()])
+    }
+}

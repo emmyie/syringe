@@ -32,7 +32,7 @@ test "a jump through a table of places in the data is not taken for the end of t
     }
 }
 
-test "a jump through a pointer after the frame is given back is a call at the end" {
+test "a jump through a pointer that the function was given or finds in data is a call at the end" {
     provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, x86.Zx,
         x86.Cpu } {
         let dir = std.r#test.TempDir.with_prefix("flow_real-")?.keep()
@@ -46,17 +46,19 @@ test "a jump through a pointer after the frame is given back is a call at the en
                     compile(compiler, "flow_real/programs/tailpointer.c", out, flags), true)
                 std.test.assert_eq("runs", run(out, []) is .Some(_), true)
                 let im = elf.load(std.sys.Fs.read(out)?)?
-                let Some(at) = address_of(im, "run") else {
-                    std.test.assert_eq("run is there", false, true)
-                    continue
+                for function in ["run", "chosen", "found"] {
+                    let Some(at) = address_of(im, function) else {
+                        std.test.assert_eq("$function is there", false, true)
+                        continue
+                    }
+                    let f = flow.build(im, at, core.Known.none())?
+                    let name = "$compiler ${if movable { "pie" } else { "fixed" }} $function"
+                    std.test.assert_eq("$name verifies", core.verify(f, im.arch).len(), 0u64)
+                    let calls: u64 = 0
+                    for i in 0..f.calls.len() { if f.calls[i].to == .Value { calls += 1 } }
+                    std.test.assert_eq("$name: one call to a computed place", calls, 1u64)
+                    std.test.assert_eq("$name: nothing left unknown", f.warnings.is_empty(), true)
                 }
-                let f = flow.build(im, at, core.Known.none())?
-                let name = "$compiler ${if movable { "pie" } else { "fixed" }}"
-                std.test.assert_eq("$name verifies", core.verify(f, im.arch).len(), 0u64)
-                let calls: u64 = 0
-                for i in 0..f.calls.len() { if f.calls[i].to == .Value { calls += 1 } }
-                std.test.assert_eq("$name: one call to a computed place", calls, 1u64)
-                std.test.assert_eq("$name: nothing left unknown", f.warnings.is_empty(), true)
             }
         }
         let _ = run("rm", ["-rf", dir.clone()])

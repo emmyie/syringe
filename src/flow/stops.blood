@@ -7,11 +7,9 @@ namespace flow
 // One case is decided the other way. A call behind which there is nothing but padding, and then the next function or
 // the end of the code, does not come back: a compiler leaves out what would follow a call only if nothing gets
 // there, since a call that comes back has to be followed by the code it comes back to. Hand-written code can break
-// this, by calling and then running on into the function behind it. So the case decides only about calls of which
-// nothing else is known: through a value, or to an import that the library table does not describe. A function of
-// the program shows by its own code whether it returns, and a described import by the table.
-// Where the stack is as at the start at such a call, which compiled code never has at a call, the function gets a
-// warning that it may be such hand-written code.
+// this, by calling and then running on into the function behind it. So the case never decides against a callee that
+// is known to return (a function whose own body reaches a return, an import that the library table describes), and
+// wherever it does decide, the function gets a warning, and so does each caller whose code is left out because of it.
 
 /// Padding between functions is shorter than this many instructions.
 priv const MOST_PADDING: u64 = 64
@@ -60,6 +58,37 @@ fn comes_back(im: core.Image, callee: core.Callee) -> bool {
     }
 }
 
+/// The C library's functions that end the program only when they are given a status that is not 0.
+priv fn ends_by_status(name: view str) -> bool { name == "error" || name == "error_at_line" }
+
+/// Whether the callee is known to come back, whatever follows the call. error and its like do not count: behind a
+/// call of them that nothing follows, the compiler knew the status to be other than 0.
+fn Program.known_to_return(mut p: Program, im: core.Image, callee: core.Callee) -> bool needs { core.Cpu } {
+    match callee {
+        .Function { at } => at.space == core.MEMORY && p.answer(im, at.offset, .Body)
+        .Import { index } => {
+            let n = index.to_u64()
+            n < im.imports.len() && !ends_by_status(im.imports[n].name)
+                && (core.library(im.imports[n].name) is .Some(found) && !found.stops)
+        }
+        .Value => false
+    }
+}
+
+/// Four questions about a function, all asked of the same search.
+@derive(Copy, Eq)
+enum Mode {
+    /// Does it return? What the caller of this package said of functions counts.
+    Told
+    /// The same from the code alone.
+    Own
+    /// Does its own body reach a return? Nothing is taken from what it runs on into, and a call that nothing but
+    /// padding follows is not passed.
+    Body
+    /// Would it return if nothing were concluded from padding?
+    Trusting
+}
+
 /// A function that reaches more instructions than this is taken to return.
 priv const MOST_OF_ONE: u64 = 200_000
 /// Instructions looked at in one search. Only code made to be slow to follow gets near it.
@@ -73,6 +102,7 @@ struct Visit { root: u32, at: u64 }
 struct Waiting { root: u32, at: Option<u64> }
 
 struct Search {
+    mode: Mode
     roots: Vec<u64>
     root_of: Map<u64, u32>
     returns: Vec<bool>
@@ -84,8 +114,9 @@ struct Search {
     steps: u64 = 0
 }
 
-fn Search.new() -> Search {
-    Search { roots: [], root_of: Map.new(), returns: [], waiting: [], work: [], seen: std.Set.new(), reached: [] }
+fn Search.new(mode: Mode) -> Search {
+    Search {
+        mode, roots: [], root_of: Map.new(), returns: [], waiting: [], work: [], seen: std.Set.new(), reached: [] }
 }
 
 fn Search.root(mut s: Search, at: u64) -> u32 {
@@ -115,7 +146,7 @@ fn Search.returned(mut s: Search, root: u32) {
 
 /// Go on at then (nothing: return) once the function at callee has returned.
 fn Search.depend(mut s: Search, p: Program, callee: u64, root: u32, then: Option<u64>) {
-    let decided = p.decided(callee)
+    let decided = p.decided(callee, s.mode)
     let other: u32 = if decided is .Some(_) { 0 } else { s.root(callee) }
     let done = decided ?? s.returns[other.to_u64()]
     if done {
@@ -130,17 +161,41 @@ fn Search.elsewhere(s: Search, p: Program, root: u32, a: u64) -> bool {
     s.roots[root.to_u64()] != a && p.is_start(a)
 }
 
-fn Search.step(mut s: Search, p: Program, im: core.Image, v: Visit) needs { core.Cpu } {
-    let Some(insn) = fetch(im, v.at) else { s.returned(v.root); return }
+/// Run on to the next instruction. Where that is another function, returning is as that function does.
+fn Search.run_on(mut s: Search, p: Program, root: u32, next: u64) {
+    if !s.elsewhere(p, root, next) {
+        s.work.push(Visit { root, at: next })
+    } else if s.mode != .Body {
+        s.depend(p, next, root, .None)
+    }
+}
+
+/// Go on behind a call, unless the padding there says that it does not come back.
+fn Search.behind(mut s: Search, mut p: Program, im: core.Image, root: u32, callee: core.Callee, next: u64)
+    needs { core.Cpu } {
+    let said = match s.mode {
+        .Trusting => callee is .Import { index }
+            && index.to_u64() < im.imports.len() && ends_by_status(im.imports[index.to_u64()].name)
+            && p.closes(im, next)
+        .Body => p.closes(im, next)
+        .Told | .Own => p.closes(im, next) && !p.known_to_return(im, callee)
+    }
+    if said { return }
+    match callee {
+        .Function { at } => { s.depend(p, at.offset, root, .Some(next)) }
+        .Import { .. } | .Value => { s.run_on(p, root, next) }
+    }
+}
+
+fn Search.step(mut s: Search, mut p: Program, im: core.Image, v: Visit) needs { core.Cpu } {
+    // Where nothing can be decoded, nothing is known of a return.
+    let Some(insn) = fetch(im, v.at) else {
+        if s.mode != .Body { s.returned(v.root) }
+        return
+    }
     let next = v.at.wrapping_add(insn.length.to_u64())
     match insn.flow {
-        .Next | .System => {
-            if s.elsewhere(p, v.root, next) {
-                s.depend(p, next, v.root, .None)
-            } else {
-                s.work.push(Visit { root: v.root, at: next })
-            }
-        }
+        .Next | .System => { s.run_on(p, v.root, next) }
         .Branch => {
             s.work.push(Visit { root: v.root, at: next })
             s.jump(p, im, v.root, insn)
@@ -148,13 +203,8 @@ fn Search.step(mut s: Search, p: Program, im: core.Image, v: Visit) needs { core
         .Jump => { s.jump(p, im, v.root, insn) }
         .Call => {
             let callee = callee_of(p, im, insn)
-            match callee {
-                .Function { at } => { s.depend(p, at.offset, v.root, .Some(next)) }
-                .Import { index } => if !p.never_import(index) && (comes_back(im, callee) || !p.closes(im, next)) {
-                    s.work.push(Visit { root: v.root, at: next })
-                },
-                .Value => if !p.closes(im, next) { s.work.push(Visit { root: v.root, at: next }) }
-            }
+            let never = callee is .Import { index } && p.never_import(index)
+            if !never { s.behind(mut p, im, v.root, callee, next) }
         }
         .Return => { s.returned(v.root) }
         .Stop => {}
@@ -182,34 +232,64 @@ fn Program.never_import(p: Program, index: u32) -> bool {
     n < p.stopping.len() && p.stopping[n]
 }
 
-/// Whether the function at a returns, if that was said or has been worked out.
-fn Program.decided(p: Program, a: u64) -> Option<bool> {
-    if p.said.get_view(a) is .Some(r) { return .Some(r.to_owned()) }
-    if p.returns.get_view(a) is .Some(r) { return .Some(r.to_owned()) }
-    .None
+/// Whether the function at a returns, in the sense of the mode, if that was said or has been worked out.
+fn Program.decided(p: Program, a: u64, mode: Mode) -> Option<bool> {
+    if p.said.get_view(a) is .Some(r) {
+        let r = r.to_owned()
+        match mode {
+            .Told => return .Some(r)
+            // Nothing returns from what never does.
+            .Body => if !r { return .Some(false) },
+            .Own | .Trusting => {}
+        }
+    }
+    if p.sure.contains(a) { return .Some(false) }
+    let found: Option<view bool> = match mode {
+        .Told | .Own => p.returns.get_view(a)
+        .Body => p.bodies.get_view(a)
+        .Trusting => p.trusted.get_view(a)
+    }
+    if found is .Some(r) { .Some(r.to_owned()) } else { .None }
 }
 
-/// Whether the function at this address returns. Everything that had to be looked at is remembered: the answers are
-/// those of the least set closed under the rule, so they do not depend on what was asked before.
-fn Program.does_return(mut p: Program, im: core.Image, at: u64) -> bool needs { core.Cpu } {
-    if p.decided(at) is .Some(r) { return r }
-    let s = Search.new()
+/// The answer to the mode's question about the function at this address. Everything that had to be looked at is
+/// remembered: the answers are those of the least set closed under the rule, so they do not depend on what was asked
+/// before.
+fn Program.answer(mut p: Program, im: core.Image, at: u64, mode: Mode) -> bool needs { core.Cpu } {
+    if p.decided(at, mode) is .Some(r) { return r }
+    let s = Search.new(mode)
     let first = s.root(at)
     while s.work.try_pop() is .Some(v) {
         let r = v.root.to_u64()
         if s.returns[r] || !s.seen.insert(v) { continue }
         s.steps += 1
-        // Given up: nothing of this search is remembered.
-        if s.steps > MOST_STEPS { return true }
+        // Given up: nothing of this search is remembered. A function is then taken to return, but it is not known.
+        if s.steps > MOST_STEPS { return mode != .Body }
         s.reached[r] += 1
         if s.reached[r] > MOST_OF_ONE {
-            s.returned(v.root)
+            if mode != .Body { s.returned(v.root) }
             continue
         }
-        s.step(p, im, v)
+        s.step(mut p, im, v)
     }
-    for r in 0..s.roots.len() { p.returns.insert(s.roots[r], s.returns[r]) }
+    for r in 0..s.roots.len() {
+        match mode {
+            .Told | .Own => { p.returns.insert(s.roots[r], s.returns[r]) }
+            .Body => { p.bodies.insert(s.roots[r], s.returns[r]) }
+            .Trusting => { p.trusted.insert(s.roots[r], s.returns[r]) }
+        }
+    }
     s.returns[first.to_u64()]
+}
+
+/// Whether the function at this address returns.
+fn Program.does_return(mut p: Program, im: core.Image, at: u64) -> bool needs { core.Cpu } {
+    p.answer(im, at, .Told)
+}
+
+/// Whether the function at this address is taken never to return only because of what padding says.
+fn Program.doubtful(mut p: Program, im: core.Image, at: u64) -> bool needs { core.Cpu } {
+    !p.does_return(im, at) && !p.sure.contains(at) && p.answer(im, at, .Trusting)
 }
 
 /// Whether a call of this never comes back.
