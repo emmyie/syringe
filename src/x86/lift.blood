@@ -12,6 +12,7 @@ enum Act {
     Math { m: MathAct }
     Shift { s: ShiftAct }
     Vector { v: VectorAct }
+    System { x: SystemAct }
 }
 
 fn action_of(op: u16) -> Option<Act> {
@@ -20,6 +21,7 @@ fn action_of(op: u16) -> Option<Act> {
     if math_action(op) is .Some(m) { return .Some(.Math { m }) }
     if shift_action(op) is .Some(s) { return .Some(.Shift { s }) }
     if vector_action(op) is .Some(v) { return .Some(.Vector { v }) }
+    if system_action(op) is .Some(x) { return .Some(.System { x }) }
     .None
 }
 
@@ -36,7 +38,7 @@ pub fn lift(im: core.Image, insn: core.Insn, mut f: core.Func, block: core.Block
         let name = x86.op.name(insn.op)
         return .Unsupported { why: "$name with a 66 prefix, which Intel and AMD read differently" }
     }
-    let b = Build.new(f.ops.len(), f.calls.len())
+    let b = Build.new(f)
     let answer = try {
         if insn.prefixes.lock {
             locked(mut b, im, insn, act)?
@@ -47,6 +49,7 @@ pub fn lift(im: core.Image, insn: core.Insn, mut f: core.Func, block: core.Block
             .Math { m } => { math(mut b, im, insn, m)?; core.Lifted.Next }
             .Shift { s } => { shifting(mut b, im, insn, s)?; core.Lifted.Next }
             .Vector { v } => { vector(mut b, im, insn, v)?; core.Lifted.Next }
+            .System { x } => { system(mut b, im, insn, x)?; core.Lifted.Next }
         } }
     } catch {
         Unlifted { .. } => return refusal(insn)
@@ -98,8 +101,9 @@ fn has_narrowing_prefix(im: core.Image, insn: core.Insn) -> bool {
 
 /// Put the operations into the function, all with the address of the instruction as their source.
 fn commit(move b: Build, mut f: core.Func, block: core.BlockId, at: core.Addr) {
-    let Build { made, call, .. } = move b
+    let Build { made, call, intrinsic, .. } = move b
     if call is .Some(c) { f.calls.push(c.clone()) }
+    if intrinsic is .Some(x) { f.intrinsics.push(x.clone()) }
     if made.len() == 0 { return }
     let source = source_of(mut f, at)
     for m in move made {

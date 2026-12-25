@@ -50,6 +50,8 @@ struct Search_ {
     spans: Vec<(u64, u64)>
     /// Jumps to what is not known to be a function: (start of the function that jumps, target).
     jumps: Vec<(u64, u64)>
+    /// Every direct jump and branch: (start of the function it is in, target).
+    reaches: Vec<(u64, u64)>
     /// Starts of functions that jump to places that are not known.
     open: Vec<u64>
 }
@@ -106,10 +108,10 @@ fn Search_.seed(mut s: Search_, p: Program, im: core.Image) {
             if s.found[i].name.is_empty() { s.found[i].name = im.imports[n].name.clone() }
         }
     }
-    s.seed_tables(im)
+    s.seed_tables(p, im)
 }
 
-fn Search_.seed_tables(mut s: Search_, im: core.Image) {
+fn Search_.seed_tables(mut s: Search_, p: Program, im: core.Image) {
     let width = im.arch.pointer_bits.to_u64() / 8
     for section in im.sections {
         let name: view str = section.name
@@ -119,7 +121,7 @@ fn Search_.seed_tables(mut s: Search_, im: core.Image) {
         for k in 0..count {
             let Some(at) = section.range.start.plus(k * width) else { break }
             let Some(value) = word(im, at.offset, width) else { break }
-            if !im.executable(core.Addr.at(value)) { continue }
+            if !im.executable(core.Addr.at(value)) || p.is_fragment(value) { continue }
             let i = s.add(value, false)
             s.found[i].from.loaded = true
         }
@@ -151,6 +153,7 @@ fn Search_.visit(mut s: Search_, mut p: Program, im: core.Image, i: u64) needs {
         if insn.target is .Some(t) && t.space == core.MEMORY {
             if insn.flow == .Call { calls.push(t.offset) }
             if insn.flow == .Jump { s.jumps.push((start, t.offset)) }
+            if insn.flow == .Jump || insn.flow == .Branch { s.reaches.push((start, t.offset)) }
         }
         for o in insn.operands {
             if named_address(im, insn, o) is .Some(n) && im.executable(core.Addr.at(n.0)) { s.pointers.push(n.0) }
@@ -214,7 +217,9 @@ fn is_libc_start(p: Program, im: core.Image, to: core.Callee) -> bool {
 /// Every function start of the program, in address order.
 pub fn functions(im: core.Image) -> Vec<Found> needs { core.Cpu } {
     let p = prepare(im, core.Known.none())
-    let s = Search_ { found: [], at: Map.new(), work: [], pointers: [], spans: [], jumps: [], open: [] }
+    let s = Search_ {
+        found: [], at: Map.new(), work: [], pointers: [], spans: [], jumps: [], reaches: [], open: []
+    }
     s.seed(p, im)
     if im.entry is .Some(a) && a.space == core.MEMORY && find_main(mut p, im, a.offset) is .Some(main) {
         let i = s.add(main, false)
@@ -224,6 +229,7 @@ pub fn functions(im: core.Image) -> Vec<Found> needs { core.Cpu } {
     s.drain(mut p, im)
     s.guess_jumped(mut p, im)
     s.guess(mut p, im)
+    s.drop_parts(im)
     let out = std.mem.take(mut s.found)
     out.sort_unstable_by { (a: Found, b: Found) -> std.Ordering => a.at.offset.cmp(b.at.offset) }
     out
@@ -242,7 +248,7 @@ fn Search_.drain(mut s: Search_, mut p: Program, im: core.Image) needs { core.Cp
 /// how the last thing one does is often a jump to a neighbour that nothing calls.
 fn Search_.guess_jumped(mut s: Search_, mut p: Program, im: core.Image) needs { core.Cpu } {
     let starts = s.starts()
-    for j in std.mem.take(mut s.jumps) {
+    for j in s.jumps.clone() {
         let (from, to) = j
         // What lies in a piece split off a function is that function's code, so no other one starts there.
         if s.at.contains(to) || p.in_fragment(to) || !im.executable(core.Addr.at(to)) { continue }
@@ -257,13 +263,43 @@ fn Search_.guess_jumped(mut s: Search_, mut p: Program, im: core.Image) needs { 
 /// The starts found so far, sorted.
 fn Search_.starts(s: Search_) -> Vec<u64> { sorted([f.at.offset for f in s.found]) }
 
+/// A start that only the unwind tables give, that nothing calls or names, that functions jump to and that takes
+/// registers no caller sets is a piece of those functions and none of its own. Following it from where it is jumped
+/// to means the same as calling it there, so nothing is lost; and on its own it could not be written down, as what it
+/// reads is what the function before it computed. One that takes only what a caller passes stays: it may as well be
+/// a function that is only ever jumped to.
+fn Search_.drop_parts(mut s: Search_, im: core.Image) needs { core.Cpu } {
+    let jumped: std.Set<u64> = std.Set.new()
+    for j in s.reaches { if j.0 != j.1 { jumped.insert(j.1) } }
+    let named = sorted(s.pointers.clone())
+    let only_listed = Origins { listed: true }
+    let candidates: std.Set<u64> = std.Set.new()
+    for f in s.found {
+        let at = f.at.offset
+        if f.from == only_listed && jumped.contains(at) && !holds(named, at) && !conventional(im, at) {
+            candidates.insert(at)
+        }
+    }
+    // A piece is reached from a function, or from a piece that is.
+    let parts: std.Set<u64> = std.Set.new()
+    let more = true
+    while more {
+        more = false
+        for j in s.reaches {
+            let from_function = !candidates.contains(j.0) || parts.contains(j.0)
+            if j.0 != j.1 && from_function && candidates.contains(j.1) && parts.insert(j.1) { more = true }
+        }
+    }
+    s.found.retain { f => !parts.contains(f.at.offset) }
+}
+
 /// Addresses of code that are only named: functions, unless they lie inside code that is already accounted for.
 fn Search_.guess(mut s: Search_, mut p: Program, im: core.Image) needs { core.Cpu } {
     for r in im.relocations {
         if r.value is .Inside { to } && to.space == core.MEMORY && im.executable(to) { s.pointers.push(to.offset) }
     }
     if !im.movable { s.data_words(im) }
-    let pointers = std.mem.take(mut s.pointers)
+    let pointers = s.pointers.clone()
     pointers.sort_unstable()
     pointers.dedup()
     let covered = merged(s.spans.clone())

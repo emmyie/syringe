@@ -8,6 +8,10 @@ fn text_of(l: proto.Line) -> str {
     out
 }
 
+fn is_heading(l: proto.Line) -> bool {
+    l.tokens.len() == 2 && l.tokens[0].kind == .Label && text_of(l).ends_with(":")
+}
+
 /// Every address of every segment stands on exactly one line, in order, and any stretch of lines asked for is the
 /// same as that stretch of all of them.
 fn check_listing(im: core.Image, l: flow.Listing, seed: u64) needs { core.Cpu, std.test.Asserts } {
@@ -21,13 +25,19 @@ fn check_listing(im: core.Image, l: flow.Listing, seed: u64) needs { core.Cpu, s
     let covered: u64 = 0
     for g in 0..im.segments.len() { covered += im.segments[g].size }
     let next: u64 = 0
-    let sum: u64 = 0
     for i in 0..all.len() {
         let at = all[i].at.offset
-        let end = if i + 1 < all.len() { all[i + 1].at.offset } else { at + 1 }
-        std.test.assert_eq("in order at $at", at >= next && end > at, true)
-        next = at + 1
-        std.test.assert_eq("found by its address $at", (l.line_of(im, all[i].at) ?? std.u64.MAX) == i, true)
+        std.test.assert_eq("in order at $at", at >= next, true)
+        // A line with a name stands in front of the line of the same address.
+        if is_heading(all[i]) {
+            std.test.assert_eq("something behind the name at $at", i + 1 < all.len() && all[i + 1].at == all[i].at
+                && !is_heading(all[i + 1]), true)
+            next = at
+        } else {
+            next = at + 1
+        }
+        let first = if i > 0 && is_heading(all[i - 1]) { i - 1 } else { i }
+        std.test.assert_eq("found by its address $at", (l.line_of(im, all[i].at) ?? std.u64.MAX) == first, true)
     }
     for k in 0..200u64 {
         let from = core.noise(seed, k, 1) % all.len()
@@ -53,7 +63,7 @@ test "the listing of a program shows all of it, and any part of it on request" {
                 std.test.assert_eq("compiles", compile(compiler, source, out, ["-O1"]), true)
                 let im = elf.load(std.sys.Fs.read(out)?)?
                 let found = flow.functions(im)
-                let l = flow.listing(im, found)
+                let l = flow.listing(im, found, flow.names_of(im, found))
                 seed += 1
                 check_listing(im, l, seed)
                 // Each instruction of a function begins a line with its text.
@@ -65,9 +75,10 @@ test "the listing of a program shows all of it, and any part of it on request" {
                     std.test.assert_eq("main has a line", false, true)
                     continue
                 }
-                let first = l.lines(im, n, 1)
-                std.test.assert_eq("at main", first[0].at == main, true)
-                std.test.assert_eq("an instruction", first[0].tokens.len() > 4, true)
+                let first = l.lines(im, n, 2)
+                std.test.assert_eq("at main", first[0].at == main && first[1].at == main, true)
+                std.test.assert_eq("its name", text_of(first[0]), "main:")
+                std.test.assert_eq("an instruction", first[1].tokens.len() > 4, true)
             }
         }
         let _ = run("rm", ["-rf", dir.clone()])
@@ -116,6 +127,74 @@ test "who calls, reads, writes and takes the address of what" {
                 let from_data = pointers.any { x => x.how == .Address && x.at == hooks }
                 if movable { std.test.assert_eq("$who pointer in the data", from_data, true) }
             }
+        }
+        let _ = run("rm", ["-rf", dir.clone()])
+    }
+}
+
+/// The lines of one function: from its name up to the next one.
+priv fn lines_from(im: core.Image, l: flow.Listing, at: core.Addr, size: u64) -> Vec<proto.Line> needs { core.Cpu } {
+    let Some(first) = l.line_of(im, at) else { return [] }
+    let out: Vec<proto.Line> = []
+    for line in move l.lines(im, first, 200) {
+        if line.at.offset >= at.offset + size { break }
+        out.push(line)
+    }
+    out
+}
+
+/// The text of the first token of this kind in the lines that stands for what, and what follows it.
+priv fn shown_for(lines: Vec<proto.Line>, what: core.Entity, kind: core.TokenKind) -> str {
+    for line in lines {
+        for i in 0..line.tokens.len() {
+            if line.tokens[i].what == what && line.tokens[i].kind == kind {
+                let next: str = if i + 1 < line.tokens.len() { line.tokens[i + 1].text.clone() } else { "" }
+                return "${line.tokens[i].text}|$next"
+            }
+        }
+    }
+    ""
+}
+
+test "the listing names functions, data, places jumped to and constant text" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, x86.Zx,
+        x86.Cpu } {
+        let dir = std.r#test.TempDir.with_prefix("flow_real-")?.keep()
+        for compiler in ["gcc", "clang"] {
+            let out = "$dir/n-$compiler"
+            std.test.assert_eq("compiles", compile(compiler, "flow_real/programs/names.c", out, ["-O1", "-pie"]), true)
+            let im = elf.load(std.sys.Fs.read(out)?)?
+            let found = flow.functions(im)
+            let l = flow.listing(im, found, flow.names_of(im, found))
+            let main = address_of(im, "main") ?? core.Addr.at(0)
+            let helper = address_of(im, "helper") ?? core.Addr.at(0)
+            let table = address_of(im, "table") ?? core.Addr.at(0)
+            let size: u64 = 0
+            for f in found { if f.at == main { size = f.size } }
+            let of_main = lines_from(im, l, main, size)
+            std.test.assert_eq("$compiler name first", text_of(of_main[0]), "main:")
+            std.test.assert_eq("$compiler what the name is", of_main[0].tokens[0].what == .Function { at: main }, true)
+            std.test.assert_eq("$compiler the call", shown_for(of_main, .Function { at: helper }, .Function), "helper|")
+            let text = ""
+            for line in lines_from(im, l, helper, 16) { text.push(text_of(line)); text.push("\n") }
+            for line in of_main { text.push(text_of(line)); text.push("\n") }
+            // Element 4 of the table, in the helper.
+            std.test.assert_eq("$compiler into the table: $text", shown_for(lines_from(im, l, helper, 16),
+                .Global { at: table }, .Global), "table|+0x10")
+            std.test.assert_eq("$compiler text: $text", text.contains("; \"sum of the arguments: %d"), true)
+            // The loop: a jump back to a place that then has a line with its name.
+            let places: u64 = 0
+            for line in of_main {
+                for t in line.tokens {
+                    if t.kind == .Label && t.text != "main" && !is_heading(line) {
+                        let to = match t.what { .Place { at } => at, _ => core.Addr.at(0) }
+                        let named = of_main.any { h => h.at == to && is_heading(h) && text_of(h) == "${t.text}:" }
+                        std.test.assert_eq("$compiler ${t.text} has its line", named, true)
+                        places += 1
+                    }
+                }
+            }
+            std.test.assert_eq("$compiler places jumped to: $text", places > 0, true)
         }
         let _ = run("rm", ["-rf", dir.clone()])
     }

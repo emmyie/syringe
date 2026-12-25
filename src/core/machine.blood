@@ -189,7 +189,7 @@ pub struct Machine {
     priv index: u64
     priv running: Running
     priv pointer_bits: u16
-    /// How many elements the FillMemory or CopyMemory that is running has dealt with.
+    /// How many elements the FillMemory, CopyMemory or CompareMemory that is running has dealt with.
     priv done: u64
     /// For block b and its n-th successor, which of that block's preds b is.
     priv slots: Vec<Vec<u64>>
@@ -552,6 +552,7 @@ fn Machine.step(mut m: Machine, f: Func, id: OpId) -> Option<Stop> {
             if !m.put_bytes(at, value, true) { return .Some(.Fault { op: id, fault: .Store { at } }) }
         },
         .FillMemory | .CopyMemory { .. } => return m.move_block(f, id),
+        .CompareMemory { bits: each } => return m.compare_block(f, id, each),
         .Atomic { space, op } => {
             let at = Addr { space, offset: m.word(f.ops[i].args[0]) }
             let count = bits.to_u64() / 8
@@ -644,6 +645,33 @@ fn Machine.move_block(mut m: Machine, f: Func, id: OpId) -> Option<Stop> {
         return .Some(.Fault { op: id, fault: .Store { at: Addr.at(to) } })
     }
     m.done += 1
+    .None
+}
+
+/// One step of a CompareMemory: the pair number m.done, run again for the next one like move_block.
+fn Machine.compare_block(mut m: Machine, f: Func, id: OpId, each: u16) -> Option<Stop> {
+    let i = id.index()
+    let count = m.word(f.ops[i].args[2])
+    let last: [u64; 2] = [0, 0]
+    if count != 0 {
+        let size = each.to_u64() / 8
+        let step = if m.word(f.ops[i].args[3]) == 0 { size } else { 0u64.wrapping_sub(size) }
+        let mask = low_mask(m.pointer_bits)
+        for k in 0..2u64 {
+            let at = m.word(f.ops[i].args[k]).wrapping_add(step.wrapping_mul(m.done)) & mask
+            let .Some(v) = m.read_around(at, size, mask) else {
+                return .Some(.Fault { op: id, fault: .Load { at: Addr.at(at) } })
+            }
+            last[k] = v
+        }
+        m.done += 1
+        if last[0] == last[1] && m.done < count { return .None }
+    }
+    let compared = Bits.from_u64(m.done, m.pointer_bits)
+    let with_a = eval_concat(Bits.from_u64(last[0], each), compared)
+    m.keep(f, i, eval_concat(Bits.from_u64(last[1], each), with_a))
+    m.done = 0
+    m.index += 1
     .None
 }
 

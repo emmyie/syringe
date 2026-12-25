@@ -1,0 +1,49 @@
+namespace flow_real
+
+// The addresses that compiled programs refer to, against their symbol tables.
+
+test "what a program does with its data is noted, and no access is wider than what it is in" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, x86.Zx,
+        x86.Cpu } {
+        let dir = std.r#test.TempDir.with_prefix("flow_real-")?.keep()
+        for compiler in ["gcc", "clang"] {
+            for movable in [true, false] {
+                for program in ["uses", "forms", "switches"] {
+                    let out = "$dir/p-$program-$compiler-${if movable { 1u64 } else { 0 }}"
+                    let flags: Vec<str> = ["-O1"]
+                    flags.push(if movable { "-fpie" } else { "-fno-pie" })
+                    flags.push(if movable { "-pie" } else { "-no-pie" })
+                    let source = "flow_real/programs/$program.c"
+                    std.test.assert_eq("compiles", compile(compiler, source, out, flags), true)
+                    let im = elf.load(std.sys.Fs.read(out)?)?
+                    let places = flow.places(im, flow.uses(im, flow.functions(im)))
+                    let who = "$compiler $program ${if movable { "pie" } else { "fixed" }}"
+                    for i in 1..places.list.len() {
+                        std.test.assert_eq("$who sorted", places.list[i - 1].at < places.list[i].at, true)
+                    }
+                    for s in im.symbols {
+                        if s.kind != .Object || s.size == 0 || s.at.space != core.MEMORY { continue }
+                        for p in places.list {
+                            if p.at.offset < s.at.offset || p.at.offset >= s.at.offset + s.size { continue }
+                            let past = p.at.offset - s.at.offset + std.num.max(p.read, p.write).to_u64()
+                            std.test.assert_eq("$who ${s.name} at ${p.at.offset}", past <= s.size, true)
+                        }
+                    }
+                    if program != "uses" { continue }
+                    let counter = places.find(address_of(im, "counter") ?? core.Addr.at(0))
+                    let limit = places.find(address_of(im, "limit") ?? core.Addr.at(0))
+                    let helper = places.find(address_of(im, "helper") ?? core.Addr.at(0))
+                    std.test.assert_eq("$who counter written", (counter is .Some(p) && p.write == 4), true)
+                    std.test.assert_eq("$who limit read", (limit is .Some(p) && p.read == 4), true)
+                    // Its address is returned: certain where it is made from the place of the code, and only a
+                    // number where the program cannot move.
+                    std.test.assert_eq("$who counter taken",
+                        (counter is .Some(p) && p.taken == movable && p.maybe != movable), true)
+                    std.test.assert_eq("$who a pointer in the data",
+                        (helper is .Some(p) && (p.taken || p.maybe)), true)
+                }
+            }
+        }
+        let _ = run("rm", ["-rf", dir.clone()])
+    }
+}

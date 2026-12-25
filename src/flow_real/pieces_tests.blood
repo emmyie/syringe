@@ -1,0 +1,26 @@
+namespace flow_real
+
+// What a compiler splits off a function belongs to it again, also without a symbol table.
+
+test "a part that the compiler puts apart belongs to its function" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemFs, std.Unsafe, x86.Zx, x86.Cpu } {
+        let dir = std.r#test.TempDir.with_prefix("flow_real-")?.keep()
+        let out = "$dir/cold"
+        std.test.assert_eq("compiles", compile("gcc", "flow_real/programs/cold.c", out, ["-O2"]), true)
+        std.test.assert_eq("strips", run("strip", ["-o", "$out.s", out.clone()]) is .Some(_), true)
+        let truth = elf.load(std.sys.Fs.read(out)?)?
+        let im = elf.load(std.sys.Fs.read("$out.s")?)?
+        let work = address_of(truth, "work") ?? core.Addr.at(0)
+        let part = address_of(truth, "work.cold") ?? core.Addr.at(0)
+        std.test.assert_eq("there is a part", part.offset != 0 && (im.pieces.any { p => p == part }), true)
+        let found = flow.functions(im)
+        std.test.assert_eq("the function is listed", found.any { f => f.at == work }, true)
+        std.test.assert_eq("the part is not", found.any { f => f.at == part }, false)
+        let f = flow.build(im, work, core.Known.none())?
+        std.test.assert_eq("verifies", core.verify(f, im.arch).len(), 0u64)
+        let why: str = if f.warnings.is_empty() { "" } else { f.warnings[0].text.clone() }
+        std.test.assert_eq("no warning", why, "")
+        std.test.assert_eq("takes the part in", f.ranges.any { r => r.holds(part) }, true)
+        let _ = run("rm", ["-rf", dir.clone()])
+    }
+}

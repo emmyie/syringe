@@ -1,0 +1,109 @@
+namespace x86
+
+// The intrinsics: their names, exactly what they say they read and write, and what is done around them.
+
+fn loc_names(locs: Vec<core.Loc>) -> str {
+    let out = ""
+    let arch = core.x86_64()
+    for l in locs {
+        if out.len() > 0 { out.push(" ") }
+        out.push(arch.register_name(l) ?? "?")
+    }
+    out
+}
+
+/// Lift one instruction that makes an intrinsic and hold its declaration against what is expected.
+fn check_intrinsic(hex: view str, name: view str, reads: view str, writes: view str, memory: bool,
+    may_not_return: bool) -> Lifting needs { Zx, std.test.Asserts } {
+    let l = lifting(hex)
+    assert l.answer == .Next
+    assert l.f.intrinsics.len() == 1
+    let x = l.f.intrinsics[0].clone()
+    let got = "${x.name} reads ${loc_names(x.reads.clone())} writes ${loc_names(x.writes.clone())}"
+    let want = "$name reads $reads writes $writes"
+    if got != want { std.test.fail_msg("$hex: $got, not $want") }
+    assert x.reads_memory == memory && x.writes_memory == memory && x.may_not_return == may_not_return
+    l
+}
+
+test "syscall reads the number and six arguments and writes rax, rcx, r11 and memory" {
+    provide { std.Unsafe, Zx } {
+        let l = check_intrinsic("0f 05", "syscall", "rax rdi rsi rdx r10 r8 r9", "rax rcx r11", true, true)
+        assert l.added() == 1
+    }
+}
+
+test "cpuid and rdtsc write 32-bit registers and clear what is above them" {
+    provide { std.Unsafe, Zx } {
+        let cpuid = check_intrinsic("0f a2", "__cpuid", "eax ecx", "eax ebx ecx edx", false, false)
+        let s = Sim.new()
+        for name in ["rax", "rbx", "rcx", "rdx", "rsi"] { s.set(name, u64.MAX) }
+        s.set_flags("cpazso")
+        assert s.carry_out(cpuid) == "next"
+        assert s.get("rax") == 0x90000001u64 && s.get("rbx") == 0x90000002u64
+        assert s.get("rcx") == 0x90000003u64 && s.get("rdx") == 0x90000004u64
+        assert s.get("rsi") == u64.MAX && s.flags() == "cpazso"
+        let rdtsc = check_intrinsic("0f 31", "__rdtsc", "", "eax edx", false, false)
+        s.set("rax", u64.MAX)
+        s.set("rdx", u64.MAX)
+        assert s.carry_out(rdtsc) == "next"
+        assert s.get("rax") == 0x90000001u64 && s.get("rdx") == 0x90000002u64
+    }
+}
+
+test "the fences are barriers for memory and touch no register" {
+    provide { std.Unsafe, Zx } {
+        for case in [("0f ae f0", "_mm_mfence"), ("0f ae f8", "_mm_sfence"), ("0f ae e8", "_mm_lfence")] {
+            let l = check_intrinsic(case.0, case.1, "", "", true, false)
+            assert l.added() == 1
+        }
+    }
+}
+
+test "rdrand and rdseed give a register and CF, and clear the other flags" {
+    provide { std.Unsafe, Zx } {
+        for case in [("0f c7 f0", "_rdrand32_step", "eax cf", 0x90000001u64),
+            ("48 0f c7 f0", "_rdrand64_step", "rax cf", 0x90000001u64),
+            ("66 0f c7 f0", "_rdrand16_step", "ax cf", 0xffffffffffff9001u64),
+            ("0f c7 f8", "_rdseed32_step", "eax cf", 0x90000001u64)] {
+            let l = check_intrinsic(case.0, case.1, "", case.2, false, false)
+            let s = Sim.new()
+            s.set("rax", u64.MAX)
+            s.set_flags("-pazso")
+            assert s.carry_out(l) == "next"
+            assert s.get("rax") == case.3 && s.flags() == "c-----"
+        }
+    }
+}
+
+test "xtest gives ZF the opposite of _xtest, and rdsspq may leave its register as it is" {
+    provide { std.Unsafe, Zx } {
+        let xtest = check_intrinsic("0f 01 d6", "_xtest", "", "zf", false, false)
+        // The stand-in says 1, inside a transaction: ZF and the rest end up clear.
+        let s = Sim.new()
+        s.set_flags("cpazso")
+        assert s.carry_out(xtest) == "next"
+        assert s.flags() == "------"
+        let q = check_intrinsic("f3 48 0f 1e c8", "__builtin_ia32_rdsspq", "rax", "rax", false, false)
+        assert q.added() == 1
+        assert lifting("f3 0f 1e c8").answer != .Next       // rdsspd
+        assert lifting("f3 0f 1e fa").added() == 0          // endbr64 stays nothing
+    }
+}
+
+test "two intrinsics in one function keep their own declarations" {
+    provide { std.Unsafe, Zx } {
+        let f = core.Func.new(core.Addr.at(SIM_CODE))
+        let block = f.add_block(.Some(core.Addr.at(SIM_CODE)))
+        for hex in ["0f 05", "0f ae f0"] {
+            let im = sim_image(sim_hex(hex.clone()))
+            let decoded = decode(im, core.Addr.at(SIM_CODE))
+            assert decoded is .Ok(_)
+            if decoded is .Ok(insn) { assert lift(im, insn, mut f, block) == .Next }
+        }
+        let _ = f.push(block, .Stop, 0, [], core.NO_SOURCE)
+        assert core.verify(f, core.x86_64()).len() == 0
+        assert f.ops[0].kind == .Intrinsic { index: 0 } && f.ops[1].kind == .Intrinsic { index: 1 }
+        assert f.intrinsics[0].name == "syscall" && f.intrinsics[1].name == "_mm_mfence"
+    }
+}
