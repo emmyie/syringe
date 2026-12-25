@@ -4,6 +4,9 @@
  *
  * Both formats are described in gen.py. Tests only; meant to run inside a sandbox (compare.py starts it in bubblewrap).
  *
+ * A case can also be a sequence: several instructions in a row, run one at a time, each of them checked against the
+ * state it starts from, until the address after the last one or one outside them is reached.
+ *
  * How one case runs: the whole program lives inside signal handlers. A handler writes the state of the next case into
  * its signal context, with the trap flag set, and returns. The kernel loads that state, the processor runs exactly the
  * one instruction, and the single-step trap (or the fault) brings control back with the state after it.
@@ -34,12 +37,14 @@
 #define CODE_AT 0x500000000ull
 #define WINDOW_HIGH 0x510000000ull
 #define WINDOW_LOW 0x30000000ull
+#define WINDOW_READONLY 0x520000000ull
 #define WINDOW_SIZE 4096u
 #define GUARD 0x10000ull
 #define STACK_START 0x800u
 #define REP_MAX 600u
+#define SEQ_MAX 4000u
 
-enum { OPT_REP = 1, OPT_GS = 2, OPT_FS = 4 };
+enum { OPT_REP = 1, OPT_GS = 2, OPT_FS = 4, OPT_SEQ = 8 };
 enum { ST_DONE = 0, ST_SEGV = 1, ST_FPE = 2, ST_ILL = 3, ST_BUS = 4, ST_BREAK = 5, ST_REFUSED = 6, ST_STEPS = 7 };
 
 /* What memory an opcode touches beside its ModRM operand. */
@@ -174,6 +179,8 @@ struct test {
     uint32_t form, seed;
     const uint8_t *code;
     unsigned len, window, opts, flags;
+    const uint8_t *parts;       /* of a sequence: the length of each instruction in the low 7 bits */
+    unsigned count;
     uint64_t regs[16];
     uint8_t zmm[16][64];
 };
@@ -199,7 +206,12 @@ static uint64_t splitmix(uint64_t *s)
     return z ^ (z >> 31);
 }
 
-static uint64_t window_of(unsigned which) { return which ? WINDOW_LOW : WINDOW_HIGH; }
+static uint64_t window_of(unsigned which)
+{
+    return which == 2 ? WINDOW_READONLY : which ? WINDOW_LOW : WINDOW_HIGH;
+}
+
+static uint8_t *readonly_behind;    /* the pages of the read-only window, where this program can write them */
 
 static void flush(void)
 {
@@ -261,6 +273,11 @@ static int next_case(void)
         if (off + len <= WINDOW_SIZE) memcpy(image + off, p, len);
         p += len;
     }
+    now.count = 0;
+    if (now.opts & OPT_SEQ) {
+        now.count = *p++;
+        now.parts = p;
+    }
     return 1;
 }
 
@@ -275,11 +292,10 @@ static int safe(uint64_t a, uint64_t n)
     return a >= (1ull << 47);              /* not canonical, or the kernel's half */
 }
 
-/* 0 if the case may run, else why not. */
-static int check(void)
+/* 0 if the instruction of len bytes at c, which lies at address at, may run from the state in now; else why not. */
+static int check(const uint8_t *c, unsigned len, uint64_t at)
 {
-    const uint8_t *c = now.code;
-    unsigned i = 0, len = now.len;
+    unsigned i = 0;
     int p66 = 0, p67 = 0, rep = 0, seg = 0, rex = 0, map = 0, vex = 0, w = 0, r = 0, x = 0, b = 0;
     if (len == 0 || len > 15) return 1;
     for (; i < len; i++) {
@@ -348,7 +364,7 @@ static int check(void)
                 else base = now.regs[bs], base_is_sp = bs == 4;
             } else if (mod == 0 && rm == 5) {
                 disp_size = 4;
-                base = CODE_AT + len;
+                base = at + len;
             } else {
                 base = now.regs[rm | b << 3];
                 base_is_sp = (rm | b << 3) == 4;
@@ -395,14 +411,15 @@ static int check(void)
         if (!safe(rsp - 16, 24)) return 3;
         break;
     case POPF: {
+        if (now.opts & OPT_SEQ) return 2;   /* the window is no longer what the case says it is */
         if (!safe(rsp, 8)) return 3;
-        uint64_t at = rsp - window_of(now.window);
-        if (at <= WINDOW_SIZE - 8) {
+        uint64_t in = rsp - window_of(now.window);
+        if (in <= WINDOW_SIZE - 8) {
             uint64_t v;
-            memcpy(&v, image + at, 8);
+            memcpy(&v, image + in, 8);
             /* alignment check, nested task and I/O level would change how the harness itself runs */
             if (v & ((1u << 18) | (1u << 14) | (3u << 12))) return 3;
-        } else if (at < WINDOW_SIZE || at > (uint64_t)-8) return 3;
+        } else if (in < WINDOW_SIZE || in > (uint64_t)-8) return 3;
         break;
     }
     case STR_SD:
@@ -477,9 +494,9 @@ static void load(ucontext_t *uc)
     present |= 1 | 2 | 4 | 0x40;
     memcpy(fp + 512, &present, 8);
 
-    memset((void *)CODE_AT, 0xCC, 32);
+    memset((void *)CODE_AT, 0xCC, 272);
     memcpy((void *)CODE_AT, now.code, now.len);
-    memcpy((void *)window_of(now.window), image, WINDOW_SIZE);
+    memcpy(now.window == 2 ? readonly_behind : (uint8_t *)window_of(now.window), image, WINDOW_SIZE);
 }
 
 static void record(int status, uint64_t rip, uint64_t fault, const ucontext_t *uc)
@@ -549,11 +566,35 @@ static void record(int status, uint64_t rip, uint64_t fault, const ucontext_t *u
     if (out_len > sizeof out - (1 << 16)) flush();
 }
 
+/* The check for the instruction of a sequence that starts at this address, from these registers. Why not, or 0. */
+static int check_part(uint64_t rip, const uint64_t regs[16], unsigned flags)
+{
+    unsigned offset = 0;
+    for (unsigned k = 0; k < now.count; k++) {
+        unsigned length = now.parts[k] & 0x7F;
+        if (CODE_AT + offset == rip) {
+            if (offset + length > now.len) return 1;
+            uint64_t kept[16];
+            unsigned kept_flags = now.flags;
+            memcpy(kept, now.regs, sizeof kept);
+            memcpy(now.regs, regs, sizeof kept);
+            now.flags = flags;
+            int why = check(now.code + offset, length, rip);
+            memcpy(now.regs, kept, sizeof kept);
+            now.flags = kept_flags;
+            return why;
+        }
+        offset += length;
+    }
+    return 5;                   /* into the middle of an instruction */
+}
+
 /* Loads the next runnable case into the context. Returns 0 when there is none left. */
 static int start_next(ucontext_t *uc)
 {
     while (next_case()) {
-        int why = check();
+        int why = (now.opts & OPT_SEQ) ? check_part(CODE_AT, now.regs, now.flags)
+                                       : check(now.code, now.len, CODE_AT);
         if (why) {
             record(ST_REFUSED, 0, (uint64_t)why, NULL);
             continue;
@@ -598,6 +639,22 @@ static void on_signal(int sig, siginfo_t *info, void *context)
             }
             status = ST_STEPS;
         }
+        if (status == ST_DONE && (now.opts & OPT_SEQ) && rip >= CODE_AT && rip < CODE_AT + now.len) {
+            const greg_t *g = uc->uc_mcontext.gregs;
+            uint64_t regs[16];
+            unsigned flags = 0;
+            for (int i = 0; i < 16; i++) regs[i] = (uint64_t)g[greg_of[i]];
+            for (int i = 0; i < 7; i++)
+                if ((uint64_t)g[REG_EFL] >> flag_bit[i] & 1) flags |= 1u << i;
+            int why = ++steps > SEQ_MAX ? 0 : check_part(rip, regs, flags);
+            if (steps > SEQ_MAX) status = ST_STEPS;
+            else if (why) status = ST_REFUSED, fault = (uint64_t)why;
+            else {
+                if (now.opts & OPT_GS) _writegsbase_u64(window_of(now.window));
+                if (now.opts & OPT_FS) _writefsbase_u64(window_of(now.window));
+                return;
+            }
+        }
         record(status, rip, fault, uc);
     }
     if (!start_next(uc)) {
@@ -622,6 +679,21 @@ static void map_at(uint64_t at, size_t size, int prot)
 {
     void *got = mmap((void *)at, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     must(got == (void *)at, "mmap at a fixed address");
+}
+
+/* A third window that a case cannot write: the same pages are mapped twice, and only the other view, which lies
+ * nowhere near what an instruction is allowed to reach, is writable. */
+static void map_readonly_window(void)
+{
+    int fd = (int)syscall(SYS_memfd_create, "window", 0);
+    must(fd >= 0 && ftruncate(fd, WINDOW_SIZE) == 0, "memory for the read-only window");
+    map_at(WINDOW_READONLY - GUARD, GUARD, PROT_NONE);
+    void *view = mmap((void *)WINDOW_READONLY, WINDOW_SIZE, PROT_READ, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
+    must(view == (void *)WINDOW_READONLY, "the read-only view");
+    map_at(WINDOW_READONLY + WINDOW_SIZE, GUARD, PROT_NONE);
+    readonly_behind = mmap(NULL, WINDOW_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    must(readonly_behind != MAP_FAILED, "the writable view");
+    close(fd);
 }
 
 static void sandbox(void)
@@ -666,6 +738,7 @@ int main(void)
         map_at(window_of(k), WINDOW_SIZE, PROT_READ | PROT_WRITE);
         map_at(window_of(k) + WINDOW_SIZE, GUARD, PROT_NONE);
     }
+    map_readonly_window();
     for (unsigned i = 0; i < WINDOW_SIZE / 8; i++) {
         uint64_t s = i, v = splitmix(&s);
         memcpy(background + 8 * i, &v, 8);

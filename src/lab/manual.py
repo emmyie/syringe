@@ -27,6 +27,8 @@ def undefined(op, meta, case, processor):
 
     processor is the result of the real processor; only its ZF is used, to tell whether a bit scan had a source of
     zero (ZF is defined there)."""
+    if op == "sequence":        # seq.py works out which flags can still be open at the end
+        return meta["open"], {}, 0
     op = meta.get("as", op)
     flags = ALWAYS.get(op, 0)
     regs, memory = {}, 0

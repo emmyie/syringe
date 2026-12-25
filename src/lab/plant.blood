@@ -5,6 +5,7 @@ namespace lab
 // would show, and says whether it found such a place: a plant that changed nothing proves nothing.
 
 const CF: u32 = 128
+const DF: u32 = 133
 const AF: u32 = 130
 const SF: u32 = 132
 const OF: u32 = 134
@@ -13,6 +14,8 @@ const RSP: u32 = 32
 struct Planter {
     f: core.Func
     block: core.BlockId
+    /// Where in the block the operations of the instruction to break begin.
+    from: u64 = 0
     changed: bool = false
 }
 
@@ -34,7 +37,10 @@ fn Planter.after(mut p: Planter, at: core.OpId, kind: core.Kind, bits: u16, move
     id
 }
 
-fn Planter.order(p: Planter) -> Vec<core.OpId> { p.f.blocks[p.block.index()].ops.clone() }
+fn Planter.order(p: Planter) -> Vec<core.OpId> {
+    let b = p.block.index()
+    [p.f.blocks[b].ops[i] for i in p.from..p.f.blocks[b].ops.len()]
+}
 
 /// Every operand that is old becomes new, but not in the operations from first_new on.
 fn Planter.replace(mut p: Planter, old: core.OpId, new: core.OpId, first_new: u64) {
@@ -393,6 +399,160 @@ fn halves_swapped(mut p: Planter) {
     }
 }
 
+/// An instruction reads registers and flags as they were when the run began, not as the ones before it left them.
+/// Nothing shows with one instruction alone.
+fn stale_read(mut p: Planter) {
+    let b = p.block.index()
+    let early: Vec<core.OpId> = []
+    let rest: Vec<core.OpId> = []
+    for k in 0..p.f.blocks[b].ops.len() {
+        let id = p.f.blocks[b].ops[k]
+        if k >= p.from && p.f.ops[id.index()].kind is .Get { .. } { early.push(id) } else { rest.push(id) }
+    }
+    if early.len() == 0 || p.from == 0 { return }
+    for id in rest { early.push(id) }
+    p.f.blocks[b].ops = early
+    p.changed = true
+}
+
+fn Planter.is_block_move(p: Planter, id: core.OpId) -> bool {
+    p.f.ops[id.index()].kind is .FillMemory | .CopyMemory { .. }
+}
+
+/// A repeated move or store goes forward whatever the direction flag says.
+fn always_forward(mut p: Planter) {
+    for id in p.order() {
+        if !p.is_block_move(id) { continue }
+        let zero = p.after(p.arg(id, 2), core.Kind.Const { value: 0 }, 1, [])
+        p.set_arg(id, 3, zero)
+    }
+}
+
+/// A repeated move or store does one element more than it is told to.
+fn one_more(mut p: Planter) {
+    for id in p.order() {
+        if !p.is_block_move(id) { continue }
+        let count = p.arg(id, 2)
+        let one = p.after(p.arg(id, 3), core.Kind.Const { value: 1 }, 64, [])
+        let more = p.after(one, core.Kind.Binary { op: .Add }, 64, [count, one])
+        p.set_arg(id, 2, more)
+    }
+}
+
+/// A repeated move copies elements half as wide as it should.
+fn narrow_copy(mut p: Planter) {
+    for id in p.order() {
+        match p.f.ops[id.index()].kind {
+            .CopyMemory { bits } => { if bits > 8 { p.set_kind(id, core.Kind.CopyMemory { bits: bits / 2 }) } }
+            _ => {},
+        }
+    }
+}
+
+/// After a string instruction the addresses have gone forward although the direction flag is set.
+fn addresses_forward(mut p: Planter) {
+    let moved = false
+    for id in p.order() {
+        if p.is_block_move(id) || p.f.ops[id.index()].kind is .Store { .. } { moved = true; continue }
+        if moved && p.is_get(id, DF) { p.set_kind(id, core.Kind.Const { value: 0 }) }
+    }
+}
+
+/// An atomic step does another operation than the instruction's.
+fn atomic_kind(mut p: Planter) {
+    for id in p.order() {
+        match p.f.ops[id.index()].kind {
+            .Atomic { space, op } => {
+                if op == .Add { p.set_kind(id, core.Kind.Atomic { space, op: .Subtract }) }
+                if op == .And { p.set_kind(id, core.Kind.Atomic { space, op: .Or }) }
+            }
+            _ => {},
+        }
+    }
+}
+
+/// xchg and xadd leave their register as it was: what was in memory does not arrive.
+fn nothing_returned(mut p: Planter) {
+    for id in p.order() {
+        if !(p.f.ops[id.index()].kind is .Put { .. }) { continue }
+        let mut_value = p.arg(id, 0)
+        let atomic = match p.f.ops[mut_value.index()].kind {
+            .ZeroExtend => p.arg(mut_value, 0),
+            _ => mut_value,
+        }
+        if !(p.f.ops[atomic.index()].kind is .Atomic { .. }) { continue }
+        if atomic == mut_value {
+            p.set_arg(id, 0, p.arg(atomic, 1))
+        } else {
+            p.set_arg(mut_value, 0, p.arg(atomic, 1))
+        }
+    }
+}
+
+/// cmpxchg compares with the new value and stores the old expectation.
+fn exchange_swapped(mut p: Planter) {
+    for id in p.order() {
+        if !(p.f.ops[id.index()].kind is .CompareExchange { .. }) { continue }
+        let (expected, new) = (p.arg(id, 1), p.arg(id, 2))
+        p.set_arg(id, 1, new)
+        p.set_arg(id, 2, expected)
+    }
+}
+
+/// cmpxchg writes the accumulator also when the values were equal, which clears its upper half.
+fn accumulator_written(mut p: Planter) {
+    for id in p.order() {
+        let Some(_) = quad_put(p.f.ops[id.index()].kind) else { continue }
+        let v = p.arg(id, 0)
+        if p.f.ops[v.index()].kind is .Select && p.f.ops[p.arg(v, 2).index()].kind is .ZeroExtend {
+            p.set_arg(id, 0, p.arg(v, 2))
+        }
+    }
+}
+
+/// A register is written before the store that may fault, so a fault leaves it changed.
+fn early_write(mut p: Planter) {
+    let b = p.block.index()
+    let access: Option<core.OpId> = .None
+    let before: Vec<core.OpId> = []
+    for id in p.order() {
+        if access is .None {
+            match p.f.ops[id.index()].kind {
+                .Store { .. } => access = .Some(id),
+                .Atomic { .. } => access = .Some(id),
+                .CompareExchange { .. } => access = .Some(id),
+                _ => before.push(id),
+            }
+            continue
+        }
+        let Some(at) = access else { continue }
+        if !(p.f.ops[id.index()].kind is .Put { .. }) || !before.contains(p.arg(id, 0)) { continue }
+        let order: Vec<core.OpId> = []
+        for o in p.f.blocks[b].ops {
+            if o == id { continue }
+            if o == at { order.push(id) }
+            order.push(o)
+        }
+        p.f.blocks[b].ops = order
+        p.changed = true
+        return
+    }
+}
+
+/// The upper half of a vector register is lost on writing it.
+fn vector_upper(mut p: Planter) {
+    for id in p.order() {
+        match p.f.ops[id.index()].kind {
+            .Put { loc } => { if loc.bits != 128 { continue } }
+            _ => continue,
+        }
+        let v = p.arg(id, 0)
+        let low = p.after(v, core.Kind.Extract { from: 0 }, 64, [v])
+        let wide = p.after(low, core.Kind.ZeroExtend, 128, [low])
+        p.set_arg(id, 0, wide)
+    }
+}
+
 /// Plant the named fault. False if there is no such plant.
 fn apply(name: str, mut p: Planter) -> bool {
     match name {
@@ -420,6 +580,17 @@ fn apply(name: str, mut p: Planter) -> bool {
         "lost-load" => lost_load(mut p),
         "index-scale" => index_scale(mut p),
         "halves" => halves_swapped(mut p),
+        "stale-read" => stale_read(mut p),
+        "copy-direction" => always_forward(mut p),
+        "copy-count" => one_more(mut p),
+        "copy-width" => narrow_copy(mut p),
+        "address-direction" => addresses_forward(mut p),
+        "atomic-kind" => atomic_kind(mut p),
+        "atomic-result" => nothing_returned(mut p),
+        "exchange-swapped" => exchange_swapped(mut p),
+        "accumulator" => accumulator_written(mut p),
+        "early-write" => early_write(mut p),
+        "vector-upper" => vector_upper(mut p),
         _ => return false,
     }
     true

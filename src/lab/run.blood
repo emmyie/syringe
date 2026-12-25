@@ -56,7 +56,7 @@ fn decided(f: core.Func, ones: bool) -> core.Func {
 /// The window of one case as a program's memory: once where it lies, and again for a segment register that points
 /// at it.
 fn window(c: Case, bytes: Vec<u8>) -> core.Image {
-    let access = core.Access { read: true, write: true }
+    let access = core.Access { read: true, write: c.window != READONLY }
     let segments: Vec<core.Segment> = []
     segments.push(core.Segment { start: core.Addr.at(c.base()), size: WINDOW_SIZE, bytes: bytes.clone(), access })
     if (c.options & OPT_FS) != 0 {
@@ -107,7 +107,13 @@ fn finish(mut m: core.Machine, f: core.Func, mut r: Run) -> Option<u64> {
                 }
             }
             .Intrinsic { .. } => { r.status = STOPPED; r.reason = "an intrinsic"; break },
-            .Fault { fault, .. } => { fault_of(fault, mut r); break },
+            .Fault { op, fault } => {
+                fault_of(fault, mut r)
+                // which instruction of a sequence it was
+                let from = f.sources[f.ops[op.index()].source.index()]
+                if from.len() != 0 { r.rip = from[0].offset }
+                break
+            }
             .Returned { .. } => { r.status = STOPPED; r.reason = "returned from inside the block"; break },
             .Jumped { .. } => { r.status = STOPPED; r.reason = "jumped from inside the block"; break },
             .OutOfFuel => { r.status = STOPPED; r.reason = "out of fuel"; break },
@@ -135,7 +141,11 @@ fn transfer(mut m: core.Machine, f: core.Func, c: Case, lifted: core.Lifted, tar
                 .Some(to) => {
                     r.rip = to
                     let top = m.register(sp).low().wrapping_sub(8)
-                    if m.write(core.Addr.at(top), core.Bits.from_u64(next, 64)) {
+                    // nothing is pushed for a target that the processor refuses
+                    if !canonical(to) {
+                        refuse_target(mut r)
+                    } else if c.window != READONLY && m.write(core.Addr.at(top), core.Bits.from_u64(next, 64)) {
+                        // Machine.write writes read-only memory too, as the outside world does
                         m.set_register(sp, core.Bits.from_u64(top, 64))
                     } else {
                         r.status = SEGV
@@ -149,7 +159,9 @@ fn transfer(mut m: core.Machine, f: core.Func, c: Case, lifted: core.Lifted, tar
             match m.read(core.Addr.at(c.regs[4]), 8) {
                 .Some(to) => {
                     r.rip = to.low()
-                    m.set_register(sp, core.Bits.from_u64(m.register(sp).low().wrapping_add(8), 64))
+                    if canonical(r.rip) {
+                        m.set_register(sp, core.Bits.from_u64(m.register(sp).low().wrapping_add(8), 64))
+                    }
                 }
                 .None => { r.status = SEGV; r.fault = c.regs[4] }
             }
@@ -157,12 +169,17 @@ fn transfer(mut m: core.Machine, f: core.Func, c: Case, lifted: core.Lifted, tar
         .Stop => r.rip = next,
         .Unsupported { .. } => { r.status = STOPPED; r.reason = "unsupported" },
     }
-    // A processor refuses to go to an address whose upper bits do not repeat bit 47. The ir says where the program
-    // goes, not that nothing can be fetched there, so this is the judge's part.
-    if r.status == DONE && (r.rip >> 47) != 0 && (r.rip >> 47) != 0x1ffff {
-        r.status = SEGV
-        r.fault = r.rip
-    }
+    if r.status == DONE && !canonical(r.rip) { refuse_target(mut r) }
+}
+
+/// A processor refuses to go to an address whose upper bits do not repeat bit 47. The ir says where the program goes,
+/// not that nothing can be fetched there, so this is the judge's part.
+fn canonical(at: u64) -> bool { (at >> 47) == 0 || (at >> 47) == 0x1ffff }
+
+fn refuse_target(mut r: Run) {
+    r.status = SEGV
+    r.fault = r.rip
+    r.rip = CODE_AT
 }
 
 /// Where a changed byte lies in the window, or 0xffff, where no processor writes, if it is outside.
@@ -175,8 +192,8 @@ fn one_run(mut m: core.Machine, f: core.Func, c: Case, lifted: core.Lifted, seed
     start(mut m, c, seed)
     let r = Run {}
     let target = finish(mut m, f, mut r)
-    if r.status == DONE { transfer(mut m, f, c, lifted, target, mut r) }
-    if r.status != DONE { return r }
+    if r.status == DONE { r.rip = 0; transfer(mut m, f, c, lifted, target, mut r) }
+    // Also after a fault: what is there then is compared too.
     for n in 0..16u64 { r.regs[n] = m.register(register_loc(n)).low() }
     for i in 0..7u64 { if m.register(flag_loc(i)).low() != 0 { r.flags = r.flags | (1u64 << i).to_u8() } }
     for n in 0..16u64 {
@@ -195,7 +212,7 @@ fn byte_at(r: Run, at: u16, otherwise: u8) -> u8 {
 
 /// Every bit in which other differs from base is open.
 fn widen(mut a: Answer, base: Run, other: Run, image: Vec<u8>) {
-    if base.status != other.status || base.rip != other.rip {
+    if base.status != other.status || (base.status == DONE && base.rip != other.rip) {
         a.status = BAD_IR
         a.reason = "whether it faults, or where it goes, depends on Undefined"
         return
@@ -226,9 +243,8 @@ fn widen(mut a: Answer, base: Run, other: Run, image: Vec<u8>) {
 fn answer_of(c: Case, run: Run) -> Answer {
     let a = Answer { status: run.status, reason: run.reason.clone(), rip: run.rip }
     if run.status != DONE {
-        a.rip = CODE_AT
+        a.rip = if run.rip == 0 { CODE_AT } else { run.rip }
         a.fault = run.fault
-        return a
     }
     a.regs = run.regs
     a.flags = run.flags
