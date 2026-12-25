@@ -123,6 +123,13 @@ class Deps(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("v1.10.0 is out", out)
 
+    def test_pin_that_could_never_be_updated_is_reported_at_once(self):
+        self.write(asset=r"source\.tar\.gz")
+        self.releases = [release("v1.9.0")]
+        code, out = self.run_it(deps.check, False)
+        self.assertEqual(code, 2)
+        self.assertIn("github-tags", out)
+
     def test_good_update_is_pinned_with_its_real_hash(self):
         sha = hashlib.sha256(GOOD).hexdigest()
         self.releases = [release("v2.0.0", digest="sha256:" + sha), release("v1.9.0")]
