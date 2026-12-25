@@ -16,43 +16,109 @@ fn several_guesses(f: core.Func) -> bool {
     false
 }
 
-/// The function with its lists of variable arguments prepared as x86-64 has them, for the interpreter. The registers are
-/// saved below everything else in the frame: nobody but the callees looks there, and those are not run.
-fn written_out(im: core.Image, g: core.Func) -> core.Func {
+/// The function with its operations on lists of variable arguments written out as they are on x86-64, so that the
+/// interpreter can run it: the registers are saved at the start, at the offset area, and the four fields are stored and
+/// moved on.
+fn written_out(im: core.Image, g: core.Func, area: i64) -> core.Func {
     let f = g.clone()
     let Some(s) = g.signature else { return f }
+    if f.intrinsics.len() == 0 { return f }
     let integers = s.params.filter({ p => im.abi.integer_args.any({ l => p.place == (core.Place.Register { loc: l }) }) }).len()
-    let low: i64 = 0
-    for x in g.slots { low = std.num.min(low, x.offset) }
-    let fields = [
-        (0u64, core.Kind.Const { value: 8 * integers }, 32u16), (4u64, core.Kind.Const { value: 48 + 16 * (s.params.len() - integers) }, 32u16),
-        (8u64, core.Kind.Frame { offset: 8 }, 64u16), (16u64, core.Kind.Frame { offset: low - 256 }, 64u16),
-    ]
+    let floats = s.params.len() - integers
+    let fetched: Map<u32, core.OpId> = Map.new<u32, core.OpId>()
     for b in 0..f.blocks.len() {
         let old = f.blocks[b].ops.clone()
-        let out: Vec<core.OpId> = []
+        let out = Speller { block: b, ops: [] }
+        if b == 0 {
+            for k in 0..14u64 {
+                let place = out.add(mut f, .Frame { offset: area + (if k < 6 { 8 * k } else { 48 + 16 * (k - 6) }).to_i64() }, 64, [])
+                let loc = if k < 6 { im.abi.integer_args[k] } else { core.Loc { offset: im.abi.float_args[k - 6].offset, bits: 128 } }
+                let v = out.add(mut f, .Entry { loc }, loc.bits, [])
+                let _ = out.add(mut f, .Store { space: 0 }, 0, [place, v])
+            }
+        }
         for id in old {
-            let start = if f.ops[id.index()].kind is .Intrinsic { index } { f.intrinsics[index.to_u64()].name == ssa.START_LIST } else { false }
-            if !start {
-                out.push(id)
+            if f.ops[id.index()].kind is .After { .. } {
+                if fetched.lookup(f.ops[id.index()].args[0].raw) is .Some(v) {
+                    // Another name for what was loaded.
+                    f.ops[id.index()].kind = .Binary { op: .Or }
+                    f.ops[id.index()].args = [v, v]
+                }
+            }
+            let .Intrinsic { index } = f.ops[id.index()].kind else {
+                out.ops.push(id)
                 continue
             }
             let list = f.ops[id.index()].args[0]
-            for (at, kind, bits) in fields {
-                let first = f.ops.len()
-                let parts = [(core.Kind.Const { value: at }, 64u16), (core.Kind.Binary { op: .Add }, 64u16), (kind, bits), (core.Kind.Store { space: 0 }, 0u16)]
-                for k in 0..4u64 {
-                    let args: Vec<core.OpId> = if k == 1 { [list, core.OpId.of(first)] } else if k == 3 { [core.OpId.of(first + 1), core.OpId.of(first + 2)] } else { [] }
-                    f.ops.push(core.Op { kind: parts[k].0, bits: parts[k].1, args, block: core.BlockId.of(b), source: core.NO_SOURCE })
-                    out.push(core.OpId.of(first + k))
-                }
+            let n = index.to_u64()
+            if f.intrinsics[n].name == ssa.START_LIST {
+                out.set(mut f, list, 0, .Const { value: 8 * integers }, 32)
+                out.set(mut f, list, 4, .Const { value: 48 + 16 * floats }, 32)
+                out.set(mut f, list, 8, .Frame { offset: 8 }, 64)
+                out.set(mut f, list, 16, .Frame { offset: area }, 64)
+            } else {
+                let float = f.intrinsics[n].writes[0].offset == im.abi.float_results[0].offset
+                fetched.insert(id.raw, out.fetch(mut f, list, float, f.intrinsics[n].writes[0].bits))
             }
             f.ops[id.index()].kind = .Dead
             f.ops[id.index()].args.clear()
         }
-        f.blocks[b].ops = move out
+        f.blocks[b].ops = std.mem.take(mut out.ops)
     }
     f
+}
+
+/// Operations of one block on their way.
+struct Speller { block: u64, ops: Vec<core.OpId> }
+
+fn Speller.add(mut w: Speller, mut f: core.Func, kind: core.Kind, bits: u16, args: Vec<core.OpId>) -> core.OpId {
+    let id = core.OpId.of(f.ops.len())
+    f.ops.push(core.Op { kind, bits, args: args.clone(), block: core.BlockId.of(w.block), source: core.NO_SOURCE })
+    w.ops.push(id)
+    id
+}
+
+fn Speller.number(mut w: Speller, mut f: core.Func, value: u64, bits: u16) -> core.OpId { w.add(mut f, .Const { value }, bits, []) }
+
+/// The address of a field.
+fn Speller.field(mut w: Speller, mut f: core.Func, list: core.OpId, at: u64) -> core.OpId {
+    let away = w.number(mut f, at, 64)
+    w.add(mut f, .Binary { op: .Add }, 64, [list, away])
+}
+
+fn Speller.set(mut w: Speller, mut f: core.Func, list: core.OpId, at: u64, kind: core.Kind, bits: u16) {
+    let place = w.field(mut f, list, at)
+    let v = w.add(mut f, kind, bits, [])
+    let _ = w.add(mut f, .Store { space: 0 }, 0, [place, v])
+}
+
+/// What va_arg does, without a branch.
+fn Speller.fetch(mut w: Speller, mut f: core.Func, list: core.OpId, float: bool, bits: u16) -> core.OpId {
+    let (at, end, step) = if float { (4u64, 176u64, 16u64) } else { (0u64, 48u64, 8u64) }
+    let (count_at, stack_at, area_at) = (w.field(mut f, list, at), w.field(mut f, list, 8), w.field(mut f, list, 16))
+    let count = w.add(mut f, .Load { space: 0 }, 32, [count_at])
+    let stack = w.add(mut f, .Load { space: 0 }, 64, [stack_at])
+    let area = w.add(mut f, .Load { space: 0 }, 64, [area_at])
+    let most = w.number(mut f, end, 32)
+    let saved = w.add(mut f, .Compare { op: .LessUnsigned }, 1, [count, most])
+    let wide = w.add(mut f, .ZeroExtend, 64, [count])
+    let there = w.add(mut f, .Binary { op: .Add }, 64, [area, wide])
+    let place = w.add(mut f, .Select, 64, [saved, there, stack])
+    let (a, b) = (w.number(mut f, step, 32), w.number(mut f, 8, 64))
+    let more = w.add(mut f, .Binary { op: .Add }, 32, [count, a])
+    let above = w.add(mut f, .Binary { op: .Add }, 64, [stack, b])
+    let next = w.add(mut f, .Select, 32, [saved, more, count])
+    let top = w.add(mut f, .Select, 64, [saved, stack, above])
+    let _ = w.add(mut f, .Store { space: 0 }, 0, [count_at, next])
+    let _ = w.add(mut f, .Store { space: 0 }, 0, [stack_at, top])
+    w.add(mut f, .Load { space: 0 }, bits, [place])
+}
+
+/// Below everything else in the frame: nobody but the callees looks there, and those are not run.
+fn below_all(g: core.Func) -> i64 {
+    let low: i64 = 0
+    for x in g.slots { low = std.num.min(low, x.offset) }
+    low - 512
 }
 
 fn look_at(path: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, core.Cpu } {
@@ -71,7 +137,7 @@ fn look_at(path: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, core.Cpu } {
             let after = before.clone()
             ssa.convert(im, mut after, known, .None)?
             let bad = core.verify(after, im.arch)
-            let c = core.compare(before, written_out(im, after), im.arch, 12, x.at.offset)
+            let c = core.compare(before, written_out(im, after, below_all(after)), im.arch, 12, x.at.offset)
             for w in after.warnings { std.sys.Stdio.eprintln("  warns ${w.text}") }
             if bad.len() > 0 { "BAD ${bad[0]}" } else if c.difference != "" {
                 // Before, the run goes on behind a call that never returns, because nothing tells it so.

@@ -1,0 +1,76 @@
+namespace ssa
+
+/// The signature of a function of the program at 0x9000 that takes this many whole numbers for sure, and maybe more, and
+/// one at 0x8000 that takes and gives nothing.
+fn maybe_more(count: u64) -> core.Known {
+    let im = test_image()
+    let params = [core.Carrier { place: .Register { loc: im.abi.integer_args[k] }, bits: 64 } for k in 0..count]
+    let plain = core.Signature { params: [], result: .None, variadic: false, stops: false, kept: [], origin: .Inferred }
+    core.Known { functions: [
+        core.KnownFunction { at: core.Addr.at(0x8000), name: "g", signature: .Some(plain.clone()) },
+        core.KnownFunction { at: core.Addr.at(0x9000), name: "f", signature: .Some(core.Signature { params, more: true, ..plain }) },
+    ] }
+}
+
+test "a function with a jump that nobody can follow tells what it takes at least" {
+    // rsi is kept for later, rdx is not touched, and rcx only holds something of the function's own on one of two ways.
+    let f = read_func(r#"func 0x1000 machine
+b0:
+  v0:64 = get rsi
+  put rbx v0
+  v1:32 = get edi
+  v2:32 = const 3
+  v3:1 = eq v1 v2
+  branch v3 b1 b2
+b1: preds b0
+  v4:64 = const 7
+  put rcx v4
+  jump b2
+b2: preds b0 b1
+  v5:64 = zext v1
+  v6:64 = const 0x600000
+  v7:64 = add v5 v6
+  v8:64 = load v7
+  jumpto v8
+"#)
+    let s = summarise(test_image(), f, core.Known.none())?
+    let places = [if p.place is .Register { loc } { loc.offset } else { 0 } for p in s.params]
+    assert places == [reg("rdi").offset, reg("rsi").offset]
+    assert s.more && !s.stops && s.kept.len() == 0
+    assert s.result == .Some(core.Carrier { place: .Register { loc: reg("rax") }, bits: 64 })
+    // Its code is still refused.
+    assert converted(test_image(), f, core.Known.none()) is .Err(_)
+}
+
+test "a function that is known as a whole takes nothing more" {
+    let f = read_func("func 0x1000 machine\nb0:\n  v0:64 = get rdi\n  put rax v0\n  return\n")
+    assert !summarise(test_image(), f, core.Known.none())?.more
+}
+
+const KEEPS: str = "keeps(rbx, rsp, rbp, r12, r13, r14, r15)"
+
+/// How many arguments the last call of a function gets, and whether that is said to be a guess.
+fn handed_over(text: str, known: core.Known) -> (u64, bool) needs { std.test.Asserts } {
+    let g = must_convert(test_image(), read_func(text), known)
+    let Some(s) = g.calls[g.calls.len() - 1].signature else { return (99, false) }
+    (s.params.len(), g.warnings.any { w => w.text == "what f takes is a guess" })
+}
+
+test "whoever calls a function that may take more hands over what is sure and what seems to be meant" {
+    // rsi is only passed on.
+    let passes = "func 0x1000 machine\nb0:\n  v0:64 = const 3\n  put rdi v0\n  call 0x9000 $KEEPS\n  return\n"
+    assert handed_over(passes, maybe_more(2)) == (2, true)
+    // Without that knowledge it is lost.
+    assert handed_over(passes, core.Known.none()) == (1, false)
+    let sets = "func 0x1000 machine\nb0:\n  v0:64 = const 3\n  put rdx v0\n  call 0x9000 $KEEPS\n  return\n"
+    assert handed_over(sets, maybe_more(2)) == (3, true)
+}
+
+test "nothing more is handed over for sure if an earlier call destroyed the next places" {
+    let set = "  v0:64 = const 3\n  put rdi v0\n"
+    let text = "func 0x1000 machine\nb0:\n  call 0x8000 $KEEPS\n$set  call 0x9000 $KEEPS\n  return\n"
+    assert handed_over(text, maybe_more(1)) == (1, false)
+    // On one of two ways it is still what the caller gave.
+    let one = "func 0x1000 machine\nb0:\n  v1:32 = get edi\n  v2:32 = const 3\n  v3:1 = eq v1 v2\n  branch v3 b1 b2\nb1: preds b0\n  call 0x8000 $KEEPS\n  jump b2\nb2: preds b0 b1\n$set  call 0x9000 $KEEPS\n  return\n"
+    assert handed_over(one, maybe_more(1)) == (1, true)
+}

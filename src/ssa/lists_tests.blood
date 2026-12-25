@@ -1,46 +1,101 @@
 namespace ssa
 
-/// The function with its va_start written out as it is on x86-64, so that the interpreter can run it: the registers are
-/// saved at the start, at the same place as in the original, and the four fields are stored. area is the offset of the
-/// saved registers.
+/// The function with its operations on lists of variable arguments written out as they are on x86-64, so that the
+/// interpreter can run it: the registers are saved at the start, at the offset area, and the four fields are stored and
+/// moved on.
 fn written_out(im: core.Image, g: core.Func, area: i64) -> core.Func {
     let f = g.clone()
     let Some(s) = g.signature else { return f }
+    if f.intrinsics.len() == 0 { return f }
     let integers = s.params.filter({ p => im.abi.integer_args.any({ l => p.place == (core.Place.Register { loc: l }) }) }).len()
     let floats = s.params.len() - integers
-    let count = im.abi.integer_args.len()
-    let saved: Vec<core.OpId> = []
-    let entry = core.BlockId { raw: 0 }
-    for k in integers..count {
-        saved.push(loose(mut f, entry, core.NO_SOURCE, .Frame { offset: area + 8 * k.to_i64() }, 64, []))
-        saved.push(loose(mut f, entry, core.NO_SOURCE, .Entry { loc: im.abi.integer_args[k] }, 64, []))
-        saved.push(loose(mut f, entry, core.NO_SOURCE, .Store { space: 0 }, 0, [saved[saved.len() - 2], saved[saved.len() - 1]]))
-    }
+    let fetched: Map<u32, core.OpId> = Map.new<u32, core.OpId>()
     for b in 0..f.blocks.len() {
         let old = f.blocks[b].ops.clone()
-        let out: Vec<core.OpId> = if b == 0 { saved.clone() } else { [] }
+        let out = Speller { block: b, ops: [] }
+        if b == 0 {
+            for k in 0..14u64 {
+                let place = out.add(mut f, .Frame { offset: area + (if k < 6 { 8 * k } else { 48 + 16 * (k - 6) }).to_i64() }, 64, [])
+                let loc = if k < 6 { im.abi.integer_args[k] } else { core.Loc { offset: im.abi.float_args[k - 6].offset, bits: 128 } }
+                let v = out.add(mut f, .Entry { loc }, loc.bits, [])
+                let _ = out.add(mut f, .Store { space: 0 }, 0, [place, v])
+            }
+        }
         for id in old {
-            if !(f.ops[id.index()].kind is .Intrinsic { .. }) {
-                out.push(id)
+            if f.ops[id.index()].kind is .After { .. } {
+                if fetched.lookup(f.ops[id.index()].args[0].raw) is .Some(v) {
+                    // Another name for what was loaded.
+                    f.ops[id.index()].kind = .Binary { op: .Or }
+                    f.ops[id.index()].args = [v, v]
+                }
+            }
+            let .Intrinsic { index } = f.ops[id.index()].kind else {
+                out.ops.push(id)
                 continue
             }
             let list = f.ops[id.index()].args[0]
-            let block = core.BlockId.of(b)
-            for (at, kind, bits) in [
-                (0i64, core.Kind.Const { value: 8 * integers }, 32u16), (4i64, core.Kind.Const { value: 48 + 16 * floats }, 32u16),
-                (LIST_STACK, core.Kind.Frame { offset: 8 }, 64u16), (LIST_AREA, core.Kind.Frame { offset: area }, 64u16),
-            ] {
-                let away = loose(mut f, block, core.NO_SOURCE, .Const { value: at.to_u64() }, 64, [])
-                let place = loose(mut f, block, core.NO_SOURCE, .Binary { op: .Add }, 64, [list, away])
-                let v = loose(mut f, block, core.NO_SOURCE, kind, bits, [])
-                let store = loose(mut f, block, core.NO_SOURCE, .Store { space: 0 }, 0, [place, v])
-                for x in [away, place, v, store] { out.push(x) }
+            let n = index.to_u64()
+            if f.intrinsics[n].name == START_LIST {
+                out.set(mut f, list, 0, .Const { value: 8 * integers }, 32)
+                out.set(mut f, list, 4, .Const { value: 48 + 16 * floats }, 32)
+                out.set(mut f, list, 8, .Frame { offset: 8 }, 64)
+                out.set(mut f, list, 16, .Frame { offset: area }, 64)
+            } else {
+                let float = f.intrinsics[n].writes[0].offset == im.abi.float_results[0].offset
+                fetched.insert(id.raw, out.fetch(mut f, list, float, f.intrinsics[n].writes[0].bits))
             }
-            kill(mut f, id)
+            f.ops[id.index()].kind = .Dead
+            f.ops[id.index()].args.clear()
         }
-        f.blocks[b].ops = move out
+        f.blocks[b].ops = std.mem.take(mut out.ops)
     }
     f
+}
+
+/// Operations of one block on their way.
+struct Speller { block: u64, ops: Vec<core.OpId> }
+
+fn Speller.add(mut w: Speller, mut f: core.Func, kind: core.Kind, bits: u16, args: Vec<core.OpId>) -> core.OpId {
+    let id = core.OpId.of(f.ops.len())
+    f.ops.push(core.Op { kind, bits, args: args.clone(), block: core.BlockId.of(w.block), source: core.NO_SOURCE })
+    w.ops.push(id)
+    id
+}
+
+fn Speller.number(mut w: Speller, mut f: core.Func, value: u64, bits: u16) -> core.OpId { w.add(mut f, .Const { value }, bits, []) }
+
+/// The address of a field.
+fn Speller.field(mut w: Speller, mut f: core.Func, list: core.OpId, at: u64) -> core.OpId {
+    let away = w.number(mut f, at, 64)
+    w.add(mut f, .Binary { op: .Add }, 64, [list, away])
+}
+
+fn Speller.set(mut w: Speller, mut f: core.Func, list: core.OpId, at: u64, kind: core.Kind, bits: u16) {
+    let place = w.field(mut f, list, at)
+    let v = w.add(mut f, kind, bits, [])
+    let _ = w.add(mut f, .Store { space: 0 }, 0, [place, v])
+}
+
+/// What va_arg does, without a branch.
+fn Speller.fetch(mut w: Speller, mut f: core.Func, list: core.OpId, float: bool, bits: u16) -> core.OpId {
+    let (at, end, step) = if float { (4u64, 176u64, 16u64) } else { (0u64, 48u64, 8u64) }
+    let (count_at, stack_at, area_at) = (w.field(mut f, list, at), w.field(mut f, list, 8), w.field(mut f, list, 16))
+    let count = w.add(mut f, .Load { space: 0 }, 32, [count_at])
+    let stack = w.add(mut f, .Load { space: 0 }, 64, [stack_at])
+    let area = w.add(mut f, .Load { space: 0 }, 64, [area_at])
+    let most = w.number(mut f, end, 32)
+    let saved = w.add(mut f, .Compare { op: .LessUnsigned }, 1, [count, most])
+    let wide = w.add(mut f, .ZeroExtend, 64, [count])
+    let there = w.add(mut f, .Binary { op: .Add }, 64, [area, wide])
+    let place = w.add(mut f, .Select, 64, [saved, there, stack])
+    let (a, b) = (w.number(mut f, step, 32), w.number(mut f, 8, 64))
+    let more = w.add(mut f, .Binary { op: .Add }, 32, [count, a])
+    let above = w.add(mut f, .Binary { op: .Add }, 64, [stack, b])
+    let next = w.add(mut f, .Select, 32, [saved, more, count])
+    let top = w.add(mut f, .Select, 64, [saved, stack, above])
+    let _ = w.add(mut f, .Store { space: 0 }, 0, [count_at, next])
+    let _ = w.add(mut f, .Store { space: 0 }, 0, [stack_at, top])
+    w.add(mut f, .Load { space: 0 }, bits, [place])
 }
 
 /// What GCC and Clang make of "int f(FIXED, ...) { va_list l; va_start(l, last); return vfprintf(..., l); }".
@@ -190,4 +245,72 @@ test "a buffer next to the list is another variable" {
     let g = must_convert(im, f, takes_three())
     assert g.slots.len() == 2 && g.slots[0] == (core.Slot { offset: -368, size: 24 }) && g.slots[1].offset == -344
     assert trouble_between(im, f, written_out(im, g, -184), [(-368, 24), (-344, 160)], 30, 25) == ""
+}
+
+/// "long f(int a, ...)" that takes its second and third argument from fixed places, as a wrapper of fcntl does.
+const FIXED_PLACES: str = r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const -88
+  v2:64 = add v0 v1
+  put rsp v2
+  v4:64 = const 40
+  v5:64 = add v2 v4
+  v6:64 = get rsi
+  store v5 v6
+  v8:64 = const 48
+  v9:64 = add v2 v8
+  v10:64 = get rdx
+  store v9 v10
+  v12:64 = const 56
+  v13:64 = add v2 v12
+  v14:64 = get rcx
+  store v13 v14
+  v16:64 = const 64
+  v17:64 = add v2 v16
+  v18:64 = get r8
+  store v17 v18
+  v20:64 = const 72
+  v21:64 = add v2 v20
+  v22:64 = get r9
+  store v21 v22
+  v24:32 = const 8
+  store v2 v24
+  v26:64 = const 8
+  v27:64 = add v2 v26
+  v28:64 = add v0 v26
+  store v27 v28
+  v30:64 = const 16
+  v31:64 = add v2 v30
+  v32:64 = const 32
+  v33:64 = add v2 v32
+  store v31 v33
+  v35:32 = get edi
+  v36:32 = const 0
+  v37:1 = eq v35 v36
+  branch v37 b1 b2
+b1:
+  v39:32 = load v5
+  v40:64 = sext v39
+  put rax v40
+  put rsp v0
+  return
+b2:
+  v44:64 = load v9
+  put rax v44
+  put rsp v0
+  return
+"#
+
+test "arguments at fixed places are fetched at the start" {
+    let im = test_image()
+    let f = read_func(FIXED_PLACES)
+    let g = must_convert(im, f, core.Known.none())
+    let Some(s) = g.signature else { std.test.fail_msg("no signature"); return }
+    assert s.variadic && s.params.len() == 1 && g.warnings.len() == 0
+    assert [n.name.clone() for n in g.intrinsics] == [START_LIST, FETCH, FETCH]
+    assert [n.writes[0].bits for n in g.intrinsics if n.writes.len() > 0] == [32, 64]
+    assert !g.blocks.any({ b => b.ops.any({ id => g.ops[id.index()].kind is .Entry { .. } }) })
+    let bad = trouble_between(im, f, written_out(im, g, -1000), [], 30, 25)
+    if bad != "" { std.test.fail_msg("$bad\n${core.show(g, im.arch)}") }
 }

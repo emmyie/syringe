@@ -366,12 +366,18 @@ priv struct Doubts { never: Vec<(i64, i64)>, later: Vec<Vec<(i64, i64)>> }
 priv const ROUNDS: u64 = 5
 priv const ATTEMPTS: u64 = 12
 
-/// Turn as much of the frame into values as can be shown to be right. The rest is listed in frame.slots.
-priv fn memory_to_values(im: core.Image, mut f: core.Func, mut frame: Frame, arguments: [core.OpId]) -> () fails { core.Refused } {
+/// Turn as much of the frame into values as can be shown to be right. The rest is listed in frame.slots. quiet is there if
+/// the function takes a variable number of arguments and does not hand a list of them on.
+priv fn memory_to_values(im: core.Image, mut f: core.Func, mut frame: Frame, arguments: [core.OpId], quiet: Option<Quiet>) -> () fails { core.Refused } {
     let first = touches_of(im, f)?
     frame.apart = find_apart(im, f, first, arguments)
     // A list of variable arguments is a variable of its own too.
     for l in lists_in(f).items_view() { frame.apart.push((l, l + LIST_SIZE)) }
+    if quiet is .Some(q) {
+        for l in q.lists { frame.apart.push((l, l + LIST_SIZE)) }
+        let step = im.abi.stack_arg_step.to_i64()
+        frame.apart.push((q.fixed.area + q.fixed.integers.to_i64() * step, q.fixed.area + im.abi.integer_args.len().to_i64() * step))
+    }
     frame.apart = united(std.mem.take(mut frame.apart))
     if first.len() > 0 { frame.bottom = std.num.min(frame.bottom, first[0].low) }
     let doubts = Doubts { never: [], later: Vec.from_fn(ROUNDS) { _ => [] } }
@@ -403,6 +409,14 @@ priv fn memory_to_values(im: core.Image, mut f: core.Func, mut frame: Frame, arg
             settle(mut g, tree)
             tidy(im, mut g, tree)
             narrow(im, mut g, tree)
+        }
+        if quiet is .Some(q) {
+            if follow_list(im, mut g, q.fixed, (std.num.min(frame.bottom, q.fixed.area) / 16 - 8) * 16) {
+                let tree = Tree.of(g)
+                settle(mut g, tree)
+                tidy(im, mut g, tree)
+                narrow(im, mut g, tree)
+            }
         }
         let found = reaches(im, g)
         if conflicts(im, g, frame, found, done, mut doubts)? { continue }

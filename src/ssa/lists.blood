@@ -77,6 +77,7 @@ priv fn starts_of(im: core.Image, f: core.Func, fixed: Fixed) -> Vec<Start> fail
             }
         }
     }
+    if lists.len() > 0 && !handed_on(f, lists) { return quiet_starts(f, fixed, lists)? }
     let out: Vec<Start> = []
     for b in 0..f.blocks.len() {
         let begun: Vec<Begun> = []
@@ -128,6 +129,36 @@ priv fn starts_of(im: core.Image, f: core.Func, fixed: Fixed) -> Vec<Start> fail
     out
 }
 
+/// Whether the address of a list goes anywhere. If not, the list is no more than four variables.
+priv fn handed_on(f: core.Func, lists: Set<i64>) -> bool {
+    let kept = addresses_kept(f)
+    lists.items_view().any { l => kept.items_view().any({ k => k >= l && k < l + LIST_SIZE }) }
+}
+
+/// The same for lists that stay in the function. Compilers leave out the fields that nobody reads, and what is stored need
+/// not be together. Only the first count has to be there, and it has to fit the registers that are saved.
+priv fn quiet_starts(f: core.Func, fixed: Fixed, lists: Set<i64>) -> Vec<Start> fails { core.Refused } {
+    let out: Vec<Start> = []
+    for list in lists.items_view() {
+        let floats: Option<u64> = .None
+        let good = false
+        for b in f.blocks {
+            for id in b.ops {
+                let Some((offset, _)) = direct(f, id) else { continue }
+                if !(f.ops[id.index()].kind is .Store { .. }) || offset < list || offset >= list + 8 { continue }
+                for w in contents(f, f.ops[id.index()].args[1]) {
+                    let .Number { value } = w.content else { continue }
+                    if offset + w.at == list && value == 8 * fixed.integers { good = true }
+                    if offset + w.at == list + 4 && value >= 48 && value % 16 == 0 && floats.is_none() { floats = .Some((value - 48) / 16) }
+                }
+            }
+        }
+        if !good { fail core.Refused { reason: "the function takes a variable number of arguments, and which are fixed is not clear" } }
+        out.push(Start { block: 0, list, stores: [], integers: fixed.integers, floats: floats ?? fixed.floats ?? 0 })
+    }
+    out
+}
+
 /// Whether an operation can touch memory of the frame, or hands an address in it to somebody.
 priv fn looks_at_frame(f: core.Func, id: core.OpId) -> bool {
     match f.ops[id.index()].kind {
@@ -157,7 +188,7 @@ priv fn all_fixed(im: core.Image, f: core.Func, move found: Vec<core.Carrier>, f
     for s in starts {
         let same = s.integers == fixed.integers && s.floats == starts[0].floats && s.floats <= im.abi.float_args.len()
             && s.floats == (fixed.floats ?? s.floats)
-        if !same { fail strange(f, s.stores[0]) }
+        if !same { fail core.Refused { reason: "the function takes a variable number of arguments, and which are fixed is not clear" } }
     }
     let floats = if starts.len() > 0 { starts[0].floats } else { fixed.floats ?? 0 }
     let out: Vec<core.Carrier> = []
@@ -171,6 +202,98 @@ priv fn all_fixed(im: core.Image, f: core.Func, move found: Vec<core.Carrier>, f
     // What is read beyond that is no fixed argument, or the count is wrong.
     for c in found { if !out.any({ o => o.place == c.place }) { fail core.Refused { reason: "the function takes a variable number of arguments, and which are fixed is not clear" } } }
     out
+}
+
+/// How many arguments on the stack are fetched one by one.
+priv const MOST_FETCHED: u32 = 64
+
+/// Fetches the next argument from the list whose address it gets.
+pub const FETCH: str = "__builtin_va_arg"
+
+/// A function that never lets its list out of sight uses the registers that its caller filled like more parameters. In C
+/// they have to be fetched from a list, all of them up to the last one it uses, at the start. That is what the machine
+/// does too: it saves the registers whether or not the caller has set them. Arguments on the stack come after those.
+priv fn fetch_registers(im: core.Image, mut f: core.Func, signature: core.Signature, need: Vec<u16>, mut slots: Vec<core.Slot>) -> () fails { core.Refused } {
+    let first: Vec<u64> = [0, 0]
+    for c in signature.params {
+        let .Register { loc } = c.place else { continue }
+        if starts_at(im.abi.integer_args, loc) { first[0] += 1 } else { first[1] += 1 }
+    }
+    // For each of the registers behind the fixed ones, how much of it is used.
+    let places = [im.abi.integer_args.clone(), im.abi.float_args.clone()]
+    // Whole numbers go on where the arguments on the stack are.
+    for k in 0..MOST_FETCHED {
+        places[0].push(core.Loc { offset: ON_STACK + im.abi.stack_args_at + k * im.abi.stack_arg_step, bits: (im.abi.stack_arg_step * 8).to_u16() })
+    }
+    let used: Vec<Vec<u16>> = [Vec.filled(places[0].len(), 0u16), Vec.filled(places[1].len(), 0u16)]
+    let last: Vec<u64> = [0, 0]
+    for id in f.blocks[0].ops {
+        let .Entry { loc } = f.ops[id.index()].kind else { continue }
+        for c in 0..2u64 {
+            for k in first[c]..places[c].len() {
+                if !places[c][k].covers(loc) { continue }
+                let n = if id.index() < need.len() { need[id.index()] } else { f.ops[id.index()].bits }
+                used[c][k] = std.num.max(used[c][k], ((loc.offset - places[c][k].offset) * 8).to_u16() + n)
+                last[c] = std.num.max(last[c], k + 1)
+            }
+        }
+    }
+    if last[0] + last[1] == 0 { return }
+    if last[0] == places[0].len() { fail core.Refused { reason: "more variable arguments than are supported" } }
+    let low: i64 = 0
+    for s in slots { low = std.num.min(low, s.offset) }
+    // Below everything else, at a place that addresses of 8 bytes can have.
+    let list = 0 - ((64 - low) / 16 + 1) * 16
+    let all: Vec<core.Slot> = [core.Slot { offset: list, size: LIST_SIZE.to_u64() }]
+    for s in slots { all.push(s) }
+    slots = move all
+    let entry = core.BlockId { raw: 0 }
+    let at = Spot { block: entry, source: core.NO_SOURCE, out: [] }
+    let place = make(mut f, mut at, .Frame { offset: list }, im.arch.pointer_bits, [])
+    operate(im, mut f, mut at, START_LIST, place, .None)
+    let values: Vec<Vec<core.OpId>> = [[], []]
+    for c in 0..2u64 {
+        let result = if c == 0 { im.abi.integer_results[0] } else { im.abi.float_results[0] }
+        for k in first[c]..last[c] {
+            if used[c][k] > 64 { fail core.Refused { reason: "a variable argument of more than 64 bits is not supported" } }
+            let bits: u16 = if c == 0 && used[c][k] <= 32 { 32 } else { 64 }
+            let from = core.Loc { offset: result.offset, bits }
+            let op = operate(im, mut f, mut at, FETCH, place, .Some(from))
+            values[c].push(make(mut f, mut at, .After { loc: from }, bits, [op]))
+        }
+    }
+    let old = std.mem.take(mut f.blocks[0].ops)
+    for id in old {
+        if f.ops[id.index()].kind is .Entry { loc } {
+            for c in 0..2u64 {
+                for k in first[c]..last[c] {
+                    if !places[c][k].covers(loc) { continue }
+                    let had = f.ops[values[c][k - first[c]].index()].bits
+                    let from = ((loc.offset - places[c][k].offset) * 8).to_u16()
+                    let bits = f.ops[id.index()].bits
+                    let v = if from >= had { make(mut f, mut at, .Undefined, bits, []) } else {
+                        let piece = part(mut f, mut at, values[c][k - first[c]], from, std.num.min(had - from, bits))
+                        widen(mut f, mut at, piece, bits)
+                    }
+                    // The old operation stays as another name until the next tidying.
+                    f.ops[id.index()].kind = .ZeroExtend
+                    f.ops[id.index()].args.push(v)
+                }
+            }
+        }
+        at.out.push(id)
+    }
+    f.blocks[0].ops = std.mem.take(mut at.out)
+}
+
+/// One of the operations on lists, written like a call of a function with one argument.
+priv fn operate(im: core.Image, mut f: core.Func, mut at: Spot, name: str, list: core.OpId, result: Option<core.Loc>) -> core.OpId {
+    let index = f.intrinsics.len().to_u32()
+    f.intrinsics.push(core.Intrinsic {
+        name: name.clone(), reads_memory: result.is_some(), writes_memory: true, may_not_return: false, reads: [im.abi.integer_args[0]],
+        writes: if result is .Some(l) { [l] } else { [] },
+    })
+    make(mut f, mut at, .Intrinsic { index }, 0, [list])
 }
 
 /// Put one operation in the place of each group of stores, and take away what saves the registers.
@@ -189,12 +312,10 @@ priv fn start_lists(im: core.Image, mut f: core.Func, fixed: Fixed, starts: Vec<
             if made.lookup(id.raw) is .Some((_, list)) {
                 let source = f.ops[id.index()].source
                 let at = loose(mut f, core.BlockId.of(b), source, .Frame { offset: list }, im.arch.pointer_bits, [])
-                let index = f.intrinsics.len().to_u32()
-                f.intrinsics.push(core.Intrinsic {
-                    name: START_LIST, reads_memory: false, writes_memory: true, may_not_return: false, reads: [im.abi.integer_args[0]], writes: [],
-                })
                 out.push(at)
-                out.push(loose(mut f, core.BlockId.of(b), source, .Intrinsic { index }, 0, [at]))
+                let spot = Spot { block: core.BlockId.of(b), source, out: move out }
+                let _ = operate(im, mut f, mut spot, START_LIST, at, .None)
+                out = std.mem.take(mut spot.out)
             }
             if gone.contains(id.raw) { kill(mut f, id) } else { out.push(id) }
         }

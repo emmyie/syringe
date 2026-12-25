@@ -9,7 +9,7 @@ A frame is a 32-bit little-endian length and that many bytes.
 import struct
 
 LONGEST = 64 * 1024 * 1024
-VERSION = 2
+VERSION = 3
 
 
 class Bad(Exception):
@@ -168,8 +168,8 @@ Loc = record(("offset", u32), ("bits", u16))
 Place = enum(("Register", ("loc", Loc)), ("Stack", ("offset", u32)))
 Carrier = record(("place", Place), ("bits", u16))
 Origin = enum("Inferred", "Library", "Debug", "User")
-Signature = record(("params", vec(Carrier)), ("result", opt(Carrier)), ("variadic", boolean), ("stops", boolean),
-                   ("kept", vec(Loc)), ("origin", Origin))
+Signature = record(("params", vec(Carrier)), ("result", opt(Carrier)), ("variadic", boolean), ("more", boolean),
+                   ("stops", boolean), ("kept", vec(Loc)), ("origin", Origin))
 Entity = enum("None", ("Function", ("at", Addr)), ("Global", ("at", Addr)), ("Local", ("of", Addr), ("key", u64)),
               ("Place", ("at", Addr)))
 TokenKind = enum("Space", "NewLine", "Punctuation", "Keyword", "Type", "Function", "Global", "Local", "Label",

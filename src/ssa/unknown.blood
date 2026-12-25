@@ -1,0 +1,74 @@
+namespace ssa
+
+// A function with a jump that nobody can follow is not converted, but what it takes can be told in part: everything that
+// the code up to the jump uses, or keeps for later. Its callers need that more than nothing. What the code behind the
+// jump reads besides stays open, and the signature says so.
+
+/// The name of what stands for the code behind such a jump. It never gets out of summarise.
+priv const REST: str = "the rest of the function"
+
+/// Put something in place of each jump whose targets are not known that looks at its target and at all registers, and does
+/// not come back. Says whether there was one.
+priv fn close_jumps(im: core.Image, mut f: core.Func) -> bool {
+    if im.abi.integer_results.len() == 0 { return false }
+    let target = im.abi.integer_results[0]
+    let reads: Vec<core.Loc> = [target]
+    for r in im.arch.registers {
+        if r.loc.bits == im.arch.pointer_bits && r.loc != im.arch.stack && !starts_at(reads, r.loc) { reads.push(r.loc) }
+    }
+    let found = false
+    for b in 0..f.blocks.len() {
+        if f.blocks[b].ops.len() == 0 { continue }
+        let last = f.blocks[b].ops[f.blocks[b].ops.len() - 1]
+        if f.ops[last.index()].kind != core.Kind.JumpTo { continue }
+        let here = core.BlockId.of(b)
+        let source = f.ops[last.index()].source
+        let to = f.ops[last.index()].args[0]
+        let _ = f.blocks[b].ops.try_pop()
+        kill(mut f, last)
+        let _ = f.push(here, .Put { loc: target }, 0, [to], source)
+        let index = f.intrinsics.len().to_u32()
+        f.intrinsics.push(core.Intrinsic { name: REST.clone(), reads_memory: false, writes_memory: false, may_not_return: true, reads: reads.clone(), writes: [] })
+        let _ = f.push(here, .Intrinsic { index }, 0, [], source)
+        let _ = f.push(here, .Stop, 0, [], source)
+        found = true
+    }
+    found
+}
+
+/// Of what the registers hold at such a jump, leave what says something: the target, what is in a register that the
+/// function had to save first, and an argument in another register than the one it came in. What else is in a register
+/// that calls destroy may be there by accident.
+priv fn judge_rest(im: core.Image, mut f: core.Func) {
+    for b in 0..f.blocks.len() {
+        let old = std.mem.take(mut f.blocks[b].ops)
+        let at = Spot { block: core.BlockId.of(b), source: core.NO_SOURCE, out: [] }
+        for id in old {
+            if f.ops[id.index()].kind is .Intrinsic { index } {
+                if f.intrinsics[index.to_u64()].name == REST {
+                    at.source = f.ops[id.index()].source
+                    for k in 1..f.ops[id.index()].args.len() {
+                        let l = f.intrinsics[index.to_u64()].reads[k]
+                        let says = match f.ops[f.ops[id.index()].args[k].index()].kind {
+                            .Entry { loc } => loc.offset != l.offset
+                            .Frame { .. } => false
+                            _ => im.abi.preserved.any { p => p.offset == l.offset }
+                        }
+                        if !says { f.ops[id.index()].args[k] = make(mut f, mut at, .Undefined, l.bits, []) }
+                    }
+                }
+            }
+            at.out.push(id)
+        }
+        f.blocks[b].ops = std.mem.take(mut at.out)
+    }
+}
+
+/// What is left to say of a signature that was read from a part of the code. If no return is in that part, there may be a
+/// result: a caller that gets too much loses nothing.
+priv fn leave_open(im: core.Image, f: core.Func, mut s: core.Signature) {
+    s.more = true
+    s.stops = false
+    s.kept = []
+    if !returns(f) { s.result = .Some(in_register(im.abi.integer_results[0])) }
+}

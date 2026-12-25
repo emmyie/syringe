@@ -221,6 +221,22 @@ priv fn decide_result(im: core.Image, mut f: core.Func, plans: Vec<Plan>, offere
     .Some((k, if e.bits < 512 { e.bits } else { std.num.min(ends.reads[k].bits, im.arch.pointer_bits) }))
 }
 
+/// Whether a function is the one that C's library calls: int main(int argc, char **argv, char **envp). The library hands
+/// over no more than that and looks at the result, whatever the code says.
+priv fn starts_program(known: core.Known, at: core.Addr) -> bool { if known.find(at) is .Some(k) { k.name == "main" } else { false } }
+
+priv const MAIN_TAKES: u64 = 3
+
+/// What main finds in other places for arguments means nothing. Compilers save such a register to make room on the stack.
+priv fn forget_beyond_main(im: core.Image, mut f: core.Func) {
+    for id in f.blocks[0].ops {
+        let .Entry { loc } = f.ops[id.index()].kind else { continue }
+        let first = im.abi.integer_args.find_index { l => l.overlaps(loc) }
+        let beyond = if first is .Some(k) { k >= MAIN_TAKES } else { im.abi.float_args.any { l => l.overlaps(loc) } }
+        if beyond { f.ops[id.index()].kind = .Undefined }
+    }
+}
+
 /// The registers beyond the convention that a function and everything it calls leave alone.
 priv fn kept_registers(im: core.Image, f: core.Func, written: Vec<bool>) -> Vec<core.Loc> {
     let changed = written.clone()
