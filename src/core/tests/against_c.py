@@ -38,7 +38,7 @@ PROGRAM = r'''namespace against_c
 fn values(w: u16, random: u64) -> Vec<core.Bits> {
     let out: Vec<core.Bits> = []
     let one = core.Bits.from_u64(1, w)
-    let top = core.eval_binary_wide(.ShiftLeft, one, core.Bits.from_u64(w.to_u64() - 1, w)) ?? one
+    let top = ok(core.eval_binary_wide(.ShiftLeft, one, core.Bits.from_u64(w.to_u64() - 1, w)), one)
     let small = [0u64, 1, 2, 3, 7, w.to_u64() - 1, w.to_u64(), w.to_u64() + 1, 0x7fff_ffff, 0x8000_0000,
         0xffff_ffff, 0x1_0000_0000, 0x8000_0000_0000_0000, u64.MAX]
     for v in small { add(mut out, core.Bits.from_u64(v, w)) }
@@ -46,9 +46,9 @@ fn values(w: u16, random: u64) -> Vec<core.Bits> {
     add(mut out, core.Bits.from_i64(-2, w))
     add(mut out, core.Bits.from_i64(-7, w))
     add(mut out, top)
-    add(mut out, core.eval_binary(.Add, top, one) ?? one)
-    add(mut out, core.eval_binary(.Subtract, top, one) ?? one)
-    add(mut out, core.eval_binary(.Subtract, top, core.Bits.from_u64(2, w)) ?? one)
+    add(mut out, ok(core.eval_binary(.Add, top, one), one))
+    add(mut out, ok(core.eval_binary(.Subtract, top, one), one))
+    add(mut out, ok(core.eval_binary(.Subtract, top, core.Bits.from_u64(2, w)), one))
     add(mut out, core.Bits.from_words([0x5555_5555_5555_5555u64 for _ in 0..8], w))
     add(mut out, core.Bits.from_words([0xaaaa_aaaa_aaaa_aaaau64 for _ in 0..8], w))
     add(mut out, core.Bits.from_words([0u64, 1], w))
@@ -58,9 +58,13 @@ fn values(w: u16, random: u64) -> Vec<core.Bits> {
         let v = core.Bits.from_words([core.noise(w.to_u64(), i, k) for k in 0..8u64], w)
         add(mut out, v)
         let by = core.noise(i, w.to_u64(), 99) % w.to_u64()
-        add(mut out, core.eval_binary(.ShiftRight, v, core.Bits.from_u64(by, w)) ?? v)
+        add(mut out, ok(core.eval_binary(.ShiftRight, v, core.Bits.from_u64(by, w)), v))
     }
     out
+}
+
+fn ok(r: Result<core.Bits, core.Fault>, otherwise: core.Bits) -> core.Bits {
+    match r { .Ok(v) => v, .Err(_) => otherwise }
 }
 
 fn add(mut list: Vec<core.Bits>, v: core.Bits) {
@@ -145,7 +149,7 @@ fn line(mut out: str, mut c: Case, name: view str, note: view str, args: [core.B
 }
 
 fn flush(mut out: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.print(out)
+    try { std.sys.Stdio.write_out(out)? } catch { _ => {} }
     out = ""
 }
 
@@ -195,12 +199,12 @@ fn divide_wide(mut out: str, name: view str, op: core.WideDivision, n: u16) {
         for a in dividends { line(mut out, mut c, name, note, [a, b]) }
         for q in divisors {
             let wide_b = b.resize_signed(w)
-            let product = core.eval_binary(.Multiply, q.resize_signed(w), wide_b) ?? wide_b
+            let product = ok(core.eval_binary(.Multiply, q.resize_signed(w), wide_b), wide_b)
             line(mut out, mut c, name, note, [product, b])
-            let less = core.eval_binary(.Subtract, product, core.Bits.from_u64(1, w)) ?? product
+            let less = ok(core.eval_binary(.Subtract, product, core.Bits.from_u64(1, w)), product)
             line(mut out, mut c, name, note, [less, b])
             // The same edges read without a sign.
-            let unsigned = core.eval_binary(.Multiply, q.resize(w), b.resize(w)) ?? wide_b
+            let unsigned = ok(core.eval_binary(.Multiply, q.resize(w), b.resize(w)), wide_b)
             line(mut out, mut c, name, note, [unsigned, b])
         }
     }
@@ -216,6 +220,18 @@ fn extract(mut out: str, from_width: u16, at: u16, width: u16) {
     let c = case_of(.Extract { from: at }, [from_width], width)
     let note = "$from_width $at $width"
     for a in values(from_width, 12) { line(mut out, mut c, "extract", note, [a]) }
+}
+
+fn choose(mut out: str, w: u16) {
+    let c = case_of(.Select, [1, w, w], w)
+    let note = "$w"
+    let all = values(w, 4)
+    for yes in [0u64, 1] {
+        for i in 0..all.len() {
+            let other = all[(i * 7 + 3) % all.len()]
+            line(mut out, mut c, "select", note, [core.Bits.from_u64(yes, 1), all[i], other])
+        }
+    }
 }
 
 fn concat(mut out: str, high: u16, low: u16) {
@@ -392,6 +408,9 @@ int main(void) {
                 if (name[0] == 's' && ((U{b})y >> ({a} - 1)) & 1) y |= (U{b})((U{b})~(U{b})0 << {a});
                 show{b}(y, want);
             }}""")
+    main.append('        } else if (!strcmp(name, "select")) {')
+    for w in WIDTHS:
+        main.append(f"            if (w == {w}) show{w}(t[2][0] == '1' ? parse{w}(t[3]) : parse{w}(t[4]), want);")
     main.append('        } else if (!strcmp(name, "extract")) {\n            int from = atoi(t[2]), to = atoi(t[3]);')
     for a, f, b in EXTRACT:
         main.append(f"            if (w == {a} && from == {f} && to == {b}) "
@@ -437,6 +456,9 @@ def calls():
         for n in DIVIDE_WIDE:
             lines.append(f'divide_wide(mut out, "{name}", .{variant}, {n})')
             expected.add((name, n))
+    for w in WIDTHS:
+        lines.append(f"choose(mut out, {w})")
+        expected.add(("select", w))
     for a, b in EXTEND:
         lines.append(f'extend(mut out, "zext", .ZeroExtend, {a}, {b})')
         lines.append(f'extend(mut out, "sext", .SignExtend, {a}, {b})')
