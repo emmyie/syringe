@@ -1,0 +1,548 @@
+/// Moving around: cursors, jumps, back and forward, and keeping the two code panes in step.
+namespace window
+
+fn sat(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0u64 } }
+
+pub fn last_top(count: u64, rows: u64) -> u64 { sat(count, rows) }
+
+fn c_count(s: State) -> u64 {
+    match s.view { .Some(v) => v.rows.len(), .None => 0u64 }
+}
+
+// ---- keeping what matters in sight ----------------------------------------------------
+
+pub fn show_asm_line(mut s: State) {
+    let rows = asm_rows(s)
+    if s.asm_line < s.asm_top || (s.asm_line == s.asm_top && s.asm_frac > 0.0) {
+        s.asm_top = s.asm_line
+        s.asm_frac = 0.0
+    } else if s.asm_line + 1u64 >= s.asm_top + rows {
+        s.asm_top = sat(s.asm_line + 2u64, rows)
+        s.asm_frac = 0.0
+    }
+}
+
+pub fn show_c_line(mut s: State) {
+    let rows = c_rows(s)
+    if s.c_line < s.c_top || (s.c_line == s.c_top && s.c_frac > 0.0) {
+        s.c_top = s.c_line
+        s.c_frac = 0.0
+    } else if s.c_line + 1u64 >= s.c_top + rows {
+        s.c_top = sat(s.c_line + 2u64, rows)
+        s.c_frac = 0.0
+    }
+}
+
+pub fn show_name(mut s: State) {
+    let rows = names_rows(s)
+    if s.names_sel < s.names_top || (s.names_sel == s.names_top && s.names_frac > 0.0) {
+        s.names_top = s.names_sel
+        s.names_frac = 0.0
+    } else if s.names_sel >= s.names_top + rows {
+        s.names_top = sat(s.names_sel + 1u64, rows)
+        s.names_frac = 0.0
+    }
+}
+
+// Sideways: bring the word under the cursor into view.
+fn show_word(row: Row, tok: u64, dx: f32, width: f32, adv: f32, em: f32, indent: f32) -> f32 {
+    if tok >= row.spans.len() { return dx }
+    let sp = row.spans[tok]
+    let from = indent + x_of(row, sp.start.to_u64(), adv, em)
+    let to = indent + x_of(row, (sp.start + sp.len).to_u64(), adv, em)
+    let room = between(width - SB - PAD * 2.0, adv * 8.0, width)
+    if from < dx { std.f32.floor(between(from - adv * 4.0, 0.0, from)) }
+    else if to > dx + room { std.f32.floor(between(to - room + adv * 4.0, 0.0, from)) }
+    else { dx }
+}
+
+pub fn show_asm_word(mut s: State) {
+    let .Some((p, r)) = line_at(s, s.asm_line) else { return }
+    let g = geo(s)
+    s.asm_dx = show_word(s.pages[p].rows[r], s.asm_tok, s.asm_dx, g.asm_w, s.adv, s.size, asm_indent(s, s.pages[p].rows[r], s.adv))
+}
+
+pub fn show_c_word(mut s: State) {
+    let .Some(v) = s.view else { return }
+    if s.c_line >= v.rows.len() { return }
+    let g = geo(s)
+    s.c_dx = show_word(v.rows[s.c_line], s.c_tok, s.c_dx, g.c_w - c_gutter(s), s.adv, s.size, 0.0)
+}
+
+// ---- in step --------------------------------------------------------------------------
+
+/// The cursor of `from` has moved: the other pane is to show the lines from the same instructions.
+pub fn resync(mut s: State, from: Pane) {
+    s.sync.from = from
+    s.sync.serial += 1u64
+    s.sync.asked = false
+    s.sync.pending = from != .Names
+    s.sync.set = []
+    collect_set(mut s)
+}
+
+// The instructions of the cursor's line, if that line is here.
+fn collect_set(mut s: State) {
+    match s.sync.from {
+        .Asm => {
+            if line_at(s, s.asm_line) is .Some((p, r)) {
+                s.sync.set = [s.pages[p].rows[r].at]
+            }
+        }
+        .C => {
+            let set: Vec<core.Addr> = match s.view {
+                .Some(v) => if s.c_line < v.addrs.len() { v.addrs[s.c_line].clone() } else { [] }
+                .None => []
+            }
+            s.sync.set = set
+        }
+        .Names => {}
+    }
+}
+
+fn sync_code(mut s: State) {
+    if s.nowhere {
+        s.sync.pending = false
+        return
+    }
+    let .Some(f) = s.func else { return }
+    let ready = match s.view { .Some(v) => v.at == f && !v.stale, .None => false }
+    if !ready { return }
+    let rows = c_rows(s)
+    let target: u64 = NONE
+    if s.view is .Some(v) {
+        for i in s.c_top..s.c_top + rows {
+            if i < v.addrs.len() && intersects(v.addrs[i], s.sync.set) {
+                s.sync.pending = false
+                return
+            }
+        }
+        for i in 0u64..v.addrs.len() {
+            if intersects(v.addrs[i], s.sync.set) {
+                target = i
+                break
+            }
+        }
+    }
+    s.sync.pending = false
+    if target != NONE {
+        s.c_top = sat(target, rows / 3u64)
+        s.c_frac = 0.0
+    }
+}
+
+fn scroll_asm_to(mut s: State, line: u64) {
+    let rows = asm_rows(s)
+    s.asm_top = sat(line, rows / 3u64)
+    s.asm_frac = 0.0
+    s.sync.pending = false
+}
+
+fn sync_listing(mut s: State) {
+    if s.sync.set.is_empty() {
+        s.sync.pending = false
+        return
+    }
+    let rows = asm_rows(s)
+    for n in s.asm_top..s.asm_top + rows {
+        if n >= s.lines { break }
+        let .Some((p, r)) = line_at(s, n) else { return } // wait for the lines on screen
+        if holds(s.sync.set, s.pages[p].rows[r].at) {
+            s.sync.pending = false
+            return
+        }
+    }
+    let first = s.sync.set[0]
+    for i in 0u64..s.pages.len() {
+        for r in 0u64..s.pages[i].rows.len() {
+            if s.pages[i].rows[r].at == first {
+                let line = s.pages[i].index * LINE_PAGE + r
+                scroll_asm_to(mut s, line)
+                return
+            }
+        }
+    }
+    if !s.sync.asked {
+        s.sync.asked = true
+        s.ask(.Sync { serial: s.sync.serial }, .At { at: first })
+    }
+}
+
+/// The answer to where an instruction of the other pane is.
+pub fn synced_at(mut s: State, serial: u64, line: u64) {
+    if serial == s.sync.serial && s.sync.pending { scroll_asm_to(mut s, line) }
+}
+
+pub fn apply_sync(mut s: State) {
+    if !s.sync.pending || s.jump is .Some(_) { return }
+    if s.sync.set.is_empty() { collect_set(mut s) }
+    match s.sync.from {
+        .Asm => if !s.sync.set.is_empty() { sync_code(mut s) }
+        .C => sync_listing(mut s)
+        .Names => { s.sync.pending = false }
+    }
+}
+
+// ---- the cursors ----------------------------------------------------------------------
+
+pub fn set_asm_cursor(mut s: State, line: u64, tok: u64) {
+    if s.lines == 0u64 { return }
+    s.asm_line = std.num.min(line, s.lines - 1u64)
+    s.asm_tok = tok
+    s.asm_pick = false
+    s.asm_moved = true
+    s.active = .Asm
+    s.code_pane = .Asm
+    s.nowhere = false
+    s.place = .None
+    resync(mut s, .Asm)
+}
+
+pub fn set_c_cursor(mut s: State, line: u64, tok: u64) {
+    let n = c_count(s)
+    if n == 0u64 { return }
+    s.c_line = std.num.min(line, n - 1u64)
+    s.c_tok = tok
+    s.active = .C
+    s.code_pane = .C
+    s.place = .None
+    // Someone who works in the C that is shown stays with it, though another function was on its way.
+    if s.view is .Some(v) {
+        let at = v.at
+        s.func = .Some(at)
+        s.want = .Some(at)
+        s.nowhere = false
+    }
+    resync(mut s, .C)
+}
+
+/// What can only be done once the cursor line of the listing has arrived.
+pub fn settle(mut s: State) {
+    if !s.asm_pick && !s.asm_moved { return }
+    if s.jump is .Some(_) { return }
+    let .Some((p, r)) = line_at(s, s.asm_line) else { return }
+    if s.asm_pick {
+        s.asm_tok = first_word(s.pages[p].rows[r])
+        s.asm_pick = false
+    }
+    if s.asm_moved {
+        s.want = .Some(s.pages[p].rows[r].at)
+        s.asm_moved = false
+    }
+}
+
+// The word of `row` nearest to the column the cursor was in, or the line's first.
+fn word_near(row: Row, x: f32, adv: f32, em: f32) -> u64 {
+    let at = span_at(row, x, adv, em)
+    if at != NONE && is_word(row.spans[at].kind) { at } else { first_word(row) }
+}
+
+fn cursor_x(row: Row, tok: u64, adv: f32, em: f32) -> f32 {
+    if tok >= row.spans.len() { return 0.0 }
+    x_of(row, row.spans[tok].start.to_u64(), adv, em) + adv / 2.0
+}
+
+fn asm_to(mut s: State, line: u64) {
+    if s.lines == 0u64 { return }
+    let x: f32 = match line_at(s, s.asm_line) {
+        .Some((p, r)) => asm_indent(s, s.pages[p].rows[r], s.adv) + cursor_x(s.pages[p].rows[r], s.asm_tok, s.adv, s.size)
+        .None => 0.0
+    }
+    let n = std.num.min(line, s.lines - 1u64)
+    let tok: u64 = match line_at(s, n) {
+        .Some((p, r)) => word_near(s.pages[p].rows[r], x - asm_indent(s, s.pages[p].rows[r], s.adv), s.adv, s.size)
+        .None => NONE
+    }
+    set_asm_cursor(mut s, n, tok)
+    if tok == NONE { s.asm_pick = true }
+    show_asm_line(mut s)
+}
+
+fn c_to(mut s: State, line: u64) {
+    let n = c_count(s)
+    if n == 0u64 { return }
+    let next = std.num.min(line, n - 1u64)
+    let tok: u64 = match s.view {
+        .Some(v) => {
+            let x: f32 = if s.c_line < v.rows.len() { cursor_x(v.rows[s.c_line], s.c_tok, s.adv, s.size) } else { 0.0 }
+            word_near(v.rows[next], x, s.adv, s.size)
+        }
+        .None => NONE
+    }
+    set_c_cursor(mut s, next, tok)
+    show_c_line(mut s)
+}
+
+fn names_to(mut s: State, n: u64) {
+    let total = list_total(s)
+    if total == 0u64 { return }
+    s.names_sel = std.num.min(n, total - 1u64)
+    s.active = .Names
+    show_name(mut s)
+}
+
+fn page_of(rows: u64) -> u64 { if rows > 2u64 { rows - 1u64 } else { 1u64 } }
+
+/// Up, down, a page, or an end, in whichever pane has the cursor.
+pub fn step(mut s: State, a: Act) {
+    match s.active {
+        .Asm => {
+            let page = page_of(asm_rows(s))
+            let at = s.asm_line
+            match a {
+                .Up => asm_to(mut s, sat(at, 1u64))
+                .Down => asm_to(mut s, at + 1u64)
+                .PageUp => {
+                    s.asm_top = sat(s.asm_top, page)
+                    asm_to(mut s, sat(at, page))
+                }
+                .PageDown => {
+                    s.asm_top = std.num.min(s.asm_top + page, last_top(s.lines, asm_rows(s)))
+                    asm_to(mut s, at + page)
+                }
+                .Home => asm_to(mut s, 0u64)
+                .End => asm_to(mut s, s.lines)
+                _ => {}
+            }
+        }
+        .C => {
+            let page = page_of(c_rows(s))
+            let at = s.c_line
+            match a {
+                .Up => c_to(mut s, sat(at, 1u64))
+                .Down => c_to(mut s, at + 1u64)
+                .PageUp => {
+                    s.c_top = sat(s.c_top, page)
+                    c_to(mut s, sat(at, page))
+                }
+                .PageDown => {
+                    s.c_top = std.num.min(s.c_top + page, last_top(c_count(s), c_rows(s)))
+                    c_to(mut s, at + page)
+                }
+                .Home => c_to(mut s, 0u64)
+                .End => c_to(mut s, c_count(s))
+                _ => {}
+            }
+        }
+        .Names => {
+            let page = page_of(names_rows(s))
+            let at = s.names_sel
+            match a {
+                .Up => names_to(mut s, sat(at, 1u64))
+                .Down => names_to(mut s, at + 1u64)
+                .PageUp => names_to(mut s, sat(at, page))
+                .PageDown => names_to(mut s, at + page)
+                .Home => names_to(mut s, 0u64)
+                .End => names_to(mut s, list_total(s))
+                _ => {}
+            }
+        }
+    }
+}
+
+/// One word to the left or right.
+pub fn sideways(mut s: State, forward: bool) {
+    match s.active {
+        .Asm => {
+            let .Some((p, r)) = line_at(s, s.asm_line) else { return }
+            let next = next_word(s.pages[p].rows[r], s.asm_tok, forward)
+            if next != NONE {
+                set_asm_cursor(mut s, s.asm_line, next)
+                show_asm_word(mut s)
+            }
+        }
+        .C => {
+            let next: u64 = match s.view {
+                .Some(v) => if s.c_line < v.rows.len() { next_word(v.rows[s.c_line], s.c_tok, forward) } else { NONE }
+                .None => NONE
+            }
+            if next != NONE {
+                set_c_cursor(mut s, s.c_line, next)
+                show_c_word(mut s)
+            }
+        }
+        .Names => {}
+    }
+}
+
+// ---- jumps and the history ------------------------------------------------------------
+
+/// Where the reader is now.
+pub fn here(s: State) -> Loc {
+    let at: core.Addr = match line_at(s, s.asm_line) {
+        .Some((p, r)) => s.pages[p].rows[r].at
+        .None => s.want ?? core.Addr.at(0u64)
+    }
+    let code: Option<core.Addr> = match s.view { .Some(v) => .Some(v.at), .None => .None }
+    let seen = Seen { at: code ?? at, top: s.c_top, line: s.c_line, tok: s.c_tok, dx: s.c_dx }
+    Loc {
+        pane: s.active, at, line: s.asm_line, screen: sat(s.asm_line, s.asm_top), code, seen, epoch: s.epoch
+    }
+}
+
+fn push_loc(mut list: Vec<Loc>, l: Loc) {
+    if list.len() >= HISTORY_KEPT {
+        for i in 1u64..list.len() { list[i - 1u64] = list[i] }
+        list.truncate(list.len() - 1u64)
+    }
+    list.push(l)
+}
+
+fn seek(mut s: State, at: core.Addr, screen: u64) {
+    s.serial += 1u64
+    s.jump = .Some(Jump { serial: s.serial, at, screen })
+    s.nowhere = false
+    s.ask(.Jump { serial: s.serial }, .At { at })
+}
+
+/// Go to an address, remembering where we were.
+pub fn go(mut s: State, at: core.Addr) {
+    if s.lines > 0u64 && s.view is .Some(_) {
+        push_loc(mut s.back, here(s))
+        s.ahead.clear()
+    }
+    seek(mut s, at, asm_rows(s) / 4u64)
+    s.want = .Some(at)
+    s.place = .Some(at)
+    s.asm_moved = false
+    if s.active == .Names { s.active = s.code_pane }
+}
+
+/// The listing's answer for the address of a jump.
+pub fn jumped(mut s: State, serial: u64, line: u64) {
+    let .Some(j) = s.jump else { return }
+    if j.serial != serial { return }
+    s.jump = .None
+    s.asm_line = line
+    s.asm_top = sat(line, j.screen)
+    s.asm_frac = 0.0
+    s.asm_dx = 0.0
+    s.asm_pick = true
+    s.asm_tok = NONE
+    s.asm_moved = false
+    // The listing is what went somewhere. The C that is still on screen may be of the function that was left,
+    // and must not pull the listing back.
+    resync(mut s, .Asm)
+}
+
+fn restore(mut s: State, l: Loc) {
+    s.active = l.pane
+    if l.pane != .Names { s.code_pane = l.pane }
+    let code = l.code ?? l.at
+    s.want = .Some(code)
+    s.place = .None
+    s.asm_moved = false
+    if l.code is .Some(c) {
+        let seen = l.seen
+        let same = match s.view { .Some(v) => v.at == c, .None => false }
+        if same {
+            s.c_top = seen.top
+            s.c_line = seen.line
+            s.c_tok = seen.tok
+            s.c_dx = seen.dx
+            s.c_frac = 0.0
+        }
+        let found = false
+        for i in 0u64..s.seen.len() {
+            if s.seen[i].at == c {
+                s.seen[i] = seen
+                found = true
+            }
+        }
+        if !found { s.seen.push(seen) }
+    }
+    if l.epoch == s.epoch {
+        // Nothing has changed since: the line is still the same one.
+        s.jump = .None
+        s.asm_line = l.line
+        s.asm_top = sat(l.line, l.screen)
+        s.asm_frac = 0.0
+        s.asm_pick = true
+        resync(mut s, .Asm)
+    } else {
+        seek(mut s, l.at, l.screen)
+    }
+}
+
+pub fn go_back(mut s: State) {
+    if s.back.is_empty() { return }
+    let now = here(s)
+    let l = s.back.pop() catch { _ => return }
+    push_loc(mut s.ahead, now)
+    restore(mut s, l)
+}
+
+pub fn go_forward(mut s: State) {
+    if s.ahead.is_empty() { return }
+    let now = here(s)
+    let l = s.ahead.pop() catch { _ => return }
+    push_loc(mut s.back, now)
+    restore(mut s, l)
+}
+
+/// The word under the cursor of the pane in use.
+pub fn cursor_entity(s: State) -> core.Entity {
+    match s.active {
+        .Asm => match line_at(s, s.asm_line) {
+            .Some((p, r)) => s.pages[p].rows[r].what(s.asm_tok)
+            .None => .None
+        }
+        .C => c_entity(s)
+        .Names => match list_addr(s, s.names_sel) {
+            .Some(a) => .Function { at: a }
+            .None => .None
+        }
+    }
+}
+
+pub fn cursor_word(s: State) -> str {
+    match s.active {
+        .Asm => match line_at(s, s.asm_line) {
+            .Some((p, r)) => s.pages[p].rows[r].word(s.asm_tok)
+            .None => ""
+        }
+        .C => match s.view {
+            .Some(v) => if s.c_line < v.rows.len() { v.rows[s.c_line].word(s.c_tok) } else { "" }
+            .None => ""
+        }
+        .Names => list_name(s, s.names_sel)
+    }
+}
+
+fn first_of_local(mut s: State, e: core.Entity) {
+    let line: u64 = NONE
+    let tok: u64 = NONE
+    if s.view is .Some(v) {
+        for i in 0u64..v.rows.len() {
+            for t in 0u64..v.rows[i].spans.len() {
+                if line == NONE && v.rows[i].spans[t].what == e {
+                    line = i
+                    tok = t
+                }
+            }
+        }
+    }
+    if line == NONE { return }
+    push_loc(mut s.back, here(s))
+    s.ahead.clear()
+    set_c_cursor(mut s, line, tok)
+    show_c_line(mut s)
+}
+
+/// Follow what the cursor is on.
+pub fn follow(mut s: State) {
+    if s.active == .Names {
+        if list_addr(s, s.names_sel) is .Some(a) {
+            go(mut s, a)
+        }
+        return
+    }
+    let e = cursor_entity(s)
+    match e {
+        .Function { at } => go(mut s, at)
+        .Global { at } => go(mut s, at)
+        .Place { at } => go(mut s, at)
+        .Local { .. } => first_of_local(mut s, e)
+        .None => {}
+    }
+}

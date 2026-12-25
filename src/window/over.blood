@@ -1,0 +1,414 @@
+/// What lies over the program view: the popups, the short note and the start view.
+namespace window
+
+const RENAME_W: f32 = 400.0
+const WIDE_W: f32 = 640.0
+
+fn title_line(mut v: ui.View<Msg>, l: Look, t: str) {
+    let st = v.style(ui.Style { font: bold(small(l.size)), color: .Some(rgb(l.p.dim)), pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 2.0 } })
+    v.label_styled(t, st)
+}
+
+fn small_line(mut v: ui.View<Msg>, l: Look, t: str, color: u32) {
+    let st = v.style(ui.Style { font: sans(small(l.size)), color: .Some(rgb(color)), pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 0.0 } })
+    v.label_styled(t, st)
+}
+
+fn field_style(mut v: ui.View<Msg>, l: Look, bad: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        font: mono(l.size), color: .Some(rgb(l.p.text)), bg: .Some(ui.Color.clear()), radius: 5.0, border_w: 1.0
+        border: .Some(rgb(if bad { l.p.error } else { l.p.accent }))
+        pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 5.0 }
+    })
+}
+
+// The ground of a field and, while it is empty, what is to be typed there.
+fn field_ground(mut v: ui.View<Msg>, l: Look, w: f32, h: f32, empty: bool, hint: str) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w, h }, fill: rgb(l.p.field), radius: 5.0 })
+    if empty { put(mut v, hint, 10.0, 0.0, w - 14.0, h, l.p.faint, mono(l.size)) }
+}
+
+fn input_field(mut v: ui.View<Msg>, l: Look, s: State, hint: str, w: f32) {
+    let h = std.f32.floor(l.size * 2.2)
+    let clip = v.style(ui.Style { clip_children: true })
+    let g = v.open_stack("box", fixed(clip, w, h))
+    field_ground(mut v, l, w, h, s.input.value.is_empty(), hint)
+    let st = field_style(mut v, l, !s.popup.error.is_empty())
+    let spec = ui.FieldSpec { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(h), font: .Some(mono(l.size)), style: st }
+    v.text_field("input", "", s.input, spec, { move c => .Typed { field: .Popup, change: c } })
+    v.on_key(.Escape, ui.Mods {}, .Key(.Escape))
+    v.on_key(.Enter, ui.Mods {}, .Submit(.Popup))
+    v.on_key(.Up, ui.Mods {}, .Key(.Up))
+    v.on_key(.Down, ui.Mods {}, .Key(.Down))
+    v.end(g)
+}
+
+fn panel_style(mut v: ui.View<Msg>, l: Look) -> ui.StyleId {
+    v.style(ui.Style {
+        overlay: true
+        bg: .Some(rgb(l.p.panel)), border_w: 1.0, border: .Some(rgb(l.p.line)), radius: 8.0
+        shadow_blur: 24.0, shadow_dy: 6.0, shadow_alpha: 0.35
+        pad: ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 8.0 }
+    })
+}
+
+// Rename and comment: a small field at the place.
+fn edit_panel(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    title_line(mut v, l, fit(s.popup.title, 44u64))
+    input_field(mut v, l, s, if s.popup.kind == .Rename { "New name" } else { "Comment" }, w - 16.0)
+    if !s.popup.error.is_empty() {
+        let cols = ((w - 24.0) / (l.adv * small(l.size) / l.size)).to_u64()
+        for line in wrap(s.popup.error, cols, 3u64) { small_line(mut v, l, line, l.p.error) }
+    }
+    let hint: str = if s.popup.busy != 0u64 {
+        "Saving…"
+    } else if s.popup.kind == .Rename {
+        "Enter renames · Esc cancels · empty takes the name away"
+    } else {
+        "Enter saves · Esc cancels · empty removes the comment"
+    }
+    small_line(mut v, l, hint, l.p.dim)
+}
+
+fn row_box(mut v: ui.View<Msg>, l: Look, w: f32, rows: u64) -> ui.Box {
+    let st = v.style(ui.Style { clip_children: true })
+    fixed(st, w, rows.to_f32() * l.g.row)
+}
+
+fn goto_panel(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    title_line(mut v, l, s.popup.title)
+    input_field(mut v, l, s, "Address or name", w - 16.0)
+    if !s.popup.error.is_empty() { small_line(mut v, l, fit(s.popup.error, 70u64), l.p.error) }
+    let n = s.popup.found.len()
+    if n == 0u64 {
+        if !s.popup.error.is_empty() { return }
+        let typed = s.input.value.trim()
+        let hint: str = if typed.is_empty() { "A function's name, or an address such as 401000" } else if typed_address(typed) is .Some(_) { "Enter goes to the address" } else { "No function of this name" }
+        small_line(mut v, l, hint, l.p.dim)
+        return
+    }
+    let wide = w - 16.0
+    let box = row_box(mut v, l, wide, n)
+    let list = v.open_stack("found", box)
+    let cols = ((wide - l.adv * 20.0) / l.adv).to_u64()
+    for i in 0u64..n {
+        let y = i.to_f32() * l.g.row
+        if i == s.popup.sel { rect(mut v, 0.0, y, wide, l.g.row, l.p.selected) }
+        put(mut v, fit(s.popup.found[i].name, cols), 8.0, y, wide - l.adv * 18.0, l.g.row, l.p.text, mono(l.size))
+        let addr = hex(s.popup.found[i].at.offset)
+        let aw = addr.len().to_f32() * l.adv
+        put(mut v, addr, wide - aw - 8.0, y, aw + l.adv, l.g.row, l.p.address, mono(l.size))
+    }
+    v.end(list)
+    let rows_f = n.to_f32()
+    v.on_input({ move e => match e.kind {
+        .Down { .. } => .Send(.Pick((e.y / (e.rect.h / rows_f)).to_u64()))
+        _ => .Pass
+    } })
+}
+
+fn use_word(k: proto.UseKind) -> str {
+    match k {
+        .Call => "call"
+        .Jump => "jump"
+        .Read => "read"
+        .Write => "write"
+        .Address => "address"
+    }
+}
+
+fn uses_panel(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    let n = s.popup.uses.len()
+    let name = fit(s.popup.title, 50u64)
+    let head: str = if !s.popup.known { "Looking for uses of $name…" }
+    else if n == 0u64 { "Nothing uses $name" }
+    else if n == 1u64 { "1 use of $name" }
+    else { "${count(n)} uses of $name" }
+    title_line(mut v, l, head)
+    if !s.popup.error.is_empty() { small_line(mut v, l, fit(s.popup.error, 70u64), l.p.error) }
+    if n == 0u64 { return }
+    let wide = w - 16.0
+    let rows = std.num.min(n, USES_ROWS)
+    let box = row_box(mut v, l, wide, rows)
+    let list = v.open_stack("uses", box)
+    let cols = ((wide - l.adv * 24.0) / l.adv).to_u64()
+    for k in 0u64..rows {
+        let i = s.popup.top + k
+        if i >= n { break }
+        let y = k.to_f32() * l.g.row
+        if i == s.popup.sel { rect(mut v, 0.0, y, wide, l.g.row, l.p.selected) }
+        put(mut v, use_word(s.popup.uses[i].how), 8.0, y, l.adv * 8.0, l.g.row, l.p.keyword, mono(l.size))
+        let at = s.popup.uses[i].at
+        let place: str = match s.popup.uses[i].function {
+            .Some(f) => if f.offset <= at.offset && at.offset > f.offset {
+                "${clean(s.popup.uses[i].name)}+0x${hex(at.offset - f.offset)}"
+            } else {
+                clean(s.popup.uses[i].name)
+            }
+            .None => if s.popup.uses[i].name.is_empty() { "data" } else { clean(s.popup.uses[i].name) }
+        }
+        put(mut v, fit(place, cols), 8.0 + l.adv * 9.0, y, wide - l.adv * 22.0, l.g.row, l.p.text, mono(l.size))
+        let addr = hex(at.offset)
+        let aw = addr.len().to_f32() * l.adv
+        put(mut v, addr, wide - aw - SB - 4.0, y, aw + l.adv, l.g.row, l.p.address, mono(l.size))
+    }
+    scrollbar(mut v, l, wide, rows.to_f32() * l.g.row, s.popup.top, rows, n)
+    v.end(list)
+    v.on_input({ move e => match e.kind {
+        .Down { button, clicks } => .Send(.Pointer(Ptr { part: .Uses, kind: .Down, x: e.x, y: e.y, w: e.rect.w, h: e.rect.h, clicks }))
+        .Move => .Send(.Pointer(Ptr { part: .Uses, kind: .Move, x: e.x, y: e.y, w: e.rect.w, h: e.rect.h }))
+        .Up { .. } => .Send(.Pointer(Ptr { part: .Uses, kind: .Up, x: e.x, y: e.y, w: e.rect.w, h: e.rect.h }))
+        .Wheel { dy, .. } => .Send(.Pointer(Ptr { part: .Uses, kind: .Wheel, y: e.y, w: e.rect.w, h: e.rect.h, dy: dy * 1.5 }))
+        _ => .Pass
+    } })
+    small_line(mut v, l, "Up, Down choose · Enter goes there · Esc closes", l.p.dim)
+}
+
+fn menu_panel(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    let wide = w - 16.0
+    let h = l.g.row + 4.0
+    let st = v.style(ui.Style { clip_children: true })
+    for i in 0u64..8u64 {
+        let item = MENU[i]
+        let row = v.open_stack_ix(i, fixed(st, wide, h))
+        if i == s.popup.sel { rect(mut v, 0.0, 0.0, wide, h, l.p.hover) }
+        put(mut v, item.0, 8.0, 0.0, wide - 100.0, h, l.p.text, sans(small(l.size)))
+        let key = item.1
+        let kw = v.measure_text(key, sans(small(l.size)))
+        put(mut v, key, wide - kw - 8.0, 0.0, kw + 4.0, h, l.p.dim, sans(small(l.size)))
+        v.end(row)
+        v.on_input({ move e => match e.kind {
+            .Down { button, .. } => if button is .Left { .Send(.Pick(i)) } else { .Take }
+            _ => .Pass
+        } })
+    }
+}
+
+const KEYS: [(str, str); 23] = [
+    ("Click, arrows", "move the cursor from word to word"),
+    ("B", "show or hide the bytes in the listing"),
+    ("Enter, double click", "follow a function, global or address"),
+    ("Esc, Alt+Left", "back (Esc first closes what is open)"),
+    ("Alt+Right", "forward"),
+    ("G", "go to an address or name"),
+    ("Ctrl+F, /", "filter the functions"),
+    ("Tab", "next pane"),
+    ("N", "rename what the cursor is on"),
+    (";", "comment on the line"),
+    ("X", "who uses it"),
+    ("Ctrl+Z, Ctrl+Shift+Z", "undo, redo"),
+    ("Ctrl+C", "copy the word"),
+    ("Ctrl+Shift+C", "copy the line"),
+    ("Ctrl+Alt+C", "copy the whole function"),
+    ("PgUp, PgDn, Home, End", "move by a page, or to an end"),
+    ("Shift+wheel", "scroll sideways"),
+    ("Right click", "menu"),
+    ("Ctrl+plus, minus, 0", "text size"),
+    ("Ctrl+T", "light or dark"),
+    ("Ctrl+O", "open another program"),
+    ("Ctrl+Q", "quit"),
+    ("F11", "full screen"),
+]
+
+fn help_panel(mut v: ui.View<Msg>, l: Look, w: f32) {
+    title_line(mut v, l, "Keys and mouse")
+    let wide = w - 16.0
+    let box = row_box(mut v, l, wide, 23u64)
+    let list = v.open_stack("keys", box)
+    for i in 0u64..23u64 {
+        let y = i.to_f32() * l.g.row
+        let k = KEYS[i]
+        put(mut v, k.0, 8.0, y, l.adv * 24.0, l.g.row, l.p.accent, mono(small(l.size)))
+        put(mut v, k.1, 8.0 + l.adv * 23.0, y, wide - l.adv * 23.0, l.g.row, l.p.text, sans(small(l.size)))
+    }
+    v.end(list)
+}
+
+fn popup_width(l: Look, kind: Over) -> f32 {
+    let k = l.size / SIZE_USUAL
+    let w: f32 = match kind {
+        .Rename => RENAME_W
+        .Comment | .Goto => WIDE_W
+        .Uses => WIDE_W + 40.0
+        .Menu => MENU_W
+        .Help => 600.0
+        .None => 0.0
+    }
+    std.f32.floor(w * k)
+}
+
+/// The height a popup will need at most, to keep it inside the window.
+fn popup_height(l: Look, s: State) -> f32 {
+    match s.popup.kind {
+        .Rename | .Comment => l.size * 8.0
+        .Goto => l.size * 6.0 + SUGGESTED.to_f32() * l.g.row
+        .Uses => l.size * 6.0 + USES_ROWS.to_f32() * l.g.row
+        .Menu => 8.0 * (l.g.row + 4.0) + 20.0
+        .Help => 25.0 * l.g.row + 20.0
+        .None => 0.0
+    }
+}
+
+pub fn popup_view(mut v: ui.View<Msg>, l: Look, s: State) {
+    if s.popup.kind == .None { return }
+    let w = std.num.min(popup_width(l, s.popup.kind), s.vw - 8.0)
+    let h = popup_height(l, s)
+    let x = std.f32.floor(between(s.popup.x, 4.0, s.vw - w - 4.0))
+    let y: f32 = if s.popup.kind == .Help {
+        std.f32.floor(between((s.vh - h) / 2.0, 0.0, s.vh))
+    } else if s.popup.y + h > s.vh && s.popup.kind == .Rename || s.popup.y + h > s.vh && s.popup.kind == .Comment {
+        // Above the line, when there is no room below.
+        std.f32.floor(between(s.popup.y - h - l.g.row, 0.0, s.vh))
+    } else {
+        std.f32.floor(between(s.popup.y, 0.0, between(s.vh - h, 0.0, s.vh)))
+    }
+    let left = if s.popup.kind == .Help { std.f32.floor((s.vw - w) / 2.0) } else { x }
+    let cover = v.style(ui.Style { overlay: true, blocks_input: true })
+    let over = v.open_stack("over", ui.Box { style: cover, w: .Fill, h: .Fill })
+    keys(mut v)
+    let away = v.open_stack("away", ui.Box { w: .Fill, h: .Fill })
+    v.end(away)
+    v.on_input({ move e => match e.kind {
+        .Down { .. } => .Send(.Pointer(Ptr { part: .Away, kind: .Down }))
+        _ => .Take
+    } })
+    let frame = v.open_col("frame", ui.Box { w: .Fill, h: .Fill })
+    v.spacer("top", ui.Sizing.fixed(1.0), ui.Sizing.fixed(y))
+    let across = v.open_row("across", ui.Box { w: .Fill, h: .Hug })
+    v.spacer("left", ui.Sizing.fixed(left), ui.Sizing.fixed(1.0))
+    let st = panel_style(mut v, l)
+    let panel = v.open_col("panel", ui.Box { style: st, w: ui.Sizing.fixed(w), h: .Hug, gap: 4.0 })
+    match s.popup.kind {
+        .Rename | .Comment => edit_panel(mut v, l, s, w)
+        .Goto => goto_panel(mut v, l, s, w)
+        .Uses => uses_panel(mut v, l, s, w)
+        .Menu => menu_panel(mut v, l, s, w)
+        .Help => help_panel(mut v, l, w)
+        .None => {}
+    }
+    v.end(panel)
+    // A press on the panel itself is not a press outside it.
+    v.on_input({ move e => match e.kind {
+        .Down { .. } => .Take
+        _ => .Pass
+    } })
+    v.end(across)
+    v.end(frame)
+    v.end(over)
+}
+
+/// The short note that goes away by itself.
+pub fn toast_view(mut v: ui.View<Msg>, l: Look, s: State) {
+    if s.toast.is_empty() || s.start { return }
+    let font = sans(l.size)
+    let text = fit(s.toast, 110u64)
+    let w = std.f32.floor(between(v.measure_text(text, font) + 36.0, 80.0, s.vw - 16.0))
+    let h = std.f32.floor(l.size * 2.6)
+    let cover = v.style(ui.Style { overlay: true, blocks_input: false })
+    let over = v.open_stack("toast", ui.Box { style: cover, w: .Fill, h: .Fill })
+    let frame = v.open_col("frame", ui.Box { w: .Fill, h: .Fill })
+    v.spacer("top", ui.Sizing.fixed(1.0), ui.Sizing.fixed(between(s.vh - h - l.g.status - 14.0, 0.0, s.vh)))
+    let across = v.open_row("across", ui.Box { w: .Fill, h: .Hug })
+    v.spacer("left", ui.Sizing.fixed(between(s.vw - w - 18.0, 0.0, s.vw)), ui.Sizing.fixed(1.0))
+    let st = v.style(ui.Style { clip_children: true })
+    let box = v.open_stack("note", fixed(st, w, h))
+    let edge = if s.toast_bad { l.p.error } else { l.p.accent }
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect { x: 0.0, y: 0.0, w, h }, fill: rgb(l.p.bar), radius: 8.0, border_w: 1.0, border_color: rgb(edge)
+    })
+    put(mut v, text, 18.0, 0.0, w - 24.0, h, l.p.text, font)
+    v.end(box)
+    v.end(across)
+    v.end(frame)
+    v.end(over)
+}
+
+// ---- the start view -------------------------------------------------------------------
+
+/// The end of a long path says more than its beginning.
+pub fn fit_end(t: str, cols: u64) -> str {
+    let n: u64 = 0u64
+    for _ in t.chars() { n += 1u64 }
+    if n <= cols { return t.clone() }
+    if cols == 0u64 { return "" }
+    let skip = n - cols + 1u64
+    let out = "…"
+    let i: u64 = 0u64
+    for c in t.chars() {
+        if i >= skip { std.text.push_scalar(mut out, c) }
+        i += 1u64
+    }
+    out
+}
+
+pub fn start_view(mut v: ui.View<Msg>, l: Look, s: State) {
+    let k = l.size / SIZE_USUAL
+    let w = std.f32.floor(between(720.0 * k, 100.0, s.vw - 32.0))
+    let x = std.f32.floor(between((s.vw - w) / 2.0, 0.0, s.vw))
+    let st = ground(mut v, l.p.bg)
+    let root = v.open_col("start", ui.Box { style: st, w: .Fill, h: .Fill })
+    v.spacer("top", ui.Sizing.fixed(1.0), ui.Sizing.fixed(std.f32.floor(s.vh * 0.18)))
+    let across = v.open_row("card", ui.Box { w: .Fill, h: .Hug })
+    v.spacer("left", ui.Sizing.fixed(x), ui.Sizing.fixed(1.0))
+    let card = v.open_col("row", ui.Box { w: ui.Sizing.fixed(w), h: .Hug, gap: 10.0 })
+    let title = v.style(ui.Style { font: bold(std.f32.floor(l.size * 2.0)), color: .Some(rgb(l.p.text)) })
+    v.label_styled("Syringe", title)
+    let dim = v.style(ui.Style { font: sans(l.size), color: .Some(rgb(l.p.dim)) })
+    v.label_styled("Open a program to see its code. Type or paste its path.", dim)
+    let field = v.style(ui.Style {
+        font: mono(l.size), color: .Some(rgb(l.p.text)), bg: .Some(ui.Color.clear()), radius: 6.0, border_w: 1.0
+        border: .Some(rgb(if s.open_error.is_empty() { l.p.line } else { l.p.error }))
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 }
+    })
+    let h = std.f32.floor(l.size * 2.7)
+    let spec = ui.FieldSpec { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(h), font: .Some(mono(l.size)), style: field }
+    let clip2 = v.style(ui.Style { clip_children: true })
+    let box = v.open_stack("box", fixed(clip2, w, h))
+    field_ground(mut v, l, w, h, s.open_field.value.is_empty(), "Path of a program")
+    v.text_field("path", "", s.open_field, spec, { move c => .Typed { field: .Path, change: c } })
+    v.on_key(.Enter, ui.Mods {}, .Submit(.Path))
+    v.on_key(.Escape, ui.Mods {}, .Key(.Escape))
+    v.on_key(.Up, ui.Mods {}, .Key(.Up))
+    v.on_key(.Down, ui.Mods {}, .Key(.Down))
+    v.end(box)
+    if !s.open_error.is_empty() {
+        let bad = v.style(ui.Style { font: sans(l.size), color: .Some(rgb(l.p.error)) })
+        let cols = std.num.max((w / (l.adv * 0.95)).to_u64(), 10u64)
+        for line in wrap(s.open_error, cols, 4u64) { v.label_styled(line, bad) }
+    }
+    if !s.recent.is_empty() {
+        v.spacer("gap", ui.Sizing.fixed(1.0), ui.Sizing.fixed(14.0))
+        let head = v.style(ui.Style { font: bold(small(l.size)), color: .Some(rgb(l.p.dim)) })
+        v.label_styled("Recent", head)
+        let shown = std.num.min(s.recent.len(), 12u64)
+        let rh = l.g.row + 8.0
+        let clip = v.style(ui.Style { clip_children: true })
+        let list = v.open_stack("recent", fixed(clip, w, shown.to_f32() * rh))
+        let cols = ((w - 20.0) / l.adv).to_u64()
+        for i in 0u64..shown {
+            let y = i.to_f32() * rh
+            if i == s.recent_sel { rect(mut v, 0.0, y, w, rh, l.p.selected) }
+            let slash = s.recent[i].split("/")
+            let name: str = if slash.is_empty() { "" } else { clean(slash[slash.len() - 1u64]) }
+            let shown_name = fit(name, cols / 2u64)
+            let nw = v.measure_text(shown_name, mono(l.size))
+            put(mut v, shown_name, 10.0, y, nw + l.adv, rh, l.p.text, mono(l.size))
+            let used: u64 = if l.adv > 0.0 { (nw / l.adv).to_u64() + 3u64 } else { 3u64 }
+            let room = if cols > used { cols - used } else { 0u64 }
+            put(mut v, fit_end(clean(s.recent[i]), room), 10.0 + nw + l.adv * 3.0, y, w - nw - 20.0, rh, l.p.dim, mono(l.size))
+        }
+        v.end(list)
+        v.on_input({ move e => match e.kind {
+            .Down { button, .. } => if button is .Left { .Send(.Pick((e.y / (e.rect.h / shown.to_f32())).to_u64())) } else { .Take }
+            _ => .Pass
+        } })
+    }
+    v.spacer("gap2", ui.Sizing.fixed(1.0), ui.Sizing.fixed(10.0))
+    let back: str = if s.status is .Some(_) { "  ·  Esc returns to ${fit(base_name(s.path), 40u64)}" } else { "" }
+    let hint = v.style(ui.Style { font: sans(small(l.size)), color: .Some(rgb(l.p.dim)) })
+    let hints = "Enter opens  ·  Up and Down choose a recent one  ·  Ctrl+Q quits$back"
+    v.label_styled(hints, hint)
+    v.end(card)
+    v.end(across)
+    v.end(root)
+}

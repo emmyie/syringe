@@ -1,0 +1,598 @@
+/// The program view: top bar, function list, listing, C and status bar. Only what is on screen is drawn.
+namespace window
+
+fn pointer_reply(part: Part, adv: f32, e: ui.InputEvent) -> ui.Reply<Msg> {
+    let p = Ptr {
+        part, kind: .Move, x: e.x, y: e.y, w: e.rect.w, h: e.rect.h, adv
+        wx: e.rect.x + e.x, wy: e.rect.y + e.y, shift: e.mods.shift
+    }
+    match e.kind {
+        .Down { button, clicks } => match button {
+            .Left => .Send(.Pointer(Ptr { kind: .Down, clicks, ..p }))
+            .Right => .Send(.Pointer(Ptr { kind: .Right, clicks, ..p }))
+            .Middle => .Take
+            .Back => .Send(.Key(.Back))
+            .Forward => .Send(.Key(.Forward))
+        }
+        .Move => .Send(.Pointer(p))
+        .Up { .. } | .Cancel => .Send(.Pointer(Ptr { kind: .Up, ..p }))
+        .Wheel { dx, dy, precise } => {
+            // A notch of a wheel moves three lines or so; a touchpad moves as far as the fingers.
+            let k: f32 = if precise { 1.0 } else { 1.5 }
+            .Send(.Pointer(Ptr { kind: .Wheel, dx: dx * k, dy: dy * k, ..p }))
+        }
+        _ => .Pass
+    }
+}
+
+/// The word under the cursor, which every other appearance of is marked.
+struct Marked {
+    what: core.Entity = .None
+    word: str = ""
+    kind: core.TokenKind = .Space
+}
+
+fn marked_in(row: Row, tok: u64) -> Marked {
+    if tok >= row.spans.len() { return Marked {} }
+    let kind = row.spans[tok].kind
+    if !is_word(kind) || kind is .Keyword | .Comment | .Address | .Bytes { return Marked {} }
+    Marked { what: row.spans[tok].what, word: row.word(tok), kind }
+}
+
+fn marked(s: State) -> Marked {
+    match s.active {
+        .Asm => match line_at(s, s.asm_line) {
+            .Some((p, r)) => marked_in(s.pages[p].rows[r], s.asm_tok)
+            .None => Marked {}
+        }
+        .C => match s.view {
+            .Some(v) => if s.c_line < v.rows.len() { marked_in(v.rows[s.c_line], s.c_tok) } else { Marked {} }
+            .None => Marked {}
+        }
+        .Names => match list_addr(s, s.names_sel) {
+            .Some(a) => Marked { what: .Function { at: a }, kind: .Function }
+            .None => Marked {}
+        }
+    }
+}
+
+fn same_thing(row: Row, i: u64, m: Marked) -> bool {
+    let sp = row.spans[i]
+    if !is_word(sp.kind) { return false }
+    if !(m.what is .None) { return sp.what == m.what }
+    if m.word.is_empty() || sp.kind != m.kind || sp.len.to_u64() != m.word.len() { return false }
+    let w: view str = row.text[sp.start.to_u64()..(sp.start + sp.len).to_u64()]
+    w == m.word
+}
+
+// The part of one line of code between `from` and `to` points, at (x, y) for its start.
+fn line_text_at(mut v: ui.View<Msg>, l: Look, row: Row, x: f32, y: f32, from: f32, to: f32) {
+    let (a, b) = visible(row, from, to, l.adv, l.size)
+    let n = row.spans.len()
+    let i: u64 = 0u64
+    let font = mono(l.size)
+    while i < n {
+        let start = row.spans[i].start.to_u64()
+        let end = start + row.spans[i].len.to_u64()
+        if end <= a {
+            i += 1u64
+            continue
+        }
+        if start >= b { break }
+        // Neighbours of one colour go out as one run.
+        let color = ink(l.p, row.spans[i].kind)
+        let first = std.num.max(start, a)
+        let last = std.num.min(end, b)
+        let j = i + 1u64
+        while j < n && row.spans[j].start.to_u64() < b && ink(l.p, row.spans[j].kind) == color {
+            last = std.num.min((row.spans[j].start + row.spans[j].len).to_u64(), b)
+            j += 1u64
+        }
+        let x0 = x + x_of(row, first, l.adv, l.size)
+        let x1 = x + x_of(row, last, l.adv, l.size)
+        let part: view str = row.text[first..last]
+        put(mut v, part.to_owned(), x0, y, x1 - x0 + l.size * 2.0, l.g.row, color, font)
+        i = j
+    }
+}
+
+// Marks behind the words of a line: the other appearances, and the cursor itself.
+fn line_marks(mut v: ui.View<Msg>, l: Look, row: Row, x: f32, y: f32, m: Marked, cursor: u64, focused: bool) {
+    for i in 0u64..row.spans.len() {
+        let here = i == cursor
+        let same = same_thing(row, i, m)
+        if !same && !here { continue }
+        let sp = row.spans[i]
+        let x0 = x + x_of(row, sp.start.to_u64(), l.adv, l.size)
+        let x1 = x + x_of(row, (sp.start + sp.len).to_u64(), l.adv, l.size)
+        if same { rect(mut v, x0 - 1.0, y + 1.0, x1 - x0 + 2.0, l.g.row - 2.0, l.p.word) }
+        if here && focused { outline(mut v, x0 - 2.0, y, x1 - x0 + 4.0, l.g.row, l.p.cursor_box) }
+    }
+}
+
+// The background of a code line: the cursor's line, or a line from the same instructions.
+fn line_ground(mut v: ui.View<Msg>, l: Look, y: f32, w: f32, cursor: bool, focused: bool, synced: bool) {
+    if cursor {
+        rect(mut v, 0.0, y, w, l.g.row, l.p.cursor_line)
+        if focused { rect(mut v, 0.0, y, 2.0, l.g.row, l.p.accent) }
+    } else if synced {
+        rect(mut v, 0.0, y, w, l.g.row, l.p.sync_line)
+        rect(mut v, 0.0, y, 3.0, l.g.row, l.p.sync_edge)
+    }
+}
+
+// The sideways bar, shown only when a line on screen does not fit.
+fn across(mut v: ui.View<Msg>, l: Look, w: f32, h: f32, dx: f32, widest: f32) {
+    let (at, size) = across_thumb(w, dx, widest)
+    if size <= 0.0 { return }
+    rect(mut v, 0.0, h - SB, w, SB, l.p.bg)
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: at + 2.0, y: h - SB + 3.0, w: size - 4.0, h: SB - 6.0 }, fill: rgb(l.p.thumb), radius: 3.0 })
+}
+
+// ---- pane headers ---------------------------------------------------------------------
+
+fn header(mut v: ui.View<Msg>, l: Look, w: f32, title: str, detail: str, focused: bool, detail_color: u32, hint: str) {
+    let st = ground(mut v, l.p.bar)
+    let g = v.open_stack("head", fixed(st, w, l.g.head))
+    let font = bold(small(l.size))
+    let tw = v.measure_text(title, font)
+    let room = w - PAD * 2.0
+    put(mut v, title, PAD, 0.0, room, l.g.head, if focused { l.p.text } else { l.p.dim }, font)
+    if !detail.is_empty() {
+        let at = PAD + between(tw, 0.0, room) + 14.0
+        put(mut v, detail, at, 0.0, w - at, l.g.head, detail_color, sans(small(l.size)))
+    }
+    if !hint.is_empty() {
+        let hw = v.measure_text(hint, sans(small(l.size)))
+        let used = PAD + tw + 30.0 + v.measure_text(detail, sans(small(l.size)))
+        if used + hw + PAD < w { put(mut v, hint, w - hw - PAD, 0.0, hw + 2.0, l.g.head, l.p.dim, sans(small(l.size))) }
+    }
+    rect(mut v, 0.0, l.g.head - 1.0, w, 1.0, l.p.line)
+    if focused { rect(mut v, 0.0, l.g.head - 2.0, w, 2.0, l.p.accent) }
+    v.end(g)
+}
+
+// ---- function list --------------------------------------------------------------------
+
+fn filter_box(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    let st = ground(mut v, l.p.panel)
+    let box = v.open_stack("find", fixed(st, w, l.g.field))
+    let h = l.g.field - 10.0
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect { x: 6.0, y: 5.0, w: w - 12.0, h }, fill: rgb(l.p.field), radius: 5.0, border_w: 1.0, border_color: rgb(l.p.line)
+    })
+    if s.filter_field.value.is_empty() {
+        put(mut v, "Filter   Ctrl+F", 16.0, 5.0, w - 24.0, h, l.p.faint, mono(small(l.size)))
+    }
+    let input = v.style(ui.Style {
+        font: mono(small(l.size)), color: .Some(rgb(l.p.text)), bg: .Some(ui.Color.clear())
+        pad: ui.Insets { left: 16.0, top: 5.0, right: 10.0, bottom: 5.0 }, border_w: 0.0
+    })
+    let spec = ui.FieldSpec { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(l.g.field), font: .Some(mono(small(l.size))), style: input }
+    v.text_field("filter", "", s.filter_field, spec, { move c => .Typed { field: .Filter, change: c } })
+    v.on_key(.Escape, ui.Mods {}, .Key(.Escape))
+    v.on_key(.Enter, ui.Mods {}, .Submit(.Filter))
+    v.on_key(.Up, ui.Mods {}, .Key(.Up))
+    v.on_key(.Down, ui.Mods {}, .Key(.Down))
+    v.on_key(.PageUp, ui.Mods {}, .Key(.PageUp))
+    v.on_key(.PageDown, ui.Mods {}, .Key(.PageDown))
+    v.end(box)
+}
+
+fn given_up(s: State, a: core.Addr) -> bool {
+    let .Some(st) = s.status else { return false }
+    for x in st.given_up {
+        if x == a { return true }
+    }
+    false
+}
+
+fn name_row(mut v: ui.View<Msg>, l: Look, s: State, f: FnRow, y: f32, w: f32) {
+    let addr = hex(f.at.offset)
+    let font = mono(small(l.size))
+    let col = l.adv * small(l.size) / l.size
+    let addr_w = addr.len().to_f32() * col
+    let right = w - SB - 2.0
+    let room = right - addr_w - PAD - 12.0
+    let cols: u64 = if room > col { (room / col).to_u64() } else { 0u64 }
+    let color = if f.import { l.p.function } else if f.user { l.p.accent } else { l.p.text }
+    put(mut v, fit(f.name, cols), PAD + 4.0, y, room + col, l.g.row, color, font)
+    put(mut v, addr, right - addr_w, y, addr_w + col, l.g.row, l.p.address, font)
+    if given_up(s, f.at) { put(mut v, "!", 5.0, y, 8.0, l.g.row, l.p.warning, bold(small(l.size))) }
+}
+
+fn names_pane(mut v: ui.View<Msg>, l: Look, s: State) {
+    let w = l.g.names_w
+    let col = v.open_col("names", fixed(ui.StyleId.none(), w, l.g.body_h))
+    let total = list_total(s)
+    let detail: str = if !s.names.known {
+        ""
+    } else if filtered(s) {
+        "${count(total)} of ${count(s.names.total)}"
+    } else {
+        count(total)
+    }
+    header(mut v, l, w, "Functions", detail, s.active == .Names, l.p.dim, "")
+    filter_box(mut v, l, s, w)
+    let h = l.g.names_h
+    let st = ground(mut v, l.p.panel)
+    let body = v.open_stack("list", fixed(st, w, h))
+    let rows = rows_in(h, l.g.row)
+    let current: Option<core.Addr> = s.func
+    for k in 0u64..rows + 2u64 {
+        let n = s.names_top + k
+        if n >= total { break }
+        let y = std.f32.floor((k.to_f32() - s.names_frac) * l.g.row)
+        let found = list_row(s, n)
+        let .Some(at_page) = found else {
+            rect(mut v, PAD + 4.0, y + l.g.row / 2.0 - 2.0, w * 0.5, 4.0, l.p.line)
+            continue
+        }
+        let p = at_page.0
+        let r = at_page.1
+        let at = if filtered(s) { s.found.pages[p].rows[r].at } else { s.names.pages[p].rows[r].at }
+        if n == s.names_sel && s.active == .Names { rect(mut v, 0.0, y, w, l.g.row, l.p.selected) }
+        let is_current = match current { .Some(f) => f == at, .None => false }
+        if is_current {
+            if s.active != .Names { rect(mut v, 0.0, y, w, l.g.row, l.p.cursor_line) }
+            rect(mut v, 0.0, y, 3.0, l.g.row, l.p.accent)
+        }
+        if filtered(s) { name_row(mut v, l, s, s.found.pages[p].rows[r], y, w) }
+        else { name_row(mut v, l, s, s.names.pages[p].rows[r], y, w) }
+    }
+    if total == 0u64 && filtered(s) {
+        put(mut v, "No function matches", PAD + 4.0, 4.0, w - PAD * 2.0, l.g.row, l.p.dim, sans(small(l.size)))
+    } else if total == 0u64 && s.names.known {
+        put(mut v, "This program has no functions", PAD + 4.0, 4.0, w - PAD * 2.0, l.g.row, l.p.dim, sans(small(l.size)))
+    }
+    scrollbar(mut v, l, w, h, s.names_top, rows, total)
+    v.end(body)
+    v.on_input({ move e => pointer_reply(.Names, l.adv, e) })
+    v.end(col)
+}
+
+// ---- listing --------------------------------------------------------------------------
+
+fn listing_pane(mut v: ui.View<Msg>, l: Look, s: State, m: Marked) {
+    let w = l.g.asm_w
+    let col = v.open_col("listing", fixed(ui.StyleId.none(), w, l.g.body_h))
+    let detail: str = if s.lines == 0u64 { "" } else { "line ${count(s.asm_line + 1u64)} of ${count(s.lines)}" }
+    header(mut v, l, w, "Listing", detail, s.active == .Asm, l.p.dim, if s.show_bytes { "B hides the bytes" } else { "B shows the bytes" })
+    let h = l.g.asm_h
+    let st = ground(mut v, l.p.bg)
+    let body = v.open_stack("body", fixed(st, w, h))
+    let rows = rows_in(h, l.g.row)
+    let synced = s.sync.from == .C && s.active == .C
+    for k in 0u64..rows + 2u64 {
+        let n = s.asm_top + k
+        if n >= s.lines { break }
+        let y = std.f32.floor((k.to_f32() - s.asm_frac) * l.g.row)
+        // While the C is worked on, the listing shows only which of its lines go with it.
+        let cursor = n == s.asm_line && (s.active != .C || s.sync.from == .Asm)
+        match line_at(s, n) {
+            .Some((p, r)) => {
+                let same = synced && holds(s.sync.set, s.pages[p].rows[r].at)
+                line_ground(mut v, l, y, w, cursor, s.active == .Asm, same)
+                let indent = asm_indent(s, s.pages[p].rows[r], l.adv)
+                let x = PAD + indent - s.asm_dx
+                if starts_function(s.pages[p].rows[r]) { rect(mut v, 0.0, y, w, 1.0, l.p.line) }
+                line_marks(mut v, l, s.pages[p].rows[r], x, y, m, if n == s.asm_line { s.asm_tok } else { NONE }, s.active == .Asm)
+                line_text_at(mut v, l, s.pages[p].rows[r], x, y, s.asm_dx - PAD - indent, s.asm_dx + w)
+            }
+            .None => {
+                line_ground(mut v, l, y, w, cursor, s.active == .Asm, false)
+                rect(mut v, PAD, y + l.g.row / 2.0 - 2.0, l.adv * 8.0, 4.0, l.p.line)
+                rect(mut v, PAD + l.adv * 10.0, y + l.g.row / 2.0 - 2.0, l.adv * 28.0, 4.0, l.p.line)
+            }
+        }
+    }
+    if s.lines == 0u64 {
+        let note = if s.status is .None { "Waiting for the program" } else { "No code to list" }
+        put(mut v, note, PAD, 6.0, w - PAD * 2.0, l.g.row, l.p.dim, sans(small(l.size)))
+    }
+    scrollbar(mut v, l, w, h, s.asm_top, rows, s.lines)
+    across(mut v, l, w, h, s.asm_dx, widest_asm(s, l.adv))
+    v.end(body)
+    v.on_input({ move e => pointer_reply(.Asm, l.adv, e) })
+    v.end(col)
+}
+
+// ---- C --------------------------------------------------------------------------------
+
+fn function_name(s: State, a: core.Addr) -> str {
+    match function_of(s, a) {
+        .At { name, .. } => name
+        _ => ""
+    }
+}
+
+// The C pane's title, what is said beside it, and in which colour.
+fn c_title(l: Look, s: State) -> (str, str, u32) {
+    let wanted: str = match s.func {
+        .Some(f) => fit(function_name(s, f), 60u64)
+        .None => ""
+    }
+    let .Some(v) = s.view else { return ("C", wanted, l.p.dim) }
+    let name = fit(if v.name.is_empty() { function_name(s, v.at) } else { v.name.clone() }, 60u64)
+    let other = match s.func { .Some(f) => f != v.at, .None => false }
+    if other { return (name, "decompiling $wanted…", l.p.dim) }
+    if v.stale { return (name, "updating…", l.p.dim) }
+    let n = v.warnings.len()
+    if n == 1u64 { return (name, "1 warning", l.p.warning) }
+    if n > 1u64 { return (name, "$n warnings", l.p.warning) }
+    (name, "", l.p.dim)
+}
+
+fn banner(mut v: ui.View<Msg>, l: Look, view: CView) {
+    if l.g.banner <= 0.0 { return }
+    let w = l.g.c_w
+    let st = ground(mut v, l.p.warning_bg)
+    let g = v.open_stack("banner", fixed(st, w, l.g.banner))
+    let col = l.adv * small(l.size) / l.size
+    let cols: u64 = if w > 60.0 { ((w - 40.0) / col).to_u64() } else { 1u64 }
+    let shown = std.num.min(view.warnings.len(), BANNER_LINES)
+    for i in 0u64..shown {
+        let y = 4.0 + i.to_f32() * l.g.row
+        put(mut v, "⚠", PAD, y, 20.0, l.g.row, l.p.warning, sans(small(l.size)))
+        let line = view.warnings[i].line + 1u64
+        put(mut v, fit("line $line: ${view.warnings[i].text}", cols), PAD + 20.0, y, w - 30.0, l.g.row, l.p.text, mono(small(l.size)))
+    }
+    if view.warnings.len() > shown {
+        let more = view.warnings.len() - shown
+        put(mut v, "and $more more, marked at their lines", PAD + 20.0, 4.0 + shown.to_f32() * l.g.row, w - 30.0, l.g.row, l.p.dim, sans(small(l.size)))
+    }
+    rect(mut v, 0.0, l.g.banner - 1.0, w, 1.0, l.p.line)
+    v.end(g)
+}
+
+// A message in place of the C.
+fn c_message(mut v: ui.View<Msg>, l: Look, w: f32, title: str, detail: str) {
+    let x = std.f32.floor(between(w * 0.06, PAD, 48.0))
+    put(mut v, title, x, 24.0, w - x, l.g.row * 1.5, l.p.text, bold(l.size))
+    let cols: u64 = if w > x * 2.0 + l.adv * 8.0 { ((w - x * 2.0) / l.adv).to_u64() } else { 8u64 }
+    let lines = wrap(detail, std.num.min(cols, 80u64), 12u64)
+    for i in 0u64..lines.len() {
+        put(mut v, lines[i].clone(), x, 32.0 + l.g.row * 1.5 + i.to_f32() * l.g.row, w - x, l.g.row, l.p.dim, mono(l.size))
+    }
+}
+
+fn warned(view: CView, line: u64) -> bool {
+    for n in view.warnings {
+        if n.line == line { return true }
+    }
+    false
+}
+
+fn c_line(mut v: ui.View<Msg>, l: Look, s: State, view: CView, i: u64, y: f32, m: Marked, synced: bool) {
+    let w = l.g.c_w
+    let gutter = c_gutter(s)
+    let cursor = i == s.c_line && s.active != .Asm
+    let same = synced && i < view.addrs.len() && intersects(view.addrs[i], s.sync.set)
+    line_ground(mut v, l, y, w, cursor, s.active == .C, same)
+    let x = gutter - s.c_dx
+    line_marks(mut v, l, view.rows[i], x, y, m, if i == s.c_line { s.c_tok } else { NONE }, s.active == .C)
+    line_text_at(mut v, l, view.rows[i], x, y, s.c_dx - l.adv, s.c_dx + w)
+    // The gutter lies over text scrolled sideways.
+    let under = if cursor { l.p.cursor_line } else if same { l.p.sync_line } else { l.p.bg }
+    rect(mut v, 3.0, y, gutter - l.adv, l.g.row, under)
+    let num = "${i + 1u64}"
+    let num_w = num.len().to_f32() * l.adv
+    put(mut v, num, gutter - l.adv * 1.5 - num_w, y, num_w + l.adv, l.g.row, l.p.address, mono(l.size))
+    if warned(view, i) { put(mut v, "⚠", 5.0, y, 24.0, l.g.row, l.p.warning, sans(small(l.size))) }
+}
+
+fn c_body(mut v: ui.View<Msg>, l: Look, s: State, m: Marked, w: f32, h: f32) {
+    if s.nowhere && s.active == .Asm {
+        c_message(mut v, l, w, "No function here", "The line under the cursor is not inside a function, so there is no C for it.")
+        return
+    }
+    let .Some(view) = s.view else {
+        if s.func is .Some(_) { c_message(mut v, l, w, "Decompiling…", "The listing can be used meanwhile.") }
+        else if s.nowhere { c_message(mut v, l, w, "No function here", "This address is not inside a function.") }
+        return
+    }
+    if !view.refused.is_empty() {
+        c_message(mut v, l, w, "No C for this function", view.refused)
+        return
+    }
+    let rows = rows_in(h, l.g.row)
+    let synced = s.sync.from == .Asm && s.active == .Asm
+    for k in 0u64..rows + 2u64 {
+        let i = s.c_top + k
+        if i >= view.rows.len() { break }
+        let y = std.f32.floor((k.to_f32() - s.c_frac) * l.g.row)
+        c_line(mut v, l, s, view, i, y, m, synced)
+    }
+    scrollbar(mut v, l, w, h, s.c_top, rows, view.rows.len())
+    across(mut v, l, w, h, s.c_dx, widest_c(s, l.adv))
+}
+
+fn c_pane(mut v: ui.View<Msg>, l: Look, s: State, m: Marked) {
+    let w = l.g.c_w
+    let col = v.open_col("ctext", fixed(ui.StyleId.none(), w, l.g.body_h))
+    let (title, detail, color) = c_title(l, s)
+    header(mut v, l, w, title, detail, s.active == .C, color, "")
+    if s.view is .Some(view) { banner(mut v, l, view) }
+    let h = l.g.c_h
+    let st = ground(mut v, l.p.bg)
+    let body = v.open_stack("body", fixed(st, w, h))
+    c_body(mut v, l, s, m, w, h)
+    v.end(body)
+    v.on_input({ move e => pointer_reply(.C, l.adv, e) })
+    v.end(col)
+}
+
+// ---- bars -----------------------------------------------------------------------------
+
+fn bar_button(mut v: ui.View<Msg>, l: Look, key: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: sans(small(l.size)), color: .Some(rgb(if on { l.p.text } else { l.p.dim }))
+        hover_bg: .Some(rgb(if on { l.p.hover } else { l.p.bar })), bg: .Some(rgb(l.p.bar)), radius: 5.0
+        pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 }
+    })
+    v.button_styled(key, label, st, msg)
+}
+
+pub fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { return clean(path) }
+    clean(parts[parts.len() - 1u64])
+}
+
+fn top_bar(mut v: ui.View<Msg>, l: Look, s: State) {
+    let st = v.style(ui.Style { bg: .Some(rgb(l.p.bar)), clip_children: true, pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 0.0 } })
+    let bar = v.open_row("bar", ui.Box { style: st, w: ui.Sizing.fixed(s.vw), h: ui.Sizing.fixed(l.g.bar), gap: 4.0, align: .Center })
+    bar_button(mut v, l, "back", "←", !s.back.is_empty(), .Key(.Back))
+    bar_button(mut v, l, "forward", "→", !s.ahead.is_empty(), .Key(.Forward))
+    v.spacer("gap1", ui.Sizing.fixed(8.0), ui.Sizing.fixed(1.0))
+    let name = v.style(ui.Style { font: bold(l.size), color: .Some(rgb(l.p.text)) })
+    v.label_styled(fit(base_name(s.path), 60u64), name)
+    let note = v.style(ui.Style { font: sans(small(l.size)), color: .Some(rgb(l.p.dim)) })
+    if s.status is .Some(info) {
+        v.spacer("gap2", ui.Sizing.fixed(6.0), ui.Sizing.fixed(1.0))
+        v.label_styled(clean(info.arch), note)
+        if !info.notes.is_empty() {
+            v.spacer("gap3", ui.Sizing.fixed(10.0), ui.Sizing.fixed(1.0))
+            let warn = v.style(ui.Style { font: sans(small(l.size)), color: .Some(rgb(l.p.warning)) })
+            let more = info.notes.len() - 1u64
+            let tail = if more > 0u64 { "  (+$more)" } else { "" }
+            let first = fit(clean(info.notes[0u64]), 90u64)
+            v.label_styled("⚠ $first$tail", warn)
+        }
+    }
+    v.spacer("fill", ui.Sizing.Fill, ui.Sizing.fixed(1.0))
+    bar_button(mut v, l, "goto", "Go to   G", true, .Key(.Goto))
+    bar_button(mut v, l, "open", "Open   Ctrl+O", true, .Key(.Open))
+    bar_button(mut v, l, "theme", if s.theme == .Dark { "Light" } else { "Dark" }, true, .Key(.Theme))
+    bar_button(mut v, l, "help", "Keys   F1", true, .Key(.Help))
+    v.end(bar)
+}
+
+// The warning or comment of the line under the cursor, told in full where there is room.
+fn line_note(s: State) -> (str, bool) {
+    if s.active != .C { return ("", false) }
+    let .Some(v) = s.view else { return ("", false) }
+    for n in v.warnings {
+        if n.line == s.c_line { return ("⚠ ${n.text}", true) }
+    }
+    for n in v.comments {
+        if n.line == s.c_line { return ("// ${n.text}", false) }
+    }
+    ("", false)
+}
+
+fn cursor_address(s: State) -> Option<core.Addr> {
+    match s.active {
+        .Asm => match line_at(s, s.asm_line) {
+            .Some((p, r)) => .Some(s.pages[p].rows[r].at)
+            .None => .None
+        }
+        .C => match s.view {
+            .Some(view) => if s.c_line < view.addrs.len() && !view.addrs[s.c_line].is_empty() {
+                .Some(view.addrs[s.c_line][0u64])
+            } else {
+                .Some(view.at)
+            }
+            .None => .None
+        }
+        .Names => list_addr(s, s.names_sel)
+    }
+}
+
+/// What the connection and the project are doing, and whether that is trouble.
+fn host_state(s: State) -> (str, bool) {
+    if !s.save_failed.is_empty() {
+        ("Not saved", true)
+    } else if s.conn == .Down {
+        ("The host stopped (${fit(s.why, 50u64)}). Restarting it…", true)
+    } else if s.conn == .Starting || s.status is .None {
+        ("Starting the host…", false)
+    } else if s.of > 0u64 && s.done < s.of {
+        ("Analysing: ${count(s.done)} of ${count(s.of)}", false)
+    } else if s.edited > s.on_disk {
+        ("Saving…", false)
+    } else if s.edited > 0u64 {
+        ("Saved", false)
+    } else {
+        ("", false)
+    }
+}
+
+fn status_bar(mut v: ui.View<Msg>, l: Look, s: State) {
+    let st = ground(mut v, l.p.bar)
+    let h = l.g.status
+    let w = s.vw
+    let g = v.open_stack("status", fixed(st, w, h))
+    rect(mut v, 0.0, 0.0, w, 1.0, l.p.line)
+    let font = sans(small(l.size))
+    let code = mono(small(l.size))
+    let col = l.adv * small(l.size) / l.size
+    let x = PAD
+    let at = cursor_address(s)
+    if at is .Some(a) {
+        let place = "${hex(a.offset)}   ${fit(name_of(s, a), 70u64)}"
+        let pw = v.measure_text(place, code)
+        put(mut v, place, x, 0.0, pw + 40.0, h, l.p.text, code)
+        x += pw + 24.0
+    }
+    // The right side, from the edge inwards.
+    let right = w - PAD
+    let (state, trouble) = host_state(s)
+    if !state.is_empty() {
+        let tw = v.measure_text(state, font)
+        put(mut v, state, right - tw, 0.0, tw + 4.0, h, if trouble { l.p.error } else { l.p.dim }, font)
+        right -= tw + 24.0
+    }
+    let (note, warn) = line_note(s)
+    if !note.is_empty() && right - x > 80.0 {
+        let cols = ((right - x) / col).to_u64()
+        put(mut v, fit(note, cols), x, 0.0, right - x, h, if warn { l.p.warning } else { l.p.comment }, code)
+    }
+    v.end(g)
+}
+
+fn splitter(mut v: ui.View<Msg>, l: Look, key: str, part: Part) {
+    let st = v.style(ui.Style { bg: .Some(rgb(l.p.line)), hover_bg: .Some(rgb(l.p.sync_edge)) })
+    let g = v.open_stack(key, fixed(st, SPLIT, l.g.body_h))
+    v.end(g)
+    v.on_input({ move e => pointer_reply(part, l.adv, e) })
+}
+
+/// Trouble with saving, which stays until it is over or has been read.
+pub fn alert_bar(mut v: ui.View<Msg>, l: Look, s: State) {
+    if l.g.alert <= 0.0 { return }
+    let st = v.style(ui.Style { bg: .Some(rgb(l.p.warning_bg)), clip_children: true })
+    let bar = v.open_row("alert", ui.Box { style: st, w: ui.Sizing.fixed(s.vw), h: ui.Sizing.fixed(l.g.alert), gap: 10.0, align: .Center })
+    rect(mut v, 0.0, 0.0, 6.0, l.g.alert, l.p.error)
+    rect(mut v, 0.0, l.g.alert - 1.0, s.vw, 1.0, l.p.error)
+    let text: str = if !s.save_failed.is_empty() {
+        "Changes are NOT being saved: ${fit(s.save_failed, 120u64)}. They are lost if the host stops."
+    } else {
+        s.lost.clone()
+    }
+    v.spacer("gap", ui.Sizing.fixed(10.0), ui.Sizing.fixed(1.0))
+    let words = v.style(ui.Style { font: bold(small(l.size)), color: .Some(rgb(l.p.error)) })
+    v.label_styled(text, words)
+    if s.save_failed.is_empty() {
+        v.spacer("fill", ui.Sizing.Fill, ui.Sizing.fixed(1.0))
+        bar_button(mut v, l, "dismiss", "Dismiss", true, .Key(.Dismiss))
+        v.spacer("end", ui.Sizing.fixed(8.0), ui.Sizing.fixed(1.0))
+    }
+    v.end(bar)
+}
+
+pub fn program_view(mut v: ui.View<Msg>, l: Look, s: State) {
+    let m = marked(s)
+    let column = v.open_col("main", ui.Box { w: .Fill, h: .Fill })
+    top_bar(mut v, l, s)
+    alert_bar(mut v, l, s)
+    let body = v.open_row("body", fixed(ui.StyleId.none(), s.vw, l.g.body_h))
+    names_pane(mut v, l, s)
+    splitter(mut v, l, "split-names", .SplitNames)
+    listing_pane(mut v, l, s, m)
+    splitter(mut v, l, "split-c", .SplitCode)
+    c_pane(mut v, l, s, m)
+    v.end(body)
+    status_bar(mut v, l, s)
+    v.end(column)
+}

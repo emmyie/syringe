@@ -1,0 +1,270 @@
+/// The C pane's content: which function it shows, and the text the host gave as rows.
+namespace window
+
+pub enum Holder {
+    At { start: core.Addr, name: str, size: u64 }
+    Need { page: u64 } // not known until this page of functions has arrived
+    Nowhere
+}
+
+/// The function that holds `a`, found by halving the list of all functions, which is in address order.
+pub fn function_of(s: State, a: core.Addr) -> Holder {
+    if !s.names.known { return .Need { page: 0u64 } }
+    let lo: u64 = 0u64
+    let hi: u64 = s.names.total
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let .Some(p) = fn_page(s.names, mid / FN_PAGE) else { return .Need { page: mid / FN_PAGE } }
+        let r = mid % FN_PAGE
+        if r >= s.names.pages[p].rows.len() { return .Nowhere }
+        if s.names.pages[p].rows[r].at <= a { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { return .Nowhere }
+    let n = lo - 1u64
+    let .Some(p) = fn_page(s.names, n / FN_PAGE) else { return .Need { page: n / FN_PAGE } }
+    let r = n % FN_PAGE
+    if r >= s.names.pages[p].rows.len() { return .Nowhere }
+    let start = s.names.pages[p].rows[r].at
+    let size = std.num.max(s.names.pages[p].rows[r].size, 1u64)
+    if start.space != a.space || a.offset - start.offset >= size { return .Nowhere }
+    .At { start, name: s.names.pages[p].rows[r].name.clone(), size }
+}
+
+pub fn holds(set: Vec<core.Addr>, a: core.Addr) -> bool {
+    let _ = set.binary_search(a) catch { _ => return false }
+    true
+}
+
+pub fn intersects(a: Vec<core.Addr>, b: Vec<core.Addr>) -> bool {
+    for x in a {
+        if holds(b, x) { return true }
+    }
+    false
+}
+
+fn close_row(mut v: CView, mut row: Row, mut here: Vec<core.Addr>) {
+    here.sort()
+    let once: Vec<core.Addr> = []
+    for a in here {
+        if once.is_empty() || once[once.len() - 1u64] != a { once.push(a) }
+    }
+    v.addrs.push(once)
+    v.rows.push(std.mem.replace(mut row, Row.new(core.Addr.at(0u64))))
+    here.clear()
+}
+
+fn line_of(v: CView, a: core.Addr) -> Option<u64> {
+    for i in 0u64..v.addrs.len() {
+        if holds(v.addrs[i], a) { return .Some(i) }
+    }
+    .None
+}
+
+/// The host's answer for one function, as rows of text.
+pub fn view_of(at: core.Addr, outcome: core.Outcome, comments: Vec<(core.Addr, str)>) -> CView {
+    let v = CView { at }
+    match outcome {
+        .Refused { reason } => { v.refused = if reason.is_empty() { "the decompiler gave no reason" } else { clean(reason) } }
+        .Code { code } => {
+            v.name = clean(code.name)
+            let row = Row.new(at)
+            let here: Vec<core.Addr> = []
+            for t in code.tokens {
+                if v.rows.len() >= C_LINES { break }
+                if t.kind is .NewLine {
+                    close_row(mut v, mut row, mut here)
+                    continue
+                }
+                if !(t.kind is .Space | .Comment) && t.source.to_u64() < code.sources.len() {
+                    for a in code.sources[t.source.to_u64()] { here.push(a) }
+                }
+                if t.text.contains("\n") {
+                    let first = true
+                    for part in t.text.split("\n") {
+                        if !first { close_row(mut v, mut row, mut here) }
+                        first = false
+                        row.add(part, t.kind, t.what, t.source)
+                    }
+                } else {
+                    row.add(t.text, t.kind, t.what, t.source)
+                }
+            }
+            if !row.text.is_empty() { close_row(mut v, mut row, mut here) }
+            for w in code.warnings {
+                let line = line_of(v, w.at) ?? 0u64
+                v.warnings.push(Note { line, at: w.at, text: clean(w.text) })
+            }
+        }
+    }
+    for c in comments {
+        let line = line_of(v, c.0) ?? 0u64
+        let text = clean(c.1)
+        // Part of the line, as in the listing: it is drawn, scrolled to and copied with the code.
+        if line < v.rows.len() {
+            v.rows[line].add("  ", .Space, .None, 0u32)
+            v.rows[line].add("// $text", .Comment, .None, 0u32)
+        }
+        v.comments.push(Note { line, at: c.0, text })
+    }
+    v
+}
+
+/// The word of the first line that names the function itself.
+fn name_word(v: CView) -> u64 {
+    if v.rows.is_empty() { return NONE }
+    for i in 0u64..v.rows[0].spans.len() {
+        if v.rows[0].spans[i].what == (core.Entity.Function { at: v.at }) { return i }
+    }
+    first_word(v.rows[0])
+}
+
+fn remember_seen(mut s: State) {
+    let .Some(v) = s.view else { return }
+    let seen = Seen { at: v.at, top: s.c_top, line: s.c_line, tok: s.c_tok, dx: s.c_dx }
+    for i in 0u64..s.seen.len() {
+        if s.seen[i].at == seen.at {
+            s.seen[i] = seen
+            return
+        }
+    }
+    if s.seen.len() >= PLACES_KEPT { s.seen.clear() }
+    s.seen.push(seen)
+}
+
+pub fn seen_of(s: State, at: core.Addr) -> Option<Seen> {
+    for x in s.seen {
+        if x.at == at { return .Some(x) }
+    }
+    .None
+}
+
+fn kept_at(s: State, at: core.Addr) -> Option<u64> {
+    for i in 0u64..s.kept.len() {
+        if s.kept[i].at == at { return .Some(i) }
+    }
+    .None
+}
+
+pub fn keep_view(mut s: State, move v: CView) {
+    v.used = s.tick()
+    let at = kept_at(s, v.at)
+    if at is .Some(i) {
+        s.kept[i] = v
+        return
+    }
+    s.kept.push(v)
+    while s.kept.len() > C_KEPT {
+        let oldest: u64 = 0u64
+        for i in 1u64..s.kept.len() {
+            if s.kept[i].used < s.kept[oldest].used { oldest = i }
+        }
+        s.kept.swap(oldest, s.kept.len() - 1u64)
+        let _ = s.kept.pop() catch { _ => CView { at: core.Addr.at(0u64) } }
+    }
+}
+
+/// Put `v` into the C pane. A function seen before is shown where it was left.
+pub fn show_view(mut s: State, move v: CView) {
+    let same = match s.view { .Some(old) => old.at == v.at, .None => false }
+    if same {
+        // A new text for the function on screen: stay where the reader is.
+        s.view = .Some(v)
+        let n: u64 = match s.view { .Some(now) => now.rows.len(), .None => 0u64 }
+        if s.c_line >= n { s.c_line = if n == 0u64 { 0u64 } else { n - 1u64 } }
+        if s.c_top >= n { s.c_top = 0u64 }
+        return
+    }
+    remember_seen(mut s)
+    let at = v.at
+    let old = std.mem.replace(mut s.view, .None)
+    if move old is .Some(o) { keep_view(mut s, o) }
+    let word = name_word(v)
+    s.view = .Some(v)
+    match seen_of(s, at) {
+        .Some(x) => {
+            s.c_top = x.top
+            s.c_line = x.line
+            s.c_tok = x.tok
+            s.c_dx = x.dx
+        }
+        .None => {
+            s.c_top = 0u64
+            s.c_line = 0u64
+            s.c_tok = word
+            s.c_dx = 0.0
+        }
+    }
+    s.c_frac = 0.0
+}
+
+fn code_on_its_way(s: State) -> bool { s.asked is .Some(_) }
+
+/// The kept text of `at` if there is a good one, taken out of the store.
+fn take_kept(mut s: State, at: core.Addr) -> Option<CView> {
+    let found = kept_at(s, at)
+    let .Some(i) = found else { return .None }
+    if s.kept[i].stale { return .None }
+    s.kept.swap(i, s.kept.len() - 1u64)
+    let v = s.kept.pop() catch { _ => return .None }
+    .Some(v)
+}
+
+fn put_cursor(mut s: State, a: core.Addr) {
+    let .Some(v) = s.view else { return }
+    let line = if v.at == a { 0u64 } else { line_of(v, a) ?? NONE }
+    if line == NONE || line >= v.rows.len() { return }
+    s.c_line = line
+    s.c_tok = if line == 0u64 { name_word(v) } else { first_word(v.rows[line]) }
+    let rows = c_rows(s)
+    if line < s.c_top || line + 1u64 >= s.c_top + rows {
+        s.c_top = if line > rows / 3u64 { line - rows / 3u64 } else { 0u64 }
+        s.c_frac = 0.0
+    }
+    if s.active == .C { resync(mut s, .C) }
+}
+
+/// Bring the C pane to the function that is wanted, asking for it if need be.
+pub fn follow_code(mut s: State) {
+    if s.start || s.conn != .Up || s.status is .None { return }
+    let .Some(want) = s.want else { return }
+    match function_of(s, want) {
+        .Need { page } => {
+            need_names(mut s, page)
+            return
+        }
+        .Nowhere => {
+            s.nowhere = true
+            s.func = .None
+            s.place = .None
+            return
+        }
+        .At { start, .. } => {
+            s.nowhere = false
+            s.func = .Some(start)
+        }
+    }
+    let .Some(f) = s.func else { return }
+    let shown = match s.view { .Some(v) => v.at == f, .None => false }
+    if !shown {
+        let kept = take_kept(mut s, f)
+        if move kept is .Some(v) { show_view(mut s, v) }
+    }
+    let good = match s.view { .Some(v) => v.at == f && !v.stale, .None => false }
+    if !good {
+        let waiting = match s.working { .Some(w) => w == f, .None => false }
+        if !waiting && !code_on_its_way(s) {
+            s.asked = .Some(f)
+            s.ask(.Code { at: f, epoch: s.epoch }, .Decompile { at: f })
+        }
+        return
+    }
+    if move s.place is .Some(a) { put_cursor(mut s, a) }
+    s.place = .None
+}
+
+/// The word the cursor of the C pane stands on.
+pub fn c_entity(s: State) -> core.Entity {
+    let .Some(v) = s.view else { return .None }
+    if s.c_line >= v.rows.len() { return .None }
+    v.rows[s.c_line].what(s.c_tok)
+}

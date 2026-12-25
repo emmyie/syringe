@@ -1,0 +1,492 @@
+/// Changing things, looking up uses, going to a name and copying.
+namespace window
+
+fn root_id() -> ui.Id { ui.Id.root().child("app") }
+pub fn filter_id() -> ui.Id { root_id().child("main").child("body").child("names").child("find").child("filter") }
+pub fn popup_id() -> ui.Id { root_id().child("over").child("frame").child("across").child("panel").child("box").child("input") }
+pub fn path_id() -> ui.Id { root_id().child("start").child("card").child("row").child("box").child("path") }
+
+pub fn focus(mut s: State, id: ui.Id) {
+    s.focus = .Some(id)
+    s.focus_again = true
+}
+
+/// Where the word under the cursor is drawn, as a place for a popup just below it.
+fn cursor_spot(s: State) -> (f32, f32) {
+    let g = geo(s)
+    match s.active {
+        .Asm => {
+            let x: f32 = match line_at(s, s.asm_line) {
+                .Some((p, r)) => {
+                    let row = s.pages[p].rows[r]
+                    asm_indent(s, row, s.adv) + if s.asm_tok < row.spans.len() { x_of(row, row.spans[s.asm_tok].start.to_u64(), s.adv, s.size) } else { 0.0 }
+                }
+                .None => 0.0
+            }
+            let line = if s.asm_line >= s.asm_top { s.asm_line - s.asm_top } else { 0u64 }
+            let y = g.body_y + g.head + (line.to_f32() + 1.0 - s.asm_frac) * g.row
+            (g.asm_x + PAD + x - s.asm_dx, y)
+        }
+        .C => {
+            let x: f32 = match s.view {
+                .Some(v) => if s.c_line < v.rows.len() && s.c_tok < v.rows[s.c_line].spans.len() {
+                    x_of(v.rows[s.c_line], v.rows[s.c_line].spans[s.c_tok].start.to_u64(), s.adv, s.size)
+                } else { 0.0 }
+                .None => 0.0
+            }
+            let line = if s.c_line >= s.c_top { s.c_line - s.c_top } else { 0u64 }
+            let y = g.body_y + g.head + g.banner + (line.to_f32() + 1.0 - s.c_frac) * g.row
+            (g.c_x + c_gutter(s) + x - s.c_dx, y)
+        }
+        .Names => {
+            let line = if s.names_sel >= s.names_top { s.names_sel - s.names_top } else { 0u64 }
+            (PAD, g.body_y + g.head + g.field + (line.to_f32() + 1.0 - s.names_frac) * g.row)
+        }
+    }
+}
+
+pub fn close_popup(mut s: State) {
+    if s.popup.kind == .None { return }
+    let typed = s.popup.kind == .Rename || s.popup.kind == .Comment || s.popup.kind == .Goto
+    s.popup = Popup.closed()
+    if typed { focus(mut s, ui.Id.none()) }
+}
+
+fn open_popup(mut s: State, kind: Over) {
+    let (x, y) = cursor_spot(s)
+    s.popup = Popup { kind, x, y, at: core.Addr.at(0u64), seen: s.version }
+}
+
+// ---- rename ---------------------------------------------------------------------------
+
+pub fn start_rename(mut s: State) {
+    let what = cursor_entity(s)
+    let name = cursor_word(s)
+    if what is .None {
+        s.complain("Put the cursor on a name to rename it")
+        return
+    }
+    open_popup(mut s, .Rename)
+    s.popup.what = what
+    s.popup.title = "Rename $name"
+    s.popup.before = name.clone()
+    s.input.set(name)
+    s.input.select_all()
+    focus(mut s, popup_id())
+}
+
+// ---- comments -------------------------------------------------------------------------
+
+/// A comment's text without the marks the text around it gives it.
+pub fn bare_comment(t: str) -> str {
+    let s = t.trim()
+    for lead in [";", "//", "/*"] {
+        if s.starts_with(lead) {
+            let rest = s[lead.len()..s.len()].clone()
+            let body = rest.trim()
+            if lead == "/*" && body.ends_with("*/") { return body[0..body.len() - 2u64].clone().trim() }
+            return body
+        }
+    }
+    s
+}
+
+// The instruction the cursor line's comment belongs to, and the comment there is.
+fn comment_place(s: State) -> Option<(core.Addr, str)> {
+    match s.active {
+        .Asm => {
+            let .Some((p, r)) = line_at(s, s.asm_line) else { return .None }
+            let row = s.pages[p].rows[r]
+            let text = ""
+            for i in 0u64..row.spans.len() {
+                if row.spans[i].kind is .Comment { text = bare_comment(row.word(i)) }
+            }
+            .Some((row.at, text))
+        }
+        .C => {
+            let .Some(v) = s.view else { return .None }
+            if s.c_line >= v.rows.len() { return .None }
+            for n in v.comments {
+                if n.line == s.c_line { return .Some((n.at, n.text.clone())) }
+            }
+            let at: core.Addr = if s.c_line == 0u64 || v.addrs[s.c_line].is_empty() { v.at } else { v.addrs[s.c_line][0u64] }
+            .Some((at, ""))
+        }
+        .Names => match list_addr(s, s.names_sel) {
+            .Some(a) => .Some((a, ""))
+            .None => .None
+        }
+    }
+}
+
+pub fn start_comment(mut s: State) {
+    let .Some(found) = comment_place(s) else { return }
+    open_popup(mut s, .Comment)
+    s.popup.at = found.0
+    s.popup.title = "Comment at ${hex(found.0.offset)}"
+    s.popup.before = found.1.clone()
+    s.input.set(found.1)
+    s.input.select_all()
+    focus(mut s, popup_id())
+}
+
+/// Enter in the rename or comment field.
+fn send_edit(mut s: State) {
+    if s.popup.busy != 0u64 { return }
+    let text = s.input.value.trim()
+    if text == s.popup.before {
+        close_popup(mut s)
+        return
+    }
+    if s.conn != .Up {
+        s.popup.error = "The host is not there. Try again in a moment."
+        return
+    }
+    let serial = s.next_serial()
+    s.popup.busy = serial
+    s.popup.error = ""
+    let edit: proto.Edit = if s.popup.kind == .Rename {
+        .Rename { what: s.popup.what, name: text }
+    } else {
+        .Comment { at: s.popup.at, text }
+    }
+    s.ask(.Edit { serial }, .Edit { edits: [edit], seen: s.popup.seen })
+}
+
+pub fn undo(mut s: State, redo: bool) {
+    if s.conn != .Up { return }
+    if redo {
+        s.ask(.Undo { redo: true }, .Redo)
+    } else {
+        s.ask(.Undo { redo: false }, .Undo { group: .None })
+    }
+}
+
+// ---- uses -----------------------------------------------------------------------------
+
+pub fn start_uses(mut s: State) {
+    let e = cursor_entity(s)
+    let name = cursor_word(s)
+    let target: Option<(core.Addr, str)> = match e {
+        .Function { at } => .Some((at, name))
+        .Global { at } => .Some((at, name))
+        .Place { at } => .Some((at, name))
+        .Local { .. } => .None
+        .None => match s.active {
+            .Asm => match line_at(s, s.asm_line) {
+                .Some((p, r)) => .Some((s.pages[p].rows[r].at, hex(s.pages[p].rows[r].at.offset)))
+                .None => .None
+            }
+            .C => match s.view {
+                .Some(v) => .Some((v.at, v.name.clone()))
+                .None => .None
+            }
+            .Names => .None
+        }
+    }
+    let .Some(t) = target else {
+        s.complain("A local variable is used only in this function: its uses are highlighted")
+        return
+    }
+    let again = s.uses_of == t.0
+    open_popup(mut s, .Uses)
+    let g = geo(s)
+    s.popup.x = between(s.popup.x, 0.0, s.vw - 600.0)
+    s.popup.y = between(s.popup.y, g.bar, s.vh - g.row * 16.0)
+    s.popup.title = t.1
+    s.popup.at = t.0
+    let serial = s.next_serial()
+    s.popup.busy = serial
+    if !again { s.uses_at = 0u64 }
+    s.uses_of = t.0
+    s.ask(.Uses { serial }, .Uses { of: t.0 })
+}
+
+pub const USES_ROWS: u64 = 14u64
+
+pub fn show_use(mut s: State) {
+    if s.popup.sel < s.popup.top { s.popup.top = s.popup.sel }
+    if s.popup.sel >= s.popup.top + USES_ROWS { s.popup.top = s.popup.sel + 1u64 - USES_ROWS }
+}
+
+fn go_use(mut s: State, i: u64) {
+    if i >= s.popup.uses.len() { return }
+    let at = s.popup.uses[i].at
+    s.uses_at = i
+    close_popup(mut s)
+    go(mut s, at)
+}
+
+// ---- go to ----------------------------------------------------------------------------
+
+pub fn start_goto(mut s: State) {
+    s.popup = Popup { kind: .Goto, at: core.Addr.at(0u64) }
+    let g = geo(s)
+    s.popup.x = std.f32.floor(between(s.vw / 2.0 - 300.0, 0.0, s.vw))
+    s.popup.y = g.bar + 20.0
+    s.popup.title = "Go to address or name"
+    s.input.set("")
+    focus(mut s, popup_id())
+}
+
+fn suggest_on_its_way(s: State) -> bool {
+    for q in s.sent {
+        if q.tag is .Suggest { .. } { return true }
+    }
+    for q in s.out {
+        if q.tag is .Suggest { .. } { return true }
+    }
+    false
+}
+
+/// One question for suggestions at a time, for what the field says now.
+pub fn need_suggestions(mut s: State) {
+    if s.popup.kind != .Goto || s.conn != .Up { return }
+    let want = s.input.value.trim()
+    if want == s.popup.found_for || suggest_on_its_way(s) { return }
+    s.popup.found_for = want.clone()
+    if want.is_empty() {
+        s.popup.found = []
+        return
+    }
+    let serial = s.next_serial()
+    s.popup.busy = serial
+    s.ask(.Suggest { serial }, .Functions { filter: want, from: 0u64, count: SUGGESTED.to_u32() })
+}
+
+// A name that the C on screen knows: a global, or a function under its import name.
+fn known_name(s: State, name: str) -> Option<core.Addr> {
+    let .Some(v) = s.view else { return .None }
+    for row in v.rows {
+        for i in 0u64..row.spans.len() {
+            if row.word(i) == name {
+                match row.spans[i].what {
+                    .Function { at } => return .Some(at)
+                    .Global { at } => return .Some(at)
+                    _ => {}
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn finish_goto(mut s: State) {
+    let text = s.input.value.trim()
+    if text.is_empty() {
+        close_popup(mut s)
+        return
+    }
+    // A name first: a function may well be called "add".
+    let chosen: Option<core.Addr> = if s.popup.sel < s.popup.found.len() { .Some(s.popup.found[s.popup.sel].at) } else { .None }
+    let exact: Option<core.Addr> = .None
+    for f in s.popup.found {
+        if f.name == text {
+            exact = .Some(f.at)
+            break
+        }
+    }
+    if exact is .Some(a) {
+        close_popup(mut s)
+        go(mut s, a)
+        return
+    }
+    let at: Option<core.Addr> = match typed_address(text) {
+        .Some(v) => .Some(core.Addr.at(v))
+        .None => match known_name(s, text) {
+            .Some(a) => .Some(a)
+            .None => chosen
+        }
+    }
+    match at {
+        .Some(a) => {
+            close_popup(mut s)
+            go(mut s, a)
+        }
+        .None => { s.popup.error = "Nothing is called $text" }
+    }
+}
+
+pub fn submit_goto(mut s: State) {
+    let text = s.input.value.trim()
+    // Wait for the names that match what was typed, unless it is plainly an address.
+    let settled = s.popup.found_for == text && !suggest_on_its_way(s)
+    let plain = text.starts_with("0x") || text.starts_with("0X")
+    if settled || plain || text.is_empty() {
+        finish_goto(mut s)
+    } else {
+        s.popup.enter = true
+    }
+}
+
+pub fn suggested(mut s: State, serial: u64, move rows: Vec<FnRow>) {
+    if s.popup.kind != .Goto || s.popup.busy != serial { return }
+    s.popup.found = rows
+    s.popup.sel = 0u64
+    let settled = s.popup.found_for == s.input.value.trim()
+    if s.popup.enter && settled {
+        s.popup.enter = false
+        finish_goto(mut s)
+    }
+}
+
+/// Enter in a popup's field.
+pub fn submit_popup(mut s: State) {
+    match s.popup.kind {
+        .Rename | .Comment => send_edit(mut s)
+        .Goto => submit_goto(mut s)
+        _ => {}
+    }
+}
+
+/// A row of the popup was chosen.
+pub fn pick(mut s: State, i: u64) {
+    match s.popup.kind {
+        .Uses => go_use(mut s, i)
+        .Goto => {
+            if i < s.popup.found.len() {
+                let at = s.popup.found[i].at
+                close_popup(mut s)
+                go(mut s, at)
+            }
+        }
+        .Menu => menu_pick(mut s, i)
+        _ => {}
+    }
+}
+
+// ---- the menu of the right button -----------------------------------------------------
+
+pub const MENU: [(str, str, Act); 8] = [
+    ("Follow", "Enter", .Follow),
+    ("Rename…", "N", .Rename),
+    ("Comment…", ";", .Comment),
+    ("Show uses", "X", .Uses),
+    ("Copy word", "Ctrl+C", .CopyWord),
+    ("Copy line", "Ctrl+Shift+C", .CopyLine),
+    ("Copy function", "Ctrl+Alt+C", .CopyFunction),
+    ("Back", "Esc", .Back),
+]
+
+pub const MENU_W: f32 = 270.0
+
+pub fn start_menu(mut s: State, x: f32, y: f32) {
+    let g = geo(s)
+    s.popup = Popup { kind: .Menu, at: core.Addr.at(0u64) }
+    s.popup.x = std.f32.floor(between(x, 0.0, s.vw - MENU_W - 4.0))
+    s.popup.y = std.f32.floor(between(y, 0.0, s.vh - g.row * 9.0 - 16.0))
+    s.popup.title = cursor_word(s)
+}
+
+fn menu_pick(mut s: State, i: u64) {
+    if i >= 8u64 { return }
+    let item = MENU[i]
+    s.popup = Popup.closed()
+    act(mut s, item.2)
+}
+
+// ---- copy -----------------------------------------------------------------------------
+
+pub fn put_clip(mut s: State, move text: str, what: str) {
+    if text.is_empty() {
+        s.complain("There is nothing to copy here")
+        return
+    }
+    s.say("Copied $what")
+    s.clip = .Some(text)
+}
+
+pub fn copy_word(mut s: State) {
+    let word = cursor_word(s)
+    if word.is_empty() {
+        copy_line(mut s)
+        return
+    }
+    let shown = fit(word, 60u64)
+    put_clip(mut s, word, shown)
+}
+
+fn c_line_text(v: CView, i: u64) -> str {
+    let t = v.rows[i].text.clone()
+    for n in v.comments {
+        if n.line == i { t.push("  // ${n.text}") }
+    }
+    t
+}
+
+pub fn copy_line(mut s: State) {
+    let text: str = match s.active {
+        .Asm => match line_at(s, s.asm_line) {
+            .Some((p, r)) => s.pages[p].rows[r].text.clone()
+            .None => ""
+        }
+        .C => match s.view {
+            .Some(v) => if s.c_line < v.rows.len() { c_line_text(v, s.c_line) } else { "" }
+            .None => ""
+        }
+        .Names => list_name(s, s.names_sel)
+    }
+    put_clip(mut s, text, "the line")
+}
+
+/// The whole function: its C, or its lines of the listing when the listing has the cursor.
+pub fn copy_function(mut s: State) {
+    if s.active == .Asm {
+        let .Some((p, r)) = line_at(s, s.asm_line) else { return }
+        match function_of(s, s.pages[p].rows[r].at) {
+            .At { start, size, .. } => {
+                let serial = s.next_serial()
+                s.copying = Copying { serial, start, end: start.offset.wrapping_add(size), running: true }
+                s.ask(.CopyAt { serial }, .At { at: start })
+            }
+            _ => s.complain("This line is not in a function")
+        }
+        return
+    }
+    let text = ""
+    let name = ""
+    if s.view is .Some(v) {
+        for i in 0u64..v.rows.len() {
+            text.push(c_line_text(v, i))
+            text.push("\n")
+        }
+        name = fit(v.name, 60u64)
+    }
+    put_clip(mut s, text, name)
+}
+
+pub fn copy_from(mut s: State, serial: u64, line: u64) {
+    if !s.copying.running || s.copying.serial != serial { return }
+    s.copying.from = line
+    s.ask(.CopyLines { serial }, .Listing { from: line, count: 512u32 })
+}
+
+pub fn copy_lines(mut s: State, serial: u64, lines: Vec<proto.Line>) {
+    if !s.copying.running || s.copying.serial != serial { return }
+    let done = lines.is_empty()
+    for line in lines {
+        if line.at.space != s.copying.start.space || line.at.offset >= s.copying.end || s.copying.lines >= COPY_LINES {
+            done = true
+            break
+        }
+        if line.at.offset < s.copying.start.offset { continue }
+        let row = row_of(line, s.show_bytes)
+        s.copying.text.push(row.text)
+        s.copying.text.push("\n")
+        s.copying.lines += 1u64
+    }
+    if !done {
+        copy_from(mut s, serial, s.copying.from + lines.len())
+        return
+    }
+    s.copying.running = false
+    let text = std.mem.replace(mut s.copying.text, "")
+    let n = s.copying.lines
+    put_clip(mut s, text, "$n lines of the listing")
+}
+
+/// Text put on the clipboard elsewhere, pasted with no field in use: an address or a name to go to.
+pub fn pasted(mut s: State, text: str) {
+    start_goto(mut s)
+    s.input.set(fit(text.trim(), 200u64))
+}

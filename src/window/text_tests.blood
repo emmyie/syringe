@@ -1,0 +1,90 @@
+/// Text that comes from a program or a person is made safe, cut to fit and laid in columns.
+namespace window
+
+test "typed addresses are read" {
+    assert typed_address("0x401000") == .Some(0x401000u64)
+    assert typed_address("sub_40") == .Some(0x40u64)
+    assert typed_address("401000") == .Some(0x401000u64)
+    assert typed_address("main") is .None
+    assert typed_address("0x1ffffffffffffffff") is .None
+    assert typed_address("") is .None
+}
+
+test "control and direction characters are not drawn as they are" {
+    let dirty = "a\tb\nc"
+    std.text.push_scalar(mut dirty, 0x202Eu32)
+    std.text.push_scalar(mut dirty, 0x1Bu32)
+    dirty.push("d")
+    let c = clean(dirty)
+    for ch in c.chars() { check(ch >= 32u32 && ch != 0x202Eu32, "kept in $c") }
+}
+
+test "long text is cut to the columns there are" {
+    check(fit("abcdef", 4u64) == "abc…", fit("abcdef", 4u64))
+    assert fit("abc", 4u64) == "abc"
+    check(fit_end("/a/long/path", 6u64) == "…/path", fit_end("/a/long/path", 6u64))
+    let lines = wrap("one two three four five six", 9u64, 2u64)
+    check(lines.len() == 2u64 && lines[0u64] == "one two" && lines[1u64].ends_with("…"), lines[1u64])
+    assert wrap("abcdefghij", 4u64, 9u64).len() == 3u64
+    assert count(1234567u64) == "1,234,567"
+}
+
+test "only the part of a very long line that can be seen is looked at" {
+    let r = Row.new(core.Addr.at(0u64))
+    for _ in 0u64..3000u64 { r.add("ab ", .Local, .None, 0u32) }
+    assert r.text.len() <= LINE_BYTES
+    let (a, b) = visible(r, 800.0, 1600.0, 8.0, 14.0)
+    check(a >= 90u64 && a <= 100u64 && b >= 200u64 && b <= 215u64, "from $a to $b")
+}
+
+fn piece(text: str, kind: core.TokenKind) -> core.Token {
+    core.Token { text: text.clone(), kind, what: .None, source: 0u32 }
+}
+
+fn instruction(bytes: str, mnemonic: str, operand: str, note: str) -> proto.Line {
+    let t: Vec<core.Token> = [
+        piece("0x0040101c", .Address), piece(" ", .Space), piece(bytes, .Bytes), piece(" ", .Space)
+        piece(mnemonic, .Mnemonic)
+    ]
+    if !operand.is_empty() {
+        t.push(piece(" ", .Space))
+        t.push(piece(operand, .Register))
+    }
+    if !note.is_empty() {
+        t.push(piece(" ", .Space))
+        t.push(piece(note, .Comment))
+    }
+    proto.Line { at: core.Addr.at(0x40101cu64), tokens: t }
+}
+
+// The column at which `part` starts.
+fn column(text: str, part: str) -> u64 {
+    let n: u64 = 0u64
+    for _ in text.split(part)[0u64].chars() { n += 1u64 }
+    n
+}
+
+test "the columns of the listing are the same on every line" {
+    let a = row_of(instruction("c3", "ret", "", "; end"), true)
+    let b = row_of(instruction("48 8b 05 f1 0f 00 00 11 22 33", "cvttsd2si", "rax", "; two"), true)
+    check(a.text.starts_with("40101c  c3 "), a.text)
+    check(b.text.contains("48 8b 05 f1 0f… "), "long bytes are not cut: ${b.text}")
+    check(column(a.text, "ret") == column(b.text, "cvtt"), "${a.text}\n${b.text}")
+    assert a.text.contains(";")
+    let c = row_of(instruction("c3", "mov", "rax", "; three"), true)
+    let d = row_of(instruction("90", "lea", "rbx", "; four"), true)
+    assert column(c.text, "rax") == column(d.text, "rbx") && column(c.text, ";") == column(d.text, ";")
+    let hidden = row_of(instruction("48 89 e5", "mov", "rax", ""), false)
+    check(!hidden.text.contains("48 89") && hidden.text.starts_with("40101c  mov     rax"), hidden.text)
+}
+
+test "the cursor finds the nearest word" {
+    let r = Row.new(core.Addr.at(0u64))
+    r.add("v1", .Local, .None, 0u32)
+    r.add(" = ", .Punctuation, .None, 0u32)
+    r.add("total", .Local, .None, 0u32)
+    assert word_nearest(r, 25.0, 8.0, 14.0) == 0u64
+    assert word_nearest(r, 38.0, 8.0, 14.0) == 2u64
+    assert word_nearest(r, 900.0, 8.0, 14.0) == 2u64
+    assert word_nearest(Row.new(core.Addr.at(0u64)), 3.0, 8.0, 14.0) == NONE
+}

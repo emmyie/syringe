@@ -33,6 +33,7 @@ Not copied: the nested packages `ui.desktop`, `ui.terminal`, `ui.web`, `ui.andro
 | 0002 | horizontal scroll, Wayland | ours | 9 |
 | 0003 | horizontal scroll, X11 (needs 0001) | ours | 7 |
 | 0004 | Chinese, Japanese and Korean text, through a second fallback font | ours | see the patch |
+| 0005 | the mouse's back and forward buttons, Wayland and X11 (needs 0001) | ours | 19 |
 
 They also change Blood's tests where the old behaviour was pinned.
 

@@ -1,0 +1,296 @@
+/// Working the window from a script: real events through the window host, as a person's input would arrive.
+/// The tests use it, and `--drive FILE` for pictures and timings. One command a line:
+///
+///   ready                 until the program is shown and nothing is outstanding
+///   sleep MS
+///   rest                  sit still until stopped from outside, for measuring an untouched window
+///   key NAME              enter esc tab up down left right pgup pgdn home end back f1 or a character, after
+///                         any of ctrl+ shift+ alt+
+///   type TEXT             into the field that has the focus
+///   click X Y             also dclick, rclick, move
+///   wheel X Y DY          DY > 0 scrolls down
+///   drag X Y TO_X TO_Y
+///   shot FILE             a picture of the window, PNG
+///   bench NAME N X Y DY   N turns of the wheel, one a frame: times each
+///   idle NAME MS          leave it alone and count processor time
+///   memory NAME
+///   report FILE           write what bench, idle and memory found
+///   quit
+namespace window
+
+pub fn post(mut r: ui.app.Runner<ui.app.Main, Msg>, kind: u32, mods: u32, a: i32, b: i32) needs { ui.WindowHost } {
+    let _ = r.with_window(ui.app.MAIN) { w => let _ = w.post_event(kind, mods, a, b) }
+}
+
+fn sixteenths(v: f32) -> i32 { (v * 16.0).to_i64().to_i32() }
+
+pub fn pointer_event(mut r: ui.app.Runner<ui.app.Main, Msg>, kind: u32, mods: u32, x: f32, y: f32) needs { ui.WindowHost } {
+    post(mut r, kind, mods, sixteenths(x), sixteenths(y))
+}
+
+pub fn key_code(name: str) -> Option<i32> {
+    if name == "enter" { return .Some(13) }
+    if name == "esc" { return .Some(27) }
+    if name == "tab" { return .Some(9) }
+    if name == "back" { return .Some(127) }
+    if name == "space" { return .Some(32) }
+    if name == "up" { return .Some(63232) }
+    if name == "down" { return .Some(63233) }
+    if name == "left" { return .Some(63234) }
+    if name == "right" { return .Some(63235) }
+    if name == "f1" { return .Some(63236) }
+    if name == "home" { return .Some(63273) }
+    if name == "end" { return .Some(63275) }
+    if name == "pgup" { return .Some(63276) }
+    if name == "pgdn" { return .Some(63277) }
+    .None
+}
+
+/// Press a key: `ctrl+shift+z`, `alt+left`, `n`.
+pub fn press_key(mut r: ui.app.Runner<ui.app.Main, Msg>, chord: str) needs { ui.WindowHost } {
+    let rest = chord.clone()
+    let mods: u32 = 0u32
+    loop {
+        if rest.starts_with("ctrl+") {
+            mods = mods | 1u32
+            rest = rest[5u64..rest.len()].clone()
+        } else if rest.starts_with("shift+") {
+            mods = mods | 2u32
+            rest = rest[6u64..rest.len()].clone()
+        } else if rest.starts_with("alt+") {
+            mods = mods | 4u32
+            rest = rest[4u64..rest.len()].clone()
+        } else {
+            break
+        }
+    }
+    if key_code(rest) is .Some(code) {
+        post(mut r, ui.engine.EV_KEY, mods, code, code)
+        return
+    }
+    for c in rest.chars() {
+        let code = c.to_u64().to_i64().to_i32()
+        // A character with Ctrl or Alt is a key; alone it is text.
+        if (mods & 5u32) != 0u32 { post(mut r, ui.engine.EV_KEY, mods, code, code) }
+        else { post(mut r, ui.engine.EV_TEXT, mods, 0, code) }
+    }
+}
+
+pub fn type_text(mut r: ui.app.Runner<ui.app.Main, Msg>, text: str) needs { ui.WindowHost } {
+    for c in text.chars() { post(mut r, ui.engine.EV_TEXT, 0u32, 0, c.to_u64().to_i64().to_i32()) }
+}
+
+pub fn click_at(mut r: ui.app.Runner<ui.app.Main, Msg>, x: f32, y: f32, button: u32) needs { ui.WindowHost } {
+    let mods = button << ui.engine.BUTTON_SHIFT
+    pointer_event(mut r, ui.engine.EV_MOVE, 0u32, x, y)
+    pointer_event(mut r, ui.engine.EV_DOWN, mods, x, y)
+    pointer_event(mut r, ui.engine.EV_UP, mods, x, y)
+}
+
+pub fn wheel_at(mut r: ui.app.Runner<ui.app.Main, Msg>, x: f32, y: f32, dy: f32, mods: u32) needs { ui.WindowHost } {
+    pointer_event(mut r, ui.engine.EV_MOVE, 0u32, x, y)
+    post(mut r, ui.engine.EV_SCROLL, mods, 0, sixteenths(0.0 - dy))
+}
+
+/// Whether nothing is being waited for.
+pub fn quiet(a: App) -> bool {
+    let s = a.s
+    if s.to_open is .Some(_) { return false }
+    if s.start { return true }
+    let shown = match s.func {
+        .Some(f) => match s.view { .Some(v) => v.at == f && !v.stale, .None => false }
+        .None => true
+    }
+    s.conn == .Up && s.status is .Some(_) && s.sent.is_empty() && s.out.is_empty() && s.jump is .None && shown
+}
+
+/// Run turns until what was done has had its effect and nothing is outstanding. False after `ms` milliseconds or
+/// once the window is closed.
+pub fn pump(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>, ms: u64) -> bool needs { proto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    let until = proto.Sys.now_ms() + ms
+    let calm: u64 = 0u64
+    while calm < 6u64 {
+        r.wake_now()
+        if !turn(mut a, mut r) { return false }
+        if quiet(a) { calm += 1u64 }
+        else {
+            calm = 0u64
+            std.time.sleep(std.time.millis(1i64))
+        }
+        if proto.Sys.now_ms() > until { return false }
+    }
+    true
+}
+
+// Fields of /proc/self/stat after the command name: user and system time are the 12th and 13th.
+fn cpu_ticks() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/stat") catch { _ => return 0u64 }
+    let cut = text.split(") ")
+    if cut.len() < 2u64 { return 0u64 }
+    let f = cut[cut.len() - 1u64].split(" ")
+    if f.len() < 13u64 { return 0u64 }
+    (std.num.parse_u64(f[11u64]) catch { _ => 0u64 }) + (std.num.parse_u64(f[12u64]) catch { _ => 0u64 })
+}
+
+pub fn rss_kib() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/statm") catch { _ => return 0u64 }
+    let f = text.split(" ")
+    if f.len() < 2u64 { return 0u64 }
+    (std.num.parse_u64(f[1u64]) catch { _ => 0u64 }) * 4u64
+}
+
+fn load_average() -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/loadavg") catch { _ => return "?" }
+    let f = text.split(" ")
+    if f.len() < 3u64 { return "?" }
+    "${f[0u64]} ${f[1u64]} ${f[2u64]}"
+}
+
+/// Frame times in µs, sorted, as one line.
+pub fn summary(name: str, move times: Vec<u64>) -> str {
+    let n = times.len()
+    if n == 0u64 { return "$name: no frames" }
+    times.sort()
+    let median = times[n / 2u64]
+    let p99 = times[(n - 1u64) * 99u64 / 100u64]
+    let worst = times[n - 1u64]
+    let slow: u64 = 0u64
+    for t in times {
+        if t > 16000u64 { slow += 1u64 }
+    }
+    "$name: frames $n, median $median us, 99% $p99 us, worst $worst us, over 16 ms $slow"
+}
+
+fn bench(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>, frames: u64, x: f32, y: f32, dy: f32) -> Vec<u64> needs { proto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    let times: Vec<u64> = []
+    pointer_event(mut r, ui.engine.EV_MOVE, 0u32, x, y)
+    for _ in 0u64..frames {
+        post(mut r, ui.engine.EV_SCROLL, 0u32, 0, sixteenths(0.0 - dy))
+        r.wake_now()
+        let start = std.perf.now_ns()
+        if !turn(mut a, mut r) { break }
+        times.push((std.perf.now_ns() - start) / 1000u64)
+    }
+    times
+}
+
+// No events: the window sits still and is only woken by what it asked for itself.
+fn idle(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>, ms: u64) -> str needs { proto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    let _ = pump(mut a, mut r, 5000u64)
+    let ticks = cpu_ticks()
+    let start = proto.Sys.now_ms()
+    let turns: u64 = 0u64
+    // The last turn has to be woken: without anything to do the loop would sleep for ever.
+    let done = false
+    let until = start + ms
+    while !done {
+        let left = until - std.num.min(proto.Sys.now_ms(), until)
+        if left == 0u64 { break }
+        let _ = r.send(mut a.s, ui.app.MAIN, .Alarm(left), update)
+        r.wake_now()
+        if !turn(mut a, mut r) { break }
+        loop {
+            if !turn(mut a, mut r) { done = true }
+            turns += 1u64
+            if done || proto.Sys.now_ms() >= until { break }
+        }
+    }
+    let spent = (cpu_ticks() - ticks) * 10u64
+    let real = proto.Sys.now_ms() - start
+    "$spent ms of processor time in $real ms, $turns turns"
+}
+
+fn number(t: str) -> f32 {
+    let n = std.num.parse_u64(t) catch { _ => 0u64 }
+    n.to_f32()
+}
+
+fn signed(t: str) -> f32 {
+    if t.starts_with("-") { return 0.0 - number(t[1u64..t.len()].clone()) }
+    number(t)
+}
+
+struct Run {
+    report: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn input_command(mut r: ui.app.Runner<ui.app.Main, Msg>, w: Vec<str>, rest: str) -> bool needs { ui.WindowHost } {
+    let n = w.len()
+    let verb = w[0u64].clone()
+    if verb == "key" && n == 2u64 { press_key(mut r, w[1u64]) }
+    else if verb == "type" { type_text(mut r, rest) }
+    else if verb == "click" && n == 3u64 { click_at(mut r, number(w[1u64]), number(w[2u64]), 0u32) }
+    else if verb == "rclick" && n == 3u64 { click_at(mut r, number(w[1u64]), number(w[2u64]), 1u32) }
+    else if verb == "dclick" && n == 3u64 {
+        click_at(mut r, number(w[1u64]), number(w[2u64]), 0u32)
+        click_at(mut r, number(w[1u64]), number(w[2u64]), 0u32)
+    }
+    else if verb == "move" && n == 3u64 { pointer_event(mut r, ui.engine.EV_MOVE, 0u32, number(w[1u64]), number(w[2u64])) }
+    else if verb == "wheel" && n == 4u64 { wheel_at(mut r, number(w[1u64]), number(w[2u64]), signed(w[3u64]), 0u32) }
+    else if verb == "drag" && n == 5u64 {
+        pointer_event(mut r, ui.engine.EV_DOWN, 0u32, number(w[1u64]), number(w[2u64]))
+        pointer_event(mut r, ui.engine.EV_MOVE, 0u32, number(w[3u64]), number(w[4u64]))
+        pointer_event(mut r, ui.engine.EV_UP, 0u32, number(w[3u64]), number(w[4u64]))
+    }
+    else { return false }
+    true
+}
+
+fn command(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>, mut run: Run, line: str) -> bool needs { proto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
+    let w = line.split(" ")
+    let verb = w[0u64].clone()
+    let rest: str = if line.len() > verb.len() { line[verb.len() + 1u64..line.len()].clone() } else { "" }
+    let n = w.len()
+    if input_command(mut r, w, rest) {
+        let _ = pump(mut a, mut r, 4000u64)
+    } else if verb == "ready" {
+        if !pump(mut a, mut r, 30000u64) { std.sys.Stdio.eprintln("drive: not ready after 30 s") }
+    } else if verb == "sleep" && n == 2u64 {
+        let until = proto.Sys.now_ms() + number(w[1u64]).to_u64()
+        while proto.Sys.now_ms() < until {
+            r.wake_now()
+            if !turn(mut a, mut r) { return false }
+            std.time.sleep(std.time.millis(2i64))
+        }
+    } else if verb == "rest" && n == 1u64 {
+        // Sit still until the program is stopped from outside, for measuring what an untouched window costs.
+        while turn(mut a, mut r) {}
+        return false
+    } else if verb == "shot" && n == 2u64 {
+        r.invalidate(ui.app.MAIN)
+        r.wake_now()
+        let _ = turn(mut a, mut r)
+        let done = false
+        let _ = r.with_window(ui.app.MAIN) { x => done = x.screenshot(w[1u64]) }
+        if !done { std.sys.Stdio.eprintln("drive: no picture ${w[1u64]}") }
+    } else if verb == "bench" && n == 6u64 {
+        let times = bench(mut a, mut r, number(w[2u64]).to_u64(), number(w[3u64]), number(w[4u64]), signed(w[5u64]))
+        run.report.push_str("${summary(w[1u64], move times)} (load ${load_average()}, window ${a.s.vw.to_u64()}x${a.s.vh.to_u64()})\n")
+    } else if verb == "idle" && n == 3u64 {
+        let found = idle(mut a, mut r, number(w[2u64]).to_u64())
+        run.report.push_str("${w[1u64]}: $found (load ${load_average()})\n")
+    } else if verb == "memory" && n == 2u64 {
+        run.report.push_str("${w[1u64]}: resident ${rss_kib()} KiB\n")
+    } else if verb == "report" && n == 2u64 {
+        std.sys.write_text(w[1u64], std.text.from_utf8_lossy(run.report.view_of())) catch { _ => std.sys.Stdio.eprintln("drive: no report") }
+    } else if verb == "quit" {
+        return false
+    } else {
+        std.sys.Stdio.eprintln("drive: not understood: $line")
+    }
+    true
+}
+
+pub fn drive(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>, file: str) needs { proto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
+    let script = std.sys.Fs.read_text(file) catch { _ => "" }
+    if script.is_empty() {
+        std.sys.Stdio.eprintln("drive: cannot read $file")
+        return
+    }
+    if !turn(mut a, mut r) { return }
+    let run = Run {}
+    for line in script.split("\n") {
+        if line.is_empty() || line.starts_with("#") { continue }
+        if !command(mut a, mut r, mut run, line) { break }
+    }
+}

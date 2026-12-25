@@ -1,0 +1,563 @@
+/// What keys and the pointer do.
+namespace window
+
+pub const SIZE_LEAST: f32 = 10.0
+pub const SIZE_MOST: f32 = 30.0
+pub const SIZE_USUAL: f32 = 14.0
+
+fn set_size(mut s: State, size: f32) {
+    let new = between(size, SIZE_LEAST, SIZE_MOST)
+    if new == s.size { return }
+    let k = new / s.size
+    s.size = new
+    s.adv = s.adv * k
+    s.names_w = std.f32.floor(s.names_w * k)
+    s.asm_dx = 0.0
+    s.c_dx = 0.0
+    s.to_save = true
+    s.say("Text size ${new.to_u64()}")
+}
+
+fn always(mut s: State, a: Act) -> bool {
+    match a {
+        .Bigger => set_size(mut s, s.size + 1.0)
+        .Smaller => set_size(mut s, s.size - 1.0)
+        .UsualSize => set_size(mut s, SIZE_USUAL)
+        .Paste => { s.want_paste = !s.start }
+        .Bytes => {
+            if s.start || s.popup.kind != .None { return false }
+            s.show_bytes = !s.show_bytes
+            // The lines are laid out anew as they are fetched again.
+            s.pages.clear()
+            s.asm_pick = true
+            s.asm_tok = NONE
+            s.asm_dx = 0.0
+            s.to_save = true
+        }
+        .Theme => {
+            s.theme = if s.theme == .Dark { .Light } else { .Dark }
+            s.to_save = true
+        }
+        .Dismiss => { s.lost = "" }
+        _ => return false
+    }
+    true
+}
+
+fn start_keys(mut s: State, a: Act) {
+    match a {
+        .Up => {
+            let n = s.recent.len()
+            if n > 0u64 { s.recent_sel = if s.recent_sel == NONE || s.recent_sel == 0u64 { n - 1u64 } else { s.recent_sel - 1u64 } }
+        }
+        .Down => {
+            let n = s.recent.len()
+            if n > 0u64 { s.recent_sel = if s.recent_sel == NONE || s.recent_sel + 1u64 >= n { 0u64 } else { s.recent_sel + 1u64 } }
+        }
+        .Enter => submit_path(mut s)
+        .Escape | .Close => {
+            if s.status is .Some(_) {
+                s.start = false
+                s.open_error = ""
+                focus(mut s, ui.Id.none())
+            }
+        }
+        _ => {}
+    }
+}
+
+fn list_move(mut s: State, a: Act, count: u64, page: u64) {
+    if count == 0u64 { return }
+    let at = std.num.min(s.popup.sel, count - 1u64)
+    let next: u64 = match a {
+        .Up => sat(at, 1u64)
+        .Down => at + 1u64
+        .PageUp => sat(at, page)
+        .PageDown => at + page
+        .Home => 0u64
+        .End => count - 1u64
+        _ => at
+    }
+    s.popup.sel = std.num.min(next, count - 1u64)
+}
+
+fn popup_keys(mut s: State, a: Act) {
+    if a == .Escape || a == .Close {
+        close_popup(mut s)
+        return
+    }
+    match s.popup.kind {
+        .Uses => {
+            if a == .Enter || a == .Follow {
+                pick(mut s, s.popup.sel)
+                return
+            }
+            list_move(mut s, a, s.popup.uses.len(), USES_ROWS - 1u64)
+            show_use(mut s)
+        }
+        .Goto => {
+            if a == .Enter { submit_goto(mut s) } else { list_move(mut s, a, s.popup.found.len(), SUGGESTED) }
+        }
+        .Menu => {
+            if a == .Enter { pick(mut s, s.popup.sel) } else { list_move(mut s, a, 8u64, 8u64) }
+        }
+        .Help => close_popup(mut s)
+        .Rename | .Comment => {
+            if a == .Enter { submit_popup(mut s) }
+        }
+        .None => {}
+    }
+}
+
+fn next_pane(mut s: State) {
+    s.active = match s.active {
+        .Names => .Asm
+        .Asm => .C
+        .C => .Names
+    }
+    if s.active != .Names {
+        s.code_pane = s.active
+        resync(mut s, s.active)
+    }
+}
+
+fn escape(mut s: State) {
+    if s.active == .Names && !s.filter_field.value.is_empty() {
+        s.filter_field.set("")
+        focus(mut s, ui.Id.none())
+        return
+    }
+    if s.active == .Names {
+        s.active = s.code_pane
+        focus(mut s, ui.Id.none())
+        return
+    }
+    go_back(mut s)
+}
+
+/// One command, from a key, a button or the menu.
+pub fn act(mut s: State, a: Act) {
+    if always(mut s, a) { return }
+    if s.start {
+        start_keys(mut s, a)
+        return
+    }
+    if s.popup.kind != .None {
+        popup_keys(mut s, a)
+        return
+    }
+    match a {
+        .Up | .Down | .PageUp | .PageDown | .Home | .End => step(mut s, a)
+        .Left => sideways(mut s, false)
+        .Right => sideways(mut s, true)
+        .Enter | .Follow => follow(mut s)
+        .Escape => escape(mut s)
+        .Back => go_back(mut s)
+        .Forward => go_forward(mut s)
+        .NextPane => next_pane(mut s)
+        .Goto => start_goto(mut s)
+        .Filter => {
+            s.active = .Names
+            s.filter_field.select_all()
+            focus(mut s, filter_id())
+        }
+        .Rename => start_rename(mut s)
+        .Comment => start_comment(mut s)
+        .Uses => start_uses(mut s)
+        .CopyWord => copy_word(mut s)
+        .CopyLine => copy_line(mut s)
+        .CopyFunction => copy_function(mut s)
+        .Undo => undo(mut s, false)
+        .Redo => undo(mut s, true)
+        .Open => {
+            s.start = true
+            s.open_error = ""
+            s.open_field.set("")
+            s.recent_sel = NONE
+            focus(mut s, path_id())
+        }
+        .Help => {
+            s.popup = Popup { kind: .Help, at: core.Addr.at(0u64) }
+        }
+        .Bigger | .Smaller | .UsualSize | .Theme | .Close | .Dismiss | .Paste | .Bytes => {}
+    }
+}
+
+// ---- the start view -------------------------------------------------------------------
+
+/// What the user typed as a program's path: spaces and quotes around it do not belong to it.
+pub fn typed_path(t: str) -> str {
+    let p = t.trim()
+    if p.len() >= 2u64 {
+        let quoted = (p.starts_with("\"") && p.ends_with("\"")) || (p.starts_with("'") && p.ends_with("'"))
+        if quoted { return p[1..p.len() - 1u64].clone() }
+    }
+    if p.starts_with("file://") { return p[7..p.len()].clone() }
+    p
+}
+
+fn submit_path(mut s: State) {
+    let typed = typed_path(s.open_field.value)
+    let path: str = if !typed.is_empty() {
+        typed
+    } else if s.recent_sel < s.recent.len() {
+        s.recent[s.recent_sel].clone()
+    } else {
+        ""
+    }
+    if path.is_empty() {
+        s.open_error = "Type or paste the path of a program first"
+        return
+    }
+    s.to_open = .Some(path)
+}
+
+// ---- fields ---------------------------------------------------------------------------
+
+pub fn typed(mut s: State, field: Field, change: ui.FieldChange) {
+    match field {
+        .Filter => {
+            let before = s.filter_field.value.clone()
+            let _ = s.filter_field.apply_change(change)
+            s.active = .Names
+            if before != s.filter_field.value { s.names_sel = 0u64 }
+        }
+        .Popup => {
+            if s.popup.kind == .None { return }
+            let before = s.input.value.clone()
+            let _ = s.input.apply_change(change)
+            if before != s.input.value {
+                s.popup.error = ""
+                s.popup.enter = false
+                s.popup.sel = 0u64
+            }
+        }
+        .Path => {
+            let before = s.open_field.value.clone()
+            let _ = s.open_field.apply_change(change)
+            if before != s.open_field.value {
+                s.open_error = ""
+                s.recent_sel = NONE
+            }
+        }
+    }
+}
+
+// A field gives up the focus when Enter is pressed in it, so one that stays on screen is given it again.
+pub fn submit(mut s: State, field: Field) {
+    match field {
+        .Filter => match list_addr(s, s.names_sel) {
+            .Some(a) => {
+                focus(mut s, ui.Id.none())
+                go(mut s, a)
+            }
+            .None => focus(mut s, filter_id())
+        }
+        .Popup => {
+            submit_popup(mut s)
+            if s.popup.kind == .Rename || s.popup.kind == .Comment || s.popup.kind == .Goto {
+                focus(mut s, popup_id())
+            }
+        }
+        .Path => {
+            submit_path(mut s)
+            if s.start { focus(mut s, path_id()) }
+        }
+    }
+}
+
+pub fn chosen(mut s: State, i: u64) {
+    if s.start {
+        if i < s.recent.len() {
+            s.to_open = .Some(s.recent[i].clone())
+        }
+        return
+    }
+    pick(mut s, i)
+}
+
+// ---- pointer --------------------------------------------------------------------------
+
+/// A list scrolled by `dy` points: the new top line and the part of it that is above the edge.
+pub fn scrolled(top: u64, frac: f32, dy: f32, count: u64, rows: u64, row: f32) -> (u64, f32) {
+    let max = sat(count, rows)
+    let px = frac * row + dy
+    let whole = std.f32.floor(px / row)
+    let rest = (px - whole * row) / row
+    let next: i64 = top.to_i64() + whole.to_i64()
+    if next < 0i64 { return (0u64, 0.0) }
+    let n = next.to_u64()
+    if n >= max { return (max, 0.0) }
+    (n, rest)
+}
+
+/// The scroll bar of a list `h` points high: where its thumb starts and how long it is.
+pub fn thumb(h: f32, top: u64, rows: u64, count: u64) -> (f32, f32) {
+    if count <= rows { return (0.0, 0.0) }
+    let size = between(h * rows.to_f32() / count.to_f32(), 32.0, h)
+    let part = (top.to_f64() / (count - rows).to_f64()).to_f32()
+    (between(part, 0.0, 1.0) * (h - size), size)
+}
+
+// The top line that puts the thumb's start at `y`.
+fn top_for(y: f32, h: f32, size: f32, rows: u64, count: u64) -> u64 {
+    let max = sat(count, rows)
+    if h <= size { return 0u64 }
+    let part = between(y / (h - size), 0.0, 1.0)
+    let at = (part.to_f64() * max.to_f64() + 0.5).to_u64()
+    std.num.min(at, max)
+}
+
+fn pane_scroll(s: State, part: Part) -> (u64, u64, u64) {
+    match part {
+        .Names => (s.names_top, names_rows(s), list_total(s))
+        .Asm => (s.asm_top, asm_rows(s), s.lines)
+        .C => (s.c_top, c_rows(s), match s.view { .Some(v) => v.rows.len(), .None => 0u64 })
+        .Uses => (s.popup.top, USES_ROWS, s.popup.uses.len())
+        _ => (0u64, 1u64, 0u64)
+    }
+}
+
+fn set_pane_top(mut s: State, part: Part, top: u64, frac: f32) {
+    match part {
+        .Names => {
+            s.names_top = top
+            s.names_frac = frac
+        }
+        .Asm => {
+            s.asm_top = top
+            s.asm_frac = frac
+            if s.sync.from != .Asm { s.sync.pending = false }
+        }
+        .C => {
+            s.c_top = top
+            s.c_frac = frac
+            if s.sync.from != .C { s.sync.pending = false }
+        }
+        .Uses => { s.popup.top = top }
+        _ => {}
+    }
+}
+
+fn scroll_bar(mut s: State, p: Ptr) -> bool {
+    let (top, rows, count) = pane_scroll(s, p.part)
+    if s.drag is .Thumb { part, grab } && part == p.part {
+        if p.kind == .Up {
+            s.drag = .None
+            return true
+        }
+        let (_, size) = thumb(p.h, top, rows, count)
+        set_pane_top(mut s, p.part, top_for(p.y - grab, p.h, size, rows, count), 0.0)
+        return true
+    }
+    if p.kind != .Down || p.x < p.w - SB || count <= rows { return false }
+    let (at, size) = thumb(p.h, top, rows, count)
+    let grab: f32 = if p.y >= at && p.y < at + size { p.y - at } else { size / 2.0 }
+    s.drag = .Thumb { part: p.part, grab }
+    set_pane_top(mut s, p.part, top_for(p.y - grab, p.h, size, rows, count), 0.0)
+    true
+}
+
+fn wheel(mut s: State, p: Ptr) {
+    let g = geo(s)
+    let across: f32 = if p.shift { p.dx + p.dy } else { p.dx }
+    let down: f32 = if p.shift { 0.0 } else { p.dy }
+    let (top, rows, count) = pane_scroll(s, p.part)
+    let row = g.row
+    let frac: f32 = match p.part {
+        .Names => s.names_frac
+        .Asm => s.asm_frac
+        .C => s.c_frac
+        _ => 0.0
+    }
+    if down != 0.0 {
+        let (next, rest) = scrolled(top, frac, down, count, rows, row)
+        set_pane_top(mut s, p.part, next, if p.part == .Uses { 0.0 } else { rest })
+    }
+    if across != 0.0 {
+        match p.part {
+            .Asm => set_dx(mut s, .Asm, s.asm_dx + across, p.w)
+            .C => set_dx(mut s, .C, s.c_dx + across, p.w)
+            _ => {}
+        }
+    }
+}
+
+/// The longest of the lines on screen, in points, with what is left of its text.
+pub fn widest_asm(s: State, adv: f32) -> f32 {
+    let w: f32 = 0.0
+    for n in s.asm_top..s.asm_top + asm_rows(s) {
+        if line_at(s, n) is .Some((p, r)) {
+            let x = asm_indent(s, s.pages[p].rows[r], adv) + x_of(s.pages[p].rows[r], s.pages[p].rows[r].text.len(), adv, s.size)
+            if x > w { w = x }
+        }
+    }
+    w + PAD * 2.0
+}
+
+pub fn widest_c(s: State, adv: f32) -> f32 {
+    let w: f32 = 0.0
+    if s.view is .Some(v) {
+        for i in s.c_top..s.c_top + c_rows(s) {
+            if i < v.rows.len() {
+                let x = x_of(v.rows[i], v.rows[i].text.len(), adv, s.size)
+                if x > w { w = x }
+            }
+        }
+    }
+    w + c_gutter(s) + PAD
+}
+
+/// The sideways bar of a pane `w` wide: where its thumb starts and how long it is. None if all fits.
+pub fn across_thumb(w: f32, dx: f32, widest: f32) -> (f32, f32) {
+    let shown = w - SB
+    if widest <= shown || shown <= 0.0 { return (0.0, 0.0) }
+    let size = between(shown * shown / widest, 32.0, shown)
+    (between(dx / (widest - shown), 0.0, 1.0) * (shown - size), size)
+}
+
+fn set_dx(mut s: State, part: Part, dx: f32, w: f32) {
+    match part {
+        .Asm => { s.asm_dx = between(dx, 0.0, between(widest_asm(s, s.adv) - (w - SB), 0.0, 1.0e9)) }
+        .C => { s.c_dx = between(dx, 0.0, between(widest_c(s, s.adv) - (w - SB), 0.0, 1.0e9)) }
+        _ => {}
+    }
+}
+
+// A press on the bar at the bottom of a code pane, or a drag of it.
+fn across_bar(mut s: State, p: Ptr) -> bool {
+    if p.part != .Asm && p.part != .C { return false }
+    let dx: f32 = if p.part == .Asm { s.asm_dx } else { s.c_dx }
+    let widest: f32 = if p.part == .Asm { widest_asm(s, s.adv) } else { widest_c(s, s.adv) }
+    let (at, size) = across_thumb(p.w, dx, widest)
+    let grab: f32 = 0.0
+    if s.drag is .Across { part, grab: g } && part == p.part {
+        if p.kind == .Up {
+            s.drag = .None
+            return true
+        }
+        grab = g
+    } else {
+        if p.kind != .Down || p.y < p.h - SB || size <= 0.0 { return false }
+        grab = if p.x >= at && p.x < at + size { p.x - at } else { size / 2.0 }
+        s.drag = .Across { part: p.part, grab }
+    }
+    let room = p.w - SB - size
+    if room > 0.0 { set_dx(mut s, p.part, between((p.x - grab) / room, 0.0, 1.0) * (widest - (p.w - SB)), p.w) }
+    true
+}
+
+fn asm_pointer(mut s: State, p: Ptr) {
+    let g = geo(s)
+    let off = p.y + s.asm_frac * g.row
+    if off < 0.0 { return }
+    let line = s.asm_top + (off / g.row).to_u64()
+    if line >= s.lines { return }
+    let tok = NONE
+    let hit = false
+    if line_at(s, line) is .Some((pg, r)) {
+        let x = p.x - PAD + s.asm_dx - asm_indent(s, s.pages[pg].rows[r], s.adv)
+        tok = word_nearest(s.pages[pg].rows[r], x, s.adv, s.size)
+        hit = tok != NONE && span_at(s.pages[pg].rows[r], x, s.adv, s.size) == tok
+    }
+    set_asm_cursor(mut s, line, tok)
+    if tok == NONE && line_at(s, line) is .None { s.asm_pick = true }
+    if p.kind == .Right { start_menu(mut s, p.wx, p.wy) } else if p.clicks >= 2u32 && hit { follow(mut s) }
+}
+
+fn c_pointer(mut s: State, p: Ptr) {
+    let g = geo(s)
+    let off = p.y + s.c_frac * g.row
+    if off < 0.0 { return }
+    let line = s.c_top + (off / g.row).to_u64()
+    let tok = NONE
+    let hit = false
+    let .Some(v) = s.view else { return }
+    if line >= v.rows.len() { return }
+    let x = p.x - c_gutter(s) + s.c_dx
+    tok = word_nearest(v.rows[line], x, s.adv, s.size)
+    hit = tok != NONE && span_at(v.rows[line], x, s.adv, s.size) == tok
+    set_c_cursor(mut s, line, tok)
+    if p.kind == .Right { start_menu(mut s, p.wx, p.wy) } else if p.clicks >= 2u32 && hit { follow(mut s) }
+}
+
+fn names_pointer(mut s: State, p: Ptr) {
+    let g = geo(s)
+    let off = p.y + s.names_frac * g.row
+    if off < 0.0 { return }
+    let n = s.names_top + (off / g.row).to_u64()
+    if n >= list_total(s) { return }
+    s.names_sel = n
+    s.active = .Names
+    if p.kind == .Right {
+        start_menu(mut s, p.wx, p.wy)
+        return
+    }
+    if list_addr(s, n) is .Some(a) {
+        go(mut s, a)
+        s.active = .Names
+    }
+}
+
+fn uses_pointer(mut s: State, p: Ptr) {
+    let g = geo(s)
+    if p.y < 0.0 { return }
+    let n = s.popup.top + (p.y / g.row).to_u64()
+    if n >= s.popup.uses.len() { return }
+    s.popup.sel = n
+    if p.clicks >= 2u32 { pick(mut s, n) }
+}
+
+fn split(mut s: State, p: Ptr) {
+    let g = geo(s)
+    if p.kind == .Down {
+        // Where on the splitter it was taken: each move then places it, and moves do not add up.
+        s.drag = if p.part == .SplitNames { .SplitNames { grab: p.x - g.names_w } }
+        else { .SplitCode { grab: p.x - g.asm_x - g.asm_w } }
+        return
+    }
+    match s.drag {
+        .SplitNames { grab } => {
+            s.names_w = p.x - grab
+            s.names_w = geo(s).names_w
+        }
+        .SplitCode { grab } => {
+            let code = g.asm_w + g.c_w
+            if code > 0.0 { s.share = between((p.x - grab - g.asm_x) / code, 0.1, 0.9) }
+            // Keep the share inside what the panes can do, so that a drag back answers at once.
+            if code > 0.0 { s.share = geo(s).asm_w / code }
+        }
+        _ => {}
+    }
+    if p.kind == .Up {
+        s.drag = .None
+        s.to_save = true
+    }
+}
+
+pub fn pointer(mut s: State, p: Ptr) {
+    if p.adv > 0.0 { s.adv = p.adv }
+    if p.part == .SplitNames || p.part == .SplitCode {
+        if p.kind == .Down || p.kind == .Move || p.kind == .Up { split(mut s, p) }
+        return
+    }
+    if p.part == .Away {
+        close_popup(mut s)
+        return
+    }
+    if p.kind == .Wheel {
+        wheel(mut s, p)
+        return
+    }
+    if p.kind == .Leave { return }
+    if across_bar(mut s, p) { return }
+    if scroll_bar(mut s, p) { return }
+    if p.kind != .Down && p.kind != .Right { return }
+    match p.part {
+        .Asm => asm_pointer(mut s, p)
+        .C => c_pointer(mut s, p)
+        .Names => names_pointer(mut s, p)
+        .Uses => uses_pointer(mut s, p)
+        _ => {}
+    }
+}

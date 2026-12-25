@@ -1,0 +1,264 @@
+/// Lines of code as the window keeps them: one string per line and the spans of its words.
+namespace window
+
+/// No word.
+pub const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+/// A longer line is cut: nothing this long can be read, and it must not slow a frame down.
+pub const LINE_BYTES: u64 = 16384u64
+
+@derive(Copy)
+pub struct Span {
+    pub start: u32 // bytes into the line
+    pub len: u32
+    pub kind: core.TokenKind
+    pub what: core.Entity
+    pub source: u32
+}
+
+pub struct Row {
+    pub at: core.Addr
+    pub text: str = ""
+    pub spans: Vec<Span> = []
+    pub wide: bool = false // some character is not one column wide
+    pub ascii: bool = true
+    pub lead: u32 = 0u32 // the width of the address an instruction line begins with
+}
+
+pub fn Row.new(at: core.Addr) -> Row { Row { at } }
+
+// A character that would break the layout or hide what a name really is.
+fn harmless(c: u32) -> u32 {
+    if c < 0x20u32 || c == 0x7Fu32 { 0x20u32 }
+    else if c >= 0x80u32 && c < 0xA0u32 { 0x3Fu32 }
+    else if (c >= 0x202Au32 && c <= 0x202Eu32) || (c >= 0x2066u32 && c <= 0x2069u32) { 0x3Fu32 }
+    else if c >= 0x200Bu32 && c <= 0x200Fu32 { 0x3Fu32 }
+    else if c == 0x2028u32 || c == 0x2029u32 || c == 0xFEFFu32 { 0x3Fu32 }
+    else { c }
+}
+
+fn plain_ascii(t: str) -> bool {
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b < 0x20u8 || b >= 0x7Fu8 { return false }
+    }
+    true
+}
+
+/// Text from a program or from the host, made safe to show on one line.
+pub fn clean(t: str) -> str {
+    if plain_ascii(t) && t.len() <= LINE_BYTES { return t.clone() }
+    let out = ""
+    for c in t.chars() {
+        if out.len() >= LINE_BYTES { break }
+        std.text.push_scalar(mut out, harmless(c))
+    }
+    out
+}
+
+pub fn Row.add(mut r: Row, t: str, kind: core.TokenKind, what: core.Entity, source: u32) {
+    if r.text.len() >= LINE_BYTES { return }
+    let start = r.text.len()
+    if plain_ascii(t) && start + t.len() <= LINE_BYTES {
+        r.text.push(t)
+    } else {
+        r.ascii = false
+        for c in t.chars() {
+            if r.text.len() >= LINE_BYTES { break }
+            let d = harmless(c)
+            if d >= 0x2E80u32 { r.wide = true }
+            std.text.push_scalar(mut r.text, d)
+        }
+    }
+    let len = r.text.len() - start
+    if len == 0u64 { return }
+    r.spans.push(Span { start: start.to_u32(), len: len.to_u32(), kind, what, source })
+}
+
+fn utf8_len(c: u32) -> u64 {
+    if c < 0x80u32 { 1u64 } else if c < 0x800u32 { 2u64 } else if c < 0x10000u32 { 3u64 } else { 4u64 }
+}
+
+/// The distance of byte `at` from the start of the line, in points. Characters of the CJK blocks are one em wide,
+/// every other one column.
+pub fn x_of(r: Row, at: u64, adv: f32, em: f32) -> f32 {
+    if r.ascii { return std.num.min(at, r.text.len()).to_f32() * adv }
+    let x: f32 = 0.0
+    let seen: u64 = 0u64
+    for c in r.text.chars() {
+        if seen >= at { break }
+        seen += utf8_len(c)
+        x += if c >= 0x2E80u32 { em } else { adv }
+    }
+    x
+}
+
+/// The part of the line that lies between `from` and `to` points, as bytes [first, end).
+pub fn visible(r: Row, from: f32, to: f32, adv: f32, em: f32) -> (u64, u64) {
+    let n = r.text.len()
+    if adv <= 0.0 { return (0u64, n) }
+    if r.ascii {
+        let a = if from <= 0.0 { 0u64 } else { (from / adv).to_u64() }
+        let b = if to <= 0.0 { 0u64 } else { (to / adv).to_u64() + 2u64 }
+        return (std.num.min(a, n), std.num.min(b, n))
+    }
+    let x: f32 = 0.0
+    let at: u64 = 0u64
+    let first: u64 = 0u64
+    for c in r.text.chars() {
+        if x > to { break }
+        let w: f32 = if c >= 0x2E80u32 { em } else { adv }
+        if x + w <= from { first = at + utf8_len(c) }
+        at += utf8_len(c)
+        x += w
+    }
+    (std.num.min(first, n), std.num.min(at, n))
+}
+
+/// The word under `x`, or else the one nearest to it: the cursor never stands on what is between words.
+pub fn word_nearest(r: Row, x: f32, adv: f32, em: f32) -> u64 {
+    let best = NONE
+    let off: f32 = 0.0
+    for i in 0u64..r.spans.len() {
+        if !is_word(r.spans[i].kind) { continue }
+        let from = x_of(r, r.spans[i].start.to_u64(), adv, em)
+        let to = x_of(r, (r.spans[i].start + r.spans[i].len).to_u64(), adv, em)
+        let d: f32 = if x < from { from - x } else if x >= to { x - to } else { 0.0 }
+        if best == NONE || d < off {
+            best = i
+            off = d
+        }
+    }
+    best
+}
+
+/// A word that the cursor can stand on.
+pub fn is_word(k: core.TokenKind) -> bool {
+    match k {
+        .Space | .NewLine | .Punctuation => false
+        _ => true
+    }
+}
+
+/// The span at `x` points from the start of the line, or NONE.
+pub fn span_at(r: Row, x: f32, adv: f32, em: f32) -> u64 {
+    if x < 0.0 { return NONE }
+    for i in 0u64..r.spans.len() {
+        let s = r.spans[i]
+        if s.kind is .Space | .NewLine { continue }
+        let from = x_of(r, s.start.to_u64(), adv, em)
+        let to = x_of(r, (s.start + s.len).to_u64(), adv, em)
+        if x >= from && x < to { return i }
+    }
+    NONE
+}
+
+pub fn Row.word(r: Row, i: u64) -> str {
+    if i >= r.spans.len() { return "" }
+    let s = r.spans[i]
+    r.text[s.start.to_u64()..(s.start + s.len).to_u64()].clone()
+}
+
+pub fn Row.what(r: Row, i: u64) -> core.Entity {
+    if i >= r.spans.len() { return .None }
+    r.spans[i].what
+}
+
+/// The word after (or before) span `i`, or NONE.
+pub fn next_word(r: Row, i: u64, forward: bool) -> u64 {
+    let n = r.spans.len()
+    if forward {
+        let j: u64 = if i == NONE { 0u64 } else { i + 1u64 }
+        while j < n {
+            if is_word(r.spans[j].kind) { return j }
+            j += 1u64
+        }
+    } else {
+        let j: u64 = if i == NONE || i > n { n } else { i }
+        while j > 0u64 {
+            j -= 1u64
+            if is_word(r.spans[j].kind) { return j }
+        }
+    }
+    NONE
+}
+
+/// The word a fresh cursor on this line stands on: the first that names something, else the first word.
+pub fn first_word(r: Row) -> u64 {
+    for i in 0u64..r.spans.len() {
+        if r.spans[i].kind is .Mnemonic | .Keyword | .Type | .Function { return i }
+    }
+    next_word(r, NONE, true)
+}
+
+/// Cut `t` to at most `cols` characters, with an ellipsis when something is missing.
+pub fn fit(t: str, cols: u64) -> str {
+    if cols == 0u64 { return "" }
+    let n: u64 = 0u64
+    let out = ""
+    let short = ""
+    for c in t.chars() {
+        if n + 1u64 == cols { short = out.clone() }
+        if n == cols {
+            short.push("…")
+            return short
+        }
+        std.text.push_scalar(mut out, c)
+        n += 1u64
+    }
+    out
+}
+
+/// "401a2f": an address without leading zeros.
+pub fn hex(v: u64) -> str {
+    let out = ""
+    let shift: u64 = 60u64
+    while shift > 0u64 && (v >> shift) == 0u64 { shift -= 4u64 }
+    loop {
+        let d = (v >> shift) & 0xFu64
+        out.push_byte(if d < 10u64 { 48u8 + d.to_u8() } else { 87u8 + d.to_u8() })
+        if shift == 0u64 { break }
+        shift -= 4u64
+    }
+    out
+}
+
+pub fn hex_value(t: str) -> Option<u64> {
+    let v: u64 = 0u64
+    let n: u64 = 0u64
+    for c in t.chars() {
+        let d: u32 = if c >= 48u32 && c <= 57u32 { c - 48u32 }
+        else if c >= 97u32 && c <= 102u32 { c - 87u32 }
+        else if c >= 65u32 && c <= 70u32 { c - 55u32 }
+        else { return .None }
+        n += 1u64
+        if n > 16u64 { return .None }
+        v = (v << 4u64) | d.to_u64()
+    }
+    if n == 0u64 { .None } else { .Some(v) }
+}
+
+/// An address the user typed: "0x401000", "401000h", "sub_401000", "loc_401000" or bare hex with a digit in it.
+pub fn typed_address(t: str) -> Option<u64> {
+    let s = t.trim()
+    for lead in ["0x", "0X", "sub_", "loc_", "off_", "unk_", "byte_"] {
+        if s.starts_with(lead) { return hex_value(s[lead.len()..s.len()].clone()) }
+    }
+    if s.ends_with("h") || s.ends_with("H") { return hex_value(s[0..s.len() - 1u64].clone()) }
+    let digit = false
+    for c in s.chars() {
+        if c >= 48u32 && c <= 57u32 { digit = true }
+    }
+    if digit { hex_value(s) } else { .None }
+}
+
+/// "12,403,118"
+pub fn count(v: u64) -> str {
+    let digits = "$v"
+    let out = ""
+    let n = digits.len()
+    for i in 0u64..n {
+        if i > 0u64 && (n - i) % 3u64 == 0u64 { out.push_byte(44u8) }
+        out.push_byte(digits.byte(i))
+    }
+    out
+}
