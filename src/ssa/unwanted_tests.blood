@@ -1,0 +1,48 @@
+namespace ssa
+
+/// The registers that a function takes arguments in.
+fn argument_registers(text: str) -> Vec<str> needs { std.test.Asserts } {
+    let f = read_func("func 0x1000 machine\nb0:\n$text  return\n")
+    let g = must_convert(test_image(), f, core.Known.none())
+    let bad = trouble_between(test_image(), f, g, [], 12, 0)
+    if bad != "" { std.test.fail_msg("$bad\n${core.show(g, core.x86_64())}") }
+    let out: Vec<str> = []
+    if g.signature is .Some(s) { for c in s.params { if c.place is .Register { loc } { out.push(core.x86_64().register_name(loc) ?? "?") } } }
+    out
+}
+
+test "bits that are shifted out are no argument" {
+    // dx is put below di, and shifted out again.
+    let low = "  v1:16 = get dx\n  v2:16 = get di\n  v3:32 = concat v2 v1\n  v4:32 = const 16\n"
+    assert argument_registers("$low  v5:32 = sar v3 v4\n  v6:64 = zext v5\n  put rax v6\n") == ["rdi"]
+    assert argument_registers("$low  v5:32 = shr v3 v4\n  v6:64 = zext v5\n  put rax v6\n") == ["rdi"]
+    // One bit less, and it is one.
+    assert argument_registers("$low  v7:32 = const 15\n  v5:32 = sar v3 v7\n  v6:64 = zext v5\n  put rax v6\n") == ["rdi", "rsi", "rdx"]
+    // In the other direction the upper one goes.
+    let high = "  v1:16 = get dx\n  v2:16 = get di\n  v3:32 = concat v1 v2\n  v4:32 = const 16\n"
+    assert argument_registers("$high  v5:32 = shl v3 v4\n  v6:64 = zext v5\n  put rax v6\n") == ["rdi"]
+    assert argument_registers("$high  v7:32 = const 15\n  v5:32 = shl v3 v7\n  v6:64 = zext v5\n  put rax v6\n") == ["rdi", "rsi", "rdx"]
+}
+
+test "the same in a vector register" {
+    let text = "  v1:128 = get xmm3\n  v2:64 = get rdi\n"
+    // The number goes into the upper halves of two of the four lanes, and what was in the lower ones is shifted out.
+    let lanes = "  v3:16 = extract v2 0\n  v4:16 = extract v1 0\n  v5:32 = concat v3 v4\n  v6:16 = extract v2 16\n  v7:16 = extract v1 16\n  v8:32 = concat v6 v7\n"
+    assert argument_registers("$text$lanes  v9:32 = const 16\n  v10:32 = sar v5 v9\n  v11:32 = sar v8 v9\n  v12:64 = concat v11 v10\n  put rax v12\n") == ["rdi"]
+}
+
+test "masks take bits away, and a sign keeps one" {
+    let both = "  v1:32 = get esi\n  v2:32 = get edi\n  v3:64 = concat v1 v2\n"
+    assert argument_registers("$both  v4:64 = const 0xffffffff\n  v5:64 = and v3 v4\n  put rax v5\n") == ["rdi"]
+    assert argument_registers("$both  v4:64 = const 0x1ffffffff\n  v5:64 = and v3 v4\n  put rax v5\n") == ["rdi", "rsi"]
+    // Where something is or-ed with ones, nothing else gets through.
+    assert argument_registers("$both  v4:64 = const 0xffffffff00000000\n  v5:64 = or v3 v4\n  put rax v5\n") == ["rdi"]
+    // Only copies of the sign are left, which is the highest bit of esi.
+    assert argument_registers("$both  v4:64 = const 63\n  v5:64 = sar v3 v4\n  put rax v5\n") == ["rdi", "rsi"]
+    // The same if only the upper half of that is looked at, and if the copies come from an extension.
+    let upper = "  v8:32 = extract v5 32\n  v9:64 = zext v8\n  put rax v9\n"
+    assert argument_registers("$both  v4:64 = const 32\n  v5:64 = sar v3 v4\n$upper") == ["rdi", "rsi"]
+    assert argument_registers("  v1:32 = get edi\n  v5:64 = sext v1\n$upper") == ["rdi"]
+    // A carry only goes up.
+    assert argument_registers("$both  v4:64 = add v3 v3\n  v5:32 = extract v4 0\n  v6:64 = zext v5\n  put rax v6\n") == ["rdi"]
+}
