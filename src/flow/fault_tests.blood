@@ -227,3 +227,42 @@ test "what one is told later counts, and a copy of the program does not hear it"
 }
 
 priv fn ends_in_stop(f: core.Func) -> bool { f.ops.any { o => o.kind == .Stop } }
+
+test "a function that ends in an import that never returns does not return itself, through its slot too" {
+    provide { Toy } {
+        for name in ["puts", "abort"] {
+            let a = Asm.new()
+            a.with_number(CALLM, [], DATA)
+            a.byte(RET)
+            let im = toy_image(a.finish(), words([0u64]))
+            im.imports.push(core.Import {
+                name: name.clone(), version: "", kind: .Function, slot: .Some(core.Addr.at(DATA)), stubs: []
+            })
+            im.relocations.push(core.Relocation {
+                at: core.Addr.at(DATA), bytes: 8, value: .Import { import: 0, addend: 0 }
+            })
+            let never = stops(im, [core.Addr.at(CODE)], core.Known.none())
+            std.test.assert_eq("$name", never.len(), if name == "abort" { 1u64 } else { 0 })
+        }
+    }
+}
+
+test "a jump to another function hands over to it only with the stack as it was at the start" {
+    provide { Toy } {
+        for level in [false, true] {
+            let a = Asm.new()
+            a.op(SUBSP, [16u8])
+            if level { a.op(ADDSP, [16u8]) }
+            a.jump(JMP, [], .None, 0)
+            a.byte(RET)
+            a.label(0)
+            if !level { a.op(ADDSP, [16u8]) }
+            a.byte(RET)
+            let code = a.finish()
+            let im = toy_image(code, [])
+            im.listed_starts = [core.Addr.at(a.address(0))]
+            let f = build(im, core.Addr.at(CODE), core.Known.none())?
+            std.test.assert_eq("calls, level: $level", f.calls.len(), if level { 1u64 } else { 0 })
+        }
+    }
+}
