@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import queue
+import shutil
 import socket
 import struct
 import subprocess
@@ -332,7 +333,7 @@ class Get(Base):
         self.assertIn({"at": "0x401008", "text": "        v1 = puts(v1, a2);"}, entries)
         self.assertIn("not instructions", result["structuredContent"]["note"])
         warned = self.ok(self.get({"kind": "c", "at": FUNCTION_9}))
-        self.assertIn(f"| warning at {FUNCTION_9}: a jump table was guessed", warned)
+        self.assertIn(f"| warning at {FUNCTION_9}: a jump goes to an address worked out at run time", warned)
 
     def test_several_at_once(self):
         result = self.get({"kind": "asm", "at": "0x401004"}, {"kind": "uses", "at": PUTS},
@@ -428,13 +429,20 @@ class Hosts(Base):
         self.error(self.project(), "has not answered", "Ask again")
 
     def test_a_host_is_started_when_there_is_none(self):
-        other = self.allowed / "other"
-        other.write_text("x")
-        self.server = self.make(wait=2)
-        self.error(self.server.call("project", {"program": str(other)}), "has not answered")
-        log = self.runtime / "syringe" / socket_name(other).replace(".sock", ".log")
-        # What "syringe host PATH" says until the host is part of the program.
-        self.assertIn("host is not built in", log.read_text())
+        real = self.allowed / "real"
+        shutil.copy("/usr/bin/true", real)
+        text = self.allowed / "text"
+        text.write_text("x")
+        self.server = self.make(wait=20)
+        opened = self.ok(self.server.call("project", {"program": str(real)}, timeout=30))
+        self.assertIn("functions", opened)
+        asked = {"program": str(real), "action": "functions", "filter": "main"}
+        found = self.server.call("project", asked, timeout=30)["structuredContent"]["functions"]
+        at = next(f["at"] for f in found if f["name"] == "main")
+        got = self.server.call("get", {"program": str(real), "items": [{"kind": "c", "at": at}]}, timeout=30)
+        self.assertIn(" main(", self.ok(got))
+        why = self.error(self.server.call("project", {"program": str(text)}, timeout=30), "not an ELF file")
+        self.assertNotIn("/proc/", why)
 
     def test_change_that_is_not_saved(self):
         # Between server and host: every "it is on disk" becomes "it could not be saved".
