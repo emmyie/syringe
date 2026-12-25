@@ -1,5 +1,5 @@
-/// The stack protector of compilers: a value that the thread keeps at fs:0x28 is copied into the frame on entry and
-/// compared with before the function returns, and a difference means that something wrote past a buffer. C has no
+/// The stack protector of compilers: a value that the thread keeps at fs:0x28 is copied into the frame (or a
+/// register) on entry and compared with before the function returns, and a difference means that something wrote past a buffer. C has no
 /// way to say this; a program compiled anew gets a protector of its own. It is removed only where the whole
 /// pattern is found: then every comparison says "equal" in every run that does not write past a buffer.
 namespace opt
@@ -15,28 +15,27 @@ priv fn is_guard(f: core.Func, v: core.OpId) -> bool {
     space == core.FS && o.bits == 64 && is_const(f, o.args[0], GUARD_AT)
 }
 
-/// One comparison of the value in the frame with the value of the thread.
+/// One comparison of the kept value with the value of the thread.
 struct Check {
     compare: core.OpId
     /// The block whose branch decides by it.
     block: u64
     /// True if it asks whether the two are equal.
     equal: bool
-    stored: core.OpId
-    fresh: core.OpId
 }
 
-struct Pattern {
-    /// The store that puts the value into the frame, and where it stands.
+/// The store of the value into the frame: where it is, its block and its offset.
+@derive(Copy)
+struct Saved {
     store: core.OpId
     at: u64
-    loads: Vec<core.OpId>
-    uses: Uses
+    offset: i64
 }
 
-/// The store of the value into the frame, if there is exactly one: the store, its block and its offset.
-priv fn saved(f: core.Func) -> Option<(core.OpId, u64, i64)> {
-    let found: Option<(core.OpId, u64, i64)> = .None
+/// The store into the frame, if there is one; .None if the value is stored somewhere else, or twice. A slot that
+/// nothing else reaches is often no memory any more: then there is no store, and the value stays in registers.
+priv fn saved(f: core.Func) -> Option<Option<Saved>> {
+    let found: Option<Saved> = .None
     for b in 0..f.blocks.len() {
         for id in f.blocks[b].ops {
             let o = f.ops[id.index()]
@@ -44,10 +43,10 @@ priv fn saved(f: core.Func) -> Option<(core.OpId, u64, i64)> {
             if space != core.MEMORY || !is_guard(f, o.args[1]) { continue }
             let .Frame { offset } = kind(f, o.args[0]) else { return .None }
             if found is .Some(_) { return .None }
-            found = .Some((id, b, offset))
+            found = .Some(Saved { store: id, at: b, offset })
         }
     }
-    found
+    .Some(found)
 }
 
 /// Whether nothing but the protector touches the eight bytes at offset. Adds the loads of them to loads.
@@ -75,6 +74,125 @@ priv fn kept_apart(f: core.Func, store: core.OpId, offset: i64, mut loads: Vec<c
         }
     }
     true
+}
+
+/// So many loads and phis of the value are looked at; a function has a few.
+const MOST_VALUES: u64 = 256
+/// So many rounds find the phis that only ever hold the value.
+const MOST_PHI_ROUNDS: u32 = 8
+
+/// The values that are the value of the thread: its loads, the loads of the frame slot, and phis of nothing else.
+struct Values {
+    is: Vec<bool>
+    all: Vec<core.OpId>
+}
+
+priv fn values_of(f: core.Func, slot_loads: Vec<core.OpId>) -> Option<Values> {
+    let v = Values { is: Vec.filled(f.ops.len(), false), all: [] }
+    for id in slot_loads { v.is[id.index()] = true }
+    // Phis in loops use each other: take every phi to be one, then drop those that something else flows into.
+    for i in 0..f.ops.len() {
+        if f.ops[i].kind == core.Kind.Phi { v.is[i] = true }
+    }
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops { if is_guard(f, id) { v.is[id.index()] = true } }
+    }
+    let changed = true
+    for _ in 0..MOST_PHI_ROUNDS {
+        changed = false
+        for b in 0..f.blocks.len() {
+            for id in f.blocks[b].ops {
+                let i = id.index()
+                if !v.is[i] || f.ops[i].kind != core.Kind.Phi || all_are(f.ops[i].args, v.is) { continue }
+                v.is[i] = false
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    if changed { return .None }
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            if !v.is[id.index()] { continue }
+            if v.all.len() == MOST_VALUES { return .None }
+            v.all.push(id)
+        }
+    }
+    if v.all.len() == 0 { .None } else { .Some(v) }
+}
+
+priv fn all_are(args: Vec<core.OpId>, is: Vec<bool>) -> bool {
+    for a in args { if !is[a.index()] { return false } }
+    true
+}
+
+/// What is made of the values.
+struct Uses {
+    checks: Vec<Check>
+    /// One minus the other, or xor: 0 where the two are equal. gcc leaves it in a register.
+    zeros: Vec<core.OpId>
+}
+
+priv fn among(args: Vec<core.OpId>, is: Vec<bool>) -> u64 {
+    let n: u64 = 0
+    for a in args { if is[a.index()] { n += 1 } }
+    n
+}
+
+/// The comparisons of the values with each other, each the whole condition of one branch. Nothing if one of them is
+/// used for anything else than being kept and compared.
+priv fn uses_of(f: core.Func, s: State, v: Values, store: Option<core.OpId>) -> Option<Uses> {
+    let branches: Vec<(core.OpId, u64)> = []
+    for b in 0..f.blocks.len() {
+        let n = f.blocks[b].ops.len()
+        if n > 0 && kind(f, f.blocks[b].ops[n - 1]) == core.Kind.Branch {
+            branches.push((arg(f, f.blocks[b].ops[n - 1], 0), b))
+        }
+    }
+    branches.sort_unstable_by { a, b => a.0.index().cmp(b.0.index()) }
+    let out = Uses { checks: [], zeros: [] }
+    // For each value, how many of its uses are among these.
+    let found = Vec.filled(f.ops.len(), 0u32)
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let o = f.ops[id.index()]
+            let count = among(o.args, v.is)
+            if count == 0 { continue }
+            if store == .Some(id) {
+                found[o.args[1].index()] += 1
+                continue
+            }
+            let joins = o.kind == core.Kind.Phi && v.is[id.index()]
+            if !joins && (o.args.len() != 2 || count != 2) { return .None }
+            for a in o.args { if v.is[a.index()] { found[a.index()] += 1 } }
+            match o.kind {
+                .Phi => {}
+                .Compare { op } => {
+                    if (op != .Equal && op != .NotEqual) || s.uses[id.index()] != 1 { return .None }
+                    let Some(block) = branch_on(branches, id) else { return .None }
+                    out.checks.push(Check { compare: id, block, equal: op == .Equal })
+                }
+                .Binary { op } => {
+                    if op != .Subtract && op != .Xor { return .None }
+                    out.zeros.push(id)
+                }
+                _ => return .None
+            }
+        }
+    }
+    if out.checks.len() == 0 { return .None }
+    for id in v.all { if s.uses[id.index()] != found[id.index()] { return .None } }
+    .Some(out)
+}
+
+priv fn branch_on(branches: Vec<(core.OpId, u64)>, condition: core.OpId) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = branches.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if branches[mid].0.index() < condition.index() { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < branches.len() && branches[lo].0 == condition { .Some(branches[lo].1) } else { .None }
 }
 
 /// Whether the block, or one that it only jumps on to, calls __stack_chk_fail and goes no further.
@@ -120,72 +238,6 @@ priv fn is_fail(im: core.Image, to: core.Callee) -> bool {
     }
 }
 
-/// What is made of the values of the frame and the thread.
-struct Uses {
-    checks: Vec<Check>
-    /// One minus the other, or xor: 0 where the two are equal. gcc leaves it in a register.
-    zeros: Vec<core.OpId>
-}
-
-/// The comparisons that the loads feed, each the whole condition of one branch. Nothing if a value of the frame or
-/// of the thread is used for anything but comparing the two.
-priv fn uses_of(f: core.Func, s: State, loads: Vec<core.OpId>, stored: core.OpId) -> Option<Uses> {
-    let wanted = Vec.filled(f.ops.len(), false)
-    for id in loads { wanted[id.index()] = true }
-    let branches: Vec<(core.OpId, u64)> = []
-    for b in 0..f.blocks.len() {
-        let n = f.blocks[b].ops.len()
-        if n > 0 && kind(f, f.blocks[b].ops[n - 1]) == core.Kind.Branch {
-            branches.push((arg(f, f.blocks[b].ops[n - 1], 0), b))
-        }
-    }
-    branches.sort_unstable_by { a, b => a.0.index().cmp(b.0.index()) }
-    let out = Uses { checks: [], zeros: [] }
-    // For each value, how many of its uses are among these.
-    let found = Vec.filled(f.ops.len(), 0u32)
-    let checked = Vec.filled(f.ops.len(), false)
-    for b in 0..f.blocks.len() {
-        for id in f.blocks[b].ops {
-            let o = f.ops[id.index()]
-            if o.args.len() != 2 { continue }
-            let side: u64 = if wanted[o.args[0].index()] { 0 } else { 1 }
-            let a = o.args[side]
-            let t = o.args[1 - side]
-            if !wanted[a.index()] { continue }
-            if !is_guard(f, t) || t == stored { return .None }
-            found[a.index()] += 1
-            found[t.index()] += 1
-            match o.kind {
-                .Compare { op } => {
-                    if (op != .Equal && op != .NotEqual) || s.uses[id.index()] != 1 { return .None }
-                    let Some(block) = branch_on(branches, id) else { return .None }
-                    checked[a.index()] = true
-                    out.checks.push(Check { compare: id, block, equal: op == .Equal, stored: a, fresh: t })
-                }
-                .Binary { op } => {
-                    if op != .Subtract && op != .Xor { return .None }
-                    out.zeros.push(id)
-                }
-                _ => return .None
-            }
-        }
-    }
-    if out.checks.len() == 0 { return .None }
-    for id in loads { if !checked[id.index()] || s.uses[id.index()] != found[id.index()] { return .None } }
-    for check in out.checks { if s.uses[check.fresh.index()] != found[check.fresh.index()] { return .None } }
-    .Some(out)
-}
-
-priv fn branch_on(branches: Vec<(core.OpId, u64)>, condition: core.OpId) -> Option<u64> {
-    let lo: u64 = 0
-    let hi = branches.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if branches[mid].0.index() < condition.index() { lo = mid + 1 } else { hi = mid }
-    }
-    if lo < branches.len() && branches[lo].0 == condition { .Some(branches[lo].1) } else { .None }
-}
-
 /// Whether the store comes before the load in every run.
 priv fn follows(f: core.Func, order: Order, at: u64, store: core.OpId, load: core.OpId) -> bool {
     let b = f.ops[load.index()].block.index()
@@ -198,12 +250,26 @@ priv fn follows(f: core.Func, order: Order, at: u64, store: core.OpId, load: cor
     false
 }
 
-/// Whether there is no way from the store to a return, or to a jump out of the function, that passes no check.
-priv fn checked_before_leaving(f: core.Func, pattern: Pattern) -> bool {
+/// The block where the protector is set up: of the store, or without one of the load of the value that comes before
+/// all the others; the first block if no one of them does.
+priv fn set_up_at(f: core.Func, order: Order, v: Values, saved: Option<Saved>) -> u64 {
+    if saved is .Some(one) { return one.at }
+    let best = f.ops[v.all[0].index()].block.index()
+    for id in v.all {
+        let b = f.ops[id.index()].block.index()
+        if order.dominates(b, best) { best = b }
+    }
+    for id in v.all { if !order.dominates(best, f.ops[id.index()].block.index()) { return 0 } }
+    best
+}
+
+/// Whether there is no way from where the protector is set up to a return, or to a jump out of the function, that
+/// passes no check.
+priv fn checked_before_leaving(f: core.Func, start: u64, checks: Vec<Check>) -> bool {
     let checking = Vec.filled(f.blocks.len(), false)
-    for check in pattern.uses.checks { checking[check.block] = true }
+    for check in checks { checking[check.block] = true }
     let seen = Vec.filled(f.blocks.len(), false)
-    let todo: Vec<u64> = [pattern.at]
+    let todo: Vec<u64> = [start]
     while todo.try_pop() is .Some(b) {
         if seen[b] || checking[b] { continue }
         seen[b] = true
@@ -214,39 +280,50 @@ priv fn checked_before_leaving(f: core.Func, pattern: Pattern) -> bool {
     true
 }
 
+struct Pattern {
+    store: Option<core.OpId>
+    values: Values
+    uses: Uses
+}
+
 /// The whole pattern, or nothing if any part of it is not as it has to be.
 priv fn pattern_of(im: core.Image, f: core.Func, s: State) -> Option<Pattern> {
-    let (store, at, offset) = saved(f)?
-    let stored = f.ops[store.index()].args[1]
-    if s.uses[stored.index()] != 1 { return .None }
+    let saved = saved(f)?
     let loads: Vec<core.OpId> = []
-    if !kept_apart(f, store, offset, mut loads) { return .None }
-    let uses = uses_of(f, s, loads, stored)?
+    let store: Option<core.OpId> = .None
+    if saved is .Some(one) {
+        if !kept_apart(f, one.store, one.offset, mut loads) { return .None }
+        store = .Some(one.store)
+    }
+    let values = values_of(f, loads)?
+    let uses = uses_of(f, s, values, store)?
     let order = Order.of(f)
-    for load in loads { if !follows(f, order, at, store, load) { return .None } }
+    if saved is .Some(one) {
+        for load in loads { if !follows(f, order, one.at, one.store, load) { return .None } }
+    }
     for check in uses.checks {
         let differ: u64 = if check.equal { 1 } else { 0 }
         if f.blocks[check.block].succs.len() != 2 || !reports(im, f, f.blocks[check.block].succs[differ].index()) {
             return .None
         }
     }
-    let pattern = Pattern { store, at, loads: move loads, uses }
-    if !checked_before_leaving(f, pattern) { return .None }
-    .Some(pattern)
+    if !checked_before_leaving(f, set_up_at(f, order, values, saved), uses.checks) { return .None }
+    .Some(Pattern { store, values: move values, uses: move uses })
 }
 
 /// Removes the stack protector: the comparisons become true, and the value is neither stored nor loaded.
 pub fn guard_pass(im: core.Image, mut f: core.Func, mut s: State) {
     if im.arch.pointer_bits != 64 || has_handlers(f) { return }
     let Some(pattern) = pattern_of(im, f, s) else { return }
-    let stored = f.ops[pattern.store.index()].args[1]
     for check in pattern.uses.checks {
         let value: u64 = if check.equal { 1 } else { 0 }
         if !s.become(mut f, check.compare, .Const { value }, 1, []) { return }
     }
     for id in pattern.uses.zeros { if !to_constant(mut f, mut s, id, 0) { return } }
-    for check in pattern.uses.checks { if s.uses[check.fresh.index()] == 0 { s.kill(mut f, check.fresh) } }
-    for id in pattern.loads { if s.uses[id.index()] == 0 { s.kill(mut f, id) } }
-    s.kill(mut f, pattern.store)
-    if s.uses[stored.index()] == 0 { s.kill(mut f, stored) }
+    if pattern.store is .Some(store) {
+        s.kill(mut f, store)
+        s.note()
+    }
+    // Phis of a loop use each other: all of them go together.
+    for id in pattern.values.all { s.kill(mut f, id) }
 }

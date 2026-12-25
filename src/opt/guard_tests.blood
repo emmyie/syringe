@@ -82,3 +82,28 @@ test "a way out before the protector is set up" {
     let out = checked_with(text, Rules.all(), guarded_image(), 200)
     assert guards_left(out.f) == 0
 }
+
+/// Where the slot is no memory any more, the value stays in a register: two loads of it, compared.
+fn kept_in_a_register(lines: view str, result: view str) -> str {
+    "func 0x10 ssa\n  signature (edi:32) -> eax:32\nb0:\n  v0:32 = param 0\n  v1:64 = const 40\n  v2:64 = load.fs v1\n  v3 = call import 1 (rdi:64) -> rax:64 [v1] $KEPT\n  v11:64 = load.fs v1\n$lines  v19:1 = ne v2 v11\n  branch v19 b1 b2\nb1: preds b0\n  call import 0 () noreturn $KEPT\n  stop\nb2: preds b0\n  return $result\n"
+}
+
+@timeout(ms: 600000)
+test "a protector whose value stays in a register goes, and only as a whole" {
+    let im = guarded_image()
+    let out = checked_with(kept_in_a_register("", "v0"), Rules.all(), im, 200)
+    assert guards_left(out.f) == 0 && out.fired[Rule.StackGuard.index()] > 0
+    let parts = [
+        // The value is used for something else too.
+        kept_in_a_register("  v12:32 = extract v2 0\n", "v12"),
+        // The other way does not report.
+        std.text.replace(kept_in_a_register("", "v0"), "call import 0 () noreturn", "call import 1 () noreturn"),
+        // Compared with something else.
+        std.text.replace(kept_in_a_register("  v12:64 = const 0\n", "v0"), "ne v2 v11", "ne v2 v12"),
+    ]
+    for text in parts {
+        let out = checked_with(text.clone(), Rules.all(), im, 200)
+        let said = if out.fired[Rule.StackGuard.index()] == 0 { "" } else { "removed from:\n$text\n${shown(out.f)}" }
+        assert said == ""
+    }
+}

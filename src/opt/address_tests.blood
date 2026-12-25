@@ -142,3 +142,99 @@ test "a wide constant made of addresses" {
     let said = if named(out.f) == 2 && out.f.warnings.len() == 0 { "" } else { shown(out.f) }
     assert said == ""
 }
+
+/// How many operations name this address.
+priv fn naming(f: core.Func, place: u64) -> u64 {
+    count_ops(f) { kind => kind is .Global { at } && at.offset == place }
+}
+
+/// The test image with two objects next to each other: "front" at GLOBALS, 16 bytes, and "back" behind it.
+priv fn neighbours(symbols: bool) -> core.Image {
+    let im = placed_image(false)
+    im.symbols.clear()
+    if symbols {
+        im.symbols.push(core.Symbol { name: "front", at: core.Addr.at(GLOBALS), size: 16, kind: .Object, global: true })
+        im.symbols.push(core.Symbol { name: "back", at: core.Addr.at(GLOBALS + 16), size: 32, kind: .Object, global: true })
+    }
+    im
+}
+
+/// s += p[i] for i from 1 on, with p the number one element below the second object.
+priv fn from_one(below: u64) -> str {
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = const 1\n  v2:64 = and v0 v1\n  v3:64 = const 1\n  v4:64 = global $below\n  v5:64 = const 0\n  jump b1\nb1: preds b0 b1\n  v6:64 = phi v3 v12\n  v7:64 = phi v5 v11\n  v8:64 = const 8\n  v9:64 = mul v6 v8\n  v10:64 = add v4 v9\n  v13:64 = load v10\n  v11:64 = add v7 v13\n  v12:64 = add v6 v3\n  v14:1 = lessequ v12 v2\n  branch v14 b1 b2\nb2: preds b1\n  return v11\n"
+}
+
+@timeout(ms: 600000)
+test "an array that is used from index 1 names itself and not what is in front" {
+    let below = GLOBALS + 8
+    let start = GLOBALS + 16
+    let out = checked_with(from_one(below), Rules.all(), neighbours(true), 100)
+    let said = if naming(out.f, start) == 1 && naming(out.f, below) == 0 && out.f.warnings.len() == 0 { "" } else {
+        shown(out.f)
+    }
+    assert said == ""
+    // Without symbols only the boundary of 16 bytes tells, and that is said.
+    let out = checked_with(from_one(below), Rules.all(), neighbours(false), 100)
+    assert naming(out.f, start) == 1 && warned(out.f, "may stand for")
+    // Where the code of the program loads from tells too.
+    let before = parsed(from_one(below))
+    let after = parsed(from_one(below))
+    let accessed: Vec<core.Range> = [core.Range { start: core.Addr.at(start), size: 8 }]
+    let _ = report_knowing(neighbours(false), accessed, mut after, Rules.all(), true)
+    let (_, difference) = compare_runs(before, after, neighbours(false), 100)
+    assert difference == ""
+    assert naming(after, start) == 1 && after.warnings.len() == 0
+    // A number on a boundary is the start of its own array, used from index 1.
+    let out = checked_with(from_one(GLOBALS), Rules.all(), neighbours(false), 100)
+    assert naming(out.f, GLOBALS) == 1 && out.f.warnings.len() == 0
+}
+
+/// for (p = from; p != to; p += step) s += *(p + ahead)
+priv fn walking(from: u64, to: u64, step: str, ahead: str) -> str {
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = global $from\n  v2:64 = global $to\n  v3:64 = const 0\n  v4:64 = const 8\n  v20:64 = const $ahead\n  jump b1\nb1: preds b0 b1\n  v6:64 = phi v1 v12\n  v7:64 = phi v3 v11\n  v10:64 = add v6 v20\n  v13:64 = load v10\n  v11:64 = add v7 v13\n  v12:64 = $step v6 v4\n  v14:1 = ne v12 v2\n  branch v14 b1 b2\nb2: preds b1\n  return v11\n"
+}
+
+@timeout(ms: 600000)
+test "the address behind an array belongs to the array that is walked through" {
+    let front = GLOBALS
+    let back = GLOBALS + 16
+    for symbols in [true, false] {
+        let out = checked_with(walking(front, back, "add", "0"), Rules.all(), neighbours(symbols), 100)
+        let said = if naming(out.f, back) == 0 && naming(out.f, front) == 2 { "" } else { shown(out.f) }
+        assert said == ""
+    }
+    // Downwards: the loop starts behind the array, at what may be the start of the next.
+    for symbols in [true, false] {
+        let out = checked_with(walking(back, front, "sub", "0xfffffffffffffff8"), Rules.all(), neighbours(symbols), 100)
+        let said = if naming(out.f, back) == 0 && naming(out.f, front) == 2 { "" } else { shown(out.f) }
+        assert said == ""
+    }
+}
+
+test "one element before a named object, with an index from anywhere: named after it, and said" {
+    let next = GLOBALS + 16
+    let text = address_function("  v1:64 = const 8\n  v2:64 = mul v0 v1\n  v3:64 = global ${GLOBALS + 8}\n  v4:64 = add v3 v2\n  v5:64 = load v4\n", "v5")
+    let im = neighbours(false)
+    im.symbols.push(core.Symbol { name: "back", at: core.Addr.at(next), size: 32, kind: .Object, global: true })
+    let out = checked_with(text, Rules.all(), im, 100)
+    assert naming(out.f, next) == 1 && warned(out.f, "may stand for")
+}
+
+test "symbols are found by their address, objects in objects too" {
+    let im = neighbours(false)
+    im.symbols.push(core.Symbol { name: "outer", at: core.Addr.at(GLOBALS), size: 64, kind: .Object, global: true })
+    im.symbols.push(core.Symbol { name: "inner", at: core.Addr.at(GLOBALS + 8), size: 8, kind: .Object, global: true })
+    im.symbols.push(core.Symbol { name: "label", at: core.Addr.at(GLOBALS + 80), size: 0, kind: .Other, global: false })
+    assert symbol_around(im, GLOBALS + 12, false) is .Some(0)
+    assert symbol_around(im, GLOBALS + 63, false) is .Some(0)
+    assert symbol_around(im, GLOBALS + 64, false) is .None
+    assert symbol_around(im, GLOBALS + 80, false) is .None
+    assert symbol_around(im, GLOBALS + 80, true) is .Some(2)
+    assert symbol_around(im, GLOBALS - 1, true) is .None
+}
+
+test "what two stretches of memory are compared at is an address, how many and which way are numbers" {
+    let text = address_function("  v1:64 = const ${GLOBALS + 24}\n  v2:64 = const ${GLOBALS + 40}\n  v3:64 = const 1\n  v4:1 = const 0\n  v5:80 = comparememory.8 v1 v2 v3 v4\n  v6:64 = extract v5 0\n", "v6")
+    let out = checked_with(text, Rules.all(), placed_image(false), 100)
+    assert named(out.f) == 2
+}

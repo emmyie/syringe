@@ -1,0 +1,428 @@
+/// Which array an address belongs to. For a[i - 1] with i from 1 a compiler writes a number one element below a:
+/// that number lies in whatever is in front, and named after it the C is right only as long as the layout is the
+/// same. The object is the one that the access reaches, so the number is rewritten as that object plus or minus
+/// an offset. Its value is the same: only the name changes. In the same way the address one past the end of an
+/// array, where a loop stops, belongs to the array walked through and not to what comes behind.
+namespace opt
+
+/// How far into phis and additions an address or an index is followed.
+const MOST_WALK: u32 = 8
+/// Offsets beyond this are not the offsets of anything.
+const MOST_DISTANCE: i64 = 0x100_0000_0000
+/// An object of this size or more lies on such a boundary.
+const ARRAY_ALIGNMENT: u64 = 16
+
+/// The values something can have, where it is known: at least lo, at most hi.
+@derive(Copy)
+struct Span {
+    lo: Option<i64>
+    hi: Option<i64>
+}
+
+fn unknown_span() -> Span { Span { lo: .None, hi: .None } }
+
+priv fn exactly(v: i64) -> Span { Span { lo: .Some(v), hi: .Some(v) } }
+
+priv fn bounded(v: i64) -> Option<i64> { if v > MOST_DISTANCE || v < 0 - MOST_DISTANCE { .None } else { .Some(v) } }
+
+priv fn sum(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    bounded((a?) + (b?))
+}
+
+priv fn spans_added(a: Span, b: Span) -> Span { Span { lo: sum(a.lo, b.lo), hi: sum(a.hi, b.hi) } }
+
+priv fn spans_joined(a: Span, b: Span) -> Span {
+    let lo: Option<i64> = if a.lo is .Some(x) && b.lo is .Some(y) { .Some(std.num.min(x, y)) } else { .None }
+    let hi: Option<i64> = if a.hi is .Some(x) && b.hi is .Some(y) { .Some(std.num.max(x, y)) } else { .None }
+    Span { lo, hi }
+}
+
+priv fn scaled_span(a: Span, k: i64) -> Span {
+    if k < 0 || k > 0x10_0000 { return unknown_span() }
+    Span { lo: times(a.lo, k), hi: times(a.hi, k) }
+}
+
+priv fn times(v: Option<i64>, k: i64) -> Option<i64> {
+    let v = v?
+    if v > 0x4000_0000 || v < -0x4000_0000 { .None } else { .Some(v * k) }
+}
+
+/// A constant as a signed number.
+@overflow(wrap)
+priv fn signed_of(f: core.Func, v: core.OpId) -> Option<i64> {
+    let c = const_of(f, v)?
+    let w = width(f, v)
+    if w > 64 { return .None }
+    let c = if w < 64 && c & sign_bit(w) != 0 { c | (0xffff_ffff_ffff_ffff ^ core.low_mask(w)) } else { c }
+    bounded(c.to_i64())
+}
+
+/// What is added to phi along the way back to it through v: the step of a loop, if v is phi plus constants.
+priv fn step_of(f: core.Func, v: core.OpId, phi: core.OpId) -> Option<i64> {
+    let at = v
+    let total: i64 = 0
+    for _ in 0..MOST_WALK {
+        if at == phi { return .Some(total) }
+        let o = f.ops[at.index()]
+        match o.kind {
+            .Binary { op } => {
+                if op != .Add && op != .Subtract { return .None }
+                let c = signed_of(f, o.args[1])?
+                total = bounded(if op == .Add { total + c } else { total - c })?
+                at = o.args[0]
+            }
+            // The low part of a counter, and the same counter wider again.
+            .Extract { from } => {
+                if from != 0 { return .None }
+                at = o.args[0]
+            }
+            .ZeroExtend | .SignExtend => { at = o.args[0] }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// The values of a whole number. A heuristic for choosing names: a counter is taken not to go round.
+priv fn span_of(f: core.Func, v: core.OpId, depth: u32) -> Span {
+    if signed_of(f, v) is .Some(c) { return exactly(c) }
+    if depth == 0 { return unknown_span() }
+    let o = f.ops[v.index()]
+    let d = depth - 1
+    match o.kind {
+        .ZeroExtend => {
+            let inner = span_of(f, o.args[0], d)
+            if inner.lo is .Some(x) && x >= 0 { return inner }
+            let w = width(f, o.args[0])
+            Span { lo: .Some(0), hi: if w < 32 { .Some(core.low_mask(w).to_i64()) } else { .None } }
+        }
+        .SignExtend | .Extract { from: 0 } => span_of(f, o.args[0], d)
+        .Phi => {
+            let joined: Option<Span> = .None
+            let up = false
+            let down = false
+            for a in o.args {
+                match step_of(f, a, v) {
+                    .Some(step) => {
+                        up = up || step > 0
+                        down = down || step < 0
+                    }
+                    .None => {
+                        let one = span_of(f, a, d)
+                        joined = .Some(match joined { .Some(j) => spans_joined(j, one), .None => one })
+                    }
+                }
+            }
+            let Some(j) = joined else { return unknown_span() }
+            Span { lo: if down { .None } else { j.lo }, hi: if up { .None } else { j.hi } }
+        }
+        .Select => spans_joined(span_of(f, o.args[1], d), span_of(f, o.args[2], d))
+        .Binary { op } => match op {
+            .Add => spans_added(span_of(f, o.args[0], d), span_of(f, o.args[1], d))
+            .Subtract => {
+                let b = span_of(f, o.args[1], d)
+                let negated = Span {
+                    lo: if b.hi is .Some(x) { .Some(0 - x) } else { .None },
+                    hi: if b.lo is .Some(x) { .Some(0 - x) } else { .None },
+                }
+                spans_added(span_of(f, o.args[0], d), negated)
+            }
+            .And => match signed_of(f, o.args[1]) {
+                .Some(m) => if m >= 0 { Span { lo: .Some(0), hi: .Some(m) } } else { unknown_span() }
+                .None => unknown_span()
+            }
+            .Multiply => match signed_of(f, o.args[1]) {
+                .Some(k) => scaled_span(span_of(f, o.args[0], d), k)
+                .None => unknown_span()
+            }
+            .ShiftLeft => match signed_of(f, o.args[1]) {
+                .Some(k) => if k >= 0 && k < 20 { scaled_span(span_of(f, o.args[0], d), (1u64 << k.to_u64()).to_i64()) } else {
+                    unknown_span()
+                }
+                .None => unknown_span()
+            }
+            _ => unknown_span()
+        }
+        _ => unknown_span()
+    }
+}
+
+/// An address as a named place plus an offset.
+@derive(Copy)
+struct Walk {
+    /// The Global that the address is made from.
+    base: core.OpId
+    at: u64
+    offset: Span
+    /// True if it goes through a loop upwards.
+    climbs: bool
+}
+
+priv fn walk_of(f: core.Func, v: core.OpId, depth: u32) -> Option<Walk> {
+    let o = f.ops[v.index()]
+    if o.kind is .Global { at } {
+        if at.space != core.MEMORY { return .None }
+        return .Some(Walk { base: v, at: at.offset, offset: exactly(0), climbs: false })
+    }
+    if depth == 0 || o.bits != 64 { return .None }
+    let d = depth - 1
+    match o.kind {
+        .Binary { op } => {
+            if op == .Add {
+                for pair in [(o.args[0], o.args[1]), (o.args[1], o.args[0])] {
+                    if walk_of(f, pair.0, d) is .Some(w) {
+                        let offset = spans_added(w.offset, span_of(f, pair.1, d))
+                        return .Some(Walk { base: w.base, at: w.at, offset, climbs: w.climbs })
+                    }
+                }
+                return .None
+            }
+            if op != .Subtract { return .None }
+            let w = walk_of(f, o.args[0], d)?
+            let c = signed_of(f, o.args[1])?
+            .Some(Walk { base: w.base, at: w.at, offset: spans_added(w.offset, exactly(0 - c)), climbs: w.climbs })
+        }
+        .Phi => {
+            let found: Option<Walk> = .None
+            let up = false
+            let down = false
+            for a in o.args {
+                if step_of(f, a, v) is .Some(step) {
+                    up = up || step > 0
+                    down = down || step < 0
+                    continue
+                }
+                let w = walk_of(f, a, d)?
+                found = .Some(match found {
+                    .Some(have) => {
+                        if have.at != w.at { return .None }
+                        Walk { base: have.base, at: have.at, offset: spans_joined(have.offset, w.offset), climbs: w.climbs }
+                    }
+                    .None => w
+                })
+            }
+            let w = found?
+            let offset = Span { lo: if down { .None } else { w.offset.lo }, hi: if up { .None } else { w.offset.hi } }
+            .Some(Walk { base: w.base, at: w.at, offset, climbs: w.climbs || up })
+        }
+        _ => .None
+    }
+}
+
+/// What is loaded or stored through one Global, as offsets from it.
+@derive(Copy)
+struct Reach {
+    base: core.OpId
+    at: u64
+    offset: Span
+    /// The step from one element to the next, where an address is the Global plus an index times it; else 0.
+    stride: u64
+}
+
+/// The k of an address that is a Global plus x * k.
+priv fn stride_of(f: core.Func, address: core.OpId) -> u64 {
+    let Some((op, a, b)) = binary(f, address) else { return 0 }
+    if op != .Add { return 0 }
+    for part in [a, b] {
+        if binary(f, part) is .Some((inner, _, k)) && const_of(f, k) is .Some(c) {
+            if inner == .Multiply { return c }
+            if inner == .ShiftLeft && c < 20 { return 1u64 << c }
+        }
+    }
+    0
+}
+
+/// For each Global that something is loaded or stored through, how far the accesses reach.
+priv fn reaches(f: core.Func) -> Vec<Reach> {
+    let place: Vec<u64> = Vec.filled(f.ops.len(), 0u64)
+    let out: Vec<Reach> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            for k in 0..address_operands(f, id) {
+                let address = f.ops[id.index()].args[k]
+                let Some(w) = walk_of(f, address, MOST_WALK) else { continue }
+                let stride = stride_of(f, address)
+                let i = w.base.index()
+                if place[i] == 0 {
+                    out.push(Reach { base: w.base, at: w.at, offset: w.offset, stride })
+                    place[i] = out.len()
+                } else {
+                    let n = place[i] - 1
+                    out[n].offset = spans_joined(out[n].offset, w.offset)
+                    out[n].stride = std.num.max(out[n].stride, stride)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// An object that a symbol of the file names.
+@derive(Copy)
+struct Object {
+    start: u64
+    size: u64
+}
+
+priv fn object_at(im: core.Image, v: u64) -> Option<Object> {
+    let i = symbol_around(im, v, false)?
+    .Some(Object { start: im.symbols[i].at.offset, size: im.symbols[i].size })
+}
+
+/// The largest power of two that the number is a multiple of.
+@overflow(wrap)
+priv fn alignment(v: u64) -> u64 { v & (0 - v) }
+
+/// Where the object that a Global is named after really begins, and whether nothing but a guess says so.
+@derive(Copy)
+struct Choice {
+    start: u64
+    guessed: bool
+    /// The other address that could have been meant: where the access reaches, or where the number points.
+    other: u64
+}
+
+@overflow(wrap)
+priv fn choose(im: core.Image, accessed: Vec<core.Range>, r: Reach, bound: Option<u64>) -> Choice {
+    let keep = Choice { start: r.at, guessed: false, other: r.at }
+    let off = match (r.offset.lo, r.offset.hi) {
+        (.Some(lo), _) if lo > 0 => lo
+        (_, .Some(hi)) if hi < 0 => hi
+        _ => {
+            // Nothing says where the index starts. One element before a named object is what a[i - 1] gives.
+            if r.stride == 0 || r.offset.lo is .Some(_) { return keep }
+            let next = r.at + r.stride
+            let Some(after) = object_at(im, next) else { return keep }
+            if after.start != next { return keep }
+            return match object_at(im, r.at) {
+                // No symbol covers the number. Padding between two objects is the usual case, but a table of the
+                // compiler or of hand-written assembly that has no symbol of its own could lie there: say so.
+                .None => Choice { start: next, guessed: true, other: next }
+                .Some(here) => Choice { start: r.at, guessed: here.start != r.at, other: next }
+            }
+        }
+    }
+    let reached = r.at + off.to_u64()
+    let here = object_at(im, r.at)
+    if object_at(im, reached) is .Some(there) {
+        if here is .Some(h) && h.start == there.start { return keep }
+        return Choice { start: there.start, guessed: false, other: r.at }
+    }
+    // Ranges do not overlap: only the last one that begins before the reached place can hold it.
+    let n = ranges_up_to(accessed, reached)
+    if n > 0 {
+        let start = accessed[n - 1].start.offset
+        if start > r.at && reached - start < accessed[n - 1].size { return Choice { start, guessed: false, other: r.at } }
+    }
+    if here is .Some(_) { return keep }
+    if off < 0 {
+        // A loop that walks down from behind an array: where it stops is where the array begins.
+        if bound is .Some(start) && start <= reached && reached - start < 0x100_0000 {
+            return Choice { start, guessed: false, other: r.at }
+        }
+        return Choice { start: r.at, guessed: true, other: reached }
+    }
+    // Compilers put arrays on boundaries of 16 and more; a number one element below one is not on one.
+    let low = alignment(r.at)
+    let high = alignment(reached)
+    if low < ARRAY_ALIGNMENT && high >= ARRAY_ALIGNMENT { return Choice { start: reached, guessed: true, other: reached } }
+    if high >= low { return Choice { start: r.at, guessed: true, other: reached } }
+    keep
+}
+
+/// The address at as an operation on the Global of the object that starts at start.
+@overflow(wrap)
+priv fn named_after(mut f: core.Func, mut s: State, before: core.OpId, start: u64, at: u64) -> (core.Binary, Vec<core.OpId>) {
+    let object = s.make(mut f, before, .Global { at: core.Addr.at(start) }, 64, [])
+    let below = at < start
+    let offset = s.constant(mut f, before, 64, if below { start - at } else { at - start })
+    let op: core.Binary = if below { .Subtract } else { .Add }
+    (op, [object, offset])
+}
+
+/// The comparisons of a pointer that goes through a loop with a named place: which comparison, which operand is the
+/// place, the Global the pointer is made from, and whether it goes up.
+@derive(Copy)
+struct End {
+    compare: core.OpId
+    k: u64
+    walk: Walk
+    at: u64
+}
+
+priv fn ends_of(f: core.Func) -> Vec<End> {
+    let out: Vec<End> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let o = f.ops[id.index()]
+            if !(o.kind is .Compare { .. }) { continue }
+            for k in 0..2u64 {
+                let .Global { at } = kind(f, o.args[k]) else { continue }
+                let Some(walk) = walk_of(f, o.args[1 - k], MOST_WALK) else { continue }
+                if walk.base == o.args[k] || at.space != core.MEMORY { continue }
+                if out.len() < MOST_NUMBERS { out.push(End { compare: id, k, walk, at: at.offset }) }
+            }
+        }
+    }
+    out
+}
+
+/// Whether the pointer goes through a loop, or over an index that starts somewhere known.
+priv fn walks_up(w: Walk) -> bool { w.climbs || (w.offset.lo is .Some(_) && w.offset.hi is .None) }
+
+/// The comparisons of a pointer that walks up through a loop with the address behind its array.
+@overflow(wrap)
+priv fn name_ends(im: core.Image, mut f: core.Func, mut s: State, ends: Vec<End>, starts: Vec<(u64, u64)>) {
+    for one in ends {
+        if !walks_up(one.walk) { continue }
+        let start = one.walk.at
+        for moved in starts { if moved.0 == one.walk.at { start = moved.1 } }
+        let e = one.at
+        if e <= start || e - start > 0x100_0000 { continue }
+        if object_at(im, start) is .Some(object) {
+            if e - start > object.size { continue }
+        }
+        // Named after the array already.
+        if object_at(im, e) is .Some(there) && there.start == start { continue }
+        let (op, args) = named_after(mut f, mut s, one.compare, start, e)
+        let end = s.make(mut f, one.compare, .Binary { op }, 64, args)
+        let _ = s.set_arg(mut f, one.compare, one.k, end)
+    }
+}
+
+/// Names every address that is used for an array after that array.
+pub fn rebase_pass(im: core.Image, accessed: Vec<core.Range>, mut f: core.Func, mut s: State) {
+    if im.arch.pointer_bits != 64 { return }
+    let found = reaches(f)
+    let ends = ends_of(f)
+    let moves: Vec<(core.OpId, u64, u64)> = []
+    let starts: Vec<(u64, u64)> = []
+    let said: Vec<core.Warning> = []
+    for n in 0..std.num.min(found.len(), MOST_NUMBERS) {
+        let r = found[n]
+        // The lowest place that the pointer made from this Global is compared with.
+        let bound: Option<u64> = .None
+        for one in ends {
+            if one.walk.base == r.base && one.at < r.at && !(bound is .Some(b) && b < one.at) { bound = .Some(one.at) }
+        }
+        let choice = choose(im, accessed, r, bound)
+        if choice.start != r.at {
+            moves.push((r.base, choice.start, r.at))
+            starts.push((r.at, choice.start))
+        }
+        if choice.guessed {
+            let number = core.Bits.from_u64(r.at, 64).hex()
+            let other = core.Bits.from_u64(choice.other, 64).hex()
+            let taken = core.Bits.from_u64(choice.start, 64).hex()
+            let text = "the number $number may stand for the data at $other or for what lies at $number; it is taken as part of $taken"
+            if said.len() < MOST_ADDRESS_WARNINGS { said.push(core.Warning { at: place_in_code(f, r.base), text }) }
+        }
+    }
+    name_ends(im, mut f, mut s, ends, starts)
+    for move_ in moves {
+        let (base, start, at) = move_
+        let (op, args) = named_after(mut f, mut s, base, start, at)
+        let _ = s.become(mut f, base, .Binary { op }, 64, args)
+    }
+    for w in said { f.warnings.push(w.clone()) }
+}
