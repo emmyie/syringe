@@ -1,0 +1,222 @@
+/// The pages of the long lists. Only what is on screen, and a little around it, is asked for; a fixed number of pages
+/// is kept.
+namespace window
+
+pub fn line_page(s: State, index: u64) -> Option<u64> {
+    for i in 0u64..s.pages.len() {
+        if s.pages[i].index == index { return .Some(i) }
+    }
+    .None
+}
+
+pub fn fn_page(l: FnList, index: u64) -> Option<u64> {
+    for i in 0u64..l.pages.len() {
+        if l.pages[i].index == index { return .Some(i) }
+    }
+    .None
+}
+
+/// Line `n` of the listing as (page, row), if it has arrived.
+pub fn line_at(s: State, n: u64) -> Option<(u64, u64)> {
+    let .Some(p) = line_page(s, n / LINE_PAGE) else { return .None }
+    let r = n % LINE_PAGE
+    if r >= s.pages[p].rows.len() { return .None }
+    .Some((p, r))
+}
+
+/// The list the function pane shows.
+pub fn filtered(s: State) -> bool { !s.found.filter.is_empty() }
+
+pub fn list_total(s: State) -> u64 {
+    if filtered(s) { s.found.total } else { s.names.total }
+}
+
+fn row_in(l: FnList, n: u64) -> Option<(u64, u64)> {
+    let .Some(p) = fn_page(l, n / FN_PAGE) else { return .None }
+    let r = n % FN_PAGE
+    if r >= l.pages[p].rows.len() { return .None }
+    .Some((p, r))
+}
+
+/// Row `n` of the function pane, as (page, row).
+pub fn list_row(s: State, n: u64) -> Option<(u64, u64)> {
+    if filtered(s) { row_in(s.found, n) } else { row_in(s.names, n) }
+}
+
+pub fn list_addr(s: State, n: u64) -> Option<core.Addr> {
+    let .Some((p, r)) = list_row(s, n) else { return .None }
+    .Some(if filtered(s) { s.found.pages[p].rows[r].at } else { s.names.pages[p].rows[r].at })
+}
+
+pub fn list_name(s: State, n: u64) -> str {
+    let .Some((p, r)) = list_row(s, n) else { return "" }
+    if filtered(s) { s.found.pages[p].rows[r].name.clone() } else { s.names.pages[p].rows[r].name.clone() }
+}
+
+fn drop_oldest_lines(mut s: State) {
+    while s.pages.len() > LINES_KEPT {
+        let oldest: u64 = 0u64
+        for i in 1u64..s.pages.len() {
+            if s.pages[i].used < s.pages[oldest].used { oldest = i }
+        }
+        s.pages.swap(oldest, s.pages.len() - 1u64)
+        let _ = s.pages.pop() catch { _ => LinePage { index: 0u64, rows: [] } }
+    }
+}
+
+pub fn store_lines(mut s: State, move page: LinePage) {
+    for r in page.rows { s.addr_cols = std.num.max(s.addr_cols, r.lead.to_u64()) }
+    let at = line_page(s, page.index)
+    if at is .Some(i) { s.pages[i] = page } else {
+        s.pages.push(page)
+        drop_oldest_lines(mut s)
+    }
+}
+
+pub fn store_names(mut l: FnList, move page: FnPage) {
+    let at = fn_page(l, page.index)
+    if at is .Some(i) {
+        l.pages[i] = page
+        return
+    }
+    l.pages.push(page)
+    while l.pages.len() > FN_KEPT {
+        let oldest: u64 = 0u64
+        for i in 1u64..l.pages.len() {
+            if l.pages[i].used < l.pages[oldest].used { oldest = i }
+        }
+        l.pages.swap(oldest, l.pages.len() - 1u64)
+        let _ = l.pages.pop() catch { _ => FnPage { index: 0u64, rows: [] } }
+    }
+}
+
+fn in_flight(s: State) -> u64 {
+    let n: u64 = 0u64
+    for q in s.sent {
+        if q.tag is .Names { .. } | .Found { .. } | .Lines { .. } { n += 1u64 }
+    }
+    for q in s.out {
+        if q.tag is .Names { .. } | .Found { .. } | .Lines { .. } { n += 1u64 }
+    }
+    n
+}
+
+fn pending_lines(s: State, page: u64) -> bool {
+    for q in s.sent {
+        if q.tag is .Lines { page: p, .. } && p == page { return true }
+    }
+    for q in s.out {
+        if q.tag is .Lines { page: p, .. } && p == page { return true }
+    }
+    false
+}
+
+fn pending_names(s: State, page: u64) -> bool {
+    for q in s.sent {
+        if q.tag is .Names { page: p, .. } && p == page { return true }
+    }
+    for q in s.out {
+        if q.tag is .Names { page: p, .. } && p == page { return true }
+    }
+    false
+}
+
+fn pending_found(s: State, n: u64, page: u64) -> bool {
+    for q in s.sent {
+        if q.tag is .Found { n: m, page: p, .. } && p == page && m == n { return true }
+    }
+    for q in s.out {
+        if q.tag is .Found { n: m, page: p, .. } && p == page && m == n { return true }
+    }
+    false
+}
+
+/// Ask for a page of listing lines unless it is here or on its way.
+pub fn need_lines(mut s: State, page: u64) {
+    if s.lines == 0u64 || page > (s.lines - 1u64) / LINE_PAGE { return }
+    if line_page(s, page) is .Some(i) {
+        s.pages[i].used = s.tick()
+        if !s.pages[i].stale { return }
+    }
+    if pending_lines(s, page) || in_flight(s) >= IN_FLIGHT { return }
+    s.ask(.Lines { epoch: s.epoch, page }, .Listing { from: page * LINE_PAGE, count: LINE_PAGE.to_u32() })
+}
+
+/// The same for a page of all functions.
+pub fn need_names(mut s: State, page: u64) {
+    if s.names.known && (s.names.total == 0u64 || page > (s.names.total - 1u64) / FN_PAGE) { return }
+    if fn_page(s.names, page) is .Some(i) {
+        let now = s.tick()
+        s.names.pages[i].used = now
+        if !s.names.pages[i].stale { return }
+    }
+    if pending_names(s, page) || in_flight(s) >= IN_FLIGHT { return }
+    s.ask(.Names { epoch: s.epoch, page }, .Functions { filter: "", from: page * FN_PAGE, count: FN_PAGE.to_u32() })
+}
+
+fn need_found(mut s: State, page: u64) {
+    if s.found.total == 0u64 || page > (s.found.total - 1u64) / FN_PAGE { return }
+    if fn_page(s.found, page) is .Some(i) {
+        let now = s.tick()
+        s.found.pages[i].used = now
+        if !s.found.pages[i].stale { return }
+    }
+    if pending_found(s, s.found.n, page) || in_flight(s) >= IN_FLIGHT { return }
+    let filter = s.found.filter.clone()
+    s.ask(.Found { n: s.found.n, epoch: s.epoch, page }, .Functions { filter, from: page * FN_PAGE, count: FN_PAGE.to_u32() })
+}
+
+fn filter_on_its_way(s: State) -> bool {
+    for q in s.sent {
+        if q.tag is .Filter { .. } { return true }
+    }
+    for q in s.out {
+        if q.tag is .Filter { .. } { return true }
+    }
+    false
+}
+
+/// One filtered list is asked for at a time, always for what the field says now: typing never queues up work.
+fn need_filter(mut s: State) {
+    let want = s.filter_field.value.clone()
+    if want.is_empty() {
+        if !s.found.filter.is_empty() || !s.filter_asked.is_empty() {
+            s.found = FnList { n: s.found.n }
+            s.filter_asked = ""
+            s.names_top = 0u64
+            s.names_frac = 0.0
+            s.names_sel = 0u64
+        }
+        return
+    }
+    if want == s.filter_asked || filter_on_its_way(s) { return }
+    s.filter_asked = want.clone()
+    s.filter_count += 1u64
+    s.ask(.Filter { n: s.filter_count }, .Functions { filter: want, from: 0u64, count: FN_PAGE.to_u32() })
+}
+
+fn need_visible(mut s: State) {
+    let g = geo(s)
+    // The list of functions.
+    let first = s.names_top / FN_PAGE
+    let last = (s.names_top + rows_in(g.names_h, g.row) + 1u64) / FN_PAGE
+    for p in first..=last {
+        if filtered(s) { need_found(mut s, p) } else { need_names(mut s, p) }
+    }
+    if s.lines == 0u64 { return }
+    // The listing: the pages on screen first, then one on each side.
+    let rows = rows_in(g.asm_h, g.row) + 1u64
+    let from = s.asm_top / LINE_PAGE
+    let to = (s.asm_top + rows) / LINE_PAGE
+    for p in from..=to { need_lines(mut s, p) }
+    need_lines(mut s, s.asm_line / LINE_PAGE)
+    need_lines(mut s, to + 1u64)
+    if from > 0u64 { need_lines(mut s, from - 1u64) }
+}
+
+/// Ask for whatever the view needs and does not have. Never waits.
+pub fn request_missing(mut s: State) {
+    if s.start || s.conn != .Up || s.status is .None { return }
+    need_filter(mut s)
+    need_visible(mut s)
+}

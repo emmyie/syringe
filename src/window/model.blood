@@ -1,0 +1,431 @@
+/// Everything the window knows. It is plain data: nothing here talks to a host, a file or the clipboard. Questions
+/// for the host wait in `out`, and what only the main loop can do is left in fields for it.
+namespace window
+
+pub const FN_PAGE: u64 = 128u64
+pub const LINE_PAGE: u64 = 128u64
+pub const FN_KEPT: u64 = 48u64 // pages of function rows kept
+pub const LINES_KEPT: u64 = 64u64 // pages of listing lines kept
+pub const C_KEPT: u64 = 12u64 // functions whose C is kept
+pub const IN_FLIGHT: u64 = 6u64 // pages asked for at once
+pub const HISTORY_KEPT: u64 = 256u64
+pub const PLACES_KEPT: u64 = 256u64
+pub const MINE_KEPT: u64 = 256u64
+pub const C_LINES: u64 = 200000u64 // more C than this is cut off
+pub const USES_KEPT: u64 = 200000u64
+pub const COPY_LINES: u64 = 100000u64
+pub const SUGGESTED: u64 = 12u64
+
+pub struct FnRow {
+    pub at: core.Addr
+    pub name: str
+    pub size: u64
+    pub user: bool = false // the user gave the name
+    pub import: bool = false
+}
+
+pub struct FnPage {
+    pub index: u64
+    pub rows: Vec<FnRow>
+    pub used: u64 = 0u64
+    pub stale: bool = false
+}
+
+/// A list of functions: all of them, or those a filter keeps.
+pub struct FnList {
+    pub n: u64 = 0u64
+    pub filter: str = ""
+    pub total: u64 = 0u64
+    pub known: bool = false
+    pub pages: Vec<FnPage> = []
+}
+
+pub struct LinePage {
+    pub index: u64
+    pub rows: Vec<Row>
+    pub used: u64 = 0u64
+    pub stale: bool = false
+}
+
+/// A remark at a line of C: a warning, or a comment.
+pub struct Note {
+    pub line: u64
+    pub at: core.Addr
+    pub text: str
+}
+
+/// The C of one function, or the reason there is none.
+pub struct CView {
+    pub at: core.Addr
+    pub name: str = ""
+    pub rows: Vec<Row> = []
+    pub addrs: Vec<Vec<core.Addr>> = [] // of each row, in order and without repeats
+    pub warnings: Vec<Note> = []
+    pub comments: Vec<Note> = []
+    pub refused: str = ""
+    pub stale: bool = false
+    pub used: u64 = 0u64
+}
+
+/// Where the reader was in a function's C.
+@derive(Copy)
+pub struct Seen {
+    pub at: core.Addr
+    pub top: u64
+    pub line: u64
+    pub tok: u64
+    pub dx: f32
+}
+
+@derive(Copy, Eq)
+pub enum Pane { Names, Asm, C }
+
+/// A place to come back to.
+@derive(Copy)
+pub struct Loc {
+    pub pane: Pane
+    pub at: core.Addr // of the listing's cursor line
+    pub line: u64
+    pub screen: u64 // rows from the top of the listing to the cursor
+    pub code: Option<core.Addr> // the function in the C pane
+    pub seen: Seen
+    pub epoch: u64
+}
+
+/// Why a question was asked.
+@derive(Copy, Eq)
+pub enum Tag {
+    Open
+    Status
+    Watch
+    Names { epoch: u64, page: u64 }
+    Filter { n: u64 }
+    Found { n: u64, epoch: u64, page: u64 }
+    Lines { epoch: u64, page: u64 }
+    Jump { serial: u64 }
+    Sync { serial: u64 }
+    CopyAt { serial: u64 }
+    CopyLines { serial: u64 }
+    Code { at: core.Addr, epoch: u64 }
+    Uses { serial: u64 }
+    Edit { serial: u64 }
+    Undo { redo: bool }
+    HistoryCount { version: u64, tell: bool }
+    HistoryTail { version: u64, tell: bool }
+    Suggest { serial: u64 }
+}
+
+pub struct Out {
+    pub tag: Tag
+    pub ask: proto.Ask
+}
+
+@derive(Copy)
+pub struct Sent {
+    pub id: u64
+    pub tag: Tag
+}
+
+@derive(Copy, Eq)
+pub enum Conn { Starting, Up, Down }
+
+@derive(Copy, Eq)
+pub enum Over { None, Rename, Comment, Goto, Uses, Menu, Help }
+
+@derive(Copy, Eq)
+pub enum Act {
+    Up
+    Down
+    Left
+    Right
+    PageUp
+    PageDown
+    Home
+    End
+    Enter
+    Escape
+    Back
+    Forward
+    NextPane
+    Goto
+    Filter
+    Rename
+    Comment
+    Uses
+    CopyWord
+    CopyLine
+    CopyFunction
+    Undo
+    Redo
+    Bigger
+    Smaller
+    UsualSize
+    Theme
+    Open
+    Help
+    Follow
+    Close
+    Dismiss
+    Paste
+    Bytes
+}
+
+@derive(Copy)
+pub struct Known {
+    pub number: u64
+    pub undone: bool
+}
+
+pub const HISTORY_TAIL: u64 = 16u64
+
+/// The one popup that may be open.
+pub struct Popup {
+    pub kind: Over = .None
+    pub x: f32 = 0.0 // in the window
+    pub y: f32 = 0.0
+    pub what: core.Entity = .None
+    pub at: core.Addr
+    pub title: str = ""
+    pub before: str = "" // the name or comment as it was
+    pub error: str = ""
+    pub busy: u64 = 0u64 // serial of the edit on its way
+    pub seen: u64 = 0u64 // the version of the project when the field was opened
+    pub sel: u64 = 0u64
+    pub top: u64 = 0u64
+    pub uses: Vec<proto.Use> = []
+    pub known: bool = false // the answer has come
+    pub found: Vec<FnRow> = [] // suggestions for Goto
+    pub found_for: str = ""
+    pub enter: bool = false // Enter was pressed before the suggestions came
+}
+
+pub fn Popup.closed() -> Popup { Popup { at: core.Addr.at(0u64) } }
+
+@derive(Copy)
+pub struct Jump {
+    pub serial: u64
+    pub at: core.Addr
+    pub screen: u64
+}
+
+/// Lines of the other pane that come from the same instructions as the cursor's line.
+pub struct Sync {
+    pub set: Vec<core.Addr> = []
+    pub from: Pane = .Asm
+    pub serial: u64 = 0u64
+    pub pending: bool = false // the other pane has not been scrolled to them yet
+    pub asked: bool = false
+}
+
+pub struct Copying {
+    pub serial: u64 = 0u64
+    pub start: core.Addr
+    pub end: u64
+    pub text: str = ""
+    pub from: u64 = 0u64
+    pub lines: u64 = 0u64
+    pub running: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Part {
+    Names
+    Asm
+    C
+    SplitNames
+    SplitCode
+    Uses
+    Away // outside an open popup
+}
+
+@derive(Copy, Eq)
+pub enum PKind { Down, Right, Move, Up, Leave, Wheel }
+
+/// One pointer event, in the coordinates of the part it happened in.
+@derive(Copy)
+pub struct Ptr {
+    pub part: Part
+    pub kind: PKind
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    pub clicks: u32 = 0u32
+    pub wx: f32 = 0.0 // the pointer in the window
+    pub wy: f32 = 0.0
+    pub adv: f32 = 0.0 // width of a column of the code font
+    pub shift: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Field { Filter, Popup, Path }
+
+pub enum Msg {
+    Pointer(Ptr)
+    Key(Act)
+    Typed { field: Field, change: ui.FieldChange }
+    Submit(Field)
+    Pick(u64) // a row of the popup or of the recent list
+    Tick
+    Expire { serial: u64 }
+    Fullscreen
+    Alarm(u64) // wake again after this many ms: for measuring what an idle window costs
+}
+
+@derive(Copy, Eq)
+pub enum Drag {
+    None
+    SplitNames { grab: f32 }
+    SplitCode { grab: f32 }
+    Thumb { part: Part, grab: f32 }
+    Across { part: Part, grab: f32 } // the sideways scroll bar
+}
+
+pub struct State {
+    // ---- what is open
+    pub start: bool = true // the start view is shown
+    pub path: str = ""
+    pub open_field: ui.TextField
+    pub open_error: str = ""
+    pub recent: Vec<str> = []
+    pub recent_sel: u64 = NONE
+    // ---- the host
+    pub conn: Conn = .Starting
+    pub why: str = "" // why the host is down
+    pub status: Option<proto.Status> = .None
+    pub out: Vec<Out> = []
+    pub sent: Vec<Sent> = []
+    pub epoch: u64 = 0u64 // grows with every change; older answers are stale
+    pub version: u64 = 0u64
+    pub on_disk: u64 = 0u64
+    pub edited: u64 = 0u64 // the version after our own last edit
+    pub mine: Vec<u64> = [] // versions our own edits made
+    pub known: Vec<Known> = [] // the newest groups of the history, as last seen
+    pub save_failed: str = "" // changes cannot be written to disk, and why
+    pub lost: str = "" // changes that may be gone with a host that stopped
+    pub groups: Vec<u64> = [] // and their group numbers
+    pub done: u64 = 0u64 // analysis progress
+    pub of: u64 = 0u64
+    // ---- functions
+    pub names: FnList = FnList {}
+    pub found: FnList = FnList {}
+    pub filter_field: ui.TextField
+    pub filter_count: u64 = 0u64 // numbers filtered lists
+    pub filter_asked: str = ""
+    pub names_top: u64 = 0u64
+    pub names_frac: f32 = 0.0
+    pub names_sel: u64 = 0u64
+    // ---- listing
+    pub pages: Vec<LinePage> = []
+    pub lines: u64 = 0u64
+    pub asm_top: u64 = 0u64
+    pub asm_frac: f32 = 0.0
+    pub asm_line: u64 = 0u64
+    pub asm_tok: u64 = NONE
+    pub asm_dx: f32 = 0.0
+    pub asm_pick: bool = false // choose a word once the cursor line has arrived
+    pub asm_moved: bool = false // the C pane has not yet followed the listing cursor
+    // ---- C
+    pub view: Option<CView> = .None
+    pub kept: Vec<CView> = []
+    pub seen: Vec<Seen> = []
+    pub want: Option<core.Addr> = .None // show the function that holds this address
+    pub func: Option<core.Addr> = .None // its start, once known
+    pub nowhere: bool = false // no function holds it
+    pub asked: Option<core.Addr> = .None
+    pub working: Option<core.Addr> = .None
+    pub place: Option<core.Addr> = .None // put the C cursor on the line of this address
+    pub c_top: u64 = 0u64
+    pub c_frac: f32 = 0.0
+    pub c_line: u64 = 0u64
+    pub c_tok: u64 = NONE
+    pub c_dx: f32 = 0.0
+    // ---- moving around
+    pub active: Pane = .C
+    pub code_pane: Pane = .C // the last of the two code panes used
+    pub sync: Sync = Sync {}
+    pub jump: Option<Jump> = .None
+    pub serial: u64 = 0u64
+    pub back: Vec<Loc> = []
+    pub ahead: Vec<Loc> = []
+    pub at_entry: bool = false // the entry has been shown once
+    // ---- popups and notes
+    pub popup: Popup
+    pub input: ui.TextField
+    pub copying: Copying
+    pub uses_of: core.Addr
+    pub uses_at: u64 = 0u64 // row chosen last time
+    pub toast: str = ""
+    pub toast_bad: bool = false
+    pub toast_serial: u64 = 0u64
+    pub toast_set: u64 = 0u64 // the serial whose timer runs
+    // ---- view
+    pub theme: Theme = .Dark
+    pub size: f32 = 14.0
+    pub names_w: f32 = 320.0
+    pub share: f32 = 0.42 // of the code width, for the listing
+    pub vw: f32 = 1600.0
+    pub vh: f32 = 950.0
+    pub adv: f32 = 8.4
+    pub drag: Drag = .None
+    pub clock: u64 = 0u64
+    // ---- for the main loop
+    pub clip: Option<str> = .None
+    pub focus: Option<ui.Id> = .None
+    pub focus_again: bool = false
+    pub to_open: Option<str> = .None
+    pub to_close: bool = false
+    pub to_save: bool = false
+    pub to_quit: bool = false
+    pub show_bytes: bool = false // the listing shows the instructions' bytes
+    pub addr_cols: u64 = 0u64 // the longest address seen in the listing
+    pub want_paste: bool = false
+}
+
+pub fn State.new() -> State {
+    State {
+        open_field: ui.TextField {}
+        filter_field: ui.TextField {}
+        input: ui.TextField {}
+        popup: Popup.closed()
+        copying: Copying { start: core.Addr.at(0u64), end: 0u64 }
+        uses_of: core.Addr.at(0u64)
+    }
+}
+
+pub fn State.ask(mut s: State, tag: Tag, move what: proto.Ask) {
+    s.out.push(Out { tag, ask: what })
+}
+
+/// The questions not yet sent. Send them and give each id to `sent`.
+pub fn State.take_out(mut s: State) -> Vec<Out> {
+    std.mem.replace(mut s.out, [])
+}
+
+pub fn State.note_sent(mut s: State, id: u64, tag: Tag) {
+    s.sent.push(Sent { id, tag })
+}
+
+pub fn State.say(mut s: State, move what: str) {
+    s.toast = what
+    s.toast_bad = false
+    s.toast_serial += 1u64
+}
+
+pub fn State.complain(mut s: State, move what: str) {
+    s.toast = what
+    s.toast_bad = true
+    s.toast_serial += 1u64
+}
+
+pub fn State.tick(mut s: State) -> u64 {
+    s.clock += 1u64
+    s.clock
+}
+
+pub fn State.next_serial(mut s: State) -> u64 {
+    s.serial += 1u64
+    s.serial
+}

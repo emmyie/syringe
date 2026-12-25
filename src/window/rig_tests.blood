@@ -1,0 +1,166 @@
+/// A window without a display, on the stand-in host: what the tests share. Build the stand-in first:
+/// `python3 tools/build.py build proto`.
+namespace window
+
+pub struct Rig {
+    pub a: App
+    pub r: ui.app.Runner<ui.app.Main, Msg>
+    pub program: str // a file of this test's own, so that it has a host of its own
+}
+
+// The command that starts the stand-in; the tests run somewhere inside build/.
+fn stand_in() -> Vec<str> needs { std.test.Asserts, std.sys.Fs } {
+    for folder in ["../bin", "build/bin", "../../build/bin", "../../../build/bin"] {
+        if (std.sys.Fs.exists("$folder/standin") catch { _ => false }) { return ["$folder/standin", "fake", "--idle", "2"] }
+        if (std.sys.Fs.exists("$folder/proto") catch { _ => false }) { return ["$folder/proto", "--idle", "2"] }
+    }
+    check(false, "no stand-in host: build it first with tools/build.py")
+    []
+}
+
+fn scratch(name: str) -> str needs { std.test.Asserts, std.sys.Env, std.sys.Fs } {
+    let base: str = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let file = "$base/window-test-$name-${std.perf.now_ns()}.bin"
+    std.sys.write_text(file, "not a real program") catch { _ => check(false, "cannot write $file") }
+    file
+}
+
+/// `options` are the stand-in's, words apart. Without `opened` the window starts at the start view.
+pub fn rig(name: str, options: str, opened: bool) -> Rig needs { std.test.Asserts, proto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    let launch = stand_in()
+    for w in options.split(" ") {
+        if !w.is_empty() { launch.push(w.clone()) }
+    }
+    let program = scratch(name)
+    let s = State.new()
+    s.vw = 1600.0
+    s.vh = 950.0
+    if opened { s.to_open = .Some(program.clone()) }
+    else {
+        s.focus = .Some(path_id())
+        s.focus_again = true
+    }
+    let g = Rig {
+        a: App { s, launch }
+        r: ui.app.Runner.open_headless<ui.app.Main, Msg>(ui.BackingScale.Scale1x)
+        program
+    }
+    check(g.pump(), "the window never became quiet: ${g.a.s.open_error}")
+    g
+}
+
+pub fn Rig.close(mut g: Rig) needs { proto.Sys, std.sys.Fs, ui.WindowHost } {
+    g.a.close()
+    g.r.close()
+    std.sys.Fs.remove(g.program) catch { _ => {} }
+}
+
+/// Run until what was done has had its effect.
+pub fn Rig.pump(mut g: Rig) -> bool needs { proto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    pump(mut g.a, mut g.r, 20000u64)
+}
+
+/// Turns until `ms` have passed, whether or not anything is outstanding.
+pub fn Rig.run(mut g: Rig, ms: u64) needs { proto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    let until = proto.Sys.now_ms() + ms
+    while proto.Sys.now_ms() < until {
+        g.r.wake_now()
+        let _ = turn(mut g.a, mut g.r)
+        std.time.sleep(std.time.millis(2i64))
+    }
+}
+
+pub fn Rig.key(mut g: Rig, chord: str) needs { std.test.Asserts, proto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    press_key(mut g.r, chord)
+    check(g.pump(), "not quiet after $chord")
+}
+
+pub fn Rig.text(mut g: Rig, t: str) needs { std.test.Asserts, proto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    type_text(mut g.r, t)
+    check(g.pump(), "not quiet after typing $t")
+}
+
+pub fn Rig.click(mut g: Rig, at: (f32, f32)) needs { std.test.Asserts, proto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    click_at(mut g.r, at.0, at.1, 0u32)
+    check(g.pump(), "not quiet after a click")
+}
+
+pub fn Rig.goto(mut g: Rig, where_: str) needs { std.test.Asserts, proto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    g.key("g")
+    g.text(where_)
+    g.key("enter")
+}
+
+/// The number of the first line of the C that holds `part`.
+pub fn c_find(s: State, part: str) -> u64 needs { std.test.Asserts } {
+    let .Some(v) = s.view else {
+        check(false, "no C is shown")
+        return 0u64
+    }
+    for i in 0u64..v.rows.len() {
+        if v.rows[i].text.contains(part) { return i }
+    }
+    check(false, "no line with $part")
+    0u64
+}
+
+fn word_x(row: Row, word: str, adv: f32, em: f32) -> f32 needs { std.test.Asserts } {
+    for i in 0u64..row.spans.len() {
+        if row.word(i) == word { return x_of(row, row.spans[i].start.to_u64(), adv, em) + adv / 2.0 }
+    }
+    check(false, "no word $word in ${row.text}")
+    0.0
+}
+
+/// Where on the screen a word of the C is.
+pub fn c_spot(s: State, line: u64, word: str) -> (f32, f32) needs { std.test.Asserts } {
+    let g = geo(s)
+    let .Some(v) = s.view else { return (0.0, 0.0) }
+    let x = g.c_x + c_gutter(s) - s.c_dx + word_x(v.rows[line], word, s.adv, s.size)
+    (x, g.body_y + g.head + g.banner + (line - s.c_top).to_f32() * g.row + g.row / 2.0)
+}
+
+/// Where on the screen a word of the listing is.
+pub fn asm_spot(s: State, line: u64, word: str) -> (f32, f32) needs { std.test.Asserts } {
+    let g = geo(s)
+    let y = g.body_y + g.head + (line - s.asm_top).to_f32() * g.row + g.row / 2.0
+    let found = line_at(s, line)
+    let .Some(at) = found else {
+        check(false, "line $line of the listing is not here")
+        return (0.0, 0.0)
+    }
+    let indent = asm_indent(s, s.pages[at.0].rows[at.1], s.adv)
+    (g.asm_x + PAD - s.asm_dx + indent + word_x(s.pages[at.0].rows[at.1], word, s.adv, s.size), y)
+}
+
+pub fn name_spot(s: State, i: u64) -> (f32, f32) {
+    let g = geo(s)
+    (40.0, g.body_y + g.head + g.field + (i - s.names_top).to_f32() * g.row + g.row / 2.0)
+}
+
+pub fn shown_at(s: State) -> u64 {
+    match s.view { .Some(v) => v.at.offset, .None => 0u64 }
+}
+
+pub fn shown_name(s: State) -> str {
+    match s.view { .Some(v) => v.name.clone(), .None => "" }
+}
+
+pub fn asm_text(s: State, line: u64) -> str {
+    match line_at(s, line) {
+        .Some((p, r)) => s.pages[p].rows[r].text.clone()
+        .None => ""
+    }
+}
+
+pub fn asm_addr(s: State, line: u64) -> u64 {
+    match line_at(s, line) {
+        .Some((p, r)) => s.pages[p].rows[r].at.offset
+        .None => 0u64
+    }
+}
+
+/// Fail with `why` unless `held`.
+pub fn check(held: bool, why: str) needs { std.test.Asserts } {
+    if !held { std.test.fail_msg(why.clone()) }
+}

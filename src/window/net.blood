@@ -1,0 +1,497 @@
+/// What the host's answers and events do to the window.
+namespace window
+
+fn author_name(a: proto.Author) -> str {
+    match a {
+        .User => "Another window"
+        .Mcp => "An AI (MCP)"
+        .Script => "A script"
+        .Plugin => "A plugin"
+        .Engine => "The engine"
+    }
+}
+
+/// "0x401000" if the address is in no function we know.
+pub fn name_of(s: State, a: core.Addr) -> str {
+    match function_of(s, a) {
+        .At { start, name, .. } => if start == a { name } else { "$name+0x${hex(a.offset - start.offset)}" }
+        _ => "0x${hex(a.offset)}"
+    }
+}
+
+fn edit_words(s: State, e: proto.Edit) -> str {
+    match e {
+        .Rename { what, name } => {
+            let new = clean(name)
+            if new.is_empty() {
+                "took a name away"
+            } else {
+                match what {
+                    .Local { .. } => "renamed a variable to ${fit(new, 40u64)}"
+                    _ => "renamed to ${fit(new, 40u64)}"
+                }
+            }
+        }
+        .Comment { at, text } => {
+            let place = name_of(s, at)
+            if text.is_empty() { "removed a comment at $place" } else { "commented at $place" }
+        }
+    }
+}
+
+fn was_known(s: State, number: u64) -> Option<bool> {
+    for k in s.known {
+        if k.number == number { return .Some(k.undone) }
+    }
+    .None
+}
+
+fn ours(s: State, number: u64) -> bool {
+    for g in s.groups {
+        if g == number { return true }
+    }
+    false
+}
+
+// The end of the history, compared with what it was: says who else did what.
+fn tell_change(mut s: State, version: u64, tell: bool, groups: Vec<proto.Group>) {
+    let own = false
+    for v in s.mine {
+        if v == version { own = true }
+    }
+    if tell && !own {
+        let fresh: u64 = 0u64
+        let newest: u64 = NONE
+        let turned: u64 = NONE
+        for i in 0u64..groups.len() {
+            match was_known(s, groups[i].number) {
+                .Some(undone) => if undone != groups[i].undone { turned = i }
+                .None => if !ours(s, groups[i].number) {
+                    fresh += 1u64
+                    if newest == NONE || groups[i].number > groups[newest].number { newest = i }
+                }
+            }
+        }
+        if newest != NONE && !groups[newest].edits.is_empty() {
+            let who = author_name(groups[newest].author)
+            let what = edit_words(s, groups[newest].edits[0u64])
+            let more = groups[newest].edits.len() - 1u64 + fresh - 1u64
+            let tail = if more > 0u64 { " (and $more more)" } else { "" }
+            s.say("$who $what$tail")
+        } else if turned != NONE && !groups[turned].edits.is_empty() {
+            let what = edit_words(s, groups[turned].edits[0u64])
+            let done = if groups[turned].undone { "Undone" } else { "Redone" }
+            s.say("$done elsewhere: $what")
+        }
+    }
+    s.known.clear()
+    for g in groups {
+        if s.known.len() >= HISTORY_TAIL { break }
+        s.known.push(Known { number: g.number, undone: g.undone })
+    }
+}
+
+fn ask_history(mut s: State, version: u64, tell: bool) {
+    s.ask(.HistoryCount { version, tell }, .History { from: 0u64, count: 0u32 })
+}
+
+fn stale_view(mut s: State) {
+    let old = std.mem.replace(mut s.view, .None)
+    if move old is .Some(v) {
+        v.stale = true
+        s.view = .Some(v)
+    }
+}
+
+fn mark_stale(mut s: State, functions: Vec<core.Addr>, everything: bool) {
+    for i in 0u64..s.pages.len() { s.pages[i].stale = true }
+    for i in 0u64..s.names.pages.len() { s.names.pages[i].stale = true }
+    for i in 0u64..s.found.pages.len() { s.found.pages[i].stale = true }
+    for i in 0u64..s.kept.len() {
+        let hit = everything
+        for f in functions {
+            if f == s.kept[i].at { hit = true }
+        }
+        if hit { s.kept[i].stale = true }
+    }
+    let shown = match s.view {
+        .Some(v) => everything || holds_any(functions, v.at)
+        .None => false
+    }
+    if shown { stale_view(mut s) }
+}
+
+fn holds_any(list: Vec<core.Addr>, a: core.Addr) -> bool {
+    for x in list {
+        if x == a { return true }
+    }
+    false
+}
+
+fn set_view_stale(mut s: State, at: core.Addr) {
+    let shown = match s.view { .Some(v) => v.at == at, .None => false }
+    if shown { stale_view(mut s) }
+    for i in 0u64..s.kept.len() {
+        if s.kept[i].at == at { s.kept[i].stale = true }
+    }
+}
+
+fn changed(mut s: State, version: u64, functions: Vec<core.Addr>, everything: bool) {
+    s.version = version
+    s.epoch += 1u64
+    mark_stale(mut s, functions, everything)
+    // What was filtered by the old names may not match the new ones.
+    if !s.found.filter.is_empty() { s.filter_asked = "" }
+    ask_history(mut s, version, true)
+}
+
+fn event(mut s: State, e: proto.Event) {
+    match e {
+        .OnDisk { version } => {
+            s.on_disk = version
+            s.save_failed = ""
+        }
+        .SaveFailed { why } => {
+            let text = clean(why)
+            s.save_failed = if text.is_empty() { "the disk cannot be written" } else { text }
+        }
+        .Changed { version, functions, everything } => changed(mut s, version, functions, everything)
+        .Decompiled { at, .. } => {
+            let waiting = match s.working { .Some(w) => w == at, .None => false }
+            if waiting { s.working = .None }
+            set_view_stale(mut s, at)
+        }
+        .Progress { done, of } => {
+            s.done = done
+            s.of = of
+        }
+    }
+}
+
+fn names_of(move rows: Vec<proto.FunctionRow>) -> Vec<FnRow> {
+    let out: Vec<FnRow> = []
+    for r in rows {
+        out.push(FnRow {
+            at: r.at, name: clean(r.name), size: r.size, user: r.from is .User, import: r.import
+        })
+    }
+    out
+}
+
+fn got_status(mut s: State, move st: proto.Status) {
+    s.version = st.version
+    s.lines = st.lines
+    if !s.names.known || s.names.total != st.functions {
+        s.names.total = st.functions
+        s.names.known = true
+    }
+    let entry = st.entry
+    s.status = .Some(st)
+    if !s.at_entry {
+        s.at_entry = true
+        ask_history(mut s, s.version, false)
+        if entry is .Some(a) {
+            go(mut s, a)
+        } else if s.lines > 0u64 {
+            s.asm_line = 0u64
+            s.asm_pick = true
+            s.asm_moved = true
+        }
+    }
+}
+
+fn install_code(mut s: State, at: core.Addr, epoch: u64, outcome: core.Outcome, comments: Vec<(core.Addr, str)>) {
+    s.asked = .None
+    let working = match s.working { .Some(w) => w == at, .None => false }
+    if working { s.working = .None }
+    let v = view_of(at, outcome, comments)
+    v.stale = epoch < s.epoch
+    let wanted = match s.func { .Some(f) => f == at, .None => false }
+    if wanted { show_view(mut s, v) } else { keep_view(mut s, v) }
+    if wanted && s.sync.from == .C && s.active == .C && s.sync.set.is_empty() { resync(mut s, .C) }
+    if wanted && s.sync.from == .Asm { s.sync.pending = true }
+}
+
+// An answer to a question that changes things, or a failed one.
+fn edit_answer(mut s: State, serial: u64, answer: proto.Answer) {
+    let open = s.popup.busy == serial && (s.popup.kind == .Rename || s.popup.kind == .Comment)
+    match answer {
+        .Accepted { group, version } => {
+            s.version = version
+            s.edited = version
+            if s.mine.len() >= MINE_KEPT { s.mine.clear() }
+            if s.groups.len() >= MINE_KEPT { s.groups.clear() }
+            s.mine.push(version)
+            s.groups.push(group)
+            if open { close_popup(mut s) }
+        }
+        .Outdated { version } => {
+            s.version = version
+            if open {
+                s.popup.seen = version
+                s.popup.busy = 0u64
+                s.popup.error = "Changed by someone else. Enter tries again."
+            } else {
+                s.complain("The change was not made: someone else changed it first")
+            }
+        }
+        .Failed { why } => {
+            if open {
+                s.popup.busy = 0u64
+                s.popup.error = clean(why)
+            } else {
+                s.complain(clean(why))
+            }
+        }
+        _ => {
+            if open { s.popup.busy = 0u64 }
+        }
+    }
+}
+
+fn failed(mut s: State, tag: Tag, why: str) {
+    let text = clean(why)
+    match tag {
+        .Open => {
+            s.start = true
+            s.open_error = text
+            s.to_close = true
+        }
+        .Code { at, epoch } => install_code(mut s, at, epoch, .Refused { reason: text }, [])
+        .Jump { .. } => {
+            s.jump = .None
+            s.complain(text)
+        }
+        .Sync { .. } => { s.sync.pending = false }
+        .Uses { serial } => {
+            if s.popup.kind == .Uses && s.popup.busy == serial {
+                s.popup.known = true
+                s.popup.error = text
+            }
+        }
+        .Suggest { .. } => {
+            if s.popup.kind == .Goto { s.popup.error = text }
+        }
+        .CopyAt { .. } | .CopyLines { .. } => {
+            s.copying.running = false
+            s.complain(text)
+        }
+        .Lines { page, .. } => {
+            // Show why in place of the lines, and do not ask again until something changes.
+            let row = Row.new(core.Addr.at(0u64))
+            row.add(text, .Comment, .None, 0u32)
+            store_lines(mut s, LinePage { index: page, rows: [row], used: s.clock })
+        }
+        _ => s.complain(text)
+    }
+}
+
+fn reply(mut s: State, tag: Tag, move answer: proto.Answer) {
+    match tag {
+        .Edit { serial } => {
+            edit_answer(mut s, serial, answer)
+            return
+        }
+        _ => {}
+    }
+    match move answer {
+        .Failed { why } => failed(mut s, tag, why)
+        .Status { status } => got_status(mut s, move status)
+        .Functions { total, functions } => functions_answer(mut s, tag, total, move functions)
+        .Listing { total, lines } => {
+            s.lines = total
+            match tag {
+                .Lines { epoch, page } => {
+                    let rows: Vec<Row> = []
+                    for l in lines {
+                        if rows.len() >= LINE_PAGE { break }
+                        rows.push(row_of(l, s.show_bytes))
+                    }
+                    let used = s.tick()
+                    store_lines(mut s, LinePage { index: page, rows, used, stale: epoch < s.epoch })
+                }
+                .CopyLines { serial } => copy_lines(mut s, serial, lines)
+                _ => {}
+            }
+        }
+        .Position { line } => match tag {
+            .Jump { serial } => jumped(mut s, serial, line)
+            .Sync { serial } => synced_at(mut s, serial, line)
+            // From a little before: the label of the function stands above the line of its address.
+            .CopyAt { serial } => copy_from(mut s, serial, sat(line, 4u64))
+            _ => {}
+        }
+        .Decompiled { at, outcome, comments, .. } => match tag {
+            .Code { epoch, .. } => install_code(mut s, at, epoch, outcome, comments)
+            _ => {}
+        }
+        .Working => match tag {
+            .Code { at, .. } => {
+                s.asked = .None
+                s.working = .Some(at)
+            }
+            _ => {}
+        }
+        .Uses { uses } => {
+            if tag is .Uses { serial } && s.popup.kind == .Uses && s.popup.busy == serial {
+                let list = uses
+                if list.len() > USES_KEPT { list.truncate(USES_KEPT) }
+                s.popup.uses = list
+                s.popup.known = true
+                s.popup.sel = if s.uses_at < s.popup.uses.len() { s.uses_at } else { 0u64 }
+                s.popup.top = 0u64
+                show_use(mut s)
+            }
+        }
+        .History { total, groups } => match tag {
+            .HistoryCount { version, tell } => {
+                if total > 0u64 {
+                    let from = if total > HISTORY_TAIL { total - HISTORY_TAIL } else { 0u64 }
+                    s.ask(.HistoryTail { version, tell }, .History { from, count: HISTORY_TAIL.to_u32() })
+                }
+            }
+            .HistoryTail { version, tell } => tell_change(mut s, version, tell, groups)
+            _ => {}
+        }
+        .Accepted { group, version } => {
+            // Undo and redo answer like an edit.
+            s.version = version
+            s.edited = version
+            if s.mine.len() >= MINE_KEPT { s.mine.clear() }
+            s.mine.push(version)
+            s.groups.push(group)
+            match tag {
+                .Undo { redo } => s.say(if redo { "Redone" } else { "Undone" })
+                _ => {}
+            }
+        }
+        .Outdated { version } => { s.version = version }
+        .Done => {}
+    }
+}
+
+fn functions_answer(mut s: State, tag: Tag, total: u64, move functions: Vec<proto.FunctionRow>) {
+    let used = s.tick()
+    match tag {
+        .Names { epoch, page } => {
+            s.names.total = total
+            s.names.known = true
+            store_names(mut s.names, FnPage { index: page, rows: names_of(move functions), used, stale: epoch < s.epoch })
+        }
+        .Filter { n } => {
+            // A list asked for before the field was cleared is of no use.
+            if s.filter_field.value.is_empty() || n != s.filter_count { return }
+            let list = FnList { n, filter: s.filter_asked.clone(), total, known: true }
+            store_names(mut list, FnPage { index: 0u64, rows: names_of(move functions), used })
+            let same = list.filter == s.found.filter
+            s.found = list
+            if !same {
+                s.names_top = 0u64
+                s.names_frac = 0.0
+                s.names_sel = 0u64
+            }
+        }
+        .Found { n, epoch, page } => {
+            if n != s.found.n { return }
+            s.found.total = total
+            store_names(mut s.found, FnPage { index: page, rows: names_of(move functions), used, stale: epoch < s.epoch })
+        }
+        .Suggest { serial } => suggested(mut s, serial, names_of(move functions))
+        _ => {}
+    }
+}
+
+/// Take what the host sent.
+pub fn take_messages(mut s: State, move messages: Vec<proto.Message>) {
+    for m in move messages {
+        match move m {
+            .Event { event: e } => event(mut s, e)
+            .Reply { id, answer } => {
+                let found: u64 = NONE
+                for i in 0u64..s.sent.len() {
+                    if s.sent[i].id == id {
+                        found = i
+                        break
+                    }
+                }
+                if found == NONE { continue }
+                let tag = s.sent[found].tag
+                s.sent.swap(found, s.sent.len() - 1u64)
+                let _ = s.sent.pop() catch { _ => Sent { id: 0u64, tag: .Watch } }
+                reply(mut s, tag, move answer)
+            }
+        }
+    }
+}
+
+// ---- the connection -------------------------------------------------------------------
+
+/// The host is there: say what we want of it. Everything shown before is asked for again.
+pub fn connected(mut s: State) {
+    s.conn = .Up
+    s.why = ""
+    // A new host counts its own versions.
+    s.edited = 0u64
+    s.on_disk = 0u64
+    s.mine.clear()
+    s.groups.clear()
+    s.known.clear()
+    s.status = .None
+    s.epoch += 1u64
+    mark_stale(mut s, [], true)
+    s.asked = .None
+    s.working = .None
+    s.jump = .None
+    s.ask(.Open, .Open { path: s.path.clone() })
+    s.ask(.Watch, .Watch)
+    s.ask(.Status, .Status)
+}
+
+/// The host is gone. What is on screen stays; questions in flight are forgotten.
+pub fn disconnected(mut s: State, why: str) {
+    let lost = false
+    for q in s.sent {
+        if q.tag is .Edit { .. } | .Undo { .. } { lost = true }
+    }
+    if s.edited > s.on_disk || !s.save_failed.is_empty() {
+        s.lost = "The host stopped before your last changes were saved. They may be gone: check them."
+        s.save_failed = ""
+    }
+    s.conn = .Down
+    s.why = clean(why)
+    s.sent.clear()
+    s.out.clear()
+    s.asked = .None
+    s.working = .None
+    s.jump = .None
+    s.sync.pending = false
+    s.copying.running = false
+    s.filter_asked = s.found.filter.clone()
+    if s.popup.kind == .Rename || s.popup.kind == .Comment {
+        if s.popup.busy != 0u64 {
+            s.popup.busy = 0u64
+            s.popup.error = "The host stopped. The change may not have been made."
+        }
+    } else if lost {
+        s.complain("The host stopped. Your last change may not have been made.")
+    }
+}
+
+/// Forget the program that was open.
+pub fn reset(mut s: State) {
+    let fresh = State.new()
+    fresh.theme = s.theme
+    fresh.size = s.size
+    fresh.names_w = s.names_w
+    fresh.share = s.share
+    fresh.show_bytes = s.show_bytes
+    fresh.vw = s.vw
+    fresh.vh = s.vh
+    fresh.adv = s.adv
+    fresh.clock = s.clock
+    fresh.serial = s.serial
+    fresh.toast_serial = s.toast_serial
+    fresh.toast_set = s.toast_set
+    fresh.recent = std.mem.replace(mut s.recent, [])
+    s = fresh
+}

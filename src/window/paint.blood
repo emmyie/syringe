@@ -1,0 +1,90 @@
+/// Small helpers the views are painted with.
+namespace window
+
+pub fn rgb(v: u32) -> ui.Color { ui.Color.from_rgb(v, 1.0) }
+pub fn mono(size: f32) -> ui.Font { ui.Font.sized(size, ui.FACE_MONO) }
+pub fn sans(size: f32) -> ui.Font { ui.Font.sized(size, ui.FACE_REGULAR) }
+pub fn bold(size: f32) -> ui.Font { ui.Font.sized(size, ui.FACE_SEMIBOLD) }
+
+/// What every view function needs.
+@derive(Copy)
+pub struct Look {
+    pub p: Palette
+    pub g: Geo
+    pub size: f32
+    pub adv: f32 // width of a column of the code font
+}
+
+pub fn rect(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, color: u32) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill: rgb(color) })
+}
+
+pub fn outline(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, color: u32) {
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect { x, y, w, h }, fill: ui.Color.clear(), radius: 2.0, border_w: 1.0, border_color: rgb(color)
+    })
+}
+
+/// Text whose letters are in the middle of a row `h` high that begins at (x, y).
+pub fn put(mut v: ui.View<Msg>, t: str, x: f32, y: f32, w: f32, h: f32, color: u32, font: ui.Font) {
+    if t.is_empty() || w <= 0.0 { return }
+    // In a box much higher than the line the UI puts the run at the top, where its place is known: the middle
+    // of the capitals is 0.55 of the size below. In a lower box it moves the run by rules of its own.
+    let down = std.f32.floor(h / 2.0 - font.size_pt * 0.55)
+    let _ = v.paint_text(t, ui.PaintText { at: ui.Rect { x, y: y + down, w, h: font.size_pt * 3.0 }, color: rgb(color), font })
+}
+
+pub fn fixed(style: ui.StyleId, w: f32, h: f32) -> ui.Box {
+    ui.Box { style, w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(h) }
+}
+
+/// A box that only clips and fills.
+pub fn ground(mut v: ui.View<Msg>, color: u32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(color)), clip_children: true })
+}
+
+pub fn scrollbar(mut v: ui.View<Msg>, l: Look, w: f32, h: f32, top: u64, rows: u64, count: u64) {
+    let (at, size) = thumb(h, top, rows, count)
+    if size <= 0.0 { return }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: w - SB + 3.0, y: at + 2.0, w: SB - 6.0, h: size - 4.0 }, fill: rgb(l.p.thumb), radius: 3.0 })
+}
+
+/// Break `t` into at most `most` lines of at most `cols` columns, at spaces where it can.
+pub fn wrap(t: str, cols: u64, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if cols == 0u64 || most == 0u64 { return out }
+    let line = ""
+    let used: u64 = 0u64
+    for word in t.split(" ") {
+        let long: u64 = 0u64
+        for _ in word.chars() { long += 1u64 }
+        if used > 0u64 && used + 1u64 + long > cols {
+            out.push(line.clone())
+            line = ""
+            used = 0u64
+        }
+        if used > 0u64 {
+            line.push(" ")
+            used += 1u64
+        }
+        for c in word.chars() {
+            if used == cols {
+                out.push(line.clone())
+                line = ""
+                used = 0u64
+            }
+            std.text.push_scalar(mut line, c)
+            used += 1u64
+        }
+        if out.len() > most { break }
+    }
+    if !line.is_empty() { out.push(line) }
+    if out.len() > most {
+        out.truncate(most)
+        let last = fit(out[most - 1u64], cols - 1u64)
+        last.push("…")
+        out[most - 1u64] = last
+    }
+    out
+}

@@ -1,0 +1,187 @@
+/// Syringe's window: `window [PROGRAM]`.
+namespace window
+
+const USAGE: str = "use: window [PROGRAM] [--size WxH] [--fullscreen] [--headless] [--drive FILE]"
+
+pub struct Options {
+    pub program: str = ""
+    pub w: f32 = 1600.0
+    pub h: f32 = 950.0
+    pub headless: bool = false
+    pub fullscreen: bool = false
+    pub drive: str = "" // a script that works the window, for pictures and timings
+}
+
+pub fn parse_options(args: Vec<str>) -> Option<Options> {
+    let o = Options {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--headless" {
+            o.headless = true
+        } else if a == "--fullscreen" {
+            o.fullscreen = true
+        } else if a == "--size" && i + 1u64 < args.len() {
+            i += 1u64
+            let parts = args[i].split("x")
+            if parts.len() != 2u64 { return .None }
+            let w = std.num.parse_u64(parts[0u64]) catch { _ => return .None }
+            let h = std.num.parse_u64(parts[1u64]) catch { _ => return .None }
+            o.w = w.to_f32()
+            o.h = h.to_f32()
+        } else if a == "--drive" && i + 1u64 < args.len() {
+            i += 1u64
+            o.drive = args[i].clone()
+        } else if a.starts_with("--") || !o.program.is_empty() {
+            return .None
+        } else {
+            o.program = a
+        }
+        i += 1u64
+    }
+    .Some(o)
+}
+
+/// The command that starts a host: SYRINGE_HOST if set (words apart), otherwise the program `syringe` beside
+/// this one, or found on the path.
+fn host_command() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if std.sys.Env.var("SYRINGE_HOST") is .Some(cmd) {
+        for word in cmd.split(" ") {
+            if !word.is_empty() { out.push(word.clone()) }
+        }
+    }
+    if !out.is_empty() { return out }
+    let own: str = match std.os.argv0_bytes() {
+        .Some(b) => std.text.from_utf8_lossy(b.view_of())
+        .None => ""
+    }
+    let parts = own.split("/")
+    if parts.len() > 1u64 {
+        let folder = ""
+        for i in 0u64..parts.len() - 1u64 {
+            folder.push(parts[i])
+            folder.push("/")
+        }
+        out.push("${folder}syringe")
+    } else {
+        out.push("syringe")
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let .Some(o) = parse_options(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2u8
+    }
+    let launch = host_command()
+    provide { proto.Sys } {
+        proto.Sys.ignore_signals()
+        provide { std.sys.Host } {
+            provide { ui.WindowHost } {
+                run_window(o, move launch)
+            }
+        }
+    }
+    0u8
+}
+
+fn title_of(s: State) -> str {
+    if s.start || s.path.is_empty() { return "Syringe" }
+    "${fit(base_name(s.path), 80u64)} - Syringe"
+}
+
+// What the state asks of the system: the clipboard and the window's own size.
+fn after_turn(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    if std.mem.replace(mut a.s.clip, .None) is .Some(text) {
+        a.copied = text.clone()
+        if !ui.engine.host_clipboard_write(r.window_handle(ui.app.MAIN), text) { a.s.complain("Nothing was copied") }
+    }
+    if a.s.want_paste {
+        a.s.want_paste = false
+        if ui.engine.host_clipboard_read(r.window_handle(ui.app.MAIN)) is .Some(text) {
+            pasted(mut a.s, text)
+            turn_end(mut a.s)
+            r.invalidate(ui.app.MAIN)
+            r.wake_now()
+        }
+    }
+    if r.window(ui.app.MAIN) is .Some(info) {
+        if info.w != a.s.vw || info.h != a.s.vh {
+            a.s.vw = info.w
+            a.s.vh = info.h
+            turn_end(mut a.s)
+            r.invalidate(ui.app.MAIN)
+            r.wake_now()
+        }
+    }
+}
+
+/// One turn: connection, then input and drawing. False once the window is closed.
+pub fn turn(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { proto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    if a.carry() {
+        r.invalidate(ui.app.MAIN)
+        r.wake_now()
+    }
+    let fd = a.fd()
+    let nap = a.nap_ms()
+    let title = title_of(a.s)
+    let open = r.next(mut a.s, { (st: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) -> () =>
+        sh.window(ui.app.MAIN, title, st.vw, st.vh)
+        if fd is .Some(n) { sh.fd(n, .Tick) }
+        if nap > 0u64 { sh.every("host", std.time.millis(nap.to_i64()), .Tick) }
+    }, draw, update)
+    if !open || a.s.to_quit { return false }
+    // The start view asks for the focus before any message has been handled, and without one the first key typed
+    // would be taken as a command.
+    if a.s.focus.is_some() {
+        let _ = r.send(mut a.s, ui.app.MAIN, .Tick, update)
+    }
+    after_turn(mut a, mut r)
+    true
+}
+
+/// A new app, with what was kept from earlier runs, that opens `program` on its first turn.
+pub fn new_app(o: Options, move launch: Vec<str>) -> App needs { std.sys.Env, std.sys.Fs } {
+    let s = State.new()
+    let folder = settings_folder()
+    load_settings(mut s, folder)
+    s.vw = o.w
+    s.vh = o.h
+    if o.program.is_empty() {
+        s.focus = .Some(path_id())
+        s.focus_again = true
+    } else {
+        s.to_open = .Some(o.program.clone())
+    }
+    App { s, launch: move launch, folder }
+}
+
+pub fn run_window(o: Options, move launch: Vec<str>) needs { proto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
+    let a = new_app(o, move launch)
+    let r = if o.headless {
+        ui.app.Runner.open_headless<ui.app.Main, Msg>(ui.BackingScale.Scale1x)
+    } else {
+        ui.app.Runner.open<ui.app.Main, Msg>()
+    }
+    defer r.close()
+    if !o.drive.is_empty() {
+        if o.fullscreen && turn(mut a, mut r) { let _ = r.send(mut a.s, ui.app.MAIN, .Fullscreen, update) }
+        drive(mut a, mut r, o.drive)
+    } else {
+        let first = true
+        while turn(mut a, mut r) {
+            if first {
+                first = false
+                if r.open_error_count() > 0u64 {
+                    std.sys.Stdio.eprintln("window: no window can be opened on this display")
+                    break
+                }
+                if o.fullscreen { let _ = r.send(mut a.s, ui.app.MAIN, .Fullscreen, update) }
+            }
+        }
+    }
+    a.close()
+    save_settings(a.s, a.folder)
+}

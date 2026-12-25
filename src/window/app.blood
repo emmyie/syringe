@@ -1,0 +1,158 @@
+/// The window's state together with its connection to the host, and what happens between two turns of the loop.
+/// Nothing here ever waits.
+namespace window
+
+const RETRY_FIRST_MS: u64 = 300u64
+const RETRY_MOST_MS: u64 = 5000u64
+
+pub struct App {
+    pub copied: str = "" // what was last to be put on the clipboard
+    pub s: State
+    pub launch: Vec<str> // the command that starts a host
+    pub folder: str = "" // where the settings are kept; empty: nowhere
+    client: Vec<proto.Client> = [] // none or one
+    met: bool = false // a host has answered since the program was opened
+    retry_at: u64 = 0u64
+    retry_ms: u64 = 0u64
+}
+
+/// The real path of a program that can be opened, or why not.
+pub fn check_program(typed: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let path = typed.clone()
+    if path.starts_with("~/") {
+        if std.sys.Env.var("HOME") is .Some(home) { path = "$home${path[1u64..path.len()]}" }
+    }
+    let real = std.sys.Fs.resolve(path) catch { _ => return .Err("There is no file at $path") }
+    if !(std.sys.Fs.exists(real) catch { _ => true }) { return .Err("There is no file at $path") }
+    let info = std.sys.Fs.stat(real) catch { _ => return .Err("This file cannot be looked at: $path") }
+    match info.kind {
+        .File => .Ok(real)
+        .Dir => .Err("This is a folder, not a program: $path")
+        _ => .Err("This is not a file that can be opened: $path")
+    }
+}
+
+fn App.close(mut a: App) needs { proto.Sys } {
+    if a.client.len() > 0u64 {
+        a.client[0u64].stop()
+        a.client.clear()
+    }
+    a.retry_at = 0u64
+}
+
+fn App.open(mut a: App, typed: str) needs { proto.Sys, std.sys.Env, std.sys.Fs } {
+    match check_program(typed) {
+        .Err(why) => {
+            a.s.start = true
+            a.s.open_error = clean(why)
+            a.s.focus = .Some(path_id())
+        }
+        .Ok(path) => {
+            a.close()
+            reset(mut a.s)
+            a.s.path = path.clone()
+            a.s.start = false
+            a.met = false
+            a.retry_ms = RETRY_FIRST_MS
+            remember(mut a.s, path)
+            a.s.to_save = true
+            a.client.push(proto.Client.start(path, .User, a.launch.clone()))
+        }
+    }
+}
+
+fn App.send(mut a: App) needs { proto.Sys } {
+    if a.client.len() == 0u64 { return }
+    for o in a.s.take_out() {
+        let tag = o.tag
+        let ask: proto.Ask = o.ask.clone()
+        let id = a.client[0u64].ask(move ask)
+        a.s.note_sent(id, tag)
+    }
+}
+
+/// Move bytes, take in what arrived and follow the state of the connection. True if anything changed.
+pub fn App.carry(mut a: App) -> bool needs { proto.Sys, std.sys.Env, std.sys.Fs } {
+    let changed = false
+    if std.mem.replace(mut a.s.to_open, .None) is .Some(path) {
+        a.open(path)
+        changed = true
+    }
+    if a.s.to_close {
+        a.s.to_close = false
+        a.close()
+        changed = true
+    }
+    if a.client.len() > 0u64 {
+        a.send()
+        let got = a.client[0u64].poll()
+        if !got.is_empty() {
+            take_messages(mut a.s, move got)
+            a.met = a.met || a.s.status is .Some(_)
+            changed = true
+        }
+        match a.client[0u64].state() {
+            .Starting => {}
+            .Connected => {
+                if a.s.conn != .Up {
+                    connected(mut a.s)
+                    changed = true
+                }
+                a.retry_at = 0u64
+                if a.met { a.retry_ms = RETRY_FIRST_MS }
+            }
+            .Closed { why } => changed = a.lost_host(why) || changed
+        }
+        if changed {
+            turn_end(mut a.s)
+            a.send()
+        }
+    }
+    if a.s.to_save {
+        a.s.to_save = false
+        save_settings(a.s, a.folder)
+    }
+    changed
+}
+
+// The connection is over. A host that never answered for this program is an error to show at the start view;
+// one that did is looked for again, less and less often.
+fn App.lost_host(mut a: App, why: str) -> bool needs { proto.Sys } {
+    let now = proto.Sys.now_ms()
+    if !a.met {
+        a.close()
+        a.s.start = true
+        a.s.open_error = "Cannot open this program: ${clean(why)}"
+        a.s.focus = .Some(path_id())
+        return true
+    }
+    if a.s.conn != .Down {
+        disconnected(mut a.s, why)
+        a.retry_at = now + a.retry_ms
+        return true
+    }
+    if now >= a.retry_at {
+        a.retry_ms = std.num.min(a.retry_ms * 2u64, RETRY_MOST_MS)
+        a.retry_at = now + a.retry_ms
+        a.client[0u64].restart()
+        a.s.conn = .Starting
+        return true
+    }
+    false
+}
+
+/// The socket to sleep on, if there is one.
+pub fn App.fd(a: App) -> Option<i32> {
+    if a.client.len() == 0u64 || a.s.conn == .Down { return .None }
+    a.client[0u64].fd()
+}
+
+/// How long the loop may sleep before it has to look again, in ms; 0: until something happens.
+pub fn App.nap_ms(a: App) -> u64 {
+    if a.client.len() == 0u64 { return 0u64 }
+    if a.s.conn == .Down { return 100u64 }
+    if a.client[0u64].fd() is .None { return 10u64 }
+    0u64
+}
+
+pub fn App.has_client(a: App) -> bool { a.client.len() > 0u64 }

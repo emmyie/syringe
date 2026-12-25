@@ -1,0 +1,687 @@
+/// Every action of the window, through real events of the window host, on the stand-in host.
+namespace window
+
+// Empty the path field. It is drawn again, or the UI would not know that its text is gone.
+fn clear_path(mut g: Rig) needs { ui.WindowHost } {
+    g.a.s.open_field.set("")
+    g.r.invalidate(ui.app.MAIN)
+    g.r.wake_now()
+}
+
+test "a program is opened from the start view, by typing and from the recent ones" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("open", "--functions 300", false)
+        defer g.close()
+        assert g.a.s.start && !g.a.has_client()
+        g.key("enter")
+        check(g.a.s.open_error.contains("path"), g.a.s.open_error)
+        g.text("/nowhere/at/all")
+        g.key("enter")
+        check(g.a.s.start && g.a.s.open_error.contains("no file"), g.a.s.open_error)
+        clear_path(mut g)
+        g.text("/")
+        g.key("enter")
+        check(g.a.s.open_error.contains("folder"), g.a.s.open_error)
+        clear_path(mut g)
+        g.text(g.program)
+        g.key("enter")
+        check(!g.a.s.start, g.a.s.open_error)
+        assert g.a.s.status.is_some() && g.a.s.names.total == 300u64
+        assert shown_name(g.a.s) == "main"
+        assert g.a.s.recent.len() == 1u64
+
+        // Ctrl+O, then Esc goes back to the program.
+        g.key("ctrl+o")
+        assert g.a.s.start
+        g.key("esc")
+        assert !g.a.s.start && shown_name(g.a.s) == "main"
+        // The recent one, chosen with the arrows.
+        g.key("ctrl+o")
+        g.key("down")
+        assert g.a.s.recent_sel == 0u64
+        g.key("enter")
+        check(!g.a.s.start && shown_name(g.a.s) == "main", g.a.s.open_error)
+    } } }
+}
+
+test "the function list is filtered as it is typed, and worked with keys and mouse" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("list", "--functions 3000", true)
+        defer g.close()
+        g.key("ctrl+f")
+        assert g.a.s.active == .Names
+        g.text("sca")
+        assert filtered(g.a.s) && list_total(g.a.s) > 0u64 && list_total(g.a.s) < 3000u64
+        check(list_name(g.a.s, 0u64).contains("sca"), list_name(g.a.s, 0u64))
+        g.key("down")
+        assert g.a.s.names_sel == 1u64
+        let second = list_name(g.a.s, 1u64)
+        g.key("enter")
+        check(shown_name(g.a.s) == second, "$second is not what is shown: ${shown_name(g.a.s)}")
+        // Out of the field: letters are commands again.
+        g.key("g")
+        check(g.a.s.popup.kind == .Goto, "g did not open the field to go to")
+        g.key("esc")
+        g.text("q")
+        check(!g.a.s.filter_field.value.contains("q"), "typing still goes into the filter")
+        g.key("ctrl+f")
+        g.key("esc")
+        assert !filtered(g.a.s) && g.a.s.filter_field.value.is_empty()
+
+        g.key("ctrl+f")
+        g.text("no such thing")
+        assert list_total(g.a.s) == 0u64
+        g.key("esc")
+
+        // A click on the third row goes to it.
+        g.a.s.names_top = 0u64
+        g.a.s.names_frac = 0.0
+        assert g.pump()
+        g.click(name_spot(g.a.s, 2u64))
+        assert g.a.s.names_sel == 2u64
+        check(g.a.s.func == .Some(core.Addr.at(0x401100u64)), "printf was not gone to")
+        g.key("end")
+        assert g.a.s.names_sel == 2999u64 && g.a.s.names_top > 2900u64
+        g.key("home")
+        assert g.a.s.names_sel == 0u64 && g.a.s.names_top == 0u64
+        g.key("pgdn")
+        assert g.a.s.names_sel > 20u64
+        let top = g.a.s.names_top
+        wheel_at(mut g.r, 40.0, 400.0, 200.0, 0u32)
+        assert g.pump()
+        assert g.a.s.names_top > top
+    } } }
+}
+
+test "the listing and the C stay in step, and the other appearances of a word are marked" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("step", "--functions 300", true)
+        defer g.close()
+        // A click in the C: the lines of the listing from the same instructions are marked.
+        let line = c_find(g.a.s, "printf(")
+        g.click(c_spot(g.a.s, line, "v1"))
+        assert g.a.s.active == .C && g.a.s.c_line == line
+        assert g.a.s.sync.from == .C && !g.a.s.sync.set.is_empty()
+        let marked_line: u64 = NONE
+        for i in g.a.s.asm_top..g.a.s.asm_top + asm_rows(g.a.s) {
+            if holds(g.a.s.sync.set, core.Addr.at(asm_addr(g.a.s, i))) { marked_line = i }
+        }
+        check(marked_line != NONE, "no line of the listing on screen is marked")
+
+        // The word: every v1 is the same local.
+        let m = marked(g.a.s)
+        check(!(m.what is .None), "the cursor is on nothing")
+        let seen: u64 = 0u64
+        if g.a.s.view is .Some(v) {
+            for r in 0u64..v.rows.len() {
+                for i in 0u64..v.rows[r].spans.len() {
+                    if same_thing(v.rows[r], i, m) { seen += 1u64 }
+                }
+            }
+        }
+        check(seen >= 4u64, "v1 is marked $seen times")
+
+        // Far away in the listing, then back to the C: the listing is scrolled to the lines.
+        g.a.s.asm_top = 200u64
+        assert g.pump()
+        g.click(c_spot(g.a.s, c_find(g.a.s, "puts("), "v1"))
+        check(g.a.s.asm_top < 20u64, "the listing stayed at ${g.a.s.asm_top}")
+
+        // And the other way round: a line of the listing marks lines of the C.
+        let at = g.a.s.asm_top + 1u64
+        while !asm_text(g.a.s, at).contains("call") { at += 1u64 }
+        g.click(asm_spot(g.a.s, at, "call"))
+        assert g.a.s.active == .Asm && g.a.s.asm_line == at
+        assert g.a.s.sync.from == .Asm
+        let found = false
+        if g.a.s.view is .Some(now) {
+            for r in 0u64..now.rows.len() {
+                if intersects(now.addrs[r], g.a.s.sync.set) { found = true }
+            }
+        }
+        check(found, "no line of the C goes with the listing's line")
+    } } }
+}
+
+test "the cursor stands on words, never between them" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("words", "--functions 300", true)
+        defer g.close()
+        let line = c_find(g.a.s, "printf(")
+        // The space and `=` after v1.
+        let at = c_spot(g.a.s, line, "v1")
+        g.click((at.0 + g.a.s.adv * 2.0, at.1))
+        assert g.a.s.c_line == line
+        if g.a.s.view is .Some(v) { assert is_word(v.rows[line].spans[g.a.s.c_tok].kind) }
+        // Far to the right of the line: its last word, and a double click there follows nothing.
+        let far = (at.0 + 500.0, at.1)
+        click_at(mut g.r, far.0, far.1, 0u32)
+        click_at(mut g.r, far.0, far.1, 0u32)
+        assert g.pump()
+        check(shown_name(g.a.s) == "main", "a double click on nothing followed ${shown_name(g.a.s)}")
+    } } }
+}
+
+test "follow, back and forward" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("follow", "--functions 300", true)
+        defer g.close()
+        g.click(c_spot(g.a.s, c_find(g.a.s, "puts("), "puts"))
+        g.key("enter")
+        check(shown_at(g.a.s) == 0x401080u64, "not at puts")
+        g.key("esc")
+        assert shown_name(g.a.s) == "main"
+        check(g.a.s.active == .C && g.a.s.c_line == c_find(g.a.s, "puts("), "the cursor did not come back")
+        g.key("alt+right")
+        assert shown_at(g.a.s) == 0x401080u64
+        g.key("alt+left")
+        assert shown_at(g.a.s) == 0x401000u64
+        // A double click follows too.
+        let spot = c_spot(g.a.s, c_find(g.a.s, "printf("), "printf")
+        click_at(mut g.r, spot.0, spot.1, 0u32)
+        click_at(mut g.r, spot.0, spot.1, 0u32)
+        assert g.pump()
+        check(shown_at(g.a.s) == 0x401100u64, "a double click did not follow")
+        g.key("esc")
+        // In the listing, Enter on the name a call goes to.
+        g.a.s.asm_top = 0u64
+        assert g.pump()
+        g.click(asm_spot(g.a.s, 3u64, "puts"))
+        g.key("enter")
+        assert shown_at(g.a.s) == 0x401080u64
+    } } }
+}
+
+test "go to an address or a name" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("goto", "--functions 3000", true)
+        defer g.close()
+        g.goto("401480")
+        assert shown_name(g.a.s) == "emit_header_9"
+        assert asm_addr(g.a.s, g.a.s.asm_line) == 0x401480u64
+        g.goto("scan_header_12")
+        assert shown_at(g.a.s) == 0x401600u64
+        g.goto("0x401485")
+        assert shown_name(g.a.s) == "emit_header_9"
+        g.goto("0x9")
+        check(g.a.s.popup.kind == .None && g.a.s.toast_bad && g.a.s.toast.contains("nothing is at"), g.a.s.toast.clone())
+        check(shown_name(g.a.s) == "emit_header_9", "a jump to nowhere lost the function: ${shown_name(g.a.s)}")
+        g.goto("no_such_name_at_all")
+        check(g.a.s.popup.kind == .Goto && !g.a.s.popup.error.is_empty(), "nothing was said about a missing name")
+        g.key("esc")
+        assert g.a.s.popup.kind == .None
+        g.key("g")
+        g.text("scan_t")
+        assert !g.a.s.popup.found.is_empty()
+        g.key("down")
+        g.key("enter")
+        check(shown_name(g.a.s).starts_with("scan_t"), shown_name(g.a.s))
+    } } }
+}
+
+fn on_screen(s: State, addr: u64) -> bool {
+    for i in s.asm_top..s.asm_top + asm_rows(s) {
+        if asm_addr(s, i) == addr { return true }
+    }
+    false
+}
+
+test "the listing is where one went, also from the C and into a function without C" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("there", "--functions 3000", true)
+        defer g.close()
+        g.click(c_spot(g.a.s, c_find(g.a.s, "printf("), "v1"))
+        let before = g.a.s.asm_top
+        // This one is refused: there is no line of C to keep the listing by.
+        g.goto("402c80")
+        assert shown_at(g.a.s) == 0x402c80u64
+        check(on_screen(g.a.s, 0x402c80u64), "the listing is at ${hex(asm_addr(g.a.s, g.a.s.asm_top))}")
+        g.key("esc")
+        assert shown_name(g.a.s) == "main"
+        check(g.a.s.asm_top == before, "back left the listing at line ${g.a.s.asm_top}, not $before")
+        // From a line of C to a function far away, and back.
+        g.click(c_spot(g.a.s, c_find(g.a.s, "malloc("), "v1"))
+        let again = g.a.s.asm_top
+        g.goto("scan_header_12")
+        check(on_screen(g.a.s, 0x401600u64), "the listing is at ${hex(asm_addr(g.a.s, g.a.s.asm_top))}")
+        g.key("esc")
+        check(g.a.s.asm_top == again, "back left the listing at line ${g.a.s.asm_top}, not $again")
+        g.key("alt+right")
+        check(on_screen(g.a.s, 0x401600u64), "forward left the listing at ${hex(asm_addr(g.a.s, g.a.s.asm_top))}")
+    } } }
+}
+
+test "rename, undo and redo, in both panes" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("rename", "--functions 300", true)
+        defer g.close()
+        g.goto("401480")
+        g.click(c_spot(g.a.s, 0u64, "emit_header_9"))
+        g.key("n")
+        assert g.a.s.popup.kind == .Rename && g.a.s.input.value == "emit_header_9"
+        g.text("parse_it")
+        g.key("enter")
+        check(g.a.s.popup.kind == .None, g.a.s.popup.error)
+        assert shown_name(g.a.s) == "parse_it"
+        assert c_find(g.a.s, "parse_it(") == 0u64
+        g.a.s.asm_top = 90u64
+        assert g.pump()
+        check(asm_text(g.a.s, 90u64).contains("parse_it"), asm_text(g.a.s, 90u64))
+        check(list_name(g.a.s, 9u64) == "parse_it", list_name(g.a.s, 9u64))
+        g.key("ctrl+z")
+        assert shown_name(g.a.s) == "emit_header_9"
+        g.key("ctrl+shift+z")
+        assert shown_name(g.a.s) == "parse_it"
+        g.key("ctrl+z")
+        g.key("ctrl+y")
+        assert shown_name(g.a.s) == "parse_it"
+        // Nothing more to redo: said, not swallowed.
+        g.key("ctrl+y")
+        check(g.a.s.toast_bad && g.a.s.toast.contains("nothing to redo"), g.a.s.toast)
+
+        // A local, from its use in the C.
+        g.click(c_spot(g.a.s, c_find(g.a.s, "return"), "v1"))
+        g.key("n")
+        g.text("total")
+        g.key("enter")
+        assert c_find(g.a.s, "return total;") > 0u64
+        // Esc leaves a popup without a change.
+        g.key("n")
+        g.text("other")
+        g.key("esc")
+        assert g.a.s.popup.kind == .None && c_find(g.a.s, "return total;") > 0u64
+        // A name in the listing.
+        g.a.s.asm_top = 90u64
+        assert g.pump()
+        g.click(asm_spot(g.a.s, 90u64, "parse_it"))
+        g.key("n")
+        g.text("from_listing")
+        g.key("enter")
+        assert shown_name(g.a.s) == "from_listing"
+    } } }
+}
+
+test "a comment is written, shown in both panes, and removed" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("comment", "--functions 300", true)
+        defer g.close()
+        let line = c_find(g.a.s, "puts(")
+        g.click(c_spot(g.a.s, line, "v1"))
+        g.key(";")
+        assert g.a.s.popup.kind == .Comment
+        g.text("prints it")
+        g.key("enter")
+        assert c_find(g.a.s, "// prints it") == line
+        let in_listing = false
+        for i in 0u64..11u64 {
+            if asm_text(g.a.s, i).contains("; prints it") { in_listing = true }
+        }
+        assert in_listing
+        g.key("ctrl+z")
+        if g.a.s.view is .Some(after) { assert after.comments.is_empty() && !after.rows[line].text.contains("prints") }
+    } } }
+}
+
+test "a line too long for its pane can be read by moving sideways" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("wide", "--functions 300", true)
+        defer g.close()
+        let line = c_find(g.a.s, "puts(")
+        g.click(c_spot(g.a.s, line, "v1"))
+        let at = geo(g.a.s)
+        check(across_thumb(at.c_w, 0.0, widest_c(g.a.s, g.a.s.adv)).1 == 0.0, "a bar where all fits")
+        g.key(";")
+        g.text("a comment so long that it cannot possibly fit beside the code of the line it speaks about, on any screen")
+        g.key("enter")
+        let (_, size) = across_thumb(at.c_w, 0.0, widest_c(g.a.s, g.a.s.adv))
+        check(size > 0.0, "no sign that the line goes on")
+        // Shift and the wheel, then the bar itself.
+        wheel_at(mut g.r, at.c_x + 100.0, 300.0, 120.0, 2u32)
+        assert g.pump()
+        assert g.a.s.c_dx > 0.0
+        let y = at.body_y + at.body_h - 6.0
+        drag(mut g.r, (at.c_x + 10.0, y), (at.c_x + at.c_w - 20.0, y))
+        assert g.pump()
+        check(g.a.s.c_dx >= widest_c(g.a.s, g.a.s.adv) - at.c_w, "the end of the line is out of reach: ${g.a.s.c_dx}")
+    } } }
+}
+
+test "the bytes of the listing are shown on demand" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("bytes", "--functions 300", true)
+        defer g.close()
+        check(!asm_text(g.a.s, 1u64).contains("48 89 e5"), asm_text(g.a.s, 1u64))
+        g.key("b")
+        check(asm_text(g.a.s, 1u64).contains("48 89 e5"), asm_text(g.a.s, 1u64))
+        // Mnemonics stand in one column whatever the length of the bytes.
+        let a = asm_text(g.a.s, 1u64)
+        let b = asm_text(g.a.s, 3u64)
+        check(a.find("mov")? == b.find("call")?, "$a\n$b")
+        g.key("b")
+        assert !asm_text(g.a.s, 1u64).contains("48 89 e5")
+    } } }
+}
+
+test "who uses a function, and going there" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("uses", "--functions 300", true)
+        defer g.close()
+        g.goto("401480")
+        g.click(c_spot(g.a.s, 0u64, "emit_header_9"))
+        g.key("x")
+        assert g.a.s.popup.kind == .Uses && g.a.s.popup.known
+        assert g.a.s.popup.uses.len() >= 1u64
+        let want = g.a.s.popup.uses[0u64].at
+        g.key("enter")
+        assert g.a.s.popup.kind == .None
+        check(asm_addr(g.a.s, g.a.s.asm_line) == want.offset, "not at the use")
+        g.key("esc")
+        assert shown_name(g.a.s) == "emit_header_9"
+        // Esc closes the list without going anywhere.
+        g.key("x")
+        g.key("esc")
+        assert g.a.s.popup.kind == .None && shown_name(g.a.s) == "emit_header_9"
+    } } }
+}
+
+test "copy the word, the line, the whole function" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("copy", "--functions 300", true)
+        defer g.close()
+        let line = c_find(g.a.s, "printf(")
+        g.click(c_spot(g.a.s, line, "printf"))
+        g.key("ctrl+c")
+        check(g.a.copied == "printf", g.a.copied.clone())
+        g.key("ctrl+shift+c")
+        check(g.a.copied.trim() == "v1 = printf(v1, a2);", g.a.copied.clone())
+        g.key("ctrl+alt+c")
+        let whole = g.a.copied.clone()
+        check(whole.starts_with("uint64_t main(") && whole.contains("return v1;") && whole.contains("\n}"), whole)
+        // In the listing the lines are fetched from the host first.
+        g.a.s.asm_top = 0u64
+        assert g.pump()
+        g.click(asm_spot(g.a.s, 3u64, "puts"))
+        g.key("ctrl+alt+c")
+        g.run(100u64)
+        let listed = g.a.copied.clone()
+        check(listed.starts_with("main:") && listed.contains("call") && listed.contains("401020") && !listed.contains("puts:"), listed)
+    } } }
+}
+
+test "a refused function says why, and warnings are at the function and the line" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("refused", "--functions 3000", true)
+        defer g.close()
+        g.goto("402c80")
+        if g.a.s.view is .Some(v) { check(v.refused.contains("not supported yet: vpgatherdd"), v.refused) }
+        g.goto("401480")
+        assert shown_name(g.a.s) == "emit_header_9"
+        if g.a.s.view is .Some(w) {
+            assert w.warnings.len() == 1u64 && banner_rows(g.a.s) == 1u64
+            assert warned(w, w.warnings[0u64].line)
+        }
+    } } }
+}
+
+test "a right click opens a menu that does what the keys do" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("menu", "--functions 300", true)
+        defer g.close()
+        let spot = c_spot(g.a.s, c_find(g.a.s, "puts("), "puts")
+        click_at(mut g.r, spot.0, spot.1, 1u32)
+        assert g.pump()
+        assert g.a.s.popup.kind == .Menu
+        // The first entry follows.
+        g.key("enter")
+        assert g.a.s.popup.kind == .None && shown_at(g.a.s) == 0x401080u64
+    } } }
+}
+
+fn drag(mut r: ui.app.Runner<ui.app.Main, Msg>, from: (f32, f32), to: (f32, f32)) needs { ui.WindowHost } {
+    pointer_event(mut r, ui.engine.EV_MOVE, 0u32, from.0, from.1)
+    pointer_event(mut r, ui.engine.EV_DOWN, 0u32, from.0, from.1)
+    pointer_event(mut r, ui.engine.EV_MOVE, 0u32, to.0, to.1)
+    pointer_event(mut r, ui.engine.EV_UP, 0u32, to.0, to.1)
+}
+
+test "nothing goes on being asked of the window once a field is done with" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("rest", "--functions 300", true)
+        defer g.close()
+        g.key("g")
+        g.key("esc")
+        check(g.a.s.focus.is_none(), "the field to go to is still asked for")
+        g.key("ctrl+f")
+        g.key("esc")
+        g.goto("401480")
+        check(g.a.s.focus.is_none(), "a field is still asked for")
+    } } }
+}
+
+test "theme, text size and splitters" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("look", "--functions 300", true)
+        defer g.close()
+        assert g.a.s.theme == .Dark
+        g.key("ctrl+t")
+        assert g.a.s.theme == .Light
+        g.key("ctrl+t")
+        assert g.a.s.theme == .Dark
+        g.key("ctrl+=")
+        g.key("ctrl++")
+        assert g.a.s.size == 16.0
+        g.key("ctrl+-")
+        assert g.a.s.size == 15.0
+        g.key("ctrl+0")
+        assert g.a.s.size == SIZE_USUAL
+        let at = geo(g.a.s)
+        check(at.c_w >= at.asm_w, "the C has less room than the listing")
+        let y = at.body_y + 200.0
+        drag(mut g.r, (at.names_w + 2.0, y), (at.names_w + 122.0, y))
+        assert g.pump()
+        let wider = geo(g.a.s)
+        check(wider.names_w == at.names_w + 120.0, "names: ${wider.names_w}")
+        drag(mut g.r, (wider.c_x - 2.0, y), (wider.c_x - 102.0, y))
+        assert g.pump()
+        assert geo(g.a.s).c_w > wider.c_w + 80.0
+    } } }
+}
+
+test "the listing moves by wheel and keys, and keeps only what is near" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("scroll", "--functions 100000", true)
+        defer g.close()
+        assert g.a.s.lines == 1000000u64
+        let at = geo(g.a.s)
+        for _ in 0u64..200u64 {
+            wheel_at(mut g.r, at.asm_x + 100.0, 400.0, 2000.0, 0u32)
+            g.r.wake_now()
+            let _ = turn(mut g.a, mut g.r)
+        }
+        assert g.pump()
+        check(g.a.s.asm_top > 10000u64, "the listing is at ${g.a.s.asm_top}")
+        check(g.a.s.pages.len() <= LINES_KEPT, "${g.a.s.pages.len()} pages of lines kept")
+        g.click((at.asm_x + 100.0, 400.0))
+        g.key("end")
+        assert g.a.s.asm_line == g.a.s.lines - 1u64
+        check(!asm_text(g.a.s, g.a.s.lines - 2u64).is_empty(), "the last lines did not arrive")
+        g.key("home")
+        assert g.a.s.asm_line == 0u64 && g.a.s.asm_top == 0u64
+        g.key("pgdn")
+        assert g.a.s.asm_line > 20u64
+        // The scroll bar: a drag to the middle.
+        let x = at.asm_x + at.asm_w - 5.0
+        drag(mut g.r, (x, at.body_y + at.head + 4.0), (x, at.body_y + at.body_h / 2.0))
+        assert g.pump()
+        check(g.a.s.asm_top > 300000u64 && g.a.s.asm_top < 700000u64, "at ${g.a.s.asm_top}")
+    } } }
+}
+
+/// Another program on the same project: an AI through MCP, say.
+fn other_edits(program: str, name: str) needs { proto.Sys, std.sys.Clock, std.test.Asserts } {
+    let c = proto.Client.start(program, .Mcp, [])
+    defer c.stop()
+    let what = core.Entity.Function { at: core.Addr.at(0x401480u64) }
+    let edits: Vec<proto.Edit> = [proto.Edit.Rename { what, name: name.clone() }]
+    // Having seen everything: the edit is to be made whatever has happened.
+    let id = c.ask(.Edit { edits: move edits, seen: 0xFFFF_FFFF_FFFFu64 })
+    let until = proto.Sys.now_ms() + 10000u64
+    while proto.Sys.now_ms() < until {
+        for m in c.poll() {
+            if m is .Reply { id: got, answer } && got == id {
+                check(answer is .Accepted { .. }, "the other program's edit was not made")
+                return
+            }
+        }
+        std.time.sleep(std.time.millis(2i64))
+    }
+    check(false, "the other program got no answer")
+}
+
+test "an edit made elsewhere shows at once, with who made it" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("other", "--functions 300", true)
+        defer g.close()
+        g.goto("401480")
+        other_edits(g.program, "found_by_the_machine")
+        g.run(300u64)
+        assert g.pump()
+        check(shown_name(g.a.s) == "found_by_the_machine", shown_name(g.a.s))
+        check(g.a.s.toast.contains("found_by_the_machine") && g.a.s.toast.contains("AI"), "no note: ${g.a.s.toast}")
+    } } }
+}
+
+test "a change that lost the race says so where it was typed" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("race", "--functions 300", true)
+        defer g.close()
+        g.goto("401480")
+        g.click(c_spot(g.a.s, 0u64, "emit_header_9"))
+        g.key("n")
+        g.text("mine")
+        // The other one is first; the window does not hear of it before it has sent its own.
+        other_edits(g.program, "theirs")
+        press_key(mut g.r, "enter")
+        assert g.pump()
+        check(g.a.s.popup.kind == .Rename, "the field closed as if all was well")
+        check(g.a.s.popup.error.contains("Changed"), g.a.s.popup.error)
+        // The field is still the place to type in, and Enter tries again.
+        g.text("_too")
+        g.key("enter")
+        check(g.a.s.popup.kind == .None && shown_name(g.a.s) == "mine_too", "${g.a.s.popup.error} ${shown_name(g.a.s)}")
+        g.key("ctrl+z")
+        check(shown_name(g.a.s) == "theirs", shown_name(g.a.s))
+    } } }
+}
+
+test "a slow host never holds up the window" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("slow", "--functions 3000 --delay-ms 700", true)
+        defer g.close()
+        assert shown_name(g.a.s) == "main"
+        press_key(mut g.r, "g")
+        g.run(30u64)
+        type_text(mut g.r, "401480")
+        press_key(mut g.r, "enter")
+        let started = proto.Sys.now_ms()
+        g.run(100u64)
+        // Still waiting: the old C stays, and the window still answers.
+        check(shown_name(g.a.s) == "main", "the answer came too soon to test anything")
+        let theme = g.a.s.theme
+        press_key(mut g.r, "ctrl+t")
+        let worst: u64 = 0u64
+        for _ in 0u64..20u64 {
+            let t = proto.Sys.now_ms()
+            g.r.wake_now()
+            let _ = turn(mut g.a, mut g.r)
+            worst = std.num.max(worst, proto.Sys.now_ms() - t)
+        }
+        check(g.a.s.theme != theme, "a key was not heard while the host was silent")
+        check(worst < 300u64, "a turn took $worst ms while the host was silent")
+        check(proto.Sys.now_ms() - started < 600u64, "the turns waited for the host")
+        assert g.pump()
+        check(shown_name(g.a.s) == "emit_header_9", shown_name(g.a.s))
+    } } }
+}
+
+test "a host that dies is started again and the window carries on" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("dies", "--functions 3000 --die-after 40", true)
+        defer g.close()
+        let downs: u64 = 0u64
+        let was_down = false
+        for i in 0u64..30u64 {
+            let at = 0x401000u64 + (i * 37u64 + 9u64) * 0x80u64
+            press_key(mut g.r, "g")
+            g.run(20u64)
+            type_text(mut g.r, hex(at))
+            press_key(mut g.r, "enter")
+            let until = proto.Sys.now_ms() + 300u64
+            while proto.Sys.now_ms() < until {
+                g.r.wake_now()
+                assert turn(mut g.a, mut g.r)
+                if g.a.s.conn == .Down && !was_down { downs += 1u64 }
+                was_down = g.a.s.conn == .Down
+                std.time.sleep(std.time.millis(2i64))
+            }
+            if g.a.s.popup.kind != .None { press_key(mut g.r, "esc") }
+            if downs > 0u64 && g.a.s.conn == .Up { break }
+        }
+        check(downs > 0u64, "the host never died: the test tests nothing")
+        check(g.pump(), "it did not come back")
+        assert g.a.s.conn == .Up && !g.a.s.start
+        check(g.a.s.status.is_some() && g.a.s.names.total == 3000u64, "the program was not opened again")
+        g.goto("401480")
+        check(shown_name(g.a.s) == "emit_header_9", shown_name(g.a.s))
+    } } }
+}
+
+test "a host that cannot be started is an error at the start view" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("none", "", false)
+        defer g.close()
+        g.a.launch = ["/nowhere/syringe"]
+        g.text(g.program)
+        g.key("enter")
+        check(g.a.s.start && g.a.s.open_error.contains("cannot be started"), g.a.s.open_error)
+    } } }
+}
+
+test "changes that cannot be saved are shown until they are" {
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let g = rig("save", "--functions 300", true)
+        defer g.close()
+        let before = geo(g.a.s)
+        let failed: Vec<proto.Message> = [proto.Message.Event { event: .SaveFailed { why: "the disk is full" } }]
+        take_messages(mut g.a.s, move failed)
+        assert g.pump()
+        assert g.a.s.save_failed == "the disk is full" && geo(g.a.s).alert > 0.0
+        assert geo(g.a.s).body_h < before.body_h
+        check(host_state(g.a.s).1, "the status bar is calm about it")
+        // Still there after other things happen.
+        g.goto("401480")
+        assert !g.a.s.save_failed.is_empty()
+        let saved: Vec<proto.Message> = [proto.Message.Event { event: .OnDisk { version: 1u64 } }]
+        take_messages(mut g.a.s, move saved)
+        assert g.pump()
+        assert g.a.s.save_failed.is_empty() && geo(g.a.s).alert == 0.0
+    } } }
+}
+
+test "settings survive being written and read" {
+    let a = State.new()
+    a.theme = .Light
+    a.size = 17.0
+    a.names_w = 410.0
+    a.share = 0.375
+    a.show_bytes = true
+    a.recent = ["/a/b c", "/d"]
+    let b = State.new()
+    read_settings(mut b, settings_text(a))
+    assert b.theme == .Light && b.size == 17.0 && b.names_w == 410.0 && b.share == 0.375 && b.show_bytes
+    assert b.recent.len() == 2u64 && b.recent[0u64] == "/a/b c"
+    // Nonsense is skipped.
+    let c = State.new()
+    read_settings(mut c, "size 999999999999999999999\nnames -1\nshare x\ntheme\n\nrecent \nwhat ever\n")
+    assert c.size == 14.0 && c.names_w == 320.0 && !c.show_bytes && c.recent.is_empty()
+}

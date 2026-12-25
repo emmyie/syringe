@@ -1,0 +1,96 @@
+/// A line of the listing as a row: address, bytes, mnemonic, operands and comment each at a column of its own.
+namespace window
+
+pub const BYTES_COLS: u64 = 17u64 // six bytes; more are cut
+pub const MNEMONIC_COLS: u64 = 8u64
+pub const OPERAND_COLS: u64 = 24u64 // before the comment
+
+/// Columns the row takes so far.
+fn columns(r: Row) -> u64 {
+    if r.ascii { return r.text.len() }
+    let n: u64 = 0u64
+    for _ in r.text.chars() { n += 1u64 }
+    n
+}
+
+fn pad_to(mut row: Row, col: u64) {
+    let have = columns(row)
+    if have >= col { return }
+    let spaces = ""
+    for _ in have..col { spaces.push(" ") }
+    row.add(spaces, .Space, .None, 0u32)
+}
+
+fn add_token(mut row: Row, t: core.Token) {
+    if !(t.kind is .NewLine) { row.add(t.text, t.kind, t.what, t.source) }
+}
+
+fn skip_spaces(tokens: Vec<core.Token>, i: u64) -> u64 {
+    let k = i
+    while k < tokens.len() && tokens[k].kind is .Space { k += 1u64 }
+    k
+}
+
+/// An instruction line begins with its address. The address is written without leading zeros and `lead` says how
+/// wide it is, so that lines can be drawn with the addresses right-aligned. Other lines stay as they are.
+pub fn row_of(line: proto.Line, bytes: bool) -> Row {
+    let row = Row.new(line.at)
+    let n = line.tokens.len()
+    if n == 0u64 || !(line.tokens[0u64].kind is .Address) {
+        for t in line.tokens { add_token(mut row, t) }
+        return row
+    }
+    let addr = hex(line.at.offset)
+    row.lead = addr.len().to_u32()
+    row.add(addr, .Address, line.tokens[0u64].what, line.tokens[0u64].source)
+    let col = row.lead.to_u64() + 2u64
+    let i = skip_spaces(line.tokens, 1u64)
+    if i < n && line.tokens[i].kind is .Bytes {
+        if bytes {
+            pad_to(mut row, col)
+            let long = line.tokens[i].text.len() > BYTES_COLS
+            // Cut between two bytes: five of them and the sign that there are more.
+            row.add(if long { fit(line.tokens[i].text, 15u64) } else { line.tokens[i].text.clone() }, .Bytes, .None, 0u32)
+            col += BYTES_COLS + 2u64
+        }
+        i = skip_spaces(line.tokens, i + 1u64)
+    }
+    pad_to(mut row, col)
+    // Prefixes are mnemonics too.
+    while i < n && line.tokens[i].kind is .Mnemonic {
+        add_token(mut row, line.tokens[i])
+        i += 1u64
+        let next = skip_spaces(line.tokens, i)
+        if next < n && line.tokens[next].kind is .Mnemonic {
+            pad_to(mut row, columns(row) + 1u64)
+            i = next
+        }
+    }
+    i = skip_spaces(line.tokens, i)
+    let operands = std.num.max(col + MNEMONIC_COLS, columns(row) + 1u64)
+    if i < n && !(line.tokens[i].kind is .Comment) { pad_to(mut row, operands) }
+    while i < n && !(line.tokens[i].kind is .Comment) {
+        add_token(mut row, line.tokens[i])
+        i += 1u64
+    }
+    if i < n {
+        pad_to(mut row, std.num.max(operands + OPERAND_COLS, columns(row) + 2u64))
+        while i < n {
+            add_token(mut row, line.tokens[i])
+            i += 1u64
+        }
+    }
+    row
+}
+
+/// How far a row of the listing is moved right for its address to end where the others do.
+pub fn asm_indent(s: State, r: Row, adv: f32) -> f32 {
+    let lead = r.lead.to_u64()
+    if lead == 0u64 || lead >= s.addr_cols { return 0.0 }
+    (s.addr_cols - lead).to_f32() * adv
+}
+
+/// A label line: it starts a function.
+pub fn starts_function(r: Row) -> bool {
+    r.lead == 0u32 && !r.spans.is_empty() && r.spans[0u64].what is .Function
+}
