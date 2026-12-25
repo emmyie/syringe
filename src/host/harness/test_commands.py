@@ -30,8 +30,8 @@ def test_every_ask(lab):
         a = c.ask({"_": "Functions", "filter": words, "from": start, "count": count})
         return a["total"], [f["name"] for f in a["functions"]]
 
-    assert functions("", 0, 100) == (5, ["main", "FUN_1100", "FUN_1200", "odd", "even"])
-    assert functions("fun_", 1, 1) == (2, ["FUN_1200"])
+    assert functions("", 0, 100) == (5, ["main", "fn_1100", "fn_1200", "odd", "even"])
+    assert functions("Fn_", 1, 1) == (2, ["fn_1200"])
     assert functions("EVE", 0, 9) == (1, ["even"])
     assert functions("", 9, 100) == (5, [])
 
@@ -40,7 +40,7 @@ def test_every_ask(lab):
         assert a["total"] == 15, a
         return [texts(x) for x in a["lines"]]
 
-    assert listing(0, 3) == ["main:", "0x1000 e8 00 00 00 00 call FUN_1100", "0x1008 c3 ret"]
+    assert listing(0, 3) == ["main:", "0x1000 e8 00 00 00 00 call fn_1100", "0x1008 c3 ret"]
     assert len(listing(0, 4294967295)) == 15 and listing(15, 5) == [] and listing(10 ** 12, 1) == []
     for at, line in ((0x1000, 0), (0x1004, 0), (0x1008, 2), (0x1100, 3), (0x1408, 14)):
         assert c.ask({"_": "At", "at": addr(at)}) == {"_": "Position", "line": line}, hex(at)
@@ -48,11 +48,11 @@ def test_every_ask(lab):
     failed(c.ask({"_": "At", "at": addr(0x9000)}), "nothing is at")
     uses = c.ask({"_": "Uses", "of": addr(0x5000)})["uses"]
     assert [(u["at"], u["function"], u["name"], u["how"]["_"]) for u in uses] == [
-        (addr(0x1104), addr(0x1100), "FUN_1100", "Write")], uses
+        (addr(0x1104), addr(0x1100), "fn_1100", "Write")], uses
     assert c.ask({"_": "Uses", "of": addr(0x5001)})["uses"] == []
     a = c.decompile(addr(0x1000))
-    assert c_text(a) == ("int main(int a0) {\n    int v1 = 0;\n    v1 += FUN_1100(1);\n"
-                         "    v1 += FUN_1200(2);\n    return v1;\n}\n"), c_text(a)
+    assert c_text(a) == ("int main(int a0) {\n    int v1 = 0;\n    v1 += fn_1100(1);\n"
+                         "    v1 += fn_1200(2);\n    return v1;\n}\n"), c_text(a)
     failed(c.ask({"_": "Decompile", "at": addr(0x1001)}), "no function starts")
     assert c.ask({"_": "History", "from": 0, "count": 10}) == {"_": "History", "total": 0, "groups": []}
     failed(c.ask({"_": "Undo", "group": None}), "nothing to undo")
@@ -78,8 +78,8 @@ def test_names(lab):
     refused(f, "uint32_t", "word of C")
     refused(f, "__x", "compiler")
     refused(f, "_X", "compiler")
-    refused(f, "FUN_1200", "addresses")
-    refused(f, "DAT_5000", "addresses")
+    refused(f, "fn_1200", "addresses")
+    refused(f, "data_5000", "addresses")
     refused(f, "a" * 201, "200")
     refused(f, "main", "already")
     refused(f, "counter", "already")
@@ -96,7 +96,7 @@ def test_names(lab):
     failed(c.edit([rename(f, "a%d" % i) for i in range(10001)], seen), "10000")
     assert c.ask({"_": "History", "from": 0, "count": 10})["total"] == 0
     # Its own default is allowed, and two names can change places in one group.
-    a = c.edit([rename(f, "FUN_1100"), rename(function(0x1200), "b")], seen)
+    a = c.edit([rename(f, "fn_1100"), rename(function(0x1200), "b")], seen)
     assert a["_"] == "Accepted", a
     a = c.edit([rename(f, "b"), rename(function(0x1200), "a")], c.status()["version"])
     assert a["_"] == "Accepted", a
@@ -118,18 +118,18 @@ def test_names_shown_everywhere(lab):
     assert changed["functions"] == [addr(0x1000), addr(0x1100)], changed
     after = c.decompile(addr(0x1000))
     assert "helper(1)" in c_text(after) and "int sum = 0" in c_text(after) and "v1" not in c_text(after)
-    assert [r["name"] for r in after["outcome"]["code"]["refs"]] == ["helper", "FUN_1200"]
+    assert [r["name"] for r in after["outcome"]["code"]["refs"]] == ["helper", "fn_1200"]
     assert after["comments"] == [(addr(0x1001), "first\nsecond")], after["comments"]
     lines = c.ask({"_": "Listing", "from": 0, "count": 6})["lines"]
     assert [texts(x) for x in lines[1:5]] == [
         "0x1000 e8 00 00 00 00 call helper", "0x1008 c3 ret ; back\tagain", "helper:",
-        "0x1100 e8 00 00 00 00 call FUN_1200"], lines
+        "0x1100 e8 00 00 00 00 call fn_1200"], lines
     rows = c.ask({"_": "Functions", "filter": "help", "from": 0, "count": 9})["functions"]
     assert [(r["name"], r["from"]["_"]) for r in rows] == [("helper", "User")], rows
     assert c.ask({"_": "Uses", "of": addr(0x5000)})["uses"][0]["name"] == "helper"
     # An empty name takes it away again.
     c.edit([rename(function(0x1100), "")], c.status()["version"])
-    assert "FUN_1100(1)" in c_text(c.decompile(addr(0x1000)))
+    assert "fn_1100(1)" in c_text(c.decompile(addr(0x1000)))
     # A function named like a variable somewhere: shown apart, and marked.
     c.edit([rename(function(0x1100), "a0")], c.status()["version"])
     again = c.decompile(addr(0x1000))

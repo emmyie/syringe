@@ -1,0 +1,482 @@
+/// The table of made-up names, from what is known right after loading. It depends on the file alone.
+namespace naming
+
+/// A function longer than this is not asked whether it is one of the short kinds.
+priv const MOST_SHORT_BYTES: u64 = 64
+/// How many functions that only go on to the next are followed.
+priv const MOST_THUNKS: u64 = 16
+
+/// A reference from the code of a function.
+@derive(Copy)
+struct Reference_ {
+    function: u64
+    to: u64
+    /// A call or a jump, not a use of data.
+    call: bool
+}
+
+/// What can be called.
+struct Named_ {
+    words: str
+    weight: Weight
+    /// How many functions call it.
+    users: u64
+}
+
+/// Where a call goes: the function or stub, and its name if the file has one.
+@derive(Copy)
+struct Target_ {
+    address: u64
+    id: Option<u32>
+}
+
+struct World_ {
+    /// Where functions start, sorted.
+    starts: Vec<u64>
+    callees: Vec<Named_>
+    /// (stub or named function, position in callees), sorted.
+    targets: Vec<(u64, u32)>
+    /// (slot of an import, position of the import), sorted.
+    slots: Vec<(u64, u32)>
+    /// Where each import is in callees.
+    imports: Vec<u32>
+    /// Data that the file names: (start, size, words), sorted.
+    symbols: Vec<(u64, u64, str)>
+    /// Sorted by address.
+    texts: Vec<Text_>
+    text_users: Vec<u64>
+    /// Names that the file uses, as C has them, sorted.
+    taken: Vec<str>
+}
+
+priv fn lookup(v: Vec<(u64, u32)>, a: u64) -> Option<u32> {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if v[mid].0 < a { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < v.len() && v[lo].0 == a { .Some(v[lo].1) } else { .None }
+}
+
+priv fn by_address(mut v: Vec<(u64, u32)>) {
+    v.sort_unstable_by { (a: (u64, u32), b: (u64, u32)) -> std.Ordering =>
+        match a.0.cmp(b.0) { .Equal => a.1.cmp(b.1), other => other }
+    }
+    v.dedup_by { a, b => a.0 == b.0 }
+}
+
+fn World_.is_start(w: World_, a: u64) -> bool { (try w.starts.binary_search(a)) is .Ok(_) }
+
+fn World_.text(w: World_, a: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = w.texts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if w.texts[mid].at < a { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < w.texts.len() && w.texts[lo].at == a { .Some(lo) } else { .None }
+}
+
+/// The words of the data symbol at a, or of the one a lies in if within says so.
+fn World_.symbol(w: World_, a: u64, within: bool) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = w.symbols.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if w.symbols[mid].0 <= a { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    let start = w.symbols[lo - 1].0
+    if a == start || (within && a - start < w.symbols[lo - 1].1) { .Some(lo - 1) } else { .None }
+}
+
+/// Where a call or jump to an address, or through a pointer at one, goes.
+fn World_.callee_at(w: World_, im: core.Image, to: u64) -> Option<Target_> {
+    if lookup(w.slots, to) is .Some(import) {
+        return .Some(Target_ { address: to, id: .Some(w.imports[import.to_u64()]) })
+    }
+    if lookup(w.targets, to) is .Some(id) { return .Some(Target_ { address: to, id: .Some(id) }) }
+    if w.is_start(to) { return .Some(Target_ { address: to, id: .None }) }
+    let Some(through) = im.pointer(core.Addr.at(to)) else { return .None }
+    let a = through.offset
+    if lookup(w.targets, a) is .Some(id) { return .Some(Target_ { address: a, id: .Some(id) }) }
+    if w.is_start(a) { .Some(Target_ { address: a, id: .None }) } else { .None }
+}
+
+/// Whether callee a is called by fewer functions than b, and by name where by as many.
+fn World_.rarer(w: World_, a: u64, b: u64) -> bool {
+    if w.callees[a].users != w.callees[b].users { return w.callees[a].users < w.callees[b].users }
+    w.callees[a].words < w.callees[b].words
+}
+
+fn World_.is_taken(w: World_, name: str) -> bool { (try w.taken.binary_search(name.clone())) is .Ok(_) }
+
+/// The name for a label at an address: the plain one if the label's is the file's already, and with a number if the
+/// file has that too.
+fn World_.settle(w: World_, l: Label, plain: core.NameForm, at: u64) -> str {
+    let address = core.Addr.at(at)
+    if l.form is .Some(form) {
+        let name = core.made_name(form, l.words, address)
+        if !w.is_taken(name) { return name }
+    }
+    let base = core.made_name(plain, "", address)
+    let name = base.clone()
+    let count: u64 = 2
+    while w.is_taken(name) {
+        name = "${base}_$count"
+        count += 1
+    }
+    name
+}
+
+/// The words for a thing at an address in the name of what points to it: a symbol, a string, or a function.
+fn World_.thing_words(w: World_, named: Vec<Label>, to: u64) -> str {
+    if w.text(to) is .Some(t) {
+        return if w.texts[t].words == "" { "str" } else { w.texts[t].words.clone() }
+    }
+    if lookup(w.targets, to) is .Some(id) { return w.callees[id.to_u64()].words.clone() }
+    if (try w.starts.binary_search(to)) is .Ok(i) {
+        let Some(form) = named[i].form else { return "fn" }
+        let out = form.start()
+        if named[i].words != "" {
+            out.push("_")
+            out.push(named[i].words)
+        }
+        return out
+    }
+    if w.symbol(to, false) is .Some(k) { return w.symbols[k].2.clone() }
+    "data"
+}
+
+priv fn add_taken(mut taken: Vec<str>, name: view str) {
+    if as_in_c(name) is .Some(n) && n != "" { taken.push(n.clone()) }
+}
+
+/// What the file says: who can be called, where the slots are, which names are in use.
+priv fn world_of(im: core.Image, found: Vec<flow.Found>) -> World_ {
+    let w = World_ {
+        starts: [f.at.offset for f in found], callees: [], targets: [], slots: [], imports: [], symbols: [],
+        texts: [], text_users: [], taken: [],
+    }
+    for i in 0..im.imports.len() {
+        let c = callee_words(im.imports[i].name)
+        let id = w.callees.len().to_u32()
+        w.imports.push(id)
+        w.callees.push(Named_ { words: c.words.clone(), weight: c.weight, users: 0 })
+        if im.imports[i].slot is .Some(a) && a.space == core.MEMORY { w.slots.push((a.offset, i.to_u32())) }
+        for a in im.imports[i].stubs { if a.space == core.MEMORY { w.targets.push((a.offset, id)) } }
+        add_taken(mut w.taken, im.imports[i].name)
+    }
+    for r in im.relocations {
+        if r.value is .Import { import, addend }
+            && addend == 0 && r.bytes == 8 && r.at.space == core.MEMORY && import.to_u64() < im.imports.len() {
+            w.slots.push((r.at.offset, import))
+        }
+    }
+    for f in found {
+        if f.name.is_empty() { continue }
+        add_taken(mut w.taken, f.name)
+        if f.from.stub { continue }
+        let c = callee_words(f.name)
+        w.targets.push((f.at.offset, w.callees.len().to_u32()))
+        w.callees.push(Named_ { words: c.words.clone(), weight: c.weight, users: 0 })
+    }
+    for s in im.symbols {
+        add_taken(mut w.taken, s.name)
+        if s.kind == .Function || s.at.space != core.MEMORY || s.name.is_empty() { continue }
+        let c = callee_words(s.name)
+        w.symbols.push((s.at.offset, s.size, c.words.clone()))
+    }
+    w.symbols.sort_by { a, b => match a.0.cmp(b.0) { .Equal => a.2.cmp(b.2), other => other } }
+    w.symbols.dedup_by { a, b => a.0 == b.0 }
+    by_address(mut w.targets)
+    by_address(mut w.slots)
+    w.taken.sort_unstable()
+    w.taken.dedup()
+    w
+}
+
+/// The references from code, by function, and those to data, by address.
+priv fn references(w: World_, im: core.Image, uses: flow.Uses) -> (Vec<Reference_>, Referred_) {
+    let code: Vec<Reference_> = []
+    let p = places(im)
+    let zeros: u64 = 0
+    for s in im.sections { if s.name == ".bss" { zeros = s.range.start.offset } }
+    let data = Referred_ { list: [], sections: p.starts.clone(), zeros }
+    for u in uses.all {
+        if u.to.space != core.MEMORY { continue }
+        let Some(function) = u.function else { continue }
+        let call = u.how == .Call || u.how == .Jump
+        code.push(Reference_ { function: function.offset, to: u.to.offset, call })
+        if !call && !p.in_code(im, u.to.offset) {
+            let how: u8 = match u.how { .Write => 1, .Address => 2, _ => 0 }
+            data.list.push((u.to.offset, u.at.offset, how))
+        }
+    }
+    // Whoever finds an address in the data can write through it.
+    for r in im.relocations {
+        if r.value is .Inside { to } && to.space == core.MEMORY && !p.in_code(im, to.offset) {
+            data.list.push((to.offset, r.at.offset, 2))
+        }
+    }
+    code.sort_unstable_by { (a: Reference_, b: Reference_) -> std.Ordering =>
+        match a.function.cmp(b.function) { .Equal => a.to.cmp(b.to), other => other }
+    }
+    data.list.sort_unstable_by { (a: (u64, u64, u8), b: (u64, u64, u8)) -> std.Ordering =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) }
+    }
+    (code, data)
+}
+
+/// Every address that is referred to or pointed at, read as a text where it is one.
+priv fn find_texts(mut w: World_, im: core.Image, uses: flow.Uses) {
+    let all: Vec<u64> = []
+    for u in uses.all {
+        if u.to.space != core.MEMORY || u.how == .Call || u.how == .Jump { continue }
+        all.push(u.to.offset)
+        // A pointer that the code reads may lead to a text that nothing else refers to.
+        if im.pointer(u.to) is .Some(through) { all.push(through.offset) }
+    }
+    all.sort_unstable()
+    all.dedup()
+    let p = places(im)
+    for a in all {
+        if text_at(im, mut p, a) is .Some(t) { w.texts.push(move t) }
+    }
+    w.text_users = Vec.filled(w.texts.len(), 0)
+}
+
+/// str_usage, or with the address where two texts have the same words or there are none.
+priv fn text_names(w: World_) -> Vec<core.MadeName> {
+    let order: Vec<u64> = [i for i in 0..w.texts.len()]
+    order.sort_unstable_by { (a: u64, b: u64) -> std.Ordering => w.texts[a].words.cmp(w.texts[b].words) }
+    let shared = Vec.filled(w.texts.len(), false)
+    for k in 1..order.len() {
+        if w.texts[order[k - 1]].words == w.texts[order[k]].words {
+            shared[order[k - 1]] = true
+            shared[order[k]] = true
+        }
+    }
+    let out: Vec<core.MadeName> = []
+    for i in 0..w.texts.len() {
+        let at = w.texts[i].at
+        if w.symbol(at, true) is .Some(_) { continue }
+        let words = w.texts[i].words.clone()
+        let short = "str_$words"
+        let name = if words != "" && !shared[i] && !core.made_up(short) && !w.is_taken(short) { short }
+            else { w.settle(label(.Text, move words), .Data, at) }
+        out.push(core.MadeName { at: core.Addr.at(at), name })
+    }
+    out
+}
+
+/// Where the loader's own lists of functions to run lead: (function, run before the program).
+priv fn run_by_loader(im: core.Image) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = []
+    // A file can have any number of sections that call themselves such a list.
+    let entries: u64 = 100_000
+    for s in im.sections {
+        if s.range.start.space != core.MEMORY { continue }
+        let name: view str = s.name
+        if name == ".init" { out.push((s.range.start.offset, 1)) }
+        if name == ".fini" { out.push((s.range.start.offset, 0)) }
+        let before: u32 = if name == ".init_array" || name == ".preinit_array" { 1 }
+            else if name == ".fini_array" { 0 } else { continue }
+        for k in 0..std.num.min(s.range.size / 8, entries) {
+            entries -= 1
+            let Some(at) = s.range.start.plus(k * 8) else { break }
+            if im.pointer(at) is .Some(to) { out.push((to.offset, before)) }
+            else if !im.movable && im.constant(at, 8) is .Some(v) { out.push((v, before)) }
+        }
+    }
+    by_address(mut out)
+    out
+}
+
+/// What a short function is called. A function that only goes on to another is left for later.
+priv fn short_label(w: World_, named: Vec<Label>, shape: Shape_) -> Label {
+    match shape {
+        .Thunk { .. } | .ThunkImport { .. } => nothing(),
+        .Nothing => label(.DoesNothing, ""),
+        .Returns { value } => {
+            let negative = if value >= 0xffff_ffff_ffff_ff00 { 0u64.wrapping_sub(value) }
+                else if value >= 0xffff_ff00 && value <= 0xffff_ffff { 0x1_0000_0000 - value } else { 0 }
+            if negative != 0 { label(.Returns, "minus_$negative") }
+            else if value < 0x10000 { label(.Returns, "$value") }
+            else { nothing() }
+        }
+        .ReturnsArgument { number } => label(.Returns, "arg${number + 1}"),
+        .ReturnsAddress { at } => {
+            if w.text(at) is .Some(t) {
+                let words = w.texts[t].words.clone()
+                label(.Returns, if words == "" { "str" } else { "str_$words" })
+            } else {
+                let words = w.thing_words(named, at)
+                label(.Returns, if words == "data" { "address" } else { "addr_$words" })
+            }
+        }
+        .Gets { at } => label(.Gets, w.variable_words(at)),
+        .GetsField { add } => if add < 0x10000 { label(.Gets, field_words(add)) } else { nothing() },
+        .Sets { at, clears } => label(if clears { .Clears } else { .Sets }, w.variable_words(at)),
+        .SetsField { add, clears } => {
+            if add < 0x10000 { label(if clears { .Clears } else { .Sets }, field_words(add)) }
+            else { nothing() }
+        }
+    }
+}
+
+fn World_.variable_words(w: World_, at: u64) -> str {
+    if w.symbol(at, false) is .Some(k) { w.symbols[k].2.clone() } else { "global" }
+}
+
+priv fn field_words(add: u64) -> str { if add == 0 { "field_0" } else { "field_0x${hex(add)}" } }
+
+priv fn hex(v: u64) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out = ""
+    let shift: u32 = 60
+    while shift > 0 && (v >> shift) == 0 { shift -= 4 }
+    loop {
+        out.push_byte(digits[(v >> shift) & 15])
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out
+}
+
+/// The name of a function that only goes on to another: after the one it ends up in.
+priv fn thunk_label(w: World_, named: Vec<Label>, shapes: Vec<Option<Shape_>>, i: u64) -> Label {
+    let at = i
+    for _ in 0..MOST_THUNKS {
+        let Some(shape) = shapes[at] else { break }
+        let to = match shape {
+            .Thunk { to } => to,
+            .ThunkImport { index } => {
+                let words = w.callees[w.imports[index.to_u64()].to_u64()].words.clone()
+                return if words == "" { nothing() } else { label(.To, move words) }
+            }
+            _ => break
+        }
+        if lookup(w.targets, to) is .Some(id) {
+            let words = w.callees[id.to_u64()].words.clone()
+            return if words == "" { nothing() } else { label(.To, move words) }
+        }
+        let Ok(next) = try w.starts.binary_search(to) else { return nothing() }
+        at = next
+    }
+    // It goes on to a function without a name of its own: what that one does, if that is known.
+    if at == i || shapes[at] is .Some(.Thunk { .. }) | .Some(.ThunkImport { .. }) { return nothing() }
+    if named[at].form is .None { return nothing() }
+    label(.To, w.thing_words(named, w.starts[at]))
+}
+
+/// Two texts of the same words, such as the copies that a compiler leaves of one function's name, are no more
+/// telling than one that as many functions refer to.
+priv fn share_users(mut w: World_) {
+    let order: Vec<u64> = [i for i in 0..w.texts.len()]
+    order.sort_unstable_by { (a: u64, b: u64) -> std.Ordering => w.texts[a].words.cmp(w.texts[b].words) }
+    let from: u64 = 0
+    while from < order.len() {
+        let to = from
+        let users: u64 = 0
+        while to < order.len() && w.texts[order[to]].words == w.texts[order[from]].words {
+            users += w.text_users[order[to]]
+            to += 1
+        }
+        if w.texts[order[from]].words != "" { for k in from..to { w.text_users[order[k]] = users } }
+        from = to
+    }
+}
+
+/// The labels of the functions, one for each of found; those with a name in the file get none.
+priv fn function_labels(mut w: World_, im: core.Image, found: Vec<flow.Found>, refs: Vec<Reference_>)
+    -> Vec<Label> needs { core.Cpu } {
+    let facts: Vec<Facts_> = []
+    let next: u64 = 0
+    for i in 0..found.len() {
+        let start = found[i].at.offset
+        while next < refs.len() && refs[next].function < start { next += 1 }
+        let first = next
+        while next < refs.len() && refs[next].function == start { next += 1 }
+        let f = facts_of(w, im, refs, first, next)
+        for id in f.calls { w.callees[id.to_u64()].users += 1 }
+        for t in f.texts { w.text_users[t.to_u64()] += 1 }
+        facts.push(move f)
+    }
+    share_users(mut w)
+    let never = flow.stops(im, [f.at for f in found], core.Known.none())
+    let loader = run_by_loader(im)
+    let shapes: Vec<Option<Shape_>> = []
+    let named: Vec<Label> = []
+    for i in 0..found.len() {
+        let at = found[i].at.offset
+        let shape: Option<Shape_> = if found[i].from.stub || found[i].size > MOST_SHORT_BYTES { .None }
+            else { shape_of(im, w.slots, at) }
+        // A jump to where no function starts stays inside this one, as in a loop.
+        let inside = if shape is .Some(.Thunk { to }) { !w.is_start(to) && lookup(w.targets, to) is .None }
+            else { false }
+        let shape: Option<Shape_> = if inside { .None } else { shape }
+        shapes.push(shape)
+        let l = if !found[i].name.is_empty() { nothing() }
+            else if found[i].from.entry { label(.Entry, "") }
+            else if lookup(loader, at) is .Some(before) {
+                label(if before == 1 { .Init } else { .Fini }, "")
+            }
+            else if shape is .Some(s) { short_label(w, named, s) }
+            else { described(w, facts[i], (try never.binary_search(found[i].at)) is .Ok(_)) }
+        named.push(move l)
+    }
+    for i in 0..found.len() {
+        if !found[i].name.is_empty() || shapes[i] is .None | .Some(.Nothing) { continue }
+        if !(shapes[i] is .Some(.Thunk { .. }) | .Some(.ThunkImport { .. })) { continue }
+        if named[i].form is .Some(_) { continue }
+        let l = thunk_label(w, named, shapes, i)
+        named[i] = move l
+    }
+    named
+}
+
+/// The names of data that is no text: of every place that is referred to, the plain one where nothing is known.
+priv fn data_names(w: World_, im: core.Image, named: Vec<Label>, refs: Referred_) -> Vec<core.MadeName>
+    needs { core.Cpu } {
+    let out: Vec<core.MadeName> = []
+    let i: u64 = 0
+    while i < refs.list.len() {
+        let at = refs.list[i].0
+        while i < refs.list.len() && refs.list[i].0 == at { i += 1 }
+        if w.text(at) is .Some(_) || w.symbol(at, true) is .Some(_) { continue }
+        if im.segment_of(core.Addr.at(at)) is .None { continue }
+        let l = if lookup(w.slots, at) is .Some(import) {
+            let words = w.callees[w.imports[import.to_u64()].to_u64()].words.clone()
+            if words == "" { nothing() } else { label(.Pointer, move words) }
+        } else {
+            let pointer = pointer_label(w, im, named, refs, at)
+            if pointer.form is .Some(_) { pointer }
+            else if unchanging(im, at) { nothing() }
+            else { written_label(im, refs, at) }
+        }
+        out.push(core.MadeName { at: core.Addr.at(at), name: w.settle(l, .Data, at) })
+    }
+    out
+}
+
+/// The names of a program's functions and data that the file has none for. found and uses are what flow says of
+/// the program right after loading.
+pub fn names(im: core.Image, found: Vec<flow.Found>, uses: flow.Uses) -> core.Names needs { core.Cpu } {
+    let w = world_of(im, found)
+    find_texts(mut w, im, uses)
+    let (code, data) = references(w, im, uses)
+    let named = function_labels(mut w, im, found, code)
+    let functions: Vec<core.MadeName> = []
+    for i in 0..found.len() {
+        if !found[i].name.is_empty() || found[i].at.space != core.MEMORY { continue }
+        let at = found[i].at.offset
+        if named[i].form is .None && !w.is_taken(core.made_name(.Function, "", found[i].at)) { continue }
+        functions.push(core.MadeName { at: found[i].at, name: w.settle(named[i], .Function, at) })
+    }
+    let table = text_names(w)
+    for d in data_names(w, im, named, data) { table.push(d.clone()) }
+    table.sort_by { a, b => a.at.cmp(b.at) }
+    core.Names { functions, data: table }
+}

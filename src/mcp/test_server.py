@@ -328,7 +328,7 @@ class Get(Base):
         self.assertIn(f"C of the function at {MAIN}, version {FIRST}", text)
         self.assertIn("| 0x401008          v1 = puts(v1, a2);", text)
         self.assertIn(f"| name: puts is at {PUTS}", text)
-        self.assertIn(f"| name: DAT_00500000 is at {DATA}", text)
+        self.assertIn(f"| name: data_500000 is at {DATA}", text)
         entries = result["structuredContent"]["items"][0]["entries"]
         self.assertIn({"at": "0x401008", "text": "        v1 = puts(v1, a2);"}, entries)
         self.assertIn("not instructions", result["structuredContent"]["note"])

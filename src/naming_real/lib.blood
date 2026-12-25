@@ -1,0 +1,69 @@
+namespace naming_real
+
+// Test helpers: compile the programs beside these tests, strip them and name what is in them.
+
+/// Run a program and give what it printed, or nothing if it did not succeed.
+fn run(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 120_000_000_000
+    try {
+        let out = std.sys.Process.run(cmd)?
+        .Some(out.stdout.clone())
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.sys.Nonzero { .. } => .None
+    }
+}
+
+/// Compile one C file. compiler is "gcc" or "clang"; clang is the one the build uses.
+fn compile(compiler: str, source: str, out: str, level: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = []
+    let program: str = if compiler == "clang" {
+        args.push(std.sys.Env.var("BLOOD_CC") ?? "clang")
+        "sh"
+    } else {
+        "gcc"
+    }
+    for a in [level.clone(), "-w", "-o", out.clone(), source.clone()] { args.push(a.clone()) }
+    run(program, args) is .Some(_)
+}
+
+struct Loaded {
+    im: core.Image
+    found: Vec<flow.Found>
+    uses: flow.Uses
+}
+
+fn loaded(file: Vec<u8>) -> Loaded needs { core.Cpu } fails { elf.Bad } {
+    let im = elf.load(file)?
+    let found = flow.functions(im)
+    let uses = flow.uses(im, found)
+    Loaded { im, found, uses }
+}
+
+fn Loaded.names(l: Loaded) -> core.Names needs { core.Cpu } { naming.names(l.im, l.found, l.uses) }
+
+/// A program and its stripped copy, built in a folder of the run's own.
+struct Built {
+    /// The functions and data that the program with symbols names: (name, address).
+    truth: Vec<(str, core.Addr)>
+    file: Vec<u8>
+}
+
+fn build(compiler: str, level: str, dir: str) -> Built
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts, core.Cpu }
+    fails { elf.Bad, std.sys.IoError } {
+    let out = "$dir/rules-$compiler$level"
+    std.test.assert_eq("compiles", compile(compiler, "naming_real/programs/rules.c", out, level.clone()), true)
+    std.test.assert_eq("strips", run("strip", ["-o", "$out.s", out.clone()]) is .Some(_), true)
+    let whole = std.sys.Fs.read(out)?
+    let file = std.sys.Fs.read("$out.s")?
+    let im = elf.load(whole)?
+    Built { truth: [(s.name.clone(), s.at) for s in im.symbols], file }
+}
+
+fn Built.address(b: Built, name: str) -> Option<core.Addr> {
+    for t in b.truth { if t.0 == name { return .Some(t.1) } }
+    .None
+}

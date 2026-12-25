@@ -1,0 +1,129 @@
+/// The texts of a program: bytes that end in 0, that nothing can change and that read as text.
+namespace naming
+
+/// A longer text is not looked at.
+priv const MOST_TEXT: u64 = 4096
+/// The bytes read of all texts together; a file that names more gets no words from the rest.
+priv const MOST_READ: u64 = 16_000_000
+
+/// What is looked up about the sections once, so that a file with many of them costs no more for each text.
+struct Places {
+    /// Sections that hold instructions, sorted by start: (start, end).
+    code: Vec<(u64, u64)>
+    /// Where a section starts, sorted.
+    starts: Vec<u64>
+    read: u64
+    /// Go keeps its strings end to end without a 0, so that none of them can be told from its neighbours.
+    none: bool
+}
+
+priv fn places(im: core.Image) -> Places {
+    let code: Vec<(u64, u64)> = []
+    let starts: Vec<u64> = []
+    let none = false
+    for s in im.sections {
+        if std.text.ends_with(s.name, ".gopclntab") { none = true }
+        if s.range.start.space != core.MEMORY { continue }
+        starts.push(s.range.start.offset)
+        if s.access.execute && s.range.size > 0 {
+            code.push((s.range.start.offset, s.range.start.offset.saturating_add(s.range.size)))
+        }
+    }
+    starts.sort_unstable()
+    code.sort_unstable_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => a.0.cmp(b.0) }
+    Places { code, starts, read: 0, none }
+}
+
+/// Whether the address holds instructions: by the sections, and without them by the segment.
+fn Places.in_code(p: Places, im: core.Image, a: u64) -> bool {
+    if p.code.is_empty() { return im.executable(core.Addr.at(a)) }
+    let lo: u64 = 0
+    let hi = p.code.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if p.code[mid].0 <= a { lo = mid + 1 } else { hi = mid }
+    }
+    lo > 0 && a < p.code[lo - 1].1
+}
+
+struct Text_ {
+    at: u64
+    /// Its words, or nothing.
+    words: str
+    count: u64
+    long: u64
+    /// The name of a C or C++ file, which a compiler puts where a check can fail. It is no message.
+    source: bool
+    /// Such a name that is not of a header, so that the code around it was compiled from that file.
+    unit: bool
+    /// How a program is to be called.
+    usage: bool
+    /// It speaks of something that went wrong.
+    error: bool
+}
+
+/// How many bytes the character at i takes if it is one of a text, or 0.
+priv fn character(b: [u8], i: u64) -> u64 {
+    let c = b[i]
+    if (c >= 32 && c < 127) || c == '\t' || c == '\n' || c == '\r' || c == 27 { return 1 }
+    let more: u64 = if c >= 0xc2 && c <= 0xdf { 1 } else if c >= 0xe0 && c <= 0xef { 2 }
+        else if c >= 0xf0 && c <= 0xf4 { 3 } else { return 0 }
+    if i + more >= b.len() { return 0 }
+    for k in 1..=more { if !(b[i + k] >= 0x80 && b[i + k] <= 0xbf) { return 0 } }
+    more + 1
+}
+
+priv fn ends_with(b: [u8], end: str) -> bool {
+    let e: [u8] = end
+    b.len() > e.len() && same(b, b.len() - e.len(), b.len(), end)
+}
+
+priv fn is_unit(b: [u8]) -> bool {
+    ends_with(b, ".c") || ends_with(b, ".cc") || ends_with(b, ".cpp") || ends_with(b, ".cxx")
+}
+
+priv fn is_source(b: [u8]) -> bool {
+    if b.len() < 3 || b.len() > 200 { return false }
+    for c in b { if !(is_word(c) || c == '_' || c == '.' || c == '/' || c == '-' || c == '+') { return false } }
+    is_unit(b) || ends_with(b, ".h") || ends_with(b, ".hh") || ends_with(b, ".hpp")
+}
+
+priv const WRONG: [str; 9] = [
+    "error", "cannot", "cant", "could_not", "failed", "unable", "invalid", "unknown", "fatal",
+]
+
+/// The text at an address, if there is one.
+priv fn text_at(im: core.Image, mut p: Places, a: u64) -> Option<Text_> {
+    if p.none || p.read >= MOST_READ || p.in_code(im, a) { return .None }
+    let at = core.Addr.at(a)
+    let Some(n) = im.segment_of(at) else { return .None }
+    if im.segments[n].access.write && !im.segments[n].settled { return .None }
+    let off = a - im.segments[n].start.offset
+    let stored = im.segments[n].bytes.len()
+    if off >= stored { return .None }
+    // Not the middle of something else.
+    if off > 0 && im.segments[n].bytes[off - 1] != 0 && (try p.starts.binary_search(a)) is .Err(_) { return .None }
+    // A byte that the loader fills in is no text.
+    if im.constant(at, 1) is .None { return .None }
+    let b = im.segments[n].bytes[off..std.num.min(stored, off + MOST_TEXT + 1)]
+    let length: u64 = 0
+    while length < b.len() && b[length] != 0 {
+        let k = character(b, length)
+        if k == 0 { break }
+        length += k
+    }
+    p.read += length + 1
+    if length < 2 || length > MOST_TEXT { return .None }
+    // Behind the bytes of the file the segment holds zeros.
+    let ended = if length < b.len() { b[length] == 0 }
+        else { off + length == stored && stored < im.segments[n].size }
+    if !ended { return .None }
+    let t = b[0..length]
+    let source = is_source(t)
+    let unit = source && is_unit(t)
+    let s = slug(t)
+    let usage = std.text.starts_with(s.words, "usage")
+    let error = false
+    for w in WRONG { if std.text.contains(s.words, w) { error = true } }
+    .Some(Text_ { at: a, words: s.words.clone(), count: s.count, long: s.long, source, unit, usage, error })
+}

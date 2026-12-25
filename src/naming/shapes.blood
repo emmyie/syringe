@@ -1,0 +1,258 @@
+/// Functions of a few instructions that do one thing: what they do is followed operation by operation, and
+/// anything not understood means that nothing is said.
+namespace naming
+
+/// A longer function is not of this kind.
+priv const MOST_SHORT: u64 = 12
+
+/// What a register or a stored value holds.
+@derive(Copy, Eq)
+enum Value {
+    Unknown
+    /// What the register at this place in the file held at the start.
+    Start { offset: u32 }
+    /// That, plus a number.
+    Plus { offset: u32, add: u64 }
+    Number { value: u64 }
+    /// An address in the program.
+    Address { at: u64 }
+    /// What is stored at an address of the program.
+    Stored { at: u64 }
+    /// What is stored at the address a register held at the start, plus a number.
+    Field { offset: u32, add: u64 }
+    /// An import, read from its slot.
+    Import { index: u32 }
+}
+
+/// What a short function does.
+@derive(Copy, Eq)
+enum Shape_ {
+    /// Goes on to the function at an address, with every register and all memory as they were.
+    Thunk { to: u64 }
+    ThunkImport { index: u32 }
+    Nothing
+    Returns { value: u64 }
+    ReturnsArgument { number: u64 }
+    ReturnsAddress { at: u64 }
+    Gets { at: u64 }
+    GetsField { add: u64 }
+    Sets { at: u64, clears: bool }
+    SetsField { add: u64, clears: bool }
+}
+
+struct Trace_ {
+    /// By op id.
+    values: Vec<Value>
+    /// Registers written, without the flags: (place in the file, value).
+    registers: Vec<(u32, Value)>
+    /// (address, value)
+    stores: Vec<(Value, Value)>
+}
+
+fn Trace_.register(t: Trace_, offset: u32) -> Option<u64> {
+    for i in 0..t.registers.len() { if t.registers[i].0 == offset { return .Some(i) } }
+    .None
+}
+
+priv fn low(value: u64, bits: u16) -> u64 {
+    if bits >= 64 { value } else { value & ((1u64 << bits.to_u32()) - 1) }
+}
+
+priv fn binary(op: core.Binary, a: Value, b: Value, bits: u16) -> Value {
+    if (op == .Xor || op == .Subtract) && a == b && a != .Unknown { return .Number { value: 0 } }
+    match (a, b) {
+        (.Number { value }, .Number { value: other }) => {
+            if op == .Add { .Number { value: low(value.wrapping_add(other), bits) } } else { .Unknown }
+        }
+        (.Start { offset }, .Number { value }) => {
+            if op == .Add { .Plus { offset, add: value } }
+            else if op == .Subtract { .Plus { offset, add: 0u64.wrapping_sub(value) } }
+            else if op == .And && value == 0 { .Number { value: 0 } }
+            else if op == .Or && value == low(std.u64.MAX, bits) { .Number { value } }
+            else { .Unknown }
+        }
+        (.Plus { offset, add }, .Number { value }) => {
+            if op == .Add { .Plus { offset, add: add.wrapping_add(value) } } else { .Unknown }
+        }
+        (.Address { at }, .Number { value }) => {
+            if op == .Add { .Address { at: at.wrapping_add(value) } } else { .Unknown }
+        }
+        (_, .Number { value }) => {
+            // "and x, 0" and "or x, -1" are how compilers write 0 and -1 in few bytes.
+            if op == .And && value == 0 { .Number { value: 0 } }
+            else if op == .Or && value == low(std.u64.MAX, bits) { .Number { value } }
+            else { .Unknown }
+        }
+        _ => .Unknown
+    }
+}
+
+/// What reading memory at this address gives.
+priv fn loaded(im: core.Image, slots: Vec<(u64, u32)>, address: Value) -> Value {
+    match address {
+        .Address { at } => {
+            if lookup(slots, at) is .Some(index) { .Import { index } }
+            else if im.pointer(core.Addr.at(at)) is .Some(to) { .Address { at: to.offset } }
+            else { .Stored { at } }
+        }
+        .Start { offset } => .Field { offset, add: 0 },
+        .Plus { offset, add } => .Field { offset, add },
+        _ => .Unknown
+    }
+}
+
+/// Follow one operation. False if it does something that no shape allows.
+fn Trace_.step(mut t: Trace_, im: core.Image, slots: Vec<(u64, u32)>, f: core.Func, i: u64) -> bool {
+    let bits = f.ops[i].bits
+    let a: Value = if f.ops[i].args.len() > 0 { t.values[f.ops[i].args[0].index()] } else { .Unknown }
+    let b: Value = if f.ops[i].args.len() > 1 { t.values[f.ops[i].args[1].index()] } else { .Unknown }
+    let value: Value = match f.ops[i].kind {
+        .Get { loc } => {
+            if loc.bits == 1 { .Unknown }
+            else if t.register(loc.offset) is .Some(k) { t.registers[k].1 }
+            else { .Start { offset: loc.offset } }
+        }
+        .Put { loc } => {
+            // The flags are nobody's business after a return.
+            if loc.bits > 1 {
+                let v: Value = if loc.bits >= 32 { a } else { .Unknown }
+                if t.register(loc.offset) is .Some(k) { t.registers[k] = (loc.offset, v) }
+                else { t.registers.push((loc.offset, v)) }
+            }
+            .Unknown
+        }
+        .Const { value } => .Number { value },
+        .Global { at } => if at.space == core.MEMORY { .Address { at: at.offset } } else { .Unknown },
+        .ZeroExtend => a,
+        .SignExtend => {
+            let from = f.ops[f.ops[i].args[0].index()].bits
+            match a {
+                .Number { value } => {
+                    let negative = from >= 1 && from <= 64 && (value >> (from - 1).to_u32()) & 1 == 1
+                    .Number { value: if negative { low(value | ~low(std.u64.MAX, from), bits) } else { value } }
+                }
+                _ => a
+            }
+        }
+        .Extract { from } => {
+            if from != 0 { .Unknown }
+            else { match a { .Number { value } => .Number { value: low(value, bits) }, _ => a } }
+        }
+        .Binary { op } => binary(op, a, b, bits),
+        .Load { space } => {
+            if space != core.MEMORY { return false }
+            loaded(im, slots, a)
+        }
+        .Store { space } => {
+            if space != core.MEMORY { return false }
+            t.stores.push((a, b))
+            .Unknown
+        }
+        .Unary { .. } | .Compare { .. } | .Select | .Undefined | .Concat => .Unknown,
+        _ => return false
+    }
+    t.values.push(value)
+    true
+}
+
+/// The number of the argument that a register is for.
+priv fn argument(abi: core.Abi, offset: u32) -> Option<u64> {
+    for k in 0..abi.integer_args.len() { if abi.integer_args[k].offset == offset { return .Some(k) } }
+    .None
+}
+
+/// What the function has done when it returns.
+fn Trace_.at_return(t: Trace_, im: core.Image) -> Option<Shape_> {
+    if im.abi.integer_results.is_empty() || im.abi.integer_args.is_empty() { return .None }
+    let result_at = im.abi.integer_results[0].offset
+    let first = im.abi.integer_args[0].offset
+    let result: Option<Value> = .None
+    for k in 0..t.registers.len() {
+        if t.registers[k].0 != result_at { return .None }
+        result = .Some(t.registers[k].1)
+    }
+    if t.stores.len() == 0 {
+        let Some(value) = result else { return .Some(.Nothing) }
+        // In a program that cannot move, an address is a number like any other.
+        let value: Value = match value {
+            .Number { value: n } => {
+                if !im.movable && n >= 0x1000 && im.segment_of(core.Addr.at(n)) is .Some(_) { .Address { at: n } }
+                else { value }
+            }
+            _ => value
+        }
+        return match value {
+            .Number { value } => .Some(.Returns { value }),
+            .Start { offset } => match argument(im.abi, offset) {
+                .Some(number) => .Some(.ReturnsArgument { number }),
+                .None => .None
+            },
+            .Address { at } => .Some(.ReturnsAddress { at }),
+            .Stored { at } => .Some(.Gets { at }),
+            .Field { offset, add } => if offset == first { .Some(.GetsField { add }) } else { .None },
+            _ => .None
+        }
+    }
+    if t.stores.len() != 1 { return .None }
+    let (address, value) = t.stores[0]
+    // What a setter gives back is what it stored, or its first argument.
+    if result is .Some(r) && r != value && r != (Value.Start { offset: first }) { return .None }
+    let clears = value == (Value.Number { value: 0 })
+    let constant = value is .Number { .. } | .Address { .. }
+    let number: Option<u64> = match value { .Start { offset } => argument(im.abi, offset), _ => .None }
+    match address {
+        .Address { at } => if constant || number.is_some() { .Some(.Sets { at, clears }) } else { .None },
+        .Start { offset } => {
+            if offset == first && (constant || number is .Some(1)) { .Some(.SetsField { add: 0, clears }) }
+            else { .None }
+        }
+        .Plus { offset, add } => {
+            if offset == first && (constant || number is .Some(1)) { .Some(.SetsField { add, clears }) }
+            else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// What the function at an address does, if it is short and does one thing.
+priv fn shape_of(im: core.Image, slots: Vec<(u64, u32)>, at: u64) -> Option<Shape_> needs { core.Cpu } {
+    let f = core.Func.new(core.Addr.at(at))
+    let block = f.add_block(.Some(core.Addr.at(at)))
+    let t = Trace_ { values: [], registers: [], stores: [] }
+    let a = at
+    for _ in 0..MOST_SHORT {
+        let here = core.Addr.at(a)
+        if !im.executable(here) { return .None }
+        let insn = match core.Cpu.decode(im, here) { .Ok(insn) => insn, .Err(_) => return .None }
+        if insn.length == 0 { return .None }
+        let length = insn.length.to_u64()
+        let done = f.ops.len()
+        let lifted = core.Cpu.lift(im, insn, mut f, block)
+        for i in done..f.ops.len() {
+            // An id is its place in the list, and each gets its value here.
+            if !t.step(im, slots, f, i) { return .None }
+        }
+        let clean = t.registers.len() == 0 && t.stores.len() == 0
+        match lifted {
+            .Next => {}
+            .Return => return t.at_return(im),
+            .Jump { to } => {
+                return if clean && to.space == core.MEMORY && to.offset != at { .Some(.Thunk { to: to.offset }) }
+                    else { .None }
+            }
+            .JumpTo { address } => {
+                if !clean { return .None }
+                return match t.values[address.index()] {
+                    .Import { index } => .Some(.ThunkImport { index }),
+                    .Address { at: to } => if to != at { .Some(.Thunk { to }) } else { .None },
+                    _ => .None
+                }
+            }
+            .Branch { .. } | .Call { .. } | .Stop | .Unsupported { .. } => return .None,
+        }
+        let next = a.wrapping_add(length)
+        if next <= a { return .None }
+        a = next
+    }
+    .None
+}

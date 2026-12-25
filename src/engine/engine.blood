@@ -13,37 +13,25 @@ pub struct Program {
     starts: core.Known
     /// Ready for following the code of any function. Each job works on a copy, so that the order of jobs changes nothing.
     prepared: flow.Program
+    /// The names of what the file has none for: the same for the listing, the C and the lists.
+    names: core.Names
 }
 
 /// Why a file cannot be read, in words for the user.
 pub struct Unreadable { why: str }
-
-/// The name of a function that the file has none for.
-fn made_up(at: core.Addr) -> str {
-    let digits: [u8] = "0123456789abcdef"
-    let out = "FUN_"
-    let begun = false
-    let shift = 64u64
-    while shift > 0 {
-        shift -= 4
-        let digit = (at.offset >> shift) & 15
-        begun = begun || digit != 0 || shift == 0
-        if begun { out.push_byte(digits[digit]) }
-    }
-    out
-}
 
 pub fn load(file: Vec<u8>) -> Program needs { core.Cpu } fails { Unreadable } {
     let im = try { elf.load(file)? } catch { elf.Bad { reason } => fail Unreadable { why: reason.clone() } }
     let found = flow.functions(im)
     let uses = flow.uses(im, found)
     let places = flow.places(im, uses)
-    let listing = flow.listing(im, found, flow.names_of(im, found))
+    let names = naming.names(im, found, uses)
+    let listing = flow.listing(im, found, flow.names_of(im, found, names))
     let starts = core.Known {
         functions: [core.KnownFunction { at: f.at, name: "", signature: .None } for f in found if !f.guess]
     }
     let prepared = flow.prepare(im, starts)
-    Program { im, found, uses, places, listing, starts, prepared }
+    Program { im, found, uses, places, listing, starts, prepared, names }
 }
 
 /// What is known of the program's functions, with what the caller knows about some of them.
@@ -111,7 +99,9 @@ pub fn Program.at_stage(p: Program, at: core.Addr, known: core.Known, stage: Sta
 pub fn Program.decompile(p: Program, at: core.Addr, known: core.Known) -> core.Outcome needs { core.Cpu } {
     try {
         let f = p.at_stage(at, known, .Simple)?
-        .Code { code: cgen.write(p.im, move f, p.told(known), p.places)? }
+        let code = cgen.write(p.im, move f, p.told(known), p.places)?
+        p.names.put_into(mut code)
+        .Code { code }
     } catch {
         core.Refused { reason } => .Refused { reason: reason.clone() }
     }
@@ -120,14 +110,17 @@ pub fn Program.decompile(p: Program, at: core.Addr, known: core.Known) -> core.O
 /// The functions for the user, in address order. One without a name in the file gets one made from its address.
 pub fn Program.rows(p: Program) -> Vec<proto.FunctionRow> {
     [proto.FunctionRow {
-        at: f.at, name: if f.name.is_empty() { made_up(f.at) } else { f.name.clone() }, size: f.size, from: .Inferred,
+        at: f.at, name: if f.name.is_empty() { p.names.function(f.at) } else { f.name.clone() }, size: f.size, from: .Inferred,
         import: f.from.stub,
     } for f in p.found]
 }
 
-/// The data that has a name in the file.
+/// The data that has a name: the file's, and those made for what code or data refers to.
 pub fn Program.globals(p: Program) -> Vec<(core.Addr, str)> {
     let out = [(s.at, s.name.clone()) for s in p.im.symbols if s.kind == .Object && !s.name.is_empty()]
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    for d in p.names.data { out.push((d.at, d.name.clone())) }
+    // A stable sort leaves the file's name in front.
     out.sort_by { a, b => a.0.cmp(b.0) }
     out.dedup_by { a, b => a.0 == b.0 }
     out

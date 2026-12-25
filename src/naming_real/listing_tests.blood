@@ -1,0 +1,82 @@
+namespace naming_real
+
+// The listing, the C and the lists show one name for one address.
+
+/// The name each address has where the listing shows it, and whether any has two.
+fn listed(p: engine.Program, mut wrong: Vec<str>) -> Map<u64, str> needs { core.Cpu } {
+    let names: Map<u64, str> = Map.new()
+    let total = p.status().lines
+    let from: u64 = 0
+    while from < total {
+        for line in p.lines(from, 5000) {
+            for t in line.tokens {
+                let at = match t.what { .Function { at } => at.offset, .Global { at } => at.offset, _ => continue }
+                if names.get_view(at) is .Some(had) {
+                    if had.to_owned() != t.text { wrong.push("the listing has ${t.text} and ${had.to_owned()}") }
+                }
+                names.insert(at, t.text.clone())
+            }
+        }
+        from += 5000
+    }
+    names
+}
+
+fn is_made(name: str) -> bool { core.made_up(name) || std.text.starts_with(name, "str_") }
+
+test "the listing and the C show the same name for the same address" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, x86.Zx,
+        x86.Cpu } {
+        let dir = std.r#test.TempDir.with_prefix("naming_real-")?.keep()
+        let wrong: Vec<str> = []
+        for compiler in ["gcc", "clang"] {
+            let b = build(compiler.clone(), "-O2", dir.clone())?
+            let p = engine.load(b.file.clone())?
+            let names = listed(p, mut wrong)
+            let rows = p.rows()
+            for r in rows {
+                if names.get_view(r.at.offset) is .Some(n) && n.to_owned() != r.name {
+                    wrong.push("the list has ${r.name}, the listing ${n.to_owned()}")
+                }
+            }
+            for g in p.globals() {
+                if names.get_view(g.0.offset) is .Some(n) && is_made(g.1) && n.to_owned() != g.1 {
+                    wrong.push("the data is ${g.1}, the listing has ${n.to_owned()}")
+                }
+            }
+            let seen: u64 = 0
+            for r in rows {
+                if r.import { continue }
+                let .Code { code } = p.decompile(r.at, core.Known.none()) else { continue }
+                for t in code.tokens {
+                    let at = match t.what { .Function { at } => at.offset, .Global { at } => at.offset, _ => continue }
+                    if names.get_view(at) is .Some(n) {
+                        let listed = n.to_owned()
+                        // Where an import has no stub, C calls it by its name through the slot, and the slot itself
+                        // is the pointer to it.
+                        let function = t.what is .Function { .. } && !rows.any { r => r.at.offset == at }
+                        if function && std.text.starts_with(listed, "ptr_to_") { continue }
+                        // cgen changes a name of the file that C does not allow; those made here are never changed.
+                        if (is_made(listed) || is_made(t.text)) && listed != t.text {
+                            wrong.push("the C has ${t.text}, the listing $listed")
+                        }
+                        if is_made(t.text) { seen += 1 }
+                    }
+                }
+            }
+            if seen < 40 { wrong.push("only $seen made names in both") }
+            // A name has a few words of its text; the whole of it still stands behind the line that uses it.
+            let said = false
+            let total = p.status().lines
+            for line in p.lines(0, total.to_u32()) {
+                let named = line.tokens.any { t => t.text == "str_cannot_open_the_settings" }
+                let text = line.tokens.any { t => std.text.starts_with(t.text, "; \"cannot open the settings") }
+                if named && text { said = true }
+            }
+            if !said { wrong.push("the text is not behind the line") }
+        }
+        for w in wrong { std.sys.Stdio.eprintln(w) }
+        std.test.assert_eq("wrong", wrong.len(), 0u64)
+        let _ = run("rm", ["-rf", dir.clone()])
+    }
+}

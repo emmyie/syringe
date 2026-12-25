@@ -1,0 +1,100 @@
+namespace core
+
+test "a made-up name is its form, the words and the address" {
+    assert made_name(.Function, "", Addr.at(0x16d6b0)) == "fn_16d6b0"
+    assert made_name(.Calls, "fwrite", Addr.at(0x16d6b0)) == "calls_fwrite_16d6b0"
+    assert made_name(.DoesNothing, "", Addr.at(0x2b10)) == "does_nothing_2b10"
+    assert made_name(.Table, "", Addr.at(0x3a40)) == "table_3a40"
+    // At least four digits and one of them 0 to 9.
+    assert made_name(.Data, "", Addr.at(0)) == "data_0000"
+    assert made_name(.Data, "", Addr.at(0xab)) == "data_00ab"
+    assert made_name(.Data, "", Addr.at(0xfade)) == "data_0fade"
+    assert label_name(.Some(Addr.at(0x4010)), 7) == "at_4010"
+    assert label_name(.None, 7) == "block_7"
+}
+
+test "a long name is cut to 40 and never ends its words in _" {
+    for at in [0x1000u64, 0x16d6b0, 0xffff_ffff_ffff_ffff] {
+        for length in 0..80u64 {
+            let words = ""
+            for i in 0..length { words.push(if i % 3 == 2 { "_" } else { "w" }) }
+            let name = made_name(.DoesNothing, words, Addr.at(at))
+            assert name.len() <= MOST_MADE_NAME
+            assert made_up(name)
+            let b: [u8] = name
+            for i in 1..b.len() { assert !(b[i] == '_' && b[i - 1] == '_') }
+        }
+    }
+    assert made_name(.Uses, "abcdefghijklmnopqrstuvwxyz_abcdefghij", Addr.at(0x1000)).len() == 40
+}
+
+test "what has the form of a made-up name, and what does not" {
+    let ours: [str; 10] = [
+        "fn_1000", "fn_16d6b0", "data_0fade", "calls_fwrite_16d6b0", "returns_0_8b860", "str_cannot_open_36b480",
+        "ptr_to_usage_425360", "does_nothing_2b10", "fn_1000_2", "at_4010",
+    ]
+    for name in ours { assert made_up(name) }
+    let theirs: [str; 16] = [
+        "main", "fn", "fn_", "fn_10", "fn_abcd", "fn_100g", "fn_1000_", "fnx_1000", "sha_256", "parse_1000",
+        "str_usage", "init_db", "calls_add", "fn_1000_x", "FUN_1000", "read_fn_1000x",
+    ]
+    for name in theirs { assert !made_up(name) }
+    // No function of the C library has the form, and every form has a start of its own.
+    for name in library_names() {
+        assert !made_up(name)
+        assert !std.text.starts_with(name, "str_")
+    }
+}
+
+test "every form is recognised and keeps its own first word" {
+    let forms: [NameForm; 26] = [
+        .Function, .Data, .Label, .Entry, .Init, .Fini, .To, .Returns, .Gets, .Sets, .Clears, .DoesNothing, .Uses,
+        .Dies, .Calls, .Exits, .Aborts, .NeverReturns, .From, .Text, .Table, .TextTable, .FunctionTable, .Pointer,
+        .Flag, .Counter,
+    ]
+    let starts: Vec<str> = []
+    for f in forms {
+        assert made_up(made_name(f, "", Addr.at(0x1234)))
+        starts.push(f.start())
+    }
+    starts.sort_unstable()
+    starts.dedup()
+    assert starts.len() == 26
+}
+
+fn token(move text: str, what: Entity) -> Token { Token { text, kind: .Global, what, source: 0 } }
+
+test "the table's names go into C in place of the plain ones only" {
+    let a = Addr.at(0x1000)
+    let d = Addr.at(0x2000)
+    let t = Names {
+        functions: [MadeName { at: a, name: "calls_puts_1000" }],
+        data: [MadeName { at: d, name: "str_usage" }],
+    }
+    assert t.function(a) == "calls_puts_1000"
+    assert t.function(d) == "fn_2000"
+    assert t.datum(d) == "str_usage"
+    assert t.datum(a) == "data_1000"
+    let code = Code {
+        name: "fn_1000",
+        signature: Signature { params: [], result: .None, variadic: false, stops: false, kept: [], origin: .Inferred },
+        tokens: [
+            token("fn_1000", .Function { at: a }), token("data_2000", .Global { at: d }),
+            // A name that somebody chose stays.
+            token("mine", .Global { at: d }), token("main", .Function { at: a }),
+            token("data_2000", .None),
+        ],
+        refs: [Ref { name: "fn_1000", at: a }, Ref { name: "data_2000", at: d }, Ref { name: "mine", at: d }],
+        warnings: [
+            Warning { at: a, text: "data_2000: more follows; reads data_2000, not xdata_2000 or data_20000" },
+            Warning { at: a, text: "data_2000" },
+        ],
+        sources: [],
+    }
+    t.put_into(mut code)
+    assert code.warnings[0].text == "str_usage: more follows; reads str_usage, not xdata_2000 or data_20000"
+    assert code.warnings[1].text == "str_usage"
+    assert code.name == "calls_puts_1000"
+    assert code.text() == "calls_puts_1000str_usageminemaindata_2000"
+    assert [r.name.clone() for r in code.refs] == ["calls_puts_1000", "str_usage", "mine"]
+}

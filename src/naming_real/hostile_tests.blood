@@ -1,0 +1,187 @@
+namespace naming_real
+
+// The names of a program are hostile: any bytes, any length, many of them, and those that we make up ourselves.
+
+const KEYWORDS: [str; 63] = [
+    "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern",
+    "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed",
+    "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "asm",
+    "typeof", "alignas", "alignof", "bool", "constexpr", "false", "nullptr", "static_assert", "thread_local",
+    "true", "typeof_unqual", "NULL", "offsetof", "errno", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t",
+    "uint16_t", "uint32_t", "uint64_t", "intptr_t", "uintptr_t", "size_t", "ptrdiff_t", "ssize_t", "wchar_t",
+]
+
+struct Random { state: u64 }
+
+fn Random.below(mut r: Random, n: u64) -> u64 {
+    r.state = r.state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    (r.state >> 33) % n
+}
+
+/// A name as a file could give it.
+fn hostile(mut r: Random) -> str {
+    let kind = r.below(6)
+    if kind == 0 { return KEYWORDS[r.below(63)].clone() }
+    if kind == 1 { return "" }
+    if kind == 2 { return "_ZN9999999" }
+    let out = ""
+    let length = if kind == 3 { 5000 } else { 1 + r.below(30) }
+    let parts: [u8] = "_ZNC1D0ISt3foo@.:$$<> -\"\\9abcxyz%"
+    for _ in 0..length { out.push_byte(parts[r.below(parts.len())]) }
+    out
+}
+
+/// The name as C text has it: what cgen makes of a symbol.
+fn in_c(name: str) -> str {
+    let b: [u8] = name
+    let out = ""
+    for i in 0..std.num.min(b.len(), 300) {
+        let c = b[i]
+        if c == '@' && i > 0 { break }
+        let digit = c >= '0' && c <= '9'
+        if i == 0 && digit { out.push("_") }
+        if digit || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' { out.push_byte(c) }
+        else { out.push("_") }
+    }
+    out
+}
+
+/// What is wrong with a table, if anything.
+fn faults(l: Loaded, t: core.Names) -> Vec<str> {
+    let wrong: Vec<str> = []
+    let taken: Vec<str> = []
+    for s in l.im.symbols { taken.push(in_c(s.name)) }
+    for i in l.im.imports { taken.push(in_c(i.name)) }
+    for f in l.found { if !f.name.is_empty() { taken.push(in_c(f.name)) } }
+    taken.sort_unstable()
+    let all: Vec<str> = []
+    for n in t.functions { all.push(n.name.clone()) }
+    for n in t.data { all.push(n.name.clone()) }
+    // What is not in the table has the plain name, which has to be free too.
+    for f in l.found { if f.name.is_empty() { all.push(t.function(f.at)) } }
+    for name in all {
+        let b: [u8] = name
+        if b.len() == 0 || b.len() > 48 || (b[0] >= '0' && b[0] <= '9') { wrong.push("form: $name") }
+        for c in b {
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+                wrong.push("byte in: $name")
+                break
+            }
+        }
+        for word in KEYWORDS { if word == name { wrong.push("keyword: $name") } }
+        if core.library(name) is .Some(_) { wrong.push("of the C library: $name") }
+        if (try taken.binary_search(name.clone())) is .Ok(_) { wrong.push("taken: $name") }
+        if !core.made_up(name) && !std.text.starts_with(name, "str_") { wrong.push("not of our form: $name") }
+    }
+    // The functions of found that are in the table are counted twice above.
+    let each: Vec<(str, core.Addr)> = []
+    for n in t.functions { each.push((n.name.clone(), n.at)) }
+    for n in t.data { each.push((n.name.clone(), n.at)) }
+    each.sort_unstable_by { (a: (str, core.Addr), b: (str, core.Addr)) -> std.Ordering => a.0.cmp(b.0) }
+    for k in 1..each.len() { if each[k - 1].0 == each[k].0 { wrong.push("twice: ${each[k].0}") } }
+    for k in 1..t.functions.len() { if t.functions[k - 1].at >= t.functions[k].at { wrong.push("functions unsorted") } }
+    for k in 1..t.data.len() { if t.data[k - 1].at >= t.data[k].at { wrong.push("data unsorted") } }
+    wrong
+}
+
+fn symbol(move name: str, at: u64, kind: core.SymbolKind) -> core.Symbol {
+    core.Symbol { name, at: core.Addr.at(at), size: 0, kind, global: false }
+}
+
+/// Look again at the functions of a program whose image was changed, and name them.
+fn named_after(move im: core.Image) -> (Loaded, core.Names) needs { core.Cpu } {
+    let found = flow.functions(im)
+    let uses = flow.uses(im, found)
+    let l = Loaded { im, found, uses }
+    let t = l.names()
+    (l, t)
+}
+
+fn report(mut all: Vec<str>, case: str, l: Loaded, t: core.Names) {
+    let wrong = faults(l, t)
+    for k in 0..std.num.min(wrong.len(), 5) { all.push("$case: ${wrong[k]}") }
+}
+
+/// A file that uses our own names, in full and as their plain forms, for things that lie elsewhere.
+fn own_names(mut all: Vec<str>, file: Vec<u8>) needs { core.Cpu } fails { elf.Bad } {
+    let l = loaded(file.clone())?
+    let first = l.names()
+    if first != l.names() { all.push("the same program twice gives two tables") }
+    report(mut all, "as it is", l, first)
+    let im = loaded(file.clone())?.im
+    let k: u64 = 0
+    for f in l.found {
+        for name in [first.function(f.at), core.made_name(.Function, "", f.at), core.made_name(.Function, "", f.at)] {
+            k += 1
+            im.symbols.push(symbol(name.clone(), 0x900_0000 + k, .Object))
+        }
+        im.symbols.push(symbol("${core.made_name(.Function, "", f.at)}_2", 0x900_0000, .Object))
+    }
+    for d in first.data {
+        k += 1
+        im.symbols.push(symbol(d.name.clone(), 0x900_0000 + k, .Object))
+    }
+    let (changed, t) = named_after(move im)
+    report(mut all, "our names taken", changed, t)
+    if t.functions.len() == 0 { all.push("no names left") }
+}
+
+/// Symbols and imports with any bytes, and the same file with its symbols in another order.
+fn any_names(mut all: Vec<str>, file: Vec<u8>, seed: u64) needs { core.Cpu } fails { elf.Bad } {
+    let r = Random { state: seed }
+    let im = loaded(file.clone())?.im
+    for i in 0..im.imports.len() { im.imports[i].name = hostile(mut r) }
+    for k in 0..3000u64 {
+        let at = if r.below(2) == 0 { 0x1000 + r.below(0x1000) } else { 0x2000 + r.below(0x3000) }
+        im.symbols.push(symbol(hostile(mut r), at, if r.below(3) == 0 { .Function } else { .Object }))
+    }
+    // Two names for every place that is referred to.
+    let places = loaded(file.clone())?.uses.all
+    for k in 0..places.len() {
+        im.symbols.push(symbol("one_$k", places[k].to.offset, .Object))
+        im.symbols.push(symbol("two_$k", places[k].to.offset, .Object))
+    }
+    // Many of one name.
+    for k in 0..50_000u64 { im.symbols.push(symbol("fn_1000", 0xa00_0000 + k, .Object)) }
+    let (changed, t) = named_after(move im)
+    report(mut all, "any names, seed $seed", changed, t)
+    let im = changed.im
+    let found = changed.found
+    let uses = changed.uses
+    im.symbols.reverse()
+    let turned = naming.names(im, found, uses)
+    if turned != t { all.push("the order of the symbols changes the table, seed $seed") }
+}
+
+/// The bytes of the data that is not written to, changed: every text the same, or any bytes.
+fn any_texts(mut all: Vec<str>, file: Vec<u8>, seed: u64) needs { core.Cpu } fails { elf.Bad } {
+    let r = Random { state: seed }
+    let im = loaded(file.clone())?.im
+    for n in 0..im.segments.len() {
+        if im.segments[n].access.write || im.segments[n].access.execute { continue }
+        for i in 0..im.segments[n].bytes.len() {
+            let c = im.segments[n].bytes[i]
+            if c < 32 || c > 126 { continue }
+            let other: u8 = if seed == 0 { 'a' } else if seed == 1 { if i % 5 == 4 { ' ' } else { 'w' } }
+                else { r.below(256).to_u8() }
+            im.segments[n].bytes[i] = other
+        }
+    }
+    let (changed, t) = named_after(move im)
+    report(mut all, "any texts, seed $seed", changed, t)
+}
+
+test "hostile names and texts give legal names that are free and unique" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, x86.Zx,
+        x86.Cpu } {
+        let dir = std.r#test.TempDir.with_prefix("naming_real-")?.keep()
+        let b = build("gcc", "-O2", dir.clone())?
+        let all: Vec<str> = []
+        own_names(mut all, b.file.clone())?
+        for seed in 0..4u64 { any_names(mut all, b.file.clone(), seed)? }
+        for seed in 0..5u64 { any_texts(mut all, b.file.clone(), seed)? }
+        for w in all { std.sys.Stdio.eprintln(w) }
+        std.test.assert_eq("faults", all.len(), 0u64)
+        let _ = run("rm", ["-rf", dir.clone()])
+    }
+}
