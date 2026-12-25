@@ -18,7 +18,7 @@ import re
 import shutil
 import tempfile
 
-from . import sandbox
+from . import common, sandbox
 from .common import GATE_DIR, GateInvalid, sha256_file, sha256_bytes
 
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,199}\Z")
@@ -68,10 +68,10 @@ def load_engine(spec, root, work):
     if not engine.argv:
         raise GateInvalid("engine file has an empty argv")
     # An engine that could read the judge or the repository could read the answers.
-    protected = [GATE_DIR / "judge", GATE_DIR / "runtime", GATE_DIR / "gates", GATE_DIR / "ledger", GATE_DIR / "out",
-                 pathlib.Path(work).resolve()]
+    protected = [folder / name for folder in {GATE_DIR, common.SOURCE_DIR}
+                 for name in ("judge", "runtime", "gates", "ledger", "out")] + [pathlib.Path(work).resolve()]
     if root is not None:
-        protected += [root / ".git", root / "docs"]
+        protected += [root / ".git", common.git_common_dir(root), root / "docs"]
     for shown in map(pathlib.Path, engine.read_only):
         if not shown.exists():
             raise GateInvalid(f"the engine file lists {shown}, which does not exist")

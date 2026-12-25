@@ -5,9 +5,12 @@ machine code is overwritten. Both programs are run on the same inputs and what t
 the return value, every global, the memory that pointer arguments reach (with guard zones around it), and every
 call to a function outside the module, with its arguments, the globals and the buffers at that moment.
 
-The candidate is not called as politely as the original. Every bit of an argument register above the
-parameter's width is filled with anything, so a parameter declared too wide is noticed. A return type declared
-narrower than the original's is cut to that width, whatever the compiler happened to leave above it.
+The candidate is not called as politely as the original: the bits of an argument register that hold nothing are
+filled with anything. Which bits those are depends on the compiler of the original. For a program that GCC built,
+they are all the bits above the parameter's width, so a parameter declared too wide is noticed. A program that
+Clang built may rely on the low 32 bits holding the widened value, so only the bits above those are filled: there a
+parameter may be declared as wide as int. A return type declared narrower than the original's is cut to that width,
+as a caller of the decompiled function would see it, whatever the compiler happened to leave above it.
 
 All of it is done twice: on x86-64, and on ARM64 under an emulator. Machine code copied from the program into
 the text cannot run there.
@@ -26,9 +29,12 @@ import tempfile
 
 from . import arm64, sandbox, truth
 from .build import command, function_index
-from .common import GATE_DIR, JudgeError, sha256_bytes
+from .common import GATE_DIR, JudgeError, OwnFault, sha256_bytes
 
 PRELUDE = GATE_DIR / "runtime" / "gate_prelude.h"
+# Both compilers turn a loop that counts up to a zero into a call of strlen, which an answer may not call.
+NO_CALLS_FOR_LOOPS = {"gcc": ["-fno-tree-loop-distribute-patterns"],
+                      "clang": ["-fno-builtin-strlen", "-fno-builtin-wcslen"]}
 ALLOWED_INCLUDES = ("stdint.h", "stddef.h", "stdbool.h", "limits.h", "string.h", "inttypes.h")
 ALLOWED_UNDEFINED = {"memcpy", "memset", "memmove", "memcmp", "_GLOBAL_OFFSET_TABLE_", "__popcountdi2",
                      "__popcountsi2", "__udivti3", "__divti3", "__umodti3", "__modti3", "__multi3", "__stack_chk_fail"}
@@ -47,12 +53,17 @@ ALLOWED_SECTIONS = re.compile(r"(\.text|\.rodata|\.data|\.bss|\.lrodata|\.ldata|
                               r"\.rela?\..*|\.note\..*|\.comment|\.eh_frame|\.symtab|\.strtab|\.shstrtab|\.debug_.*|"
                               r"\.symtab_shndx|\.group|\.llvm_addrsig|")
 
-_TOKEN = re.compile(r'(/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\')|(?<![\w$])(?:u8|u|U|L)?R"',
-                    re.S)
+# The patterns take an unclosed comment to the end of the text and an unclosed literal to the end of its line, as
+# the compiler does before it gives up. Trying each such place again would take time that grows with its square.
+_LITERAL = r'"(?:\\.|[^"\\\n])*+"?|\'(?:\\.|[^\'\\\n])*+\'?'
+_COMMENT = r'/\*(?:.*?\*/|.*)|//[^\n]*'
+_TOKEN = re.compile(rf'({_COMMENT}|{_LITERAL})|(?<![\w$])(?:u8|u|U|L)?R"', re.S)
+# Text that macros blow up beyond any use. The prelude is a few thousand bytes of it.
+PREPROCESSED_LIMIT = 4 << 20
 
 
 def _strip_literals(text):
-    return re.sub(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', '""', text)
+    return re.sub(_LITERAL, '""', text)
 
 
 def check_source(code):
@@ -62,8 +73,7 @@ def check_source(code):
     # GNU raw strings are read differently by the patterns below than by the compiler.
     if any(token.group(1) is None for token in _TOKEN.finditer(joined)):
         return None, "raw string literals are not accepted"
-    without_comments = re.sub(r'("(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\')|/\*.*?\*/|//[^\n]*',
-                              lambda m: m.group(1) or " ", joined, flags=re.S)
+    without_comments = re.sub(rf"({_LITERAL})|{_COMMENT}", lambda m: m.group(1) or " ", joined, flags=re.S)
     kept = []
     for line in without_comments.split("\n"):
         found = re.match(r"\s*(?:#|%:)\s*(\w+)\s*(.*)", line)
@@ -77,17 +87,18 @@ def check_source(code):
     return "\n".join(kept), None
 
 
-def _bracketed(text, at, opening, closing):
-    """The content of the bracket that opens at text[at], and where it ends; (None, at) if it does not."""
-    depth = 0
-    for end in range(at, len(text)):
-        if text[end] == opening:
-            depth += 1
-        elif text[end] == closing:
-            depth -= 1
-            if not depth:
-                return text[at + 1:end], end + 1
-    return None, at
+def _closers(text):
+    """{position of an opening bracket: position of the one that closes it}, round and square ones counted apart,
+    in one pass: looking for each one's end separately takes time that grows with the square of the text."""
+    found, open_ = {}, {"(": [], "[": []}
+    for at, c in enumerate(text):
+        if c in open_:
+            open_[c].append(at)
+        elif c in ")]":
+            stack = open_["(" if c == ")" else "["]
+            if stack:
+                found[stack.pop()] = at
+    return found
 
 
 def _items(text):
@@ -105,19 +116,27 @@ def _items(text):
 
 def check_attributes(bare):
     """Every attribute, in either spelling, must be on the list."""
-    lists = []
-    for found in re.finditer(r"\b__attribute(?:__)?\b\s*", bare):
-        outer, _ = _bracketed(bare, found.end(), "(", ")") if bare[found.end():found.end() + 1] == "(" else (None, 0)
-        outer = outer.strip() if outer else ""
-        if not (outer.startswith("(") and outer.endswith(")")):
+    closers, lists, read = _closers(bare), [], 0
+
+    def take(at):
+        """The text between the doubled brackets that open at bare[at]."""
+        nonlocal read
+        end = closers.get(at)
+        # One list inside another would be read again for every level.
+        if end is None or at < read:
+            return None
+        read = end
+        outer = bare[at + 1:end].strip()
+        return outer[1:-1] if outer.startswith(bare[at]) and outer.endswith(bare[end]) else None
+
+    found = sorted([*re.finditer(r"\b__attribute(?:__)?\b\s*", bare), *re.finditer(r"\[\s*\[", bare)],
+                   key=lambda m: m.start())
+    for match in found:
+        opening = "[" if match.group()[0] == "[" else "("
+        at = match.start() if opening == "[" else match.end()
+        lists.append(take(at) if bare[at:at + 1] == opening else None)
+        if lists[-1] is None:
             return "an attribute that cannot be read"
-        lists.append(outer[1:-1])
-    for found in re.finditer(r"\[\s*\[", bare):
-        outer, _ = _bracketed(bare, found.start(), "[", "]")
-        inner = outer.strip() if outer else ""
-        if not (inner.startswith("[") and inner.endswith("]")):
-            return "an attribute that cannot be read"
-        lists.append(inner[1:-1])
     for items in lists:
         for item in _items(items):
             if not item.strip():
@@ -177,7 +196,7 @@ def poison(object_file, names, fill=b"\xcc"):
     zeros are used, which are not an instruction."""
     data = bytearray(pathlib.Path(object_file).read_bytes())
     if data[:6] != b"\x7fELF\x02\x01":
-        raise JudgeError("the original object is not a 64-bit little-endian ELF file")
+        raise OwnFault("the original object is not a 64-bit little-endian ELF file")
     shoff = struct.unpack_from("<Q", data, 0x28)[0]
     shentsize, shnum = struct.unpack_from("<HH", data, 0x3A)
     sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize) for i in range(shnum)]
@@ -192,7 +211,7 @@ def poison(object_file, names, fill=b"\xcc"):
             symbols.append((data[strings[4] + name_at:end].decode(), info & 15, shndx, value, size))
     mine = [s for s in symbols if s[0] in names and s[1] == 2]
     if not mine:
-        raise JudgeError(f"the original object has no function {names[0]}")
+        raise OwnFault(f"the original object has no function {names[0]}")
     for _, _, shndx, value, size in mine:
         shared = any(s[0] not in names and s[1] == 2 and s[2] == shndx and s[3] < value + size and value < s[3] + s[4]
                      for s in symbols)
@@ -241,17 +260,24 @@ class Candidate:
         self.reference = reference      # the same module built for ARM64, or None
         self.target = build.names(key)
 
+    def upper(self, answering):
+        """What may be junk in an argument register. It is the compiler of the original that decides: a binary that
+        Clang built may rely on narrow arguments being widened to 32 bits, and its source cannot be told from one
+        with wider parameters. An answer that Clang compiles relies on the same, whoever built the original."""
+        return "2" if "clang" in (self.build.compiler, answering) else "1"
+
     def x86(self, compiler, opt):
         cc = self.toolchain.cc[compiler]
-        return Target([cc, "-std=gnu17", f"-{opt}"], [cc, *self.build.link, "-Wl,--build-id=none"],
+        return Target([cc, "-std=gnu17", f"-{opt}", *NO_CALLS_FOR_LOOPS[compiler]],
+                      [cc, *self.build.link, "-Wl,--build-id=none"],
                       ["driver.o", "gate_rt.o", "observers.o"], self.build.directory, self.build.program, "objcopy",
-                      b"\xcc", "2" if compiler == "clang" else "1", self.toolchain.binds)
+                      b"\xcc", self.upper(compiler), self.toolchain.binds)
 
     def arm(self, opt):
         clang = self.toolchain.cc["clang"]
         return Target([clang, "-std=gnu17", f"-{opt}", *arm64.COMPILE], [clang, *arm64.LINK], list(arm64.OBJECTS),
                       self.reference.directory, self.reference.program, str(self.toolchain.llvm_bin / "llvm-objcopy"),
-                      b"\0", "1", self.toolchain.binds, self.reference.emulator)
+                      b"\0", "2" if self.build.compiler == "clang" else "1", self.toolchain.binds, self.reference.emulator)
 
     def judge(self, answer, compiler, opt, flags):
         """("passed" | "wrong" | "did_not_build", why) on x86-64 with one compiler and level."""
@@ -262,18 +288,27 @@ class Candidate:
         return self._judge(answer, self.arm("O1"), flags)
 
     def _judge(self, answer, target, flags):
+        """Whatever goes wrong while an answer is read, compiled, linked or run is a result for that answer. Only
+        a fault of the judge or of the original program stops the judge (OwnFault)."""
+        stage = "did_not_build"
         with tempfile.TemporaryDirectory(dir=self.work) as temporary:
             folder = pathlib.Path(temporary)
-            problem = self._compile(answer, target, flags, folder)
-            if problem:
-                return "did_not_build", problem
-            returned = self._returned(answer["name"], folder / "candidate.o")
-            if returned is None:
-                return "wrong", "returns nothing, the original returns a value"
-            problem = self._link(answer, target, folder)
-            if problem:
-                return "did_not_build", problem
-            return self._run(folder, target, {"GATE_UPPER": target.upper, "GATE_RETURN": returned})
+            try:
+                problem = self._compile(answer, target, flags, folder)
+                if problem:
+                    return "did_not_build", problem
+                returned = self._returned(answer["name"], folder / "candidate.o")
+                if returned is None:
+                    return "wrong", "returns nothing, the original returns a value"
+                problem = self._link(answer, target, folder)
+                if problem:
+                    return "did_not_build", problem
+                stage = "wrong"
+                return self._run(folder, target, {"GATE_UPPER": target.upper, "GATE_RETURN": returned})
+            except OwnFault:
+                raise
+            except Exception as error:
+                return stage, f"the answer could not be judged: {type(error).__name__}: {error}"[:300]
 
     def _returned(self, name, object_file):
         """What the driver must do to a result so that it is what the candidate's declared type says: "" for
@@ -310,6 +345,8 @@ class Candidate:
                                              "candidate.c", "-o", "candidate.i"), target.binds)
         if problem:
             return problem
+        if (folder / "candidate.i").stat().st_size > PREPROCESSED_LIMIT:
+            return f"is over {PREPROCESSED_LIMIT} bytes once its macros are expanded"
         problem = check_preprocessed((folder / "candidate.i").read_text(errors="replace"))
         if problem:
             return problem
@@ -360,7 +397,7 @@ class Candidate:
 
         shutil.copyfile(target.directory / "module.o", folder / "module.o")
         if not any(row["name"] == self.target for row in truth.symbols(folder / "module.o")):
-            raise JudgeError(f"module.o has no {self.target}")
+            raise OwnFault(f"module.o has no {self.target}")
         poison(folder / "module.o", [self.target, f"{self.target}.cold"], target.fill)
         others = [(target.directory / o, f"/original/{o}") for o in target.objects]
         return self._step(folder, "\n".join([
@@ -374,8 +411,12 @@ class Candidate:
         if target.emulator:
             limits = target.emulator.limits(self.run_limits)
             return self.reference.execute(inside, program, self.key, self.seed, self.count, limits, env)
+        binds = [(program, inside)]
+        if self.key in self.build.tapes:
+            binds.append((self.build.directory / f"tapes-{function_index(self.key)}", "/build/tapes"))
+            env = {**env, "GATE_TAPES": "/build/tapes"}
         return sandbox.run([inside, str(function_index(self.key)), str(self.seed), str(self.count)],
-                           limits=self.run_limits, read_only=[(program, inside)], env=env)
+                           limits=self.run_limits, read_only=binds, env=env)
 
     def _original(self, target, env):
         return self._execute(target, target.original, "/build/program", env).stdout.rstrip(b"\n")
@@ -387,7 +428,7 @@ class Candidate:
             return "passed", ""
         original = self._original(target, {})
         if sha256_bytes(original) != self.expected:
-            raise JudgeError(f"{self.build.directory.name}: the original program of {self.key} did not repeat itself")
+            raise OwnFault(f"{self.build.directory.name}: the original program of {self.key} did not repeat itself")
         want, have = original.split(b"\n"), got.split(b"\n")
         index = next((i for i, (a, b) in enumerate(zip(want, have)) if a != b), min(len(want), len(have)))
         if result.timed_out:

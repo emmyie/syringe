@@ -19,11 +19,20 @@ void ext_note(int32_t a, uint64_t b)
     gate_value("arg", b);
 }
 
+/* What an outside function hands back. It depends on what it is given, on how many calls there have been and on
+   the input, so that it is not the same every time the same is asked. All 32 bits take part, and one answer in
+   four is a value that code is likely to single out. */
 static uint32_t answer(uint64_t x)
 {
+    static const uint32_t singled_out[] = {0, 1, 2, 3, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fffffff,
+                                           0x80000000u, 0x80000001u, 0xfffffffeu, 0xffffffffu, 100};
+    x += gate_input_number();
     x = (x ^ (x >> 31)) * 0x7fb5d329728ea185ULL;
     x = (x ^ (x >> 27)) * 0x81dadef4bc2dd44dULL;
-    return (uint32_t)(x >> 33);
+    x ^= x >> 31;
+    if ((x & 3) == 0)
+        return singled_out[(x >> 2) % (sizeof singled_out / sizeof *singled_out)];
+    return (uint32_t)(x >> 32);
 }
 
 uint32_t ext_get(uint32_t k)

@@ -7,6 +7,7 @@
 #include "stdlib.h"
 #include "string.h"
 #include "unistd.h"
+#include "fcntl.h"
 
 static char **environment;
 
@@ -40,6 +41,15 @@ static long system_call(long number, long a, long b, long c)
 }
 
 ssize_t write(int file, const void *data, size_t length) { return system_call(64, file, (long)data, (long)length); }
+ssize_t read(int file, void *data, size_t length) { return system_call(63, file, (long)data, (long)length); }
+int close(int file) { return (int)system_call(57, file, 0, 0); }
+
+/* openat from the current folder. Only for reading: there is no mode to give. */
+int open(const char *path, int flags)
+{
+    long file = system_call(56, -100, (long)path, flags);
+    return file < 0 ? -1 : (int)file;
+}
 
 _Noreturn void _exit(int code)
 {

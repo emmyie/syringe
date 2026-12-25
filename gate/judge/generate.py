@@ -116,6 +116,8 @@ class _FunctionMaker:
         self.counters = []         # (key, type) of loop counters that are in scope
         self.local_count = 0
         self.local_pointers = []   # (key, type, targets)
+        self.written = set()       # parameters, variables and globals that a statement so far has assigned
+        self.tested = []           # those that the tests around the statement being made have already looked at
 
     def new_local(self):
         self.local_count += 1
@@ -142,8 +144,11 @@ class _FunctionMaker:
         kind = r.weighted([("bin", 30), ("shift", 8), ("div", 8), ("cmp", 10), ("logic", 3), ("un", 6),
                            ("cast", 10), ("cond", 6)])
         if kind == "bin":
-            return ("bin", t, r.choice(["+", "+", "-", "-", "*", "&", "|", "^"]), self.expr(t, depth + 1),
-                    self.expr(t, depth + 1))
+            op = r.choice(["+", "+", "-", "-", "*", "&", "|", "^"])
+            left, right = self.expr(t, depth + 1), self.expr(t, depth + 1)
+            if left == right:       # x - x and x ^ x are 0 whatever x is
+                right = self.constant(t)
+            return ("bin", t, op, left, right)
         if kind == "shift":
             return ("shift", t, r.choice(["<<", ">>"]), self.expr(t, depth + 1), self.expr(t, depth + 1))
         if kind == "div":
@@ -209,15 +214,22 @@ class _FunctionMaker:
         """What a switch decides by. It always has something of the test input in it: with constants alone, all
         cases but one would be dead code, where no mistake can show."""
         r = self.rng
-        value = self.input("u32", local_arrays=False)
+        value = self.input("u32", local_arrays=False, untouched=True)
         if r.chance(60):
             return value
         return ("bin", "u32", r.choice(["+", "^"]), value, self.constant("u32"))
 
-    def input(self, t, local_arrays=True):
-        """A value that is different from one test input to the next: a parameter, a global or an element."""
+    def input(self, t, local_arrays=True, untouched=False):
+        """A value that is different from one test input to the next: a parameter, a global or an element. With
+        untouched, a parameter or global that nothing has been assigned to yet is preferred: what is left in one
+        after "x &= 6" or "x = a < b" takes few values, and a test of it is often decided."""
         r = self.rng
         values = [p for p in self.f.params if p.kind == "val"]
+        scalars = [g for g in self.module.globals if g.kind == "scalar"]
+        if untouched:
+            known = self.written.union(*self.tested)
+            values = [p for p in values if p.key not in known] or values
+            scalars = [g for g in scalars if g.key not in known] or scalars
         # A local array holds constants: it does not count where the value has to vary.
         elements = [s for s in self.sources if local_arrays or s[0][0] in ("garr", "gptr")
                     or (s[0][0] == "name" and any(p.key == s[0][1] for p in self.f.params))]
@@ -226,7 +238,7 @@ class _FunctionMaker:
             p = r.choice(values)
             node, source = ("var", p.type, p.key), p.type
         elif kind == "global":
-            g = r.choice([g for g in self.module.globals if g.kind == "scalar"])
+            g = r.choice(scalars)
             node, source = ("glob", g.type, g.key), g.type
         else:
             node, source = self.element(elements)
@@ -237,9 +249,9 @@ class _FunctionMaker:
         r = self.rng
         t = r.choice(TYPES)
         kind = r.weighted([("compare", 40), ("bit", 25), ("few", 20), ("any", 15)])
-        # Mostly test something that comes from the inputs. A test on values computed from constants alone is
-        # decided before the program runs, and code behind it is never checked.
-        tested = (lambda: self.input(t)) if r.chance(75) else (lambda: self.expr(t, max(depth, 1) + 1))
+        # What is tested always has something of the test input in it. A test on values computed from constants
+        # alone is decided before the program runs, and code behind it is never checked.
+        tested = lambda: self.varied(t, depth)
         if kind == "bit":
             bit = ("const", "u32", 1 << r.below(5))
             return ("bin", "u32", "&", ("cast", "u32", tested()), bit)
@@ -251,8 +263,22 @@ class _FunctionMaker:
             if left != right:
                 break
             right = self.atom(t)
-        return ("cmp", "i32", r.choice(["==", "!=", "<", "<=", ">", ">="] if kind == "any" else ["<", "<=", ">", ">=", "!="]),
-                left, right)
+        op = r.choice(["==", "!=", "<", "<=", ">", ">="] if kind == "any" else ["<", "<=", ">", ">=", "!="])
+        # Nothing is below the smallest value of a type or above the largest: such a test is decided as well.
+        low = 1 << (bits(t) - 1) if signed(t) else 0
+        if right[0] == "const" and right[2] in (low, (low - 1) % (1 << bits(t))):
+            right = ("const", t, r.between(1, 20))
+        return ("cmp", "i32", op, left, right)
+
+    def varied(self, t, depth=0):
+        """A value that no constant can take the variation out of."""
+        r = self.rng
+        value = self.input(t, untouched=True)
+        if r.chance(25):
+            other = self.expr(t, max(depth, 1) + 1)
+            if other != value:
+                value = ("bin", t, r.choice(["+", "^"]), value, other)
+        return value
 
     def target(self):
         """Something to assign to: (node, type)."""
@@ -260,10 +286,12 @@ class _FunctionMaker:
         kind = r.weighted([("local", 45), ("global", 30), ("element", 25 if self.sources else 0)])
         if kind == "local" and self.scalars:
             key, t = r.choice(self.scalars)
+            self.written.add(key)
             return ("var", t, key), t
         if kind == "element":
             return self.element()
         g = r.choice([g for g in self.module.globals if g.kind == "scalar"])
+        self.written.add(g.key)
         return ("glob", g.type, g.key), g.type
 
     def pointer_to_sixteen(self, t):
@@ -284,6 +312,14 @@ class _FunctionMaker:
         groups = [(arrays, 30), (pointers, 30), (locals_, 15), (variables, 25)]
         return r.choice(r.weighted([(group, weight if group else 0) for group, weight in groups]))
 
+    def under(self, test, budget, depth, in_loop):
+        """A block that runs only as test says. A test inside it of the same value is often decided by that: in
+        "case 3" of a switch on x & 7, x & 3 is 3."""
+        self.tested.append({node[2] for node in _walk(test) if node[0] in ("var", "glob")})
+        body = self.block(budget, depth, in_loop)
+        self.tested.pop()
+        return body
+
     def block(self, budget, depth, in_loop):
         return [s for _ in range(budget) for s in [self.statement(depth, in_loop)] if s is not None]
 
@@ -298,18 +334,28 @@ class _FunctionMaker:
             ("cold", 3 if depth < 2 else 0)])
         if kind == "assign":
             node, t = self.target()
-            return ("assign", node, self.expr(t))
+            value = self.expr(t)
+            # A variable that holds a constant makes every later test of it a decided one.
+            if not any(part[0] in ("var", "glob", "elem") for part in _walk(value)):
+                value = ("bin", t, "^", value, self.input(t))
+            return ("assign", node, value)
         if kind == "compound":
             node, t = self.target()
-            return ("assign", node, ("bin", t, r.choice(["+", "-", "*", "^", "|", "&"]), node, self.expr(t, 1)))
+            # In a loop, "^" takes itself back every second time and "|" and "&" change nothing after the first:
+            # a loop that ran the wrong number of times would leave the same behind.
+            ops = ["+", "-"] if in_loop else ["+", "-", "*", "^", "|", "&"]
+            return ("assign", node, ("bin", t, r.choice(ops), node, self.expr(t, 1)))
         if kind == "if":
             condition = self.condition()
-            yes = self.block(r.between(1, 3), depth + 1, in_loop)
-            no = self.block(r.between(1, 2), depth + 1, in_loop) if r.chance(45) else []
+            yes = self.under(condition, r.between(1, 3), depth + 1, in_loop)
+            no = self.under(condition, r.between(1, 2), depth + 1, in_loop) if r.chance(45) else []
             return ("if", condition, yes, no)
         if kind in ("for", "while", "dowhile"):
             counter = self.new_local()
-            limit = ("const", "u32", r.between(1, 12)) if r.chance(50) else ("masked", "u32", self.expr("u32", 2), 15)
+            # A do-while that goes round once tests nothing, and a computed limit is easily 0 every time, as that
+            # of (x * 256) & 15 is: a limit that is not written down comes straight from the input.
+            limit = ("const", "u32", r.between(2 if kind == "dowhile" else 1, 12)) if r.chance(50) \
+                else ("masked", "u32", self.input("u32", local_arrays=False, untouched=True), 15)
             self.counters.append((counter, "u32"))
             body = self.block(r.between(1, 3), depth + 1, True)
             self.counters.pop()
@@ -325,8 +371,8 @@ class _FunctionMaker:
             cases = []
             for value in sorted(values[:r.between(3, 7)]):
                 self.f.constants.add(value)
-                cases.append((value, self.block(r.between(1, 2), depth + 1, False), r.chance(20)))
-            default = self.block(1, depth + 1, False) if r.chance(75) else []
+                cases.append((value, self.under(selector, r.between(1, 2), depth + 1, False), r.chance(20)))
+            default = self.under(selector, 1, depth + 1, False) if r.chance(75) else []
             return ("switch", selector, 7 if dense else None, cases, default)
         if kind == "call":
             callee = r.choice(callees)
@@ -387,7 +433,8 @@ class _FunctionMaker:
         value = r.below(16)
         self.f.constants.add(value)
         selector = ("masked", "u32", self.selector(), 15)
-        body = [("ext", "ext_cold", [self.expr("u32", 1)], None)] + self.block(r.between(1, 3), depth + 2, in_loop)
+        body = [("ext", "ext_cold", [self.expr("u32", 1)], None)] \
+            + self.under(selector, r.between(1, 3), depth + 2, in_loop)
         return ("cold", selector, value, body)
 
     def return_value(self):
@@ -415,7 +462,9 @@ class _FunctionMaker:
         declarations = []
         for _ in range(r.between(2, 4)):
             key, t = self.new_local(), r.choice(TYPES)
-            init = self.input(t) if r.chance(80) else self.constant(t)
+            init = self.input(t)
+            if r.chance(20):
+                init = ("bin", t, "^", init, self.constant(t))
             declarations.append(("decl", key, t, init))
             self.scalars.append((key, t))
         if r.chance(45):

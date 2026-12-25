@@ -10,7 +10,7 @@ import signal
 import subprocess
 import tempfile
 
-from .common import JudgeError
+from .common import OwnFault
 
 
 @dataclasses.dataclass
@@ -44,6 +44,7 @@ def _system_binds():
 
 
 SYSTEM_BINDS = _system_binds()
+NOTHING = ["/usr/bin/true"]
 
 
 def run(argv, *, limits, read_only=(), writable=(), cwd="/tmp", env=None):
@@ -71,7 +72,7 @@ def run(argv, *, limits, read_only=(), writable=(), cwd="/tmp", env=None):
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                        start_new_session=True, close_fds=True)
         except OSError as error:
-            raise JudgeError(f"cannot start bubblewrap: {error}") from error
+            raise OwnFault(f"cannot start bubblewrap: {error}") from error
         timed_out = False
         try:
             code = process.wait(timeout=limits.wall_s)
@@ -84,8 +85,11 @@ def run(argv, *, limits, read_only=(), writable=(), cwd="/tmp", env=None):
         out.seek(0)
         err.seek(0)
         stdout, stderr = out.read(limits.output_mb << 20), err.read(1 << 16)
-    if stderr.startswith(b"bwrap:"):
-        raise JudgeError(f"the sandbox could not be set up: {stderr.decode(errors='replace').strip()}")
+    if stderr.startswith(b"bwrap:") and (argv == NOTHING or run(NOTHING, limits=limits, read_only=read_only,
+                                                                writable=writable, cwd=cwd, env=env).code != 0):
+        # A program that is run can write the same words: only if nothing at all can be run in these walls is it
+        # the sandbox that failed.
+        raise OwnFault(f"the sandbox could not be set up: {stderr.decode(errors='replace').strip()}")
     # 128 + SIGXCPU: the CPU limit. 128 + SIGKILL after the hard limit looks the same as any other kill.
     if code == 128 + signal.SIGXCPU:
         timed_out = True
@@ -109,4 +113,4 @@ def self_test(scratch):
              "print(','.join(bad) or 'closed')\n")
     result = run(["/usr/bin/python3", "-I", "-c", probe], limits=Limits(cpu_s=10, wall_s=30, memory_mb=1024))
     if result.code != 0 or result.stdout.strip() != b"closed":
-        raise JudgeError(f"the sandbox is not closed: {result.stdout!r} {result.stderr!r}")
+        raise OwnFault(f"the sandbox is not closed: {result.stdout!r} {result.stderr!r}")

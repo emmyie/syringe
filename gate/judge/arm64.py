@@ -11,7 +11,7 @@ import pathlib
 import shutil
 import tarfile
 
-from . import build, sandbox
+from . import build, common, sandbox
 from .common import GATE_DIR, JudgeError, sha256_bytes, sha256_file
 
 TARGET = "--target=aarch64-linux-gnu"
@@ -24,7 +24,7 @@ SLOWER = 4  # how much longer an emulated program may take than a native one
 
 
 def archive_path(item):
-    return GATE_DIR / "out" / "deps" / item["sha256"][:16] / item["url"].rsplit("/", 1)[1]
+    return common.SOURCE_DIR / "out" / "deps" / item["sha256"][:16] / item["url"].rsplit("/", 1)[1]
 
 
 def pin():
@@ -87,9 +87,11 @@ class Reference:
         lines.append(build.command(clang, *LINK, *OBJECTS, "module.o", "-o", "program"))
         toolchain.must(directory, "\n".join(lines), f"building {directory.name} for ARM64")
         self.directory, self.emulator, self.program = directory, emulator, directory / "program"
+        self.tapes = {}
 
     def run_all(self, seeds, count, limits):
         """{function key: SHA-256 of its trace}, as build.run_all gives it for the x86-64 builds."""
+        build.place_tapes(self.directory, self.tapes)
         limits = self.emulator.limits(limits)
         traces = {}
         for key, seed in seeds.items():
@@ -102,5 +104,9 @@ class Reference:
         return traces
 
     def execute(self, inside, program, key, seed, count, limits, env=None):
+        binds = [*self.emulator.binds, (program, inside)]
+        if key in self.tapes:
+            binds.append((self.directory / f"tapes-{build.function_index(key)}", "/build/tapes"))
+            env = {**(env or {}), "GATE_TAPES": "/build/tapes"}
         return sandbox.run(self.emulator.argv(inside, (build.function_index(key), seed, count)), limits=limits,
-                           read_only=[*self.emulator.binds, (program, inside)], env=env)
+                           read_only=binds, env=env)

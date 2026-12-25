@@ -7,6 +7,11 @@
       exit 0 only if the last official result passed and is not out of date
   run.py bars GATE.json
       print the hash of the gate's bars, for the decisions file
+  run.py restore GATE.json
+      make the two copies of the gate's record whole again (see README.md)
+
+A run works from a private copy of this folder, made as it starts: what is changed here while it goes on is not
+what judges, and cannot pass for it by being changed back.
 """
 import sys
 
@@ -18,8 +23,22 @@ if __name__ == "__main__" and not sys.flags.isolated:
         sys.path.pop(0)
     os.execv(sys.executable, [sys.executable, "-I", "-B", os.path.abspath(__file__), *sys.argv[1:]])
 
+# A run goes on in a copy. Only modules of the standard library are used to make it.
+if __name__ == "__main__" and sys.argv[1:2] == ["run"]:
+    import os
+    import shutil
+    import tempfile
+    here = os.path.dirname(os.path.realpath(__file__))
+    folder = tempfile.mkdtemp(prefix="gate-judge-")
+    shutil.copytree(here, os.path.join(folder, "gate"), symlinks=True,
+                    ignore=lambda inside, names: {"out", "ledger"} & set(names) if inside == here else set())
+    os.execv(sys.executable, [sys.executable, "-I", "-B", os.path.join(folder, "gate", "run.py"), "--copy-of", here,
+                              *sys.argv[1:]])
+
 import argparse
+import atexit
 import pathlib
+import shutil
 import traceback
 
 if sys.version_info < (3, 12):
@@ -34,6 +53,14 @@ from judge import common, gatefile, runner  # noqa: E402
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--copy-of"]:
+        common.use_source(argv[1])
+        argv = argv[2:]
+        # Only a folder that was made above is removed again.
+        folder = pathlib.Path(__file__).resolve().parent.parent
+        if folder.name.startswith("gate-judge-"):
+            atexit.register(shutil.rmtree, folder, True)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run")
@@ -45,12 +72,16 @@ def main(argv=None):
     run.add_argument("--ledger-dir", help="not a gate result")
     run.add_argument("--decisions", help="not a gate result")
     run.add_argument("--out", help="folder for the report (default: gate/out/...)")
-    for name in ("status", "bars"):
+    for name in ("status", "bars", "restore"):
         commands.add_parser(name).add_argument("gate")
     args = parser.parse_args(argv)
     try:
         if args.command == "bars":
             print(gatefile.load(args.gate).bar_hash())
+            return 0
+        if args.command == "restore":
+            here, there = runner.restore(args.gate)
+            print(f"restored: {here} lines in the ledger, {there} lines in the copy in the Git folder")
             return 0
         if args.command == "status":
             word, why = runner.status(args.gate)

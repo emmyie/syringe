@@ -71,13 +71,14 @@ class Build:
     objects: list = None                # (address, size, name) of module globals
     hashes: dict = None
     traces: dict = None                 # function key -> SHA-256 of the original's trace
+    tapes: dict = dataclasses.field(default_factory=dict)   # function key -> inputs chosen beforehand
 
 
 def write_sources(directory, module, names, variant, seed):
     order = f"{seed}|order" if variant == "reordered" else None
     (directory / "module.c").write_text(module_source(module, names, order))
     (directory / "driver.c").write_text(driver_source(module, names, function_constants(module)))
-    for name in ("gate_rt.c", "gate_rt.h", "observers.c"):
+    for name in ("gate_rt.c", "gate_rt.h", "guide.c", "observers.c"):
         (directory / name).write_bytes((RUNTIME / name).read_bytes())
 
 
@@ -157,11 +158,40 @@ def function_index(key):
     return int(key[1:])
 
 
+# How many inputs are tried in the search for ones that reach something new.
+GUIDED_TRIES = 20000
+
+
+def guide(toolchain, build_, seeds, count, limits):
+    """Inputs that reach something new in one of the original programs: {key: tape}. It is done on the source of
+    the original and before any engine is asked, so it says nothing about an answer and gives nothing away."""
+    clang = toolchain.cc["clang"]
+    toolchain.must(build_.directory, "\n".join([
+        command(clang, "-std=gnu17", "-O0", "-w", "-fsanitize-coverage=trace-pc-guard,trace-cmp", "-c", "module.c",
+                "-o", "guided.o"),
+        command(clang, "-std=gnu17", "-O2", "-c", "guide.c", "-o", "guide.o"),
+        command(clang, "driver.o", "gate_rt.o", "observers.o", "guided.o", "guide.o", "-no-pie", "-o", "guide"),
+        *[f"GATE_GUIDE={GUIDED_TRIES} ./guide {function_index(key)} {seed} {count} > tapes-{function_index(key)}"
+          for key, seed in seeds.items()],
+        # The search runs a function far more often than a test run does: its limits are wider.
+    ]), "looking for inputs", limits=dataclasses.replace(limits, cpu_s=limits.cpu_s * 4,
+                                                         wall_s=limits.wall_s * 4 * len(seeds)))
+    return {key: (build_.directory / f"tapes-{function_index(key)}").read_bytes() for key in seeds}
+
+
+def place_tapes(directory, tapes):
+    for key, tape in tapes.items():
+        (directory / f"tapes-{function_index(key)}").write_bytes(tape)
+
+
 def run_all(toolchain, build_, program, seeds, count, limits, env=None, profile=False):
     """Run every function of a program; returns {key: SHA-256 of its trace}. A failure is the judge's fault."""
+    place_tapes(build_.directory, build_.tapes)
     lines = []
     for key, seed in seeds.items():
         prefix = f"LLVM_PROFILE_FILE=/build/{key}.profraw " if profile else ""
+        if key in build_.tapes:
+            prefix += f"GATE_TAPES=tapes-{function_index(key)} "
         lines.append(f"echo F {key}\n{prefix}./{program} {function_index(key)} {seed} {count}")
     # CPU time is limited per process; the clock runs for all the functions together.
     limits = dataclasses.replace(limits, wall_s=limits.wall_s * len(seeds))

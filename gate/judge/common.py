@@ -7,12 +7,21 @@ import re
 import shutil
 import subprocess
 
-GATE_DIR = pathlib.Path(__file__).resolve().parent.parent
+GATE_DIR = pathlib.Path(__file__).resolve().parent.parent     # the code that is running
+# The gate/ folder of the repository: its ledger, its output, and what Git knows about. It is another folder than
+# GATE_DIR when a run works from a private copy of the judge (see run.py).
+SOURCE_DIR = GATE_DIR
+NOT_JUDGE = ("out", "ledger")   # in gate/, what a run writes or fetches
 MASK64 = (1 << 64) - 1
 
 
 class JudgeError(Exception):
     """The judge itself could not do its work. A gate never passes after one."""
+
+
+class OwnFault(JudgeError):
+    """A fault of the judge or of an original program. Every other error while an answer is read, compiled, linked
+    or run is a result for that answer: an answer must not be able to stop the judge."""
 
 
 class GateInvalid(Exception):
@@ -72,16 +81,68 @@ class Rng:
             items[i], items[j] = items[j], items[i]
 
 
-def repo_root(start=GATE_DIR):
-    done = subprocess.run(["git", "-C", str(start), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+def use_source(folder):
+    global SOURCE_DIR
+    SOURCE_DIR = pathlib.Path(folder).resolve()
+
+
+def private(path):
+    """Where to read a file of the judge from: the running copy of it, if it is one of its files."""
+    path = pathlib.Path(path).resolve()
+    if path.is_relative_to(SOURCE_DIR):
+        inside = path.relative_to(SOURCE_DIR)
+        if inside.parts and inside.parts[0] not in NOT_JUDGE and (GATE_DIR / inside).is_file():
+            return GATE_DIR / inside
+    return path
+
+
+def public(path):
+    """The file of the repository that a file of the running copy stands for."""
+    path = pathlib.Path(path).resolve()
+    return SOURCE_DIR / path.relative_to(GATE_DIR) if path.is_relative_to(GATE_DIR) else path
+
+
+def git_environment():
+    """Git must answer about the files in front of it. Variables can point it at another repository, index or
+    object store, or add configuration; a user's and the machine's configuration can do the latter too; replace
+    refs and grafts make it show other contents and another history than the commits hold."""
+    kept = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    return {**kept, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_OPTIONAL_LOCKS": "0"}
+
+
+def git_run(start, *args, **more):
+    # These settings of the repository itself can hide changes too.
+    command = ["git", "-C", str(start), "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
+               "-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false", *args]
+    return subprocess.run(command, capture_output=True, text=True, errors="replace", env=git_environment(), **more)
+
+
+def repo_root(start=None):
+    done = git_run(start or SOURCE_DIR, "rev-parse", "--show-toplevel")
     return pathlib.Path(done.stdout.strip()) if done.returncode == 0 else None
 
 
 def git(root, *args):
-    done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, errors="replace")
+    done = git_run(root, *args)
     if done.returncode != 0:
         raise JudgeError(f"git {' '.join(args)} failed: {done.stderr.strip()}")
     return done.stdout
+
+
+def git_common_dir(root):
+    """The folder Git keeps to itself, the same for every worktree."""
+    return pathlib.Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
+
+
+def borrowed(root):
+    """Ways this repository can show something other than what was committed here, that cannot be switched off."""
+    found = []
+    if (git_common_dir(root) / "objects" / "info" / "alternates").exists():
+        found.append("the repository borrows objects from another folder (objects/info/alternates)")
+    if git(root, "rev-parse", "--is-shallow-repository").strip() != "false":
+        found.append("the repository is shallow: its history is not all there")
+    return found
 
 
 def repo_state(root):
@@ -95,64 +156,66 @@ def repo_state(root):
     exclude = ledger_exclusion(root)
     status = git(root, "status", "--porcelain", "--untracked-files=all", "--", ".", *exclude)
     changed = sorted(line[3:] for line in status.splitlines())
-    diff = git(root, "diff", "HEAD", "--", ".", *exclude)
+    diff = git(root, "diff", "--no-ext-diff", "--no-textconv", "HEAD", "--", ".", *exclude)
     return {"commit": commit, "dirty": bool(changed),
             "diff_sha256": sha256_bytes(diff.encode()) if changed else None, "changed": changed[:50]}
 
 
 def tracked(root, path):
     """Is the file in Git's index? A file that is not can be changed without the change showing anywhere."""
-    if root is None or not path.resolve().is_relative_to(root):
+    path = public(path)
+    if root is None or not path.is_relative_to(root):
         return False
-    done = subprocess.run(["git", "-C", str(root), "ls-files", "--error-unmatch", "--", str(path.resolve())],
-                          capture_output=True)
-    return done.returncode == 0
+    return git_run(root, "ls-files", "--error-unmatch", "--", str(path)).returncode == 0
 
 
-def differs_from_commit(root, also=()):
-    """Files of the judge, and the files named in also, whose content on disk is not what the commit holds. This
-    reads the files themselves: Git can be told to overlook a change, and it says nothing about ignored files,
-    where a planted compiled module could hide. The ledger and gate/out are not part of the judge."""
-    if root is None or not GATE_DIR.is_relative_to(root):
+def differs_from_commit(root, also=(), commit="HEAD"):
+    """Files of the judge, and the files named in also, whose content is not what the commit holds. This reads the
+    files that are running themselves: Git can be told to overlook a change, and it says nothing about ignored
+    files, where a planted compiled module could hide. The ledger and gate/out are not part of the judge."""
+    if root is None or not SOURCE_DIR.is_relative_to(root):
         return ["the judge is not in a Git repository"]
-    on_disk = set()
+    on_disk = {}    # the file of the repository -> where the content that is used lies
     for folder, folders, files in os.walk(GATE_DIR):
         folder = pathlib.Path(folder)
         if folder == GATE_DIR:
-            folders[:] = [f for f in folders if f not in ("out", "ledger")]
-        on_disk |= {folder / f for f in files}
-        on_disk |= {folder / f for f in folders if (folder / f).is_symlink()}
-    others = [pathlib.Path(p).resolve() for p in also]
-    wanted = [GATE_DIR, *[p for p in others if p.is_relative_to(root)]]
-    listing = git(root, "ls-tree", "-r", "-z", "--full-tree", "HEAD", "--", *[str(p.relative_to(root)) for p in wanted])
+            folders[:] = [f for f in folders if f not in NOT_JUDGE]
+        for name in files + [f for f in folders if (folder / f).is_symlink()]:
+            on_disk[public(folder / name)] = folder / name
+    others = [public(p) for p in also]
+    wanted = [SOURCE_DIR, *[p for p in others if p.is_relative_to(root)]]
+    listing = git(root, "ls-tree", "-r", "-z", "--full-tree", commit, "--", *[str(p.relative_to(root)) for p in wanted])
     committed = {}
     for entry in filter(None, listing.split("\0")):
         about, name = entry.split("\t", 1)
         mode, _, digest = about.split()
         path = root / name
-        if not path.is_relative_to(GATE_DIR / "ledger"):
+        if not path.is_relative_to(SOURCE_DIR / "ledger"):
             committed[path] = (mode, digest)
-    on_disk |= {p for p in others if p.is_file()}
-    wrong = sorted(on_disk ^ set(committed))
-    both = sorted(on_disk & set(committed))
-    plain = [p for p in both if not p.is_symlink() and committed[p][0] != "120000"]
+    for path in others:
+        read = private(path)
+        if read.is_file():
+            on_disk[path] = read
+    wrong = sorted(set(on_disk) ^ set(committed))
+    both = sorted(set(on_disk) & set(committed))
+    plain = [p for p in both if not on_disk[p].is_symlink() and committed[p][0] != "120000"]
     wrong += [p for p in both if p not in plain]
     if plain:
-        done = subprocess.run(["git", "-C", str(root), "hash-object", "--no-filters", "--stdin-paths"],
-                              input="".join(f"{p}\n" for p in plain), capture_output=True, text=True)
+        done = git_run(root, "hash-object", "--no-filters", "--stdin-paths",
+                       input="".join(f"{on_disk[p]}\n" for p in plain))
         if done.returncode != 0:
             raise JudgeError(f"git hash-object failed: {done.stderr.strip()}")
         wrong += [p for p, digest in zip(plain, done.stdout.split()) if digest != committed[p][1]]
     return [str(p.relative_to(root)) if p.is_relative_to(root) else str(p) for p in wrong]
 
 
-def code_identity(root):
+def code_identity(root, commit="HEAD"):
     """One hash over every committed file except the ledger: committing a result does not make it new code."""
     if root is None:
         return None
-    ledger = str((GATE_DIR / "ledger").relative_to(root)) + "/" if GATE_DIR.is_relative_to(root) else None
+    ledger = str((SOURCE_DIR / "ledger").relative_to(root)) + "/" if SOURCE_DIR.is_relative_to(root) else None
     try:
-        listing = git(root, "ls-tree", "-r", "--full-tree", "HEAD")
+        listing = git(root, "ls-tree", "-r", "--full-tree", commit)
     except JudgeError:
         return None
     kept = [line for line in listing.splitlines() if not (ledger and line.split("\t", 1)[1].startswith(ledger))]
@@ -160,7 +223,7 @@ def code_identity(root):
 
 
 def ledger_exclusion(root):
-    ledger = GATE_DIR / "ledger"
+    ledger = SOURCE_DIR / "ledger"
     return [f":(exclude){ledger.relative_to(root)}"] if ledger.is_relative_to(root) else []
 
 

@@ -120,12 +120,20 @@ class _Types:
         self.by_offset = by_offset
 
     def of(self, die, depth=0):
-        ref = die["attrs"].get("DW_AT_type")
-        if ref is None:
-            return "void", 0
-        entry = self.by_offset.get(int(ref.strip("<>"), 16))
-        if entry is None or depth > 40:
-            raise JudgeError("debug info refers to a type that is not there")
+        # Names for a type and qualifiers are followed to the end: there is no limit on how many a source stacks.
+        seen = set()
+        while True:
+            ref = die["attrs"].get("DW_AT_type")
+            if ref is None:
+                return "void", 0
+            entry = self.by_offset.get(int(ref.strip("<>"), 16))
+            if entry is None or depth > 40 or entry["offset"] in seen:
+                raise JudgeError("debug info refers to a type that is not there")
+            if entry["tag"] not in ("DW_TAG_typedef", "DW_TAG_const_type", "DW_TAG_volatile_type",
+                                    "DW_TAG_restrict_type"):
+                break
+            seen.add(entry["offset"])
+            die = entry
         tag, attrs = entry["tag"], entry["attrs"]
         size = _number(attrs["DW_AT_byte_size"]) if "DW_AT_byte_size" in attrs else 0
         if tag == "DW_TAG_base_type":
@@ -135,8 +143,6 @@ class _Types:
         if tag == "DW_TAG_pointer_type":
             inner = self.of(entry, depth + 1)[0] if depth < 8 else "..."
             return f"ptr({inner})", size or 8
-        if tag in ("DW_TAG_typedef", "DW_TAG_const_type", "DW_TAG_volatile_type", "DW_TAG_restrict_type"):
-            return self.of(entry, depth + 1)
         if tag == "DW_TAG_array_type":
             inner, inner_size = self.of(entry, depth + 1)
             count = 1

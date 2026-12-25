@@ -127,6 +127,9 @@ int main(int argc, char **argv)
         return 2;
     gate_register();
     gate_options();
+    gate_load(count);
+    if (gate_guide && getenv("GATE_GUIDE"))
+        return gate_guide(gate_cases[function], seed, strtoull(getenv("GATE_GUIDE"), 0, 10));
     for (uint64_t i = 0; i < count; i++) {{
         gate_case_begin(i, wanted && strtoull(wanted, 0, 10) == i);
         gate_seed(seed + i * 0x2545F4914F6CDD1DULL);

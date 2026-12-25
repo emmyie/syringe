@@ -2,6 +2,7 @@
 
     python3 broken_judge.py NAME ARGUMENTS-OF-run.py...
 """
+import atexit
 import pathlib
 import shutil
 import sys
@@ -24,6 +25,7 @@ def replace_once(text, old, new):
 
 def patch_runtime(name, old, new):
     folder = pathlib.Path(tempfile.mkdtemp(prefix="gate-broken-"))
+    atexit.register(shutil.rmtree, folder, True)
     shutil.copytree(build.RUNTIME, folder, dirs_exist_ok=True)
     (folder / name).write_text(replace_once((folder / name).read_text(), old, new))
     build.RUNTIME = folder
@@ -71,7 +73,7 @@ def deaf_to_calls():
 
 def dull_inputs():
     """Every input is zero."""
-    patch_runtime("gate_rt.c", "    return value & mask;", "    return value & mask & 0;")
+    patch_runtime("gate_rt.c", "value = drawn_value(value & mask) & mask;", "value = drawn_value(value & mask) & 0;")
 
 
 def undefined_originals():

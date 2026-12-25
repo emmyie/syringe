@@ -1,5 +1,6 @@
 """Run a gate: build the input set, ask the engine, judge every case, try the planted faults, and decide."""
 import concurrent.futures
+import contextlib
 import dataclasses
 import datetime
 import json
@@ -9,7 +10,7 @@ import secrets
 import tempfile
 
 from . import adapter, arm64, build, common, compare, ledger, sandbox, score
-from .common import GATE_DIR, GateInvalid, JudgeError, Rng
+from .common import GateInvalid, JudgeError, Rng
 from .generate import CERTAIN_FAULTS, EXTERNS, Names, certain_fault, function_source, generate, subtle_faults
 from .gatefile import load
 
@@ -18,6 +19,7 @@ MAX_JOBS = 4
 CANNOT_DETECT = [
     "A difference that no tried input shows. Inputs are a finite sample; branch coverage and the share of "
     "one-token changes noticed are measured, and both are below 100%.",
+    "A parameter declared wider than it was, up to int, in a program that Clang built: the binary does not differ.",
     "Differences in things that are not recorded: reads of memory, writes outside globals and pointer buffers "
     "and their guard zones that do not happen to crash, timing, stack use, processor flags, errno.",
     "How an engine reached its answer. An engine that rebuilt the original source by cheating inside the "
@@ -66,7 +68,7 @@ class Options:
 class Inputs:
     """The programs of one gate run. They exist before the engine is asked anything."""
 
-    def __init__(self, gate, seed, toolchain, work, pool, log):
+    def __init__(self, gate, seed, toolchain, work, pool, log, emulator=None):
         self.gate, self.toolchain, self.work, self.pool = gate, toolchain, work, pool
         data, limits = gate.data, gate.data["limits"]
         self.count = data["input"]["inputs_per_function"]
@@ -95,16 +97,28 @@ class Inputs:
 
         def make(job):
             program, module_id, compiler, opt, variant, module_seed = job
-            made = build.build(toolchain, work / "programs" / program, self.modules[module_id], compiler, opt, variant,
-                               module_seed)
-            made.traces = build.run_all(toolchain, made, "program", self.input_seeds[module_id], self.count,
-                                        self.run_limits)
-            return program, made
+            return program, build.build(toolchain, work / "programs" / program, self.modules[module_id], compiler,
+                                        opt, variant, module_seed)
 
         self.builds = dict(pool.map(make, jobs))
 
+        # Some inputs are chosen beforehand, from one build of the original: the same for every build.
+        def search(module_id):
+            made = next(b for p, b in self.builds.items() if self.module_of[p] == module_id)
+            return module_id, build.guide(toolchain, made, self.input_seeds[module_id], self.count, self.run_limits)
+
+        self.tapes = dict(pool.map(search, self.modules))
+
+        def trace(program):
+            made, module_id = self.builds[program], self.module_of[program]
+            made.tapes = self.tapes[module_id]
+            made.traces = build.run_all(toolchain, made, "program", self.input_seeds[module_id], self.count,
+                                        self.run_limits)
+
+        list(pool.map(trace, self.builds))
+
         # The same modules for the second processor. Variants differ there only if the names do.
-        emulator = arm64.Emulator(work)
+        emulator = emulator or arm64.Emulator(work)
         wanted = {self._reference_key(made, self.module_of[program]) for program, made in self.builds.items()}
 
         def make_reference(key):
@@ -113,6 +127,7 @@ class Inputs:
                         if self._reference_key(b, self.module_of[p]) == key)
             directory = work / "arm64" / module_id / ("renamed" if renamed else "plain")
             reference = arm64.Reference(toolchain, emulator, directory, self.modules[module_id], made.names)
+            reference.tapes = self.tapes[module_id]
             traces = reference.run_all(self.input_seeds[module_id], self.count, self.run_limits)
             return key, (reference, traces)
 
@@ -341,33 +356,68 @@ def plant(inputs, excluded, seed, root, work, options):
 
 # -- the run ---------------------------------------------------------------------------------------------------
 
+def where_recorded(gate_id, root, ledger_dir=None):
+    """(the ledger file of a gate, its second copy or None)."""
+    path = pathlib.Path(ledger_dir or common.SOURCE_DIR / "ledger").resolve() / f"{gate_id}.jsonl"
+    return path, None if ledger_dir or root is None else ledger.second_copy(root, gate_id)
+
+
+def lost_lines(gate_path, path, root, copy):
+    """What to say when the two copies of a ledger do not agree, or None."""
+    if copy is None:
+        return None
+    here, there = ledger.mismatch(path, root, copy)
+    if not (here or there):
+        return None
+    shown = common.public(gate_path)
+    shown = shown.relative_to(root) if shown.is_relative_to(root) else shown
+    return (f"the record is incomplete: {len(here)} lines are only in the copy in the Git folder "
+            f"(stash, checkout and clean remove uncommitted lines) and {len(there)} only in {path.name}; "
+            f"restore them with: python3 gate/run.py restore {shown}")
+
+
+def restore(gate_path):
+    gate = load(common.private(gate_path))
+    root = common.repo_root()
+    path, copy = where_recorded(gate.id, root)
+    if copy is None:
+        raise GateInvalid("the judge is not in a Git repository")
+    with ledger.only_run(copy):
+        return ledger.restore(path, root, copy)
+
+
 def run_gate(gate_path, engine_path, options):
+    gate = load(common.private(gate_path))
+    root = common.repo_root()
+    path, copy = where_recorded(gate.id, root, options.ledger_dir)
+    with ledger.only_run(copy) if copy else contextlib.nullcontext():
+        return _run_gate(gate, root, path, copy, engine_path, options)
+
+
+def _run_gate(gate, root, ledger_path, copy, engine_path, options):
     started = datetime.datetime.now(datetime.timezone.utc)
-    gate = load(gate_path)
     jobs = max(1, min(options.jobs, MAX_JOBS))
     options = dataclasses.replace(options, jobs=jobs)
     log = options.log
-    root = common.repo_root()
     state = common.repo_state(root)
-    if state["commit"] is None and options.seed is None:
+    commit = state["commit"]
+    if commit is None and options.seed is None:
         raise GateInvalid("there is no commit to take the seed from")
-    # Drawn now and written down before any program is made: the programs of a run cannot be known beforehand,
-    # and a run cannot be tried out quietly first.
-    run_id = secrets.token_hex(16)
-    seed = options.seed if options.seed is not None else f"{state['commit']}|{run_id}"
-    decisions_path = pathlib.Path(options.decisions) if options.decisions else \
-        (root or GATE_DIR) / gate.data["decisions"]
+    decisions_path = common.private(options.decisions or (root or common.SOURCE_DIR) / gate.data["decisions"])
 
     reasons, unofficial = [], []
     for given, what in ((options.seed, "the seed was chosen by hand"), (options.ledger_dir, "another ledger was used"),
                         (options.decisions, "another decisions file was used")):
         if given is not None:
             unofficial.append(what)
-    for path, what in ((gate.path, "the gate file"), (decisions_path, "the decisions file")):
-        if not common.tracked(root, path):
+    # A run that is called from a program of one's own reads the judge where it lies, while it can still change.
+    if common.GATE_DIR == common.SOURCE_DIR:
+        unofficial.append("the judge did not work from a private copy of itself: start it with gate/run.py")
+    for file, what in ((gate.path, "the gate file"), (decisions_path, "the decisions file")):
+        if not common.tracked(root, file):
             unofficial.append(f"{what} is not tracked by Git")
     differing = common.differs_from_commit(root, [gate.path, decisions_path] if decisions_path.is_file()
-                                           else [gate.path])
+                                           else [gate.path], commit or "HEAD")
     if differing:
         state["dirty"] = True
         state["changed"] = sorted(set(state["changed"]) | set(differing))[:50]
@@ -376,6 +426,12 @@ def run_gate(gate_path, engine_path, options):
         unofficial.append("files differ from the commit")
         if not options.allow_dirty:
             reasons.append(score.reason("dirty_tree", f"files differ from the commit: {state['changed'][:5]}"))
+    if root is not None:
+        unofficial += common.borrowed(root)
+    lost = lost_lines(gate.path, ledger_path, root, copy)
+    if lost:
+        unofficial.append(lost)
+        log(lost)
 
     clang = common.find_clang(root)
     tools = common.tool_versions(root, clang)
@@ -383,9 +439,8 @@ def run_gate(gate_path, engine_path, options):
     for problem in common.installed_problems(root, pinned) if root else []:
         reasons.append(score.reason("tools_out_of_date", problem))
 
-    ledger_path = pathlib.Path(options.ledger_dir or GATE_DIR / "ledger") / f"{gate.id}.jsonl"
     bar_hash = gate.bar_hash()
-    entries = ledger.history(ledger_path, root)
+    entries = ledger.history(ledger_path, root, copy)
     changes = ledger.decisions(decisions_path)
     before = ledger.bar_change(gate.id, bar_hash, entries, changes)
     if before:
@@ -396,15 +451,34 @@ def run_gate(gate_path, engine_path, options):
         reasons.append(score.reason(
             "undeclared_gate", f"nobody has decided on these bars: {decisions_path.name} has no line "
                                f"\"new-gate: {gate.id} {bar_hash} REASON\" and no change that leads to them"))
-    record = {"gate": gate.id, "bar_hash": bar_hash, "commit": state["commit"], "pins": pinned, "tools": tools,
-              "code": common.code_identity(root), "judge": common.judge_hash(),
+    record = {"gate": gate.id, "bar_hash": bar_hash, "commit": commit, "pins": pinned, "tools": tools,
+              "code": common.code_identity(root, commit or "HEAD"), "judge": common.judge_hash(),
               "time": started.isoformat(timespec="seconds")}
+
+    # A run that was stopped is made up for under the same salt, and with the same seed if the code is the same.
+    attempts = [] if unofficial or copy is None else ledger.open_attempts(gate.id, entries)
+    twice = ledger.stopped_twice(attempts, entries)
+    if twice:
+        ledger.append(ledger_path, twice, copy)
+        entries, attempts = ledger.history(ledger_path, root, copy), []
+        log(f"two runs with the same salt stopped while {twice['at']}: recorded as a failure")
+
     failed = ledger.failed_before(gate.id, entries, record["code"], bar_hash, record["judge"])
     if failed:
         reasons.append(score.reason("failed_before", f"this code already failed this gate ({failed.get('time')}: "
                                     f"{', '.join(failed['reasons'])}); a later run that passes is not a pass"))
     runs, failures, unfinished = ledger.tally(gate.id, entries)
     log(f"on record for {gate.id}: {runs} runs, {failures} failed, {unfinished} unfinished")
+
+    # Drawn now and written down before any program is made: the programs of a run cannot be known beforehand,
+    # and a run cannot be tried out quietly first.
+    run_id = secrets.token_hex(16)
+    salt = attempts[-1]["salt"] if attempts else run_id
+    seed = options.seed if options.seed is not None else f"{commit}|{run_id}"
+    if attempts:
+        # Only the same code gets the same programs. The ledger gives them away, and other code could be fitted to them.
+        seed = next((a["seed"] for a in reversed(attempts) if a.get("code") == record["code"]), seed)
+        log("an earlier run was stopped before it had a result: this one makes up for it")
 
     with tempfile.TemporaryDirectory(prefix="gate-work-") as temporary, \
             concurrent.futures.ThreadPoolExecutor(jobs) as pool:
@@ -414,10 +488,18 @@ def run_gate(gate_path, engine_path, options):
         engine = adapter.load_engine(engine_path, root, work)
         identity = engine.identity()
         toolchain = build.Toolchain(clang)
-        ledger.append(ledger_path, {**record, "stage": "started", "run": run_id, "seed": seed})
-        inputs = Inputs(gate, seed, toolchain, work, pool, log)
+        emulator = arm64.Emulator(work)
+
+        def reached(stage):
+            ledger.append(ledger_path, {"gate": gate.id, "bar_hash": bar_hash, "time": record["time"],
+                                        "stage": "reached", "run": run_id, "at": stage}, copy)
+
+        ledger.append(ledger_path, {**record, "stage": "started", "run": run_id, "salt": salt, "seed": seed,
+                                    "official": not unofficial}, copy)
+        inputs = Inputs(gate, seed, toolchain, work, pool, log, emulator)
         excluded = {c.id: gate.excluded(c.id) for c in inputs.cases if gate.excluded(c.id)}
 
+        reached("proving")
         log("proving the originals: agreement between builds, sanitizers, branch coverage")
         faults, coverage = inputs.prove_originals()
         reasons += [score.reason("originals_disagree", fault) for fault in faults]
@@ -425,9 +507,11 @@ def run_gate(gate_path, engine_path, options):
             reasons.append(score.reason("low_input_coverage", f"the inputs reach {coverage['share']:.3f} of the "
                                         f"branches, below {gate.data['min_branch_coverage']}"))
 
+        reached("first run")
         log("asking the engine (first run)")
         first = inputs.ask(engine, False, jobs, 1, excluded)
         outcomes = inputs.judge(first, excluded)
+        reached("second run")
         log("asking the engine (second run)")
         parallel = max(1, jobs // 2)
         second = inputs.ask(engine, True, parallel, max(1, jobs // parallel), excluded)
@@ -445,6 +529,7 @@ def run_gate(gate_path, engine_path, options):
         groups, totals, variants, scored = evaluate(gate, inputs.cases, outcomes)
         reasons += scored
 
+        reached("planting")
         log("planting faults")
         planted = plant(inputs, excluded, seed, root, work, options)
         for fault in planted:
@@ -479,7 +564,7 @@ def run_gate(gate_path, engine_path, options):
     if gate.data["detail"] == "full":
         report["cases"] = cases
     out = pathlib.Path(options.out) if options.out else \
-        GATE_DIR / "out" / f"{gate.id}-{started.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}"
+        common.SOURCE_DIR / "out" / f"{gate.id}-{started.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}"
     out.mkdir(parents=True, exist_ok=True)
     text = json.dumps(report, indent=1, sort_keys=True)
     (out / "report.json").write_text(text + "\n")
@@ -489,10 +574,10 @@ def run_gate(gate_path, engine_path, options):
         folder.mkdir(exist_ok=True)
         for case, answer in answers.items():
             (folder / (case.replace("/", "_") + ".c")).write_text(answer["code"])
-    ledger.append(ledger_path, {**record, "stage": "result", "run": run_id, "verdict": verdict,
+    ledger.append(ledger_path, {**record, "stage": "result", "run": run_id, "salt": salt, "verdict": verdict,
                                 "official": not unofficial,
                                 "reasons": sorted({r["code"] for r in reasons}),
-                                "report_sha256": common.sha256_bytes((text + "\n").encode())})
+                                "report_sha256": common.sha256_bytes((text + "\n").encode())}, copy)
     report["out"] = str(out)
     return report
 
@@ -524,13 +609,22 @@ def summary(report):
 
 def status(gate_path, ledger_dir=None):
     """What the last recorded result of a gate is worth now: (word, reasons)."""
-    gate = load(gate_path)
+    gate = load(common.private(gate_path))
     root = common.repo_root()
-    path = pathlib.Path(ledger_dir or GATE_DIR / "ledger") / f"{gate.id}.jsonl"
-    history = ledger.history(path, root)
+    path, copy = where_recorded(gate.id, root, ledger_dir)
+    history = ledger.history(path, root, copy)
+    lost = lost_lines(gate.path, path, root, copy)
+    attempts = ledger.open_attempts(gate.id, history) if copy else []
+    if attempts and ledger.going_on(copy):
+        attempts = attempts[:-1]
+    twice = ledger.stopped_twice(attempts, history)
+    if twice:       # not yet written down: the next run does that
+        history = sorted([*history, twice], key=lambda e: str(e.get("time", "")))
     runs, failures, unfinished = ledger.tally(gate.id, history)
     record = [f"on record: {runs} runs, {failures} failed, {unfinished} unfinished"]
     entries = [e for e in history if e["gate"] == gate.id and e.get("stage") == "result"]
+    if lost:
+        return "not a gate result", [lost, *record]
     if not entries:
         return "no result", record
     last = entries[-1]
