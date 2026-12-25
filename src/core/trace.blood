@@ -1,0 +1,360 @@
+namespace core
+
+// Run a function and write down what the outside world can see of it, so that two versions of it can be compared:
+// before and after a pass, or lifted and in SSA form.
+//
+//   let c = core.compare(before, after, core.x86_64(), 200, seed)
+//   assert c.difference == ""          and see that c.compared is not small
+//
+// What can be seen: every call with its arguments, every intrinsic with its operands, how the run ends (the result,
+// a fault, a stop), and at each of these moments the memory that is not the function's own frame. Memory of the frame
+// is seen only where a call is handed the address of a slot: the sixteen bytes there, up to the end of the slot,
+// as far as something has been written to them.
+//
+// The callees are made up: each call gives up every register it does not preserve, returns something that depends on
+// the input and on the number of the call, writes where it was handed a slot's address, and writes a few bytes into
+// RANDOM_DATA. Nothing in the outcome depends on op numbers or on how many operations ran.
+
+/// What a run must know beyond the function: who is called with what, what comes back and which parts of the frame
+/// are variables. A function in stage Ssa says all of this itself; for the same function in stage Machine take the
+/// Observer of its Ssa form.
+pub struct Observer {
+    params: Vec<Carrier>
+    result: Option<Carrier>
+    /// What each callee takes, for calls that do not say. For a variadic function list the extra arguments too.
+    calls: Vec<(Callee, Signature)>
+    slots: Vec<Slot>
+    /// Leave the arguments beyond the signature out. Code in stage Machine does not say where they are.
+    fixed_only: bool = false
+}
+
+pub fn Observer.of(f: Func) -> Observer {
+    let out = Observer { params: [], result: .None, calls: [], slots: f.slots.clone() }
+    if f.signature is .Some(s) {
+        out.params = s.params.clone()
+        out.result = s.result
+    }
+    for c in f.calls {
+        if c.signature is .Some(s) { out.calls.push((c.to, s.clone())) }
+    }
+    out
+}
+
+fn Observer.signature_of(who: Observer, to: Callee) -> Option<Signature> {
+    for c in who.calls { if c.0 == to { return .Some(c.1.clone()) } }
+    .None
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// target is the address for a callee that is a value, else 0. reached holds what lies at the address of a slot
+    /// that is among the arguments; None where nothing has been written.
+    Call { to: Callee, target: u64, args: Vec<Bits>, reached: Vec<Option<u8>>, memory: Vec<(Addr, u8)> }
+    Intrinsic { name: str, args: Vec<Bits>, memory: Vec<(Addr, u8)> }
+    Returned { value: Option<Bits>, memory: Vec<(Addr, u8)> }
+    Stopped { memory: Vec<(Addr, u8)> }
+    Jumped { to: u64, memory: Vec<(Addr, u8)> }
+    Fault { fault: Fault, memory: Vec<(Addr, u8)> }
+    OutOfFuel
+    NotSupported { why: str }
+}
+
+@derive(Eq, Show)
+pub struct Trace { events: Vec<Event> }
+
+/// The bytes that changed and are not in the function's own frame.
+fn outside_memory(m: Machine) -> Vec<(Addr, u8)> {
+    let sp = m.entry_stack()
+    let out: Vec<(Addr, u8)> = []
+    for c in m.changes() {
+        let own = c.0.space == MEMORY && c.0.offset >= sp - FRAME_BELOW && c.0.offset < sp + FRAME_ABOVE
+        if !own { out.push(c) }
+    }
+    out
+}
+
+/// A value as a program is likely to be given: an edge, a small number, anything, or (for 64 bits) a place in RANDOM_DATA.
+fn input_value(input: u64, k: u64, bits: u16) -> u64 {
+    let r = noise(input, k, 0x696e_7075)
+    let pick = noise(input, k, 1) % 16
+    let top = 1u64 << ((std.num.max(bits.to_u64(), 1) - 1) & 63)
+    let v = if pick == 0 { 0 }
+    else if pick == 1 { 1 }
+    else if pick == 2 { u64.MAX }
+    else if pick == 3 { top }
+    else if pick == 4 { top - 1 }
+    else if pick == 5 { r % 8 }
+    else if pick == 6 { 0u64.wrapping_sub(r % 8) }
+    else if pick == 7 { r % 100 }
+    else if pick < 12 && bits == 64 { RANDOM_DATA + (r % 0x200) * 8 }
+    else { r }
+    v & low_mask(bits)
+}
+
+/// Registers and arguments as a caller leaves them. What is above an argument's width belongs to the input too: a
+/// function that reads it gets the same in every version of it.
+fn set_inputs(mut m: Machine, arch: Arch, who: Observer, input: u64) {
+    let k: u64 = 0
+    for r in arch.registers {
+        let general = r.loc.bits == 64 && r.loc != arch.stack
+        let vector = r.loc.bits == 128 && r.loc.offset >= 256 && r.loc.offset < 256 + 64 * 16
+        if general || vector {
+            k += 1
+            let value = Bits.from_words([input_value(input, k, 64), noise(input, k, 2)], r.loc.bits)
+            m.set_register(r.loc, value)
+        }
+    }
+    // The direction flag is clear at every call, by every convention of this processor.
+    if arch.register("df") is .Some(df) { m.set_register(df, Bits.zero(1)) }
+    for i in 0..who.params.len() {
+        let bits = who.params[i].bits
+        let high = noise(input, i, 3) & (low_mask(bits) ^ u64.MAX)
+        let value = Bits.from_u64(input_value(input, 1000 + i, bits) | high, 64)
+        match who.params[i].place {
+            .Register { loc } => m.set_register(loc, value.resize(loc.bits)),
+            .Stack { offset } => { let _ = m.write(Addr.at(m.entry_stack() + offset.to_u64()), value) },
+        }
+    }
+}
+
+/// Where an argument of a call in stage Machine lies at the moment of the call.
+fn read_argument(m: Machine, c: Carrier) -> Bits {
+    match c.place {
+        .Register { loc } => m.register(loc).resize(c.bits),
+        .Stack { offset } => {
+            let callee = m.register(m.stack).low().wrapping_sub(m.call_pushes)
+            match m.read(Addr.at(callee.wrapping_add(offset.to_u64())), (c.bits.to_u64() + 7) / 8) {
+                .Some(v) => v.resize(c.bits),
+                .None => Bits.zero(c.bits),
+            }
+        },
+    }
+}
+
+/// How many bytes from address on belong to a slot, at most most.
+fn slot_bytes(m: Machine, who: Observer, address: u64, most: u64) -> u64 {
+    for s in who.slots {
+        let start = m.entry_stack().wrapping_add(s.offset.to_u64())
+        if address >= start && address - start < s.size { return std.num.min(s.size - (address - start), most) }
+    }
+    0
+}
+
+struct Run {
+    pointer_bits: u16
+    input: u64
+    calls: u64 = 0
+    events: Vec<Event>
+}
+
+/// Something that another part of the program writes: a few bytes of RANDOM_DATA.
+fn write_somewhere(mut m: Machine, input: u64, n: u64) {
+    let at = RANDOM_DATA + (noise(input, n, 4) % 0x100) * 4
+    let _ = m.write(Addr.at(at), Bits.from_u64(noise(input, n, 5), 32))
+}
+
+fn take_call(mut r: Run, mut m: Machine, f: Func, who: Observer, stop: Stop) {
+    let .Call { index, target, args, .. } = stop else { return }
+    let k = index.to_u64()
+    let to = f.calls[k].to
+    let signature: Option<Signature> = match f.calls[k].signature {
+        .Some(s) => .Some(s.clone()),
+        .None => who.signature_of(to),
+    }
+    let given: Vec<Bits> = []
+    if f.stage is .Ssa {
+        given = args.clone()
+    } else if signature is .Some(s) {
+        for i in 0..s.params.len() { given.push(read_argument(m, s.params[i])) }
+    }
+    if who.fixed_only {
+        if signature is .Some(s) { given.truncate(s.params.len()) }
+    }
+    let reached: Vec<Option<u8>> = []
+    let slots: Vec<(u64, u64)> = []
+    for a in given {
+        if a.width != r.pointer_bits { continue }
+        let count = slot_bytes(m, who, a.low(), 16)
+        if count == 0 { continue }
+        slots.push((a.low(), count))
+        for i in 0..count {
+            let at = Addr.at(a.low() + i)
+            let byte: Option<u8> = match m.read(at, 1) {
+                .Some(v) => if m.written(at) { .Some(v.low().to_u8()) } else { .None },
+                .None => .None,
+            }
+            reached.push(byte)
+        }
+    }
+    let value: u64 = target ?? 0
+    r.events.push(.Call { to, target: value, args: given, reached, memory: outside_memory(m) })
+
+    r.calls += 1
+    m.clobber(f.calls[k].preserved)
+    if signature is .Some(s) {
+        if s.result is .Some(c) {
+            if c.place is .Register { loc } {
+                // The whole of the register that holds the result, so that reading more of it is no accident.
+                let whole = Loc { offset: loc.offset, bits: std.num.max(loc.bits, 64) }
+                m.set_register(whole, Bits.from_u64(noise(r.input, r.calls, 6), 64))
+            }
+        }
+    }
+    for i in 0..slots.len() {
+        let count = std.num.min(slots[i].1, 8)
+        let value = Bits.from_u64(noise(r.input, r.calls, 7 + i), (8 * count).to_u16())
+        let _ = m.write(Addr.at(slots[i].0), value)
+    }
+    write_somewhere(mut m, r.input, r.calls)
+}
+
+fn take_intrinsic(mut r: Run, mut m: Machine, f: Func, stop: Stop) {
+    let .Intrinsic { index, args, .. } = stop else { return }
+    let k = index.to_u64()
+    let given: Vec<Bits> = []
+    if f.stage is .Ssa {
+        given = args.clone()
+    } else {
+        for l in f.intrinsics[k].reads { given.push(m.register(l)) }
+    }
+    r.events.push(.Intrinsic { name: f.intrinsics[k].name.clone(), args: given, memory: outside_memory(m) })
+    r.calls += 1
+    for i in 0..f.intrinsics[k].writes.len() {
+        let loc = f.intrinsics[k].writes[i]
+        let words = [noise(r.input, r.calls, 100 + i), noise(r.input, r.calls, 200 + i)]
+        m.set_register(loc, Bits.from_words(words, loc.bits))
+    }
+    if f.intrinsics[k].writes_memory { write_somewhere(mut m, r.input, r.calls) }
+}
+
+/// Run f, which m was made for, on the input with that number. undefined seeds what nobody has said; fuel bounds the
+/// number of operations.
+pub fn trace(mut m: Machine, f: Func, arch: Arch, who: Observer, input: u64, undefined: u64, fuel: u64) -> Trace {
+    // Mapped already if the machine has run before.
+    let _ = m.map(MEMORY, RANDOM_DATA, RANDOM_DATA_SIZE, true, .Input)
+    let _ = m.map(MEMORY, RANDOM_CONSTANTS, RANDOM_DATA_SIZE, false, .Input)
+    m.set_input(input)
+    m.reset(undefined)
+    set_inputs(mut m, arch, who, input)
+    let result = who.result
+    let r = Run { pointer_bits: arch.pointer_bits, input, events: [] }
+    let start = m.steps()
+    while true {
+        let used = m.steps() - start
+        if used >= fuel {
+            r.events.push(.OutOfFuel)
+            break
+        }
+        let stop = m.step_until(f, fuel - used)
+        if stop is .Call { .. } {
+            take_call(mut r, mut m, f, who, stop)
+            continue
+        }
+        if stop is .Intrinsic { .. } {
+            take_intrinsic(mut r, mut m, f, stop)
+            continue
+        }
+        r.events.push(last_event(m, f, result, stop))
+        break
+    }
+    let Run { events, .. } = move r
+    Trace { events }
+}
+
+fn last_event(m: Machine, f: Func, result: Option<Carrier>, stop: Stop) -> Event {
+    let memory = outside_memory(m)
+    match stop {
+        .Returned { value } => {
+            let given: Option<Bits> = if f.stage is .Machine {
+                match result { .Some(c) => .Some(read_argument(m, c)), .None => .None }
+            } else {
+                value
+            }
+            .Returned { value: given, memory }
+        },
+        .Stopped { .. } => .Stopped { memory },
+        .Jumped { to, .. } => .Jumped { to, memory },
+        .Fault { fault, .. } => .Fault { fault, memory },
+        .NotSupported { why } => .NotSupported { why: why.clone() },
+        .OutOfFuel | .Call { .. } | .Intrinsic { .. } => .OutOfFuel,
+    }
+}
+
+/// What core.compare found.
+pub struct Comparison {
+    /// The inputs on which both versions were seen to do the same.
+    compared: u64
+    /// Inputs that say nothing: the first version ran out of fuel, or what it does depends on what nobody has said.
+    skipped: u64
+    /// Empty if no difference was found. Otherwise the input and the first event that differs.
+    difference: str
+}
+
+fn ran_out(t: Trace) -> bool {
+    !t.events.is_empty() && t.events[t.events.len() - 1] == .OutOfFuel
+}
+
+/// now does everything that seen does. Where nothing had been written to what a callee is handed, anything may be
+/// there.
+fn does_as(seen: Event, now: Event) -> bool {
+    let .Call { to, target, args, reached, memory } = seen else { return seen == now }
+    let .Call { to: to2, target: target2, args: args2, reached: reached2, memory: memory2 } = now else {
+        return false
+    }
+    if to != to2 || target != target2 || args != args2 || memory != memory2 || reached.len() != reached2.len() {
+        return false
+    }
+    for i in 0..reached.len() {
+        if reached[i] != .None && reached[i] != reached2[i] { return false }
+    }
+    true
+}
+
+fn follows(seen: Trace, now: Trace) -> bool {
+    if seen.events.len() != now.events.len() { return false }
+    for i in 0..seen.events.len() {
+        if !does_as(seen.events[i], now.events[i]) { return false }
+    }
+    true
+}
+
+fn first_difference(a: Trace, b: Trace) -> str {
+    for i in 0..std.num.max(a.events.len(), b.events.len()) {
+        let x = if i < a.events.len() { "${a.events[i]}" } else { "nothing" }
+        let y = if i < b.events.len() { "${b.events[i]}" } else { "nothing" }
+        let same = i < a.events.len() && i < b.events.len() && does_as(a.events[i], b.events[i])
+        if !same { return "event $i: before $x, after $y" }
+    }
+    "the traces differ"
+}
+
+/// Run both on many inputs and compare what can be seen. before and after are versions of one function; at most one
+/// of them is in stage Machine, and then the arguments of variadic calls beyond the signature are not compared. seed
+/// chooses the inputs.
+pub fn compare(before: Func, after: Func, arch: Arch, inputs: u64, seed: u64) -> Comparison {
+    let who = if before.stage is .Ssa { Observer.of(before) } else { Observer.of(after) }
+    who.fixed_only = before.stage is .Machine || after.stage is .Machine
+    let first = Machine.new(before, arch)
+    let second = Machine.new(after, arch)
+    let out = Comparison { compared: 0, skipped: 0, difference: "" }
+    let fuel: u64 = 20000
+    for n in 0..inputs {
+        let input = noise(seed, n, 8)
+        let seen = trace(mut first, before, arch, who, input, 1, fuel)
+        let again = trace(mut first, before, arch, who, input, 2, fuel)
+        if ran_out(seen) || seen != again {
+            out.skipped += 1
+            continue
+        }
+        // Twice, so that a version that has come to depend on something undefined is noticed.
+        for undefined in [1u64, 2] {
+            let now = trace(mut second, after, arch, who, input, undefined, 4 * fuel)
+            if !follows(seen, now) {
+                out.difference = "input $n of seed $seed: ${first_difference(seen, now)}"
+                return out
+            }
+        }
+        out.compared += 1
+    }
+    out
+}

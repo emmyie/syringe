@@ -1,0 +1,860 @@
+namespace core
+
+// Random functions in stage Ssa for x86-64, for testing passes: run one, let the pass have it, run it again,
+// compare (core.compare). Every one passes verify, ends on every input and, apart from Kind.Undefined and faults
+// if asked for, does nothing that the IR leaves open. The same seed and options give the same function.
+
+/// Writable memory that the functions use and the callees of a run write. Filled from the input of the run.
+pub const RANDOM_DATA: u64 = 0x60_0000
+/// Read-only memory beside it.
+pub const RANDOM_CONSTANTS: u64 = 0x61_0000
+pub const RANDOM_DATA_SIZE: u64 = 0x1000
+
+@derive(Copy, Eq, Show)
+pub struct RandomOptions {
+    /// About how many things the outermost level holds.
+    items: u64 = 10
+    /// How deeply ifs, switches and loops nest, at most 4.
+    depth: u64 = 3
+    calls: bool = true
+    memory: bool = true
+    switches: bool = true
+    loops: bool = true
+    /// 128-bit values and more, and double-width division.
+    wide: bool = true
+    /// Widths that no register has.
+    odd_widths: bool = true
+    intrinsics: bool = true
+    /// Kind.Undefined.
+    undefined: bool = true
+    /// Divisions that may fault, stores to read-only memory, loads through pointers that may point anywhere. A pass
+    /// that is allowed to drop a fault of a value nobody uses wants this off.
+    faults: bool = true
+}
+
+pub fn RandomOptions.default() -> RandomOptions { RandomOptions {} }
+
+struct Callsite { to: Callee, signature: Signature }
+
+struct Maker {
+    f: Func
+    rng: std.rand.Rng
+    o: RandomOptions
+    arch: Arch
+    abi: Abi
+    block: BlockId
+    /// The values that may be used here.
+    pool: Vec<OpId>
+    /// By op number: whether something reads it.
+    used: Vec<bool>
+    /// By op number: whether it comes from what the function is given, and so differs from run to run.
+    varies: Vec<bool>
+    /// 64-bit parameters, which a run often points into RANDOM_DATA.
+    pointers: Vec<OpId>
+    callees: Vec<Callsite>
+    /// The exits of the loops around, with who has left early and the values taken along.
+    loops: Vec<Loop>
+    /// Operations left before only straight code is made.
+    budget: u64
+}
+
+struct Loop {
+    exit: BlockId
+    widths: Vec<u16>
+    incoming: Vec<Vec<OpId>>
+}
+
+pub fn random_func(seed: u64, options: RandomOptions) -> Func {
+    let entry = Addr.at(0x40_1000)
+    let m = Maker {
+        f: Func.new(entry), rng: std.rand.seeded(seed), o: options, arch: x86_64(), abi: sysv_x86_64(),
+        block: BlockId.of(0), pool: [], used: [], varies: [], pointers: [], callees: [], loops: [], budget: 40 + options.items * 30,
+    }
+    m.f.stage = .Ssa
+    m.block = m.f.add_block(.Some(entry))
+    m.f.ranges.push(Range { start: entry, size: 0x400 })
+    for i in 0..16u64 { m.f.sources.push([Addr.at(0x40_1000 + 4 * i)]) }
+    make_signature(mut m)
+    if m.o.memory { make_slots(mut m) }
+    make_callees(mut m)
+    make_entry(mut m)
+    let depth = std.num.min(m.o.depth, 4)
+    if body(mut m, depth, m.o.items) { make_return(mut m) }
+    let Maker { f, .. } = move m
+    f
+}
+
+fn Maker.roll(mut m: Maker, n: u64) -> u64 { if n == 0 { 0 } else { m.rng.below(n) } }
+
+fn Maker.chance(mut m: Maker, percent: u64) -> bool { m.roll(100) < percent }
+
+fn Maker.any_loc(mut m: Maker, n: u64, bits: u16) -> Loc {
+    Loc { offset: m.abi.integer_args[n % m.abi.integer_args.len()].offset, bits }
+}
+
+fn Maker.register_width(mut m: Maker) -> u16 {
+    let all = [8u16, 16, 32, 32, 64, 64, 64]
+    all[m.roll(all.len())]
+}
+
+fn make_signature(mut m: Maker) {
+    let params: Vec<Carrier> = []
+    for i in 0..m.roll(5) {
+        let bits = if i == 0 && m.chance(60) { 64u16 } else { m.register_width() }
+        params.push(Carrier { place: .Register { loc: m.any_loc(i, 64) }, bits })
+    }
+    if m.chance(15) {
+        for i in 0..1 + m.roll(2) {
+            params.push(Carrier { place: .Stack { offset: (8 + 8 * i).to_u32() }, bits: m.register_width() })
+        }
+    }
+    let result: Option<Carrier> = if m.chance(90) {
+        let bits = m.register_width()
+        .Some(Carrier { place: .Register { loc: Loc { offset: 0, bits } }, bits })
+    } else {
+        .None
+    }
+    m.f.signature = .Some(Signature {
+        params, result, variadic: false, stops: false, origin: .Inferred, kept: [],
+    })
+}
+
+fn make_slots(mut m: Maker) {
+    let sizes = [8u64, 16, 32]
+    let below: i64 = -16
+    for _ in 0..m.roll(4) {
+        let size = sizes[m.roll(3)]
+        below -= size.to_i64()
+        m.f.slots.push(Slot { offset: below, size })
+        if m.chance(30) { below -= 8 }
+    }
+}
+
+fn make_callees(mut m: Maker) {
+    for k in 0..4u64 {
+        let params: Vec<Carrier> = []
+        for i in 0..m.roll(4) {
+            let bits = if m.chance(50) { 64u16 } else { m.register_width() }
+            params.push(Carrier { place: .Register { loc: m.any_loc(i, 64) }, bits })
+        }
+        if m.chance(10) { params.push(Carrier { place: .Stack { offset: 8 }, bits: m.register_width() }) }
+        let result: Option<Carrier> = if m.chance(75) {
+            let bits = m.register_width()
+            .Some(Carrier { place: .Register { loc: Loc { offset: 0, bits } }, bits })
+        } else {
+            .None
+        }
+        let to = match m.roll(6) {
+            0 => Callee.Import { index: k.to_u32() },
+            1 => Callee.Value,
+            _ => Callee.Function { at: Addr.at(0x50_0000 + 16 * k) },
+        }
+        let stops = m.chance(5)
+        let signature = Signature {
+            params, result: if stops { .None } else { result }, variadic: m.chance(20), stops, origin: .Inferred,
+            kept: [],
+        }
+        m.callees.push(Callsite { to, signature })
+    }
+}
+
+/// Make an operation at the end of the current block; a value can be used from here on.
+fn Maker.emit(mut m: Maker, kind: Kind, bits: u16, move args: Vec<OpId>) -> OpId {
+    let source = SourceId.of(if m.rng.below(4) == 0 { 0 } else { 1 + m.rng.below(16) })
+    let varies = match kind {
+        .Param { .. } | .Entry { .. } | .Load { .. } | .After { .. } => true,
+        _ => false,
+    }
+    for a in args {
+        m.used[a.index()] = true
+        if m.varies[a.index()] { varies = true }
+    }
+    let id = m.f.push(m.block, kind, bits, move args, source)
+    while m.used.len() <= id.index() {
+        m.used.push(false)
+        m.varies.push(false)
+    }
+    m.varies[id.index()] = varies
+    if bits > 0 { m.pool.push(id) }
+    if m.budget > 0 { m.budget -= 1 }
+    id
+}
+
+fn Maker.width_of(m: Maker, v: OpId) -> u16 { m.f.ops[v.index()].bits }
+
+fn Maker.width(mut m: Maker) -> u16 {
+    if m.o.odd_widths && m.chance(5) {
+        let odd = [3u16, 7, 12, 24, 33, 48]
+        return odd[m.roll(odd.len())]
+    }
+    if m.o.wide && m.chance(5) {
+        let wide = [128u16, 128, 128, 128, 65, 100, 256, 512]
+        let w = wide[m.roll(wide.len())]
+        if w == 128 || m.o.odd_widths { return w }
+        return 128
+    }
+    let all = [1u16, 8, 16, 32, 32, 32, 64, 64, 64]
+    all[m.roll(all.len())]
+}
+
+/// A number with a good chance of being at an edge.
+fn Maker.number(mut m: Maker, width: u16) -> Bits {
+    let w = width.to_u64()
+    match m.roll(10) {
+        0 => Bits.zero(width),
+        1 => Bits.from_u64(1 + m.roll(8), width),
+        2 => Bits.from_i64(-1 - m.roll(8).to_i64(), width),
+        3 => top_bit(width),
+        4 => Bits.from_u64(w.wrapping_add(m.roll(3)).wrapping_sub(1), width),
+        5 => Bits.from_u64((1u64 << m.roll(64)).wrapping_sub(m.roll(2)), width),
+        _ => {
+            let words = [m.rng.next() for _ in 0..8]
+            Bits.from_words(words, width)
+        },
+    }
+}
+
+/// The smallest signed number: the top bit alone.
+fn top_bit(width: u16) -> Bits {
+    let out = Bits.zero(width)
+    let top = width.to_u64() - 1
+    out.words[top / 64] = 1u64 << (top % 64)
+    out
+}
+
+fn Maker.constant(mut m: Maker, width: u16) -> OpId {
+    let value = m.number(width)
+    let kind = m.f.constant_kind(value)
+    m.emit(kind, width, [])
+}
+
+fn Maker.number_op(mut m: Maker, value: u64, width: u16) -> OpId {
+    let kind = m.f.constant_kind(Bits.from_u64(value, width))
+    m.emit(kind, width, [])
+}
+
+/// A value of this width that may be used here: one that is there, one made of another, or a constant.
+fn Maker.value(mut m: Maker, width: u16) -> OpId {
+    let have = [v for v in m.pool if m.width_of(v) == width]
+    if !have.is_empty() && !m.chance(8) {
+        // Those that nothing reads yet and late ones more often, so that chains form and little is made for nothing.
+        let idle = [v for v in have if !m.used[v.index()]]
+        if !idle.is_empty() && m.chance(50) { return idle[idle.len() - 1 - m.roll(std.num.min(idle.len(), 4))] }
+        let n = have.len()
+        let live = [v for v in have if m.varies[v.index()]]
+        if !live.is_empty() && m.chance(50) { return live[m.roll(live.len())] }
+        let i = if m.chance(50) { n - 1 - m.roll(std.num.min(n, 4)) } else { m.roll(n) }
+        return have[i]
+    }
+    if !m.pool.is_empty() && m.chance(70) {
+        let from = m.pool[m.roll(m.pool.len())]
+        let w = m.width_of(from)
+        if w > width {
+            let at = if m.chance(60) { 0 } else { m.roll((w - width).to_u64() + 1).to_u16() }
+            return m.emit(.Extract { from: at }, width, [from])
+        }
+        if w < width {
+            let kind = if m.chance(50) { Kind.ZeroExtend } else { Kind.SignExtend }
+            return m.emit(kind, width, [from])
+        }
+        return from
+    }
+    m.constant(width)
+}
+
+/// Something that is this way in one run and that way in another, if there is such a thing to be had.
+fn Maker.varying(mut m: Maker) -> Option<OpId> {
+    let live = [v for v in m.pool if m.varies[v.index()]]
+    if live.is_empty() { return .None }
+    .Some(live[m.roll(live.len())])
+}
+
+fn Maker.condition(mut m: Maker) -> OpId {
+    // One bit of something: both ways are taken often.
+    if m.chance(45) {
+        if m.varying() is .Some(v) {
+            let w = m.width_of(v)
+            if w == 1 { return v }
+            let at = if m.chance(60) { 0 } else { m.roll(std.num.min(w.to_u64(), 4)).to_u16() }
+            return m.emit(.Extract { from: at }, 1, [v])
+        }
+    }
+    if m.chance(20) { return m.value(1) }
+    let (w, a) = match m.varying() {
+        .Some(v) => if m.chance(75) {
+            (m.width_of(v), v)
+        } else {
+            let w = m.width()
+            (w, m.value(w))
+        },
+        .None => {
+            let w = m.width()
+            (w, m.value(w))
+        },
+    }
+    let b = if m.chance(30) { m.constant(w) } else { m.value(w) }
+    let op = all_compare()[m.roll(11)]
+    m.emit(.Compare { op }, 1, [a, b])
+}
+
+/// One operation that only computes.
+fn compute_step(mut m: Maker) {
+    let w = m.width()
+    match m.roll(20) {
+        0 => { let _ = m.constant(w) },
+        1 | 2 => {
+            let op = all_unary()[m.roll(6)]
+            let w = if op == .ReverseBytes && w % 16 != 0 { 32u16 } else { w }
+            let a = m.value(w)
+            let _ = m.emit(.Unary { op }, w, [a])
+        },
+        3 => {
+            let _ = m.condition()
+        },
+        4 => {
+            let c = m.condition()
+            let a = m.value(w)
+            let b = m.value(w)
+            let _ = m.emit(.Select, w, [c, a, b])
+        },
+        5 => change_width(mut m, w),
+        6 => {
+            let other = m.width()
+            if w.to_u32() + other.to_u32() <= 512 {
+                let high = m.value(w)
+                let low = m.value(other)
+                let _ = m.emit(.Concat, w + other, [high, low])
+            }
+        },
+        7 => if m.o.wide { double_width_divide(mut m) },
+        8 => if m.o.undefined && m.chance(30) { let _ = m.emit(.Undefined, w, []) },
+        9 => { let _ = m.emit(.Global { at: Addr.at(RANDOM_DATA + 8 * m.rng.below(32)) }, 64, []) },
+        10 => if !m.f.slots.is_empty() && m.chance(30) {
+            let slot = m.f.slots[m.roll(m.f.slots.len())]
+            let _ = m.emit(.Frame { offset: slot.offset }, 64, [])
+        },
+        _ => binary_step(mut m, w),
+    }
+}
+
+fn change_width(mut m: Maker, w: u16) {
+    let from = m.width()
+    let a = m.value(from)
+    if from < w {
+        let kind = if m.chance(50) { Kind.ZeroExtend } else { Kind.SignExtend }
+        let _ = m.emit(kind, w, [a])
+    } else {
+        let at = m.roll((from - w).to_u64() + 1).to_u16()
+        let _ = m.emit(.Extract { from: at }, w, [a])
+    }
+}
+
+fn binary_step(mut m: Maker, w: u16) {
+    let op = all_binary()[m.roll(15)]
+    // One bit holds no positive number: a safe divisor there is 1, divided without a sign (-1 / -1 overflows).
+    let op = if w == 1 && op == .DivideSigned { Binary.DivideUnsigned }
+        else if w == 1 && op == .RemainderSigned { Binary.RemainderUnsigned }
+        else { op }
+    let a = m.value(w)
+    let b = if m.chance(35) { m.constant(w) } else { m.value(w) }
+    let divides = op == .DivideUnsigned || op == .DivideSigned || op == .RemainderUnsigned
+        || op == .RemainderSigned
+    let b = if divides && !(m.o.faults && m.chance(2)) { safe_divisor(mut m, b, w) } else { b }
+    let _ = m.emit(.Binary { op }, w, [a, b])
+}
+
+/// b made positive as a signed number and not 0: then no division by it faults.
+fn safe_divisor(mut m: Maker, b: OpId, w: u16) -> OpId {
+    if w == 1 { return m.number_op(1, 1) }
+    // All bits but the top one.
+    let ones = Bits.from_i64(-1, w)
+    let top = w.to_u64() - 1
+    ones.words[top / 64] = ones.words[top / 64] & ((1u64 << (top % 64)) ^ u64.MAX)
+    let kind = m.f.constant_kind(ones)
+    let mask = m.emit(kind, w, [])
+    let small = m.emit(.Binary { op: .And }, w, [b, mask])
+    let one = m.number_op(1, w)
+    m.emit(.Binary { op: .Or }, w, [small, one])
+}
+
+fn double_width_divide(mut m: Maker) {
+    let widths = [8u16, 16, 32, 64, 64, 128]
+    let n = widths[m.roll(widths.len())]
+    let op = all_wide_divisions()[m.roll(4)]
+    let signed = op == .QuotientSigned || op == .RemainderSigned
+    let low = m.value(n)
+    let by = m.value(n)
+    let (a, b) = if m.o.faults && m.chance(5) {
+        let high = m.value(n)
+        (m.emit(.Concat, n * 2, [high, low]), by)
+    } else {
+        // A dividend of the narrow width, extended: its quotient by a positive number fits.
+        let kind = if signed { Kind.SignExtend } else { Kind.ZeroExtend }
+        let a = m.emit(kind, n * 2, [low])
+        (a, safe_divisor(mut m, by, n))
+    }
+    let _ = m.emit(.DivideWide { op }, n, [a, b])
+}
+
+/// The address of count bytes that are there.
+fn Maker.address(mut m: Maker, count: u64, write: bool) -> OpId {
+    let fits = [s for s in m.f.slots if s.size >= count]
+    if !fits.is_empty() && m.chance(45) {
+        let slot = fits[m.roll(fits.len())]
+        if m.chance(70) {
+            let k = m.roll((slot.size - count) / count + 1) * count
+            return m.emit(.Frame { offset: slot.offset + k.to_i64() }, 64, [])
+        }
+        let base = m.emit(.Frame { offset: slot.offset }, 64, [])
+        return m.indexed(base, slot.size - count)
+    }
+    if !write && m.chance(10) {
+        return m.emit(.Global { at: Addr.at(RANDOM_CONSTANTS + 8 * m.rng.below(32)) }, 64, [])
+    }
+    if write && m.o.faults && m.chance(2) {
+        return m.emit(.Global { at: Addr.at(RANDOM_CONSTANTS + 8 * m.rng.below(32)) }, 64, [])
+    }
+    if !m.pointers.is_empty() && m.chance(30) {
+        let pointer = m.pointers[m.roll(m.pointers.len())]
+        if m.o.faults && m.chance(10) {
+            let by = m.number_op(8 * m.rng.below(8), 64)
+            return m.emit(.Binary { op: .Add }, 64, [pointer, by])
+        }
+        let base = m.emit(.Global { at: Addr.at(RANDOM_DATA + 0x400) }, 64, [])
+        let mask = m.number_op(0x1f8, 64)
+        let low = m.emit(.Binary { op: .And }, 64, [pointer, mask])
+        return m.emit(.Binary { op: .Add }, 64, [base, low])
+    }
+    let base = m.emit(.Global { at: Addr.at(RANDOM_DATA + 8 * m.rng.below(16)) }, 64, [])
+    if m.chance(60) { base } else { m.indexed(base, 0x1f8) }
+}
+
+/// base plus a computed number of at most most.
+fn Maker.indexed(mut m: Maker, base: OpId, most: u64) -> OpId {
+    let any = m.value(64)
+    let mask = m.number_op(most, 64)
+    let by = m.emit(.Binary { op: .And }, 64, [any, mask])
+    m.emit(.Binary { op: .Add }, 64, [base, by])
+}
+
+fn memory_step(mut m: Maker) {
+    let sizes = [1u64, 2, 4, 4, 8, 8]
+    let count = sizes[m.roll(sizes.len())]
+    let count = if m.o.wide && m.chance(5) { 16 } else if m.o.odd_widths && m.chance(3) { 3 } else { count }
+    let bits = (count * 8).to_u16()
+    if m.chance(50) {
+        let at = m.address(count, false)
+        let _ = m.emit(.Load { space: MEMORY }, bits, [at])
+    } else {
+        let value = m.value(bits)
+        let at = m.address(count, true)
+        let _ = m.emit(.Store { space: MEMORY }, 0, [at, value])
+    }
+}
+
+/// An argument of this width; for a pointer's width often an address that a callee can use.
+fn Maker.argument(mut m: Maker, width: u16) -> OpId {
+    if width == 64 && m.o.memory {
+        if !m.f.slots.is_empty() && m.chance(20) {
+            let slot = m.f.slots[m.roll(m.f.slots.len())]
+            return m.emit(.Frame { offset: slot.offset }, 64, [])
+        }
+        if m.chance(15) { return m.emit(.Global { at: Addr.at(RANDOM_DATA + 8 * m.rng.below(32)) }, 64, []) }
+    }
+    m.value(width)
+}
+
+/// A call and the reading of what it leaves. False if it does not come back.
+fn call_step(mut m: Maker) -> bool {
+    let k = m.roll(m.callees.len())
+    let signature = m.callees[k].signature.clone()
+    let to = m.callees[k].to
+    let args: Vec<OpId> = []
+    if to == .Value { args.push(m.emit(.Global { at: Addr.at(0x50_0100 + 16 * k) }, 64, [])) }
+    for i in 0..signature.params.len() { args.push(m.argument(signature.params[i].bits)) }
+    let extra: u64 = if signature.variadic { m.roll(3) } else { 0 }
+    for _ in 0..extra {
+        let w = if m.chance(50) { 32u16 } else { 64 }
+        args.push(m.argument(w))
+    }
+    let result = signature.result
+    let stops = signature.stops
+    let preserved = m.abi.preserved.clone()
+    m.f.calls.push(Call { to, signature: .Some(move signature), preserved, extra: extra.to_u32() })
+    let call = m.emit(.Call { index: (m.f.calls.len() - 1).to_u32() }, 0, move args)
+    if stops {
+        let _ = m.emit(.Stop, 0, [])
+        return false
+    }
+    if result is .Some(c) {
+        if m.chance(85) {
+            let loc = Loc { offset: 0, bits: c.bits }
+            let _ = m.emit(.After { loc }, c.bits, [call])
+        }
+    }
+    if m.o.undefined && m.chance(3) {
+        // What a clobbered register happens to hold.
+        let loc = Loc { offset: m.abi.integer_args[m.roll(4)].offset, bits: m.register_width() }
+        let _ = m.emit(.After { loc }, loc.bits, [call])
+    }
+    true
+}
+
+fn intrinsic_step(mut m: Maker) {
+    let rax = Loc { offset: 0, bits: 64 }
+    let rdx = Loc { offset: 16, bits: 64 }
+    let rdi = Loc { offset: 56, bits: 64 }
+    let eax = Loc { offset: 0, bits: 32 }
+    let n = match m.roll(3) {
+        0 => Intrinsic {
+            name: "rdtsc", reads_memory: false, writes_memory: false, may_not_return: false, reads: [],
+            writes: [rax, rdx],
+        },
+        1 => Intrinsic {
+            name: "syscall", reads_memory: true, writes_memory: true, may_not_return: true, reads: [rax, rdi],
+            writes: [rax],
+        },
+        _ => Intrinsic {
+            name: "cpuid", reads_memory: false, writes_memory: false, may_not_return: false, reads: [eax],
+            writes: [eax, rdx],
+        },
+    }
+    let args: Vec<OpId> = []
+    for i in 0..n.reads.len() { args.push(m.value(n.reads[i].bits)) }
+    let writes = n.writes.clone()
+    m.f.intrinsics.push(move n)
+    let id = m.emit(.Intrinsic { index: (m.f.intrinsics.len() - 1).to_u32() }, 0, move args)
+    for loc in writes {
+        if m.chance(70) { let _ = m.emit(.After { loc }, loc.bits, [id]) }
+    }
+}
+
+/// Param and entry operations, at the start of the first block.
+fn make_entry(mut m: Maker) {
+    let count = match m.f.signature { .Some(s) => s.params.len(), .None => 0 }
+    for i in 0..count {
+        let bits = match m.f.signature { .Some(s) => s.params[i].bits, .None => 64 }
+        let id = m.emit(.Param { index: i.to_u32() }, bits, [])
+        if bits == 64 { m.pointers.push(id) }
+    }
+    // rbx, rbp and r12, as a function that saves them would.
+    let saved = [24u32, 40, 96]
+    for i in 0..m.roll(3) {
+        let loc = Loc { offset: saved[i], bits: 64 }
+        let _ = m.emit(.Entry { loc }, 64, [])
+    }
+    // Slots start with something.
+    for i in 0..m.f.slots.len() {
+        if !m.o.undefined || m.chance(92) {
+            let slot = m.f.slots[i]
+            let value = m.value(64)
+            for k in 0..slot.size / 8 {
+                let at = m.emit(.Frame { offset: slot.offset + (8 * k).to_i64() }, 64, [])
+                let _ = m.emit(.Store { space: MEMORY }, 0, [at, value])
+            }
+        }
+    }
+}
+
+fn make_return(mut m: Maker) {
+    let result: Option<u16> = match m.f.signature {
+        .Some(s) => match s.result { .Some(c) => .Some(c.bits), .None => .None },
+        .None => .None,
+    }
+    match result {
+        .Some(w) => {
+            let n = 6 + m.roll(12)
+            let v = mixed(mut m, w, n)
+            let _ = m.emit(.Return, 0, [v])
+        },
+        .None => {
+            if m.o.memory {
+                let n = 6 + m.roll(12)
+                let v = mixed(mut m, 64, n)
+                let at = m.emit(.Global { at: Addr.at(RANDOM_DATA + 0x800) }, 64, [])
+                let _ = m.emit(.Store { space: MEMORY }, 0, [at, v])
+            }
+            let _ = m.emit(.Return, 0, [])
+        },
+    }
+}
+
+/// One value made of count of those that are there, so that what was computed is seen: a mistake in an operation
+/// whose value goes nowhere is no mistake.
+fn mixed(mut m: Maker, width: u16, count: u64) -> OpId {
+    let total = m.value(width)
+    let have = m.pool.clone()
+    let idle = [v for v in have if !m.used[v.index()] && v != total]
+    for k in 0..std.num.min(have.len(), count) {
+        // Those that nothing reads first, the latest of them before the others, then any.
+        let from = if k < idle.len() { idle[idle.len() - 1 - k] } else { have[m.roll(have.len())] }
+        let w = m.width_of(from)
+        let fitted = if w == width {
+            from
+        } else if w < width {
+            m.emit(.ZeroExtend, width, [from])
+        } else {
+            // All of its parts, not only the low one.
+            let low = m.emit(.Extract { from: 0 }, width, [from])
+            let high = m.emit(.Extract { from: w - width }, width, [from])
+            m.emit(.Binary { op: .Add }, width, [low, high])
+        }
+        total = m.emit(.Binary { op: if m.chance(50) { .Xor } else { .Add } }, width, [total, fitted])
+    }
+    total
+}
+
+/// Some things one after another. False if control does not get to the end of them.
+fn body(mut m: Maker, depth: u64, items: u64) -> bool {
+    for _ in 0..items {
+        let straight = depth == 0 || m.budget == 0
+        let choice = m.roll(100)
+        if choice < 12 && !straight {
+            if !if_step(mut m, depth) { return false }
+        } else if choice < 18 && !straight && m.o.switches {
+            if !switch_step(mut m, depth) { return false }
+        } else if choice < 26 && !straight && m.o.loops {
+            if !loop_step(mut m, depth) { return false }
+        } else if choice < 36 && m.o.calls {
+            if !call_step(mut m) { return false }
+        } else if choice < 39 && m.o.intrinsics {
+            intrinsic_step(mut m)
+        } else if choice < 55 && m.o.memory {
+            memory_step(mut m)
+        } else if choice < 57 && !m.loops.is_empty() {
+            break_step(mut m)
+        } else if choice < 59 && depth < std.num.min(m.o.depth, 4) && m.chance(50) {
+            make_return(mut m)
+            return false
+        } else {
+            for _ in 0..1 + m.roll(4) { compute_step(mut m) }
+        }
+    }
+    true
+}
+
+/// The ways into a block where paths meet: for each pred, in the order they were linked, the values of the phis.
+struct Join { block: BlockId, widths: Vec<u16>, incoming: Vec<Vec<OpId>> }
+
+fn new_join(mut m: Maker) -> Join {
+    let widths: Vec<u16> = []
+    let n = if m.chance(10) { 0 } else { 1 + m.roll(3) }
+    for _ in 0..n { widths.push(m.width()) }
+    Join { block: m.f.add_block(.None), widths, incoming: [] }
+}
+
+fn Maker.values_for(mut m: Maker, widths: Vec<u16>) -> Vec<OpId> {
+    let out: Vec<OpId> = []
+    for i in 0..widths.len() {
+        let v = if m.chance(50) { mixed(mut m, widths[i], 3) } else { m.value(widths[i]) }
+        out.push(v)
+    }
+    out
+}
+
+/// Jump from the current block to the join with these values.
+fn jump_to(mut m: Maker, mut join: Join, move values: Vec<OpId>) {
+    let _ = m.emit(.Jump, 0, [])
+    m.f.link(m.block, join.block)
+    join.incoming.push(move values)
+}
+
+/// Make the phis and go on there. False if nothing comes here.
+fn enter_join(mut m: Maker, join: Join) -> bool {
+    m.block = join.block
+    if join.incoming.is_empty() {
+        let _ = m.emit(.Stop, 0, [])
+        return false
+    }
+    for k in 0..join.widths.len() {
+        let args = [join.incoming[i][k] for i in 0..join.incoming.len()]
+        let _ = m.emit(.Phi, join.widths[k], move args)
+    }
+    true
+}
+
+/// One arm from a new block: some things, then to the join.
+fn arm(mut m: Maker, from: BlockId, mut join: Join, depth: u64) {
+    let mark = m.pool.len()
+    m.block = from
+    let n = m.roll(4)
+    if body(mut m, depth - 1, n) {
+        let values = m.values_for(join.widths.clone())
+        jump_to(mut m, mut join, move values)
+    }
+    m.pool.truncate(mark)
+}
+
+fn if_step(mut m: Maker, depth: u64) -> bool {
+    let condition = m.condition()
+    let join = new_join(mut m)
+    let fork = m.block
+    let then = m.f.add_block(.None)
+    let has_else = m.chance(55)
+    if has_else {
+        let other = m.f.add_block(.None)
+        let _ = m.emit(.Branch, 0, [condition])
+        m.f.link(fork, then)
+        m.f.link(fork, other)
+        arm(mut m, then, mut join, depth)
+        arm(mut m, other, mut join, depth)
+    } else {
+        // The values that pass by the arm must be there before the branch.
+        let values = m.values_for(join.widths.clone())
+        let _ = m.emit(.Branch, 0, [condition])
+        let swap = m.chance(50)
+        if swap {
+            m.f.link(fork, join.block)
+            m.f.link(fork, then)
+        } else {
+            m.f.link(fork, then)
+            m.f.link(fork, join.block)
+        }
+        join.incoming.push(move values)
+        arm(mut m, then, mut join, depth)
+    }
+    enter_join(mut m, join)
+}
+
+fn switch_step(mut m: Maker, depth: u64) -> bool {
+    let widths = [8u16, 32, 32, 64]
+    let w = widths[m.roll(widths.len())]
+    let selector = match m.varying() {
+        .Some(v) => {
+            let from = m.width_of(v)
+            if from == w {
+                v
+            } else if from < w {
+                m.emit(.ZeroExtend, w, [v])
+            } else {
+                m.emit(.Extract { from: 0 }, w, [v])
+            }
+        },
+        .None => m.value(w),
+    }
+    let selector = if m.chance(85) {
+        let mask = m.number_op(7, w)
+        m.emit(.Binary { op: .And }, w, [selector, mask])
+    } else {
+        selector
+    }
+    let cases: Vec<u64> = []
+    for _ in 0..1 + m.roll(5) {
+        let v = if m.chance(90) { m.roll(8) } else { low_mask(w) - m.roll(3) }
+        if !cases.contains(v) { cases.push(v) }
+    }
+    let join = new_join(mut m)
+    let fork = m.block
+    let direct = m.values_for(join.widths.clone())
+    let count = cases.len() + 1
+    m.f.switches.push(move cases)
+    let _ = m.emit(.Switch { index: (m.f.switches.len() - 1).to_u32() }, 0, [selector])
+    // Where each case and the default go: to one of a few arms, or straight on.
+    let arms: Vec<BlockId> = []
+    for _ in 0..count {
+        let pick = m.roll(10)
+        if pick < 2 {
+            m.f.link(fork, join.block)
+            join.incoming.push(direct.clone())
+        } else if pick < 5 && !arms.is_empty() {
+            m.f.link(fork, arms[m.roll(arms.len())])
+        } else {
+            let b = m.f.add_block(.None)
+            arms.push(b)
+            m.f.link(fork, b)
+        }
+    }
+    for b in arms { arm(mut m, b, mut join, depth) }
+    enter_join(mut m, join)
+}
+
+/// Leave the innermost loop early if a condition holds.
+fn break_step(mut m: Maker) {
+    let condition = m.condition()
+    let k = m.loops.len() - 1
+    let values = m.values_for(m.loops[k].widths.clone())
+    let _ = m.emit(.Branch, 0, [condition])
+    let stay = m.f.add_block(.None)
+    m.f.link(m.block, m.loops[k].exit)
+    m.f.link(m.block, stay)
+    m.loops[k].incoming.push(move values)
+    m.block = stay
+}
+
+/// A loop that runs at most four times, tested at its top or at its bottom, with values carried around.
+fn loop_step(mut m: Maker, depth: u64) -> bool {
+    let at_top = m.chance(60)
+    let widths: Vec<u16> = []
+    for _ in 0..1 + m.roll(3) { widths.push(m.width()) }
+    let initial = m.values_for(widths.clone())
+    let bound = if m.chance(50) {
+        m.number_op(m.rng.below(5), 32)
+    } else {
+        let any = m.value(32)
+        let mask = m.number_op(3, 32)
+        m.emit(.Binary { op: .And }, 32, [any, mask])
+    }
+    let zero = m.number_op(0, 32)
+    let one = m.number_op(1, 32)
+    let header = m.f.add_block(.None)
+    let _ = m.emit(.Jump, 0, [])
+    m.f.link(m.block, header)
+    m.block = header
+    let counter = m.emit(.Phi, 32, [zero])
+    let carried: Vec<OpId> = []
+    for i in 0..widths.len() { carried.push(m.emit(.Phi, widths[i], [initial[i]])) }
+    let exit = m.f.add_block(.None)
+    let inside = if at_top {
+        let below = m.emit(.Compare { op: .LessUnsigned }, 1, [counter, bound])
+        let inside = m.f.add_block(.None)
+        let _ = m.emit(.Branch, 0, [below])
+        m.f.link(header, inside)
+        m.f.link(header, exit)
+        inside
+    } else {
+        header
+    }
+    let outside_mark = m.pool.len()
+    m.loops.push(Loop { exit, widths: widths.clone(), incoming: [] })
+    if at_top {
+        let values = carried.clone()
+        let k = m.loops.len() - 1
+        m.loops[k].incoming.push(move values)
+    }
+    m.block = inside
+    let n = 1 + m.roll(4)
+    let goes_on = body(mut m, depth - 1, n)
+    if goes_on { close_loop(mut m, header, exit, at_top, widths, carried, counter, one, bound) }
+    let left = match m.loops.try_pop() {
+        .Some(l) => l,
+        .None => Loop { exit, widths: [], incoming: [] },
+    }
+    // Behind the loop: what was there before the body, and what every way out agrees on.
+    // (Not so if the one way out is a break: what came after it in the body is not there behind the loop.)
+    let straight_out = !at_top && goes_on && left.incoming.len() == 1
+    if !straight_out { m.pool.truncate(outside_mark) }
+    let Loop { widths, incoming, .. } = move left
+    let join = Join { block: exit, widths: if straight_out { [] } else { widths }, incoming }
+    enter_join(mut m, join)
+}
+
+/// The end of a loop's body: step the counter and go around.
+fn close_loop(mut m: Maker, header: BlockId, exit: BlockId, at_top: bool, widths: Vec<u16>, carried: Vec<OpId>,
+    counter: OpId, one: OpId, bound: OpId) {
+    let next = m.values_for(widths.clone())
+    let step = m.emit(.Binary { op: .Add }, 32, [counter, one])
+    if at_top {
+        let _ = m.emit(.Jump, 0, [])
+        m.f.link(m.block, header)
+    } else {
+        let again = m.emit(.Compare { op: .LessUnsigned }, 1, [step, bound])
+        let k = m.loops.len() - 1
+        let values = next.clone()
+        let _ = m.emit(.Branch, 0, [again])
+        m.f.link(m.block, header)
+        m.f.link(m.block, exit)
+        m.loops[k].incoming.push(move values)
+    }
+    m.f.ops[counter.index()].args.push(step)
+    for i in 0..carried.len() { m.f.ops[carried[i].index()].args.push(next[i]) }
+}

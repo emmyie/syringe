@@ -40,6 +40,9 @@ pub enum Fill {
     Zero
     /// Something that depends on the seed and the address.
     Seeded
+    /// Something that depends on the address and on Machine.set_input: what the program is given, as opposed to what
+    /// nobody has said.
+    Input
 }
 
 /// Why the machine stopped.
@@ -81,6 +84,8 @@ struct PageKey { space: u16, page: u64 }
 struct Page { written: u64, data: [u8; 64] }
 
 struct Memory {
+    /// What decides the Input fill.
+    input: u64 = 0
     regions: Vec<Region>
     index: Map<PageKey, u32>
     pages: Vec<Page>
@@ -124,6 +129,7 @@ fn Memory.first(m: Memory, seed: u64, space: u16, offset: u64) -> u8 {
     match m.regions[i].fill {
         .Zero => 0u8,
         .Seeded => (noise(seed, space.to_u64(), offset >> 3) >> (8 * (offset & 7))).to_u8(),
+        .Input => (noise(m.input, space.to_u64(), offset >> 3) >> (8 * (offset & 7))).to_u8(),
     }
 }
 
@@ -165,6 +171,7 @@ enum Running {
 pub struct Machine {
     priv big_endian: bool
     priv stack: Loc
+    priv call_pushes: u64
     /// The stack pointer at entry.
     priv frame: u64
     /// Where the flags lie, the registers of one bit.
@@ -202,7 +209,8 @@ pub fn Machine.new(f: Func, arch: Arch) -> Machine {
     let flags = [r.loc.offset for r in arch.registers if r.loc.bits == 1]
     let frame = entry_stack_pointer(arch)
     let m = Machine {
-        big_endian: arch.big_endian, stack: arch.stack, frame, flags, calls: 0,
+        big_endian: arch.big_endian, stack: arch.stack, call_pushes: arch.call_pushes.to_u64(), frame, flags,
+        calls: 0,
         registers: Vec.filled(arch.register_bytes.to_u64(), 0u8),
         memory: Memory { regions: [], index: Map.new(), pages: [], keys: [] },
         seed: 0, steps: 0, place, values: Vec.filled(words, 0u64), block: 0, index: 0, running: .AtStart,
@@ -294,6 +302,9 @@ fn Machine.scramble(mut m: Machine, move spared: Vec<bool>) {
 
 /// The stack pointer at the function's first instruction.
 pub fn Machine.entry_stack(m: Machine) -> u64 { m.frame }
+
+/// Choose what memory of the Input fill holds. Stays until set again.
+pub fn Machine.set_input(mut m: Machine, input: u64) { m.memory.input = input }
 
 /// How many operations have run since the last reset.
 pub fn Machine.steps(m: Machine) -> u64 { m.steps }
@@ -399,6 +410,14 @@ pub fn Machine.changes(m: Machine) -> Vec<(Addr, u8)> {
         }
     }
     out
+}
+
+/// Whether the byte has been written since the reset, be it with what it held before.
+pub fn Machine.written(m: Machine, at: Addr) -> bool {
+    if m.memory.index.lookup(PageKey { space: at.space, page: at.offset >> 6 }) is .Some(n) {
+        return m.memory.pages[n.to_u64()].written & (1u64 << (at.offset & 63)) != 0
+    }
+    false
 }
 
 /// The value that an operation had when it last ran. Meaningless if it has not.
