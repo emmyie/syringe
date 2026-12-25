@@ -13,7 +13,8 @@ address of the old program, is caught. list.json says for every function what is
     right                    right, warns: PART [| PART]      (every warning holds a part, every part is in one)
     refused: PART            wrong / no build (both may add  , warns: PART)
 
-The default is "right". "expect" maps patterns over "FUNCTION BUILD" to these; the last one that fits counts.
+A build ending in "-strip" is decompiled without its symbols. The default is "right". "expect" maps patterns over
+"FUNCTION BUILD" to these; the last one that fits counts.
 Where "arguments" gives a function's number of parameters, another number counts as a warning "takes N arguments,
 not M".
 Anything else than what is expected fails the run, also if it is better.
@@ -62,12 +63,10 @@ def variables(objects):
     return found
 
 
-def placed(layout, work, objects, program, skew):
+def placed(layout, work, objects, found, skew):
     """The objects to link for a layout, and what the linker has to be told."""
     if layout == 'linked':
         return objects, []
-    at = {line.split()[-1]: int(line.split()[0], 16) for line in must('nm', program).splitlines() if len(line.split()) == 3}
-    found = sorted(variables(objects), key=lambda v: at.get(v[2], 0), reverse=True)
     renames, told, free = {}, [], 0x20000000
     for n, (obj, section, name, align, size) in enumerate(found):
         if layout == 'turned':
@@ -100,11 +99,15 @@ def parameters(code, function):
     return 0 if inside in ('', 'void') else commas + 1
 
 
+# The relinks are most of the work, and the gold linker is several times as fast. Without it, the usual one.
+QUICK = ['-fuse-ld=gold'] if shutil.which('ld.gold') else []
+
+
 class Build:
     """One program, built one way."""
 
     def __init__(self, name, entry, build, work):
-        self.compiler, level = build.split('-')
+        self.compiler, level, *strip = build.split('-')
         self.level = '-' + level
         self.work, self.skew = work, entry.get('skew', {})
         self.arguments = entry.get('arguments', {})
@@ -121,27 +124,64 @@ class Build:
                 must(*COMPILERS[self.compiler], self.level, '-w', *self.flags, *more, '-c', source, '-o', into[-1])
         self.program = work / 'first'
         self.link(exact, [], self.program)
+        self.stripped = None
+        if strip:
+            self.stripped = work / 'stripped'
+            must('strip', self.program, '-o', self.stripped)
         self.wanted = outcome(self.program)
         if self.wanted == 'does not end':
             raise Broken(f'{name} {build}: the original does not end')
-        self.layouts = {}
-        for layout in LAYOUTS:
-            objects, told = placed(layout, work, self.objects, self.program, self.skew)
-            self.layouts[layout] = (objects, told)
-            # A variable that is moved off its alignment may only be used by the decompiled function.
-            if layout == 'apart' and self.skew:
-                continue
-            self.link(objects, told, work / 'again')
-            if outcome(work / 'again') != self.wanted:
-                raise Broken(f'{name} {build}: the original itself behaves differently with its globals {layout}')
+        self.name, self.checked = f'{name} {build}', set()
+        lines = [line.split() for line in must('nm', self.program).splitlines()]
+        at = {words[2]: int(words[0], 16) for words in lines if len(words) == 3}
+        found = sorted(variables(self.objects), key=lambda v: at.get(v[2], 0), reverse=True)
+        self.layouts = {layout: placed(layout, work, self.objects, found, self.skew) for layout in LAYOUTS}
 
-    def link(self, objects, told, out):
-        must(*COMPILERS[self.compiler], '-pie' if self.pie else '-no-pie', *objects, *told, '-o', out)
+    def sound(self, layout):
+        """Before an answer is blamed for a layout: the original, linked that way, must behave as before."""
+        # A variable that is moved off its alignment may only be used by the decompiled function.
+        if layout in self.checked or (layout == 'apart' and self.skew):
+            return
+        again = self.work / 'again'
+        self.link(*self.layouts[layout], again, QUICK)
+        if outcome(again) != self.wanted:
+            raise Broken(f'{self.name}: the original itself behaves differently with its globals {layout}')
+        self.checked.add(layout)
+
+    def linker(self, objects, told, out, how=()):
+        """The command that links objects of any of the compilers."""
+        return ['gcc', *how, '-pie' if self.pie else '-no-pie', *objects, *told, '-o', out]
+
+    def link(self, objects, told, out, how=()):
+        must(*self.linker(objects, told, out, how))
+
+    def decompile(self, syringe, function):
+        """The decompiler's answer, its C with the program's own names, and what the linker has to be told."""
+        if not self.stripped:
+            got = run(syringe, 'decompile', self.program, function, timeout=30)
+            return got, got.stdout, []
+        symbols = []  # (address, size, type, name)
+        for line in must('nm', '-S', self.program).splitlines():
+            words = line.split()
+            if len(words) >= 3:
+                symbols.append((int(words[0], 16), int(words[1], 16) if len(words) == 4 else 0, words[-2], words[-1]))
+        at = next(a for a, _, _, name in symbols if name == function)
+        got = run(syringe, 'decompile', self.stripped, hex(at), timeout=30)
+        code, told = got.stdout, []
+        for made in sorted(set(re.findall(r'\b(?:fn|data)_[0-9a-f]+\b', code))):
+            kind, address = made.split('_')
+            address = int(address, 16)
+            for start, size, type_, name in symbols:
+                if kind == 'fn' and start == address and type_ in 'Tt':
+                    code = re.sub(rf'\b{made}\b', name, code)
+                elif kind == 'data' and type_ in 'BDRG' and start <= address < start + size:
+                    told.append(f'-Wl,--defsym={made}={name}+{address - start}')
+        return got, code, told
 
     def check(self, syringe, function):
         """(kind, reason, warnings, detail)"""
         try:
-            got = run(syringe, 'decompile', self.program, function, timeout=30)
+            got, code, names = self.decompile(syringe, function)
         except subprocess.TimeoutExpired:
             return 'no answer', '', [], 'the decompiler does not end'
         warnings = re.findall(r'^(?:syringe: )?warning: .*? at 0x[0-9a-f]+: (.*)$', got.stderr, re.M)
@@ -150,12 +190,17 @@ class Build:
             return 'refused', refused[1], warnings, ''
         if got.returncode != 0:
             return 'no answer', '', warnings, f'status {got.returncode}: {got.stderr.strip()[-300:]}'
-        count = parameters(got.stdout, function)
+        count = parameters(code, function)
         if function in self.arguments and count != self.arguments[function]:
             warnings.append(f'takes {count} arguments, not {self.arguments[function]}')
         source = self.work / f'{function}.c'
-        source.write_text(HEADERS + got.stdout)
+        source.write_text(HEADERS + code)
         kind, detail = 'right', []
+        weakened = {}
+        for layout, (objects, _) in self.layouts.items():
+            weakened[layout] = [self.work / f'weak_{function}_{obj.name}_{layout}.o' for obj in objects]
+            for obj, weak in zip(objects, weakened[layout]):
+                must('objcopy', f'--weaken-symbol={function}', obj, weak)
         for compiler, level in self.use:
             new = source.with_name(f'{function}_{compiler}{level}.o')
             # main is printed with the types the machine code shows, which only a freestanding compiler takes.
@@ -165,20 +210,18 @@ class Build:
             if built.returncode != 0:
                 said_first = next((l for l in built.stderr.splitlines() if 'error' in l), built.stderr.strip())
                 return 'no build', '', warnings, f'{compiler} {level}: {said_first}'
-            for layout, (objects, told) in self.layouts.items():
-                weak = []
-                for obj in objects:
-                    weak.append(new.with_name(f'weak_{obj.name}'))
-                    must('objcopy', f'--weaken-symbol={function}', obj, weak[-1])
+            for layout, (_, told) in self.layouts.items():
                 second = self.work / 'second'
                 second.unlink(missing_ok=True)
-                linked = run(*COMPILERS[self.compiler], '-pie' if self.pie else '-no-pie', new, *weak, *told, '-o', second)
+                linked = run(*self.linker([new, *weakened[layout]], [*told, *names], second, QUICK))
                 if linked.returncode != 0:
+                    self.sound(layout)
                     kind = 'no build'
                     detail.append(f'{compiler} {level}, {layout}: ' + ' '.join(linked.stderr.split())[-200:])
                     continue
                 said = outcome(second)
                 if said != self.wanted:
+                    self.sound(layout)
                     kind = 'wrong' if kind == 'right' else kind
                     detail.append(f'{compiler} {level}, {layout}: {str(said)[:80]} instead of {str(self.wanted)[:80]}')
         return kind, '', warnings, '; '.join(detail[:3])
