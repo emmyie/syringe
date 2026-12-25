@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""To add a program: put its files into programs/, with a short header saying what it shows and why that is hard.
+Name it in list.json: the functions to decompile (and files, flags or builds, if not the usual ones).
+Run  check.py NAME --show  to see what comes out, and write what is not "right" under "expect".
+
+check.py [NAME...] [--syringe PATH] [-j THREADS] [--show]     Run . .tools/env.sh first: it names clang.
+
+Each program is built, then one function after the other is decompiled and put in the place of its machine code; the
+program must print the same and end with the same status. Each time the globals are laid out in three ways: as
+linked, in the opposite order, and far apart from each other. So C that names the neighbour of an array, or keeps an
+address of the old program, is caught. list.json says for every function what is expected:
+
+    right                    right, warns: PART [| PART]      (every warning holds a part, every part is in one)
+    refused: PART            wrong / no build (both may add  , warns: PART)
+
+The default is "right". "expect" maps patterns over "FUNCTION BUILD" to these; the last one that fits counts.
+Where "arguments" gives a function's number of parameters, another number counts as a warning "takes N arguments,
+not M".
+Anything else than what is expected fails the run, also if it is better.
+"""
+import argparse, concurrent.futures, fnmatch, json, os, pathlib, re, shutil, subprocess, sys, tempfile
+
+here = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(here.parents[1] / 'ssa_real'))
+from mixed import COMPILERS, run  # noqa: E402
+
+BUILDS = ['gcc-O0', 'gcc-O2', 'clang-O0', 'clang-O2']
+LAYOUTS = ['linked', 'turned', 'apart']
+DATA = ('.data.', '.bss.', '.rodata.')
+# What the C may count on: no system header but these.
+HEADERS = ''.join(f'#include <{name}.h>\n' for name in ('stdint', 'stddef', 'stdbool'))
+
+
+class Broken(Exception):
+    """The test itself cannot run: not an answer of the decompiler."""
+
+
+def must(*words):
+    done = run(*words)
+    if done.returncode != 0:
+        raise Broken(f'{" ".join(map(str, words))}\n{done.stderr[:2000]}')
+    return done.stdout
+
+
+def outcome(program):
+    try:
+        done = run('./' + program.name, cwd=program.parent, timeout=3)
+    except subprocess.TimeoutExpired:
+        return 'does not end'
+    return (done.returncode, done.stdout)
+
+
+def variables(objects):
+    """[(object, section, name, alignment)] of the global data that has a section of its own."""
+    found = []
+    for obj in objects:
+        aligned = {m[1]: 2 ** int(m[2]) for m in re.finditer(r'^ *\d+ (\S+) .*2\*\*(\d+)', must('objdump', '-h', '-w', obj), re.M)}
+        for line in must('objdump', '-t', obj).splitlines():
+            m = re.match(r'[0-9a-f]+ g.{5}O (\S+)\t([0-9a-f]+) +(?:\.\w+ )?(\S+)$', line)
+            if m and m[1].startswith(DATA):
+                found.append((obj, m[1], m[3], aligned[m[1]], int(m[2], 16)))
+    return found
+
+
+def placed(layout, work, objects, program, skew):
+    """The objects to link for a layout, and what the linker has to be told."""
+    if layout == 'linked':
+        return objects, []
+    at = {line.split()[-1]: int(line.split()[0], 16) for line in must('nm', program).splitlines() if len(line.split()) == 3}
+    found = sorted(variables(objects), key=lambda v: at.get(v[2], 0), reverse=True)
+    renames, told, free = {}, [], 0x20000000
+    for n, (obj, section, name, align, size) in enumerate(found):
+        if layout == 'turned':
+            address = (free + align - 1) // align * align
+            free = address + size
+        else:
+            # Aligned as much as the variable asks for and no more, unless the list moves it further off.
+            address = 0x30000000 + n * 0x100000 + skew.get(name, max(align, 4))
+        renames.setdefault(obj, []).extend(['--rename-section', f'{section}=.moved{n}'])
+        if layout == 'apart' and name in skew:  # or the linker rounds the address up again
+            renames[obj].extend(['--set-section-alignment', f'{section}=1'])
+        told.append(f'-Wl,--section-start=.moved{n}={address:#x}')
+    moved = []
+    for obj in objects:
+        new = work / f'{layout}_{obj.name}'
+        must('objcopy', *renames.get(obj, []), obj, new)
+        moved.append(new)
+    return moved, told
+
+
+def parameters(code, function):
+    """How many parameters the definition of the function has."""
+    start = re.search(rf'^[^\n;=]*\b{function}\(', code, re.M)
+    depth, commas, at = 1, 0, start.end() if start else len(code)
+    while depth and at < len(code):
+        depth += {'(': 1, ')': -1}.get(code[at], 0)
+        commas += depth == 1 and code[at] == ','
+        at += 1
+    inside = code[start.end():at - 1].strip() if start else ''
+    return 0 if inside in ('', 'void') else commas + 1
+
+
+class Build:
+    """One program, built one way."""
+
+    def __init__(self, name, entry, build, work):
+        self.compiler, level = build.split('-')
+        self.level = '-' + level
+        self.work, self.skew = work, entry.get('skew', {})
+        self.arguments = entry.get('arguments', {})
+        self.flags = entry.get('flags', []) or ['-fno-pie', '-no-pie']
+        self.pie = '-pie' in self.flags
+        self.use = entry.get('use', []) + [['gcc', '-O2'], ['clang', '-O2']]
+        sources = [here / 'programs' / f for f in entry.get('files', [name + '.c'])]
+        exact, self.objects = [], []
+        for n, source in enumerate(sources):
+            for kind, more, into in (('exact', [], exact), ('part', ['-fdata-sections'], self.objects)):
+                if kind == 'part' and self.compiler == 'gcc':
+                    more = more + ['-fno-ipa-ra']  # a caller must not count on what the replaced callee leaves alone
+                into.append(work / f'{kind}{n}.o')
+                must(*COMPILERS[self.compiler], self.level, '-w', *self.flags, *more, '-c', source, '-o', into[-1])
+        self.program = work / 'first'
+        self.link(exact, [], self.program)
+        self.wanted = outcome(self.program)
+        if self.wanted == 'does not end':
+            raise Broken(f'{name} {build}: the original does not end')
+        self.layouts = {}
+        for layout in LAYOUTS:
+            objects, told = placed(layout, work, self.objects, self.program, self.skew)
+            self.layouts[layout] = (objects, told)
+            # A variable that is moved off its alignment may only be used by the decompiled function.
+            if layout == 'apart' and self.skew:
+                continue
+            self.link(objects, told, work / 'again')
+            if outcome(work / 'again') != self.wanted:
+                raise Broken(f'{name} {build}: the original itself behaves differently with its globals {layout}')
+
+    def link(self, objects, told, out):
+        must(*COMPILERS[self.compiler], '-pie' if self.pie else '-no-pie', *objects, *told, '-o', out)
+
+    def check(self, syringe, function):
+        """(kind, reason, warnings, detail)"""
+        try:
+            got = run(syringe, 'decompile', self.program, function, timeout=30)
+        except subprocess.TimeoutExpired:
+            return 'no answer', '', [], 'the decompiler does not end'
+        warnings = re.findall(r'^(?:syringe: )?warning: .*? at 0x[0-9a-f]+: (.*)$', got.stderr, re.M)
+        refused = re.search(r'^(?:syringe: )?refused: .*? at 0x[0-9a-f]+: (.*)$', got.stderr, re.M)
+        if got.returncode == 1 and refused:
+            return 'refused', refused[1], warnings, ''
+        if got.returncode != 0:
+            return 'no answer', '', warnings, f'status {got.returncode}: {got.stderr.strip()[-300:]}'
+        count = parameters(got.stdout, function)
+        if function in self.arguments and count != self.arguments[function]:
+            warnings.append(f'takes {count} arguments, not {self.arguments[function]}')
+        source = self.work / f'{function}.c'
+        source.write_text(HEADERS + got.stdout)
+        kind, detail = 'right', []
+        for compiler, level in self.use:
+            new = source.with_name(f'{function}_{compiler}{level}.o')
+            # main is printed with the types the machine code shows, which only a freestanding compiler takes.
+            own = ['-ffreestanding'] if function == 'main' else []
+            built = run(*COMPILERS[compiler], level, '-w', '-fno-stack-protector', '-fPIE' if self.pie else '-fno-pie', *own,
+                        '-c', source, '-o', new)
+            if built.returncode != 0:
+                said_first = next((l for l in built.stderr.splitlines() if 'error' in l), built.stderr.strip())
+                return 'no build', '', warnings, f'{compiler} {level}: {said_first}'
+            for layout, (objects, told) in self.layouts.items():
+                weak = []
+                for obj in objects:
+                    weak.append(new.with_name(f'weak_{obj.name}'))
+                    must('objcopy', f'--weaken-symbol={function}', obj, weak[-1])
+                second = self.work / 'second'
+                second.unlink(missing_ok=True)
+                linked = run(*COMPILERS[self.compiler], '-pie' if self.pie else '-no-pie', new, *weak, *told, '-o', second)
+                if linked.returncode != 0:
+                    kind = 'no build'
+                    detail.append(f'{compiler} {level}, {layout}: ' + ' '.join(linked.stderr.split())[-200:])
+                    continue
+                said = outcome(second)
+                if said != self.wanted:
+                    kind = 'wrong' if kind == 'right' else kind
+                    detail.append(f'{compiler} {level}, {layout}: {str(said)[:80]} instead of {str(self.wanted)[:80]}')
+        return kind, '', warnings, '; '.join(detail[:3])
+
+
+def one(syringe, root, name, entry, build):
+    """[(function, build, result)] of one build of one program."""
+    work = root / f'{name}-{build}'
+    work.mkdir()
+    built = Build(name, entry, build, work)
+    symbols = {line.split()[-1] for line in must('nm', built.program).splitlines()}
+    lost = [f for f in entry['functions'] if f not in symbols]
+    if lost:
+        raise Broken(f'{name} {build}: the compiler left no function {", ".join(lost)}')
+    return [(f, build, built.check(syringe, f)) for f in entry['functions']]
+
+
+def said(result):
+    """A result as list.json would write it."""
+    kind, reason, warnings, _ = result
+    if kind == 'refused':
+        return f'refused: {reason}'
+    return kind + (', warns: ' + ' | '.join(dict.fromkeys(warnings)) if warnings else '')
+
+
+def rank(kind, warns):
+    if kind == 'right':
+        return 3 if warns else 4
+    if kind == 'refused':
+        return 2
+    return 1 if warns else 0
+
+
+def judge(expected, result):
+    """Nothing if the result is as expected, else what is the matter."""
+    kind, reason, warnings, _ = result
+    wanted, _, warns = expected.partition(', warns: ')
+    if wanted.startswith('refused: '):
+        wanted, part = 'refused', wanted[len('refused: '):]
+        if kind == 'refused' and part in reason:
+            return None
+    elif kind == wanted:
+        parts = warns.split(' | ') if warns else []
+        if all(any(p in w for w in warnings) for p in parts) and all(any(p in w for p in parts) for w in warnings):
+            return None
+    was, now = rank(wanted, warns), rank(kind, warnings)
+    if now > was:
+        return 'better than expected: update the list'
+    return 'worse than expected' if now < was else 'not what the list says'
+
+
+def main():
+    options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    options.add_argument('names', nargs='*')
+    options.add_argument('--syringe', default=here.parents[2] / 'build/bin/syringe')
+    options.add_argument('-j', type=int, default=4)
+    options.add_argument('--show', action='store_true', help='print every result')
+    args = options.parse_args()
+    syringe = pathlib.Path(args.syringe).resolve()
+    listed = json.loads((here / 'list.json').read_text())
+    if not syringe.is_file():
+        sys.exit(f'no decompiler at {syringe}; build it with tools/build.py build syringe')
+    for words in COMPILERS.values():
+        if not shutil.which(words[-1]):
+            sys.exit(f'no compiler {words[-1]}; run . .tools/env.sh first')
+    unknown = [n for n in args.names if n not in listed]
+    if unknown:
+        sys.exit(f'not in list.json: {" ".join(unknown)}')
+    faults, count, open_ones = [], 0, set()
+    if not args.names:
+        used = {f for name, e in listed.items() for f in e.get('files', [name + '.c'])}
+        faults += [f'programs/{p.name}: not named in list.json' for p in sorted((here / 'programs').iterdir()) if p.name not in used]
+    with tempfile.TemporaryDirectory() as temporary, concurrent.futures.ThreadPoolExecutor(args.j) as pool:
+        jobs = {}
+        for name in args.names or listed:
+            for build in listed[name].get('builds', BUILDS):
+                jobs[pool.submit(one, syringe, pathlib.Path(temporary), name, listed[name], build)] = (name, build)
+        for job, (name, _) in jobs.items():
+            try:
+                results = job.result()
+            except Broken as error:
+                faults.append(f'the test cannot run: {error}')
+                continue
+            for function, build, result in results:
+                count += 1
+                expected = 'right'
+                for pattern, value in listed[name].get('expect', {}).items():
+                    if fnmatch.fnmatchcase(f'{function} {build}', pattern):
+                        expected = value
+                matter = judge(expected, result)
+                line = f'{name} {function} {build}: {said(result)}'
+                if args.show:
+                    print(line + (f'  [{result[3]}]' if result[3] else ''))
+                if matter:
+                    faults.append(f'{matter}: {line}\n    expected {expected}' + (f'\n    {result[3]}' if result[3] else ''))
+                if not expected.startswith('right'):
+                    open_ones.add(name)
+    for line in faults:
+        print('FAULT', line)
+    print(f'{count} answers from {len(args.names or listed)} programs, {len(open_ones)} programs with an open cause, '
+          f'{len(faults)} faults')
+    sys.exit(1 if faults or not count else 0)
+
+
+main()
