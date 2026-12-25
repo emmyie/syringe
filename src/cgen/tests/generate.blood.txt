@@ -64,8 +64,8 @@ fn pieces() -> Vec<(u64, u64, Vec<u8>)> {
             let count = if kind == 5 { 32 + rng.below(9) } else { 1 + rng.below(12) }
             for _ in 0..count { b.push(0x61 + rng.below(26).to_u8()) }
             b.push(0)
-            // char key[16] = "hello"
-            if kind == 1 { for _ in 0..rng.below(12) { b.push(0) } }
+            // char key[16] = "hello", and often only one zero more than a text has.
+            if kind == 1 { for _ in 0..(if n % 4 == 3 { 1 } else { rng.below(12) }) { b.push(0) } }
             if kind == 5 { fill = 8 }
         } else if kind == 2 {
             for _ in 0..2 + rng.below(3) { for _ in 0..1 + rng.below(6) { b.push(0x41 + rng.below(26).to_u8()) }; b.push(0) }
@@ -90,6 +90,10 @@ fn pieces() -> Vec<(u64, u64, Vec<u8>)> {
     }
     out
 }
+
+/// Pairs of arrays, the second right behind the first, of 4 elements of 1, 2, 4 and 8 bytes: a pair every 64 bytes. For
+/// the C the second ones lie elsewhere, so it must not reach one through the other.
+const NEIGHBOURS: u64 = 0x62_0000
 
 const TABLES_AT: u64 = 0x200
 const ELEMENTS: u64 = 4
@@ -180,7 +184,7 @@ fn places_for(id: u64, f: core.Func) -> core.Places {
         let dice = core.noise(id, n, 0x91) % 20
         let where = core.RANDOM_CONSTANTS + at
         if dice > 1 { list.push(core.Referred { at: core.Addr.at(where), read: 0, write: 0, taken: dice > 10, maybe: dice <= 10 }) }
-        if n % 6 == 1 && size > 3 && all[size - 2] == 0 && dice % 3 == 0 {
+        if n % 6 == 1 && size > 3 && all[size - 2] == 0 && dice % 3 != 1 {
             list.push(core.Referred { at: core.Addr.at(where + size - 1), read: 0, write: 0, taken: false, maybe: true })
         }
         n += 1
@@ -218,6 +222,7 @@ fn machine(f: core.Func, im: core.Image, by: i64) -> core.Machine {
     if by > 0x100_0000 { let _ = m.map(core.MEMORY, bottom, core.FRAME_BELOW + core.FRAME_ABOVE, true, .Seeded) }
     let only: Vec<u8> = im.segments[3].bytes.clone()
     let _ = m.map(core.MEMORY, core.RANDOM_DATA, core.RANDOM_DATA_SIZE, true, .Input)
+    let _ = m.map(core.MEMORY, NEIGHBOURS, 0x1000, true, .Input)
     let alone = image(false)
     let kept: Vec<core.Segment> = [core.Segment { bytes: only, ..segment(core.RANDOM_CONSTANTS, core.RANDOM_DATA_SIZE, false, false) }]
     alone.segments = kept
@@ -230,7 +235,7 @@ fn image(symbols: bool) -> core.Image {
     let im = core.Image {
         arch: core.x86_64(), abi: core.sysv_x86_64(), moved_by: 0, movable: false, entry: .None,
         segments: [segment(0x40_0000, 0x2000, false, true), segment(0x50_0000, 0x1000, false, true),
-            segment(core.RANDOM_DATA, 0x1000, true, false), constants()],
+            segment(core.RANDOM_DATA, 0x1000, true, false), constants(), segment(NEIGHBOURS, 0x1000, true, false)],
         sections: [], symbols: [], imports: [], relocations: [], listed_starts: [], notes: [],
     }
     for k in 0..4u64 {
@@ -385,6 +390,7 @@ fn habits(mut f: core.Func, id: u64) {
         hand_constants(mut f, b, rng.below(1 << 20))
         if rng.below(2) == 0 { read_table(mut f, b, rng.below(1 << 30)) }
         if rng.below(4) == 0 { compare_table(mut f, b, rng.below(1 << 30)) }
+        if rng.below(3) == 0 { read_neighbours(mut f, b, rng.below(1 << 30)) }
         if rng.below(4) == 0 { hand_table(mut f, b, rng.below(1 << 20)) }
         if rng.below(4) == 0 { part_of_address(mut f, b, rng.below(1000)) }
         if rng.below(4) == 0 { meet_constants(mut f, b, rng.below(1 << 20)) }
@@ -558,6 +564,55 @@ fn hand_table(mut f: core.Func, b: u64, dice: u64) {
             return
         }
     }
+}
+
+/// Read both arrays of a pair by an index: from its start, or the first from its end, a[4 + i] for i from -4 to -1, whose
+/// address without the index is that of the second, or the second from one element before it, where the first one ends.
+fn read_neighbours(mut f: core.Func, b: u64, dice: u64) {
+    let new: Vec<core.OpId> = []
+    let kind = dice % 4
+    let size = 1u64 << (dice / 4 % 4)
+    let first = NEIGHBOURS + 0x40 * (dice / 4 % 4)
+    let bits = (8 * size).to_u16()
+    let place = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + 0x38) }, 64, [])
+    let any = push_op(mut f, mut new, .Load { space: core.MEMORY }, 64, [place])
+    let three = push_op(mut f, mut new, .Const { value: 3 }, 64, [])
+    let got: Vec<core.OpId> = []
+    for n in 0..2u64 {
+        let shift = push_op(mut f, mut new, .Const { value: 2 * n }, 64, [])
+        let moved = push_op(mut f, mut new, .Binary { op: .ShiftRight }, 64, [any, shift])
+        let index = push_op(mut f, mut new, .Binary { op: .And }, 64, [moved, three])
+        let more: u64 = 0
+        if n == 0 && kind < 2 {
+            let high = push_op(mut f, mut new, .Const { value: 3 ^ u64.MAX }, 64, [])
+            index = push_op(mut f, mut new, .Binary { op: .Or }, 64, [index, high])
+            more = 4 * size
+        }
+        if n == 1 && kind == 2 {
+            let one = push_op(mut f, mut new, .Const { value: 1 }, 64, [])
+            index = push_op(mut f, mut new, .Binary { op: .Add }, 64, [index, one])
+            more = size.wrapping_neg()
+        }
+        if dice / (16 << n) % 2 == 0 {
+            // Through memory, so that nobody knows where it lies.
+            let home = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + 0xc00 + 8 * 26) }, 64, [])
+            let _ = push_op(mut f, mut new, .Store { space: core.MEMORY }, 0, [home, index])
+            index = push_op(mut f, mut new, .Load { space: core.MEMORY }, 64, [home])
+        }
+        let by = push_op(mut f, mut new, .Const { value: size }, 64, [])
+        let far = push_op(mut f, mut new, .Binary { op: .Multiply }, 64, [index, by])
+        let base = push_op(mut f, mut new, .Global { at: core.Addr.at(first + 4 * size * n) }, 64, [])
+        if more != 0 {
+            let c = push_op(mut f, mut new, .Const { value: more }, 64, [])
+            base = push_op(mut f, mut new, .Binary { op: .Add }, 64, [base, c])
+        }
+        let there = push_op(mut f, mut new, .Binary { op: .Add }, 64, [base, far])
+        let v = push_op(mut f, mut new, .Load { space: core.MEMORY }, bits, [there])
+        got.push(part_of(mut f, mut new, v, 64))
+    }
+    let both = push_op(mut f, mut new, .Binary { op: .Subtract }, 64, [got[0], got[1]])
+    keep(mut f, mut new, both, 29)
+    before_last(mut f, b, new)
 }
 
 /// Compare the address of an element of a table: with another place in the table, with a number that may be its address, or
@@ -959,6 +1014,7 @@ fn trace(mut m: core.Machine, f: core.Func, places: core.Places, input: u64, see
     let picture = input % MEMORY_IMAGES
     m.set_input(picture)
     m.reset(seed)
+    for n in 0..0x100u64 { let _ = m.write(core.Addr.at(NEIGHBOURS + n), core.Bits.from_u64((n * 37 + 11) & 0xff, 8)) }
     let arch = core.x86_64()
     if arch.register("df") is .Some(df) { m.set_register(df, core.Bits.zero(1)) }
     let words: Vec<u64> = Vec.filled(12, 0)

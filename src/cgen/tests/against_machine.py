@@ -232,6 +232,11 @@ def batch(command, ways, totals, folder, without=frozenset()):
     (folder / "table.c").write_text("".join(f"extern char {n}[];\n" for n in own) + "char *const table[] = {"
                                     + ",".join(own) + "};\nconst char *const narrow[] = {"
                                     + ",".join(f'"{narrow(code[k], n)}"' for k, n in zip(keys, own)) + "};\n")
+    for n, a in names.items():
+        # The second array of each pair of neighbours lies elsewhere: see runner.c.
+        i = int(a, 16) - 0x620000
+        if 0 <= i < 0x100 and i % 64 // (4 << i // 64) == 1:
+            names[n] = f"{0x630000 + i:x}"
     (folder / "names.s").write_text("".join(f".globl {n}\n.set {n}, 0x{a}\n" for n, a in names.items() if n not in set(own))
                                     + '.section .note.GNU-stack,"",@progbits\n')
     (folder / "cases.txt").write_text(memory + "".join(f"T {i}\n{runs[i]}" for i in sorted(runs)))
@@ -259,6 +264,7 @@ def batch(command, ways, totals, folder, without=frozenset()):
             if ran != [2 * count]:
                 print(f"{way}: {ran} runs, not {2 * count}")
                 failed = True
+            wrong = 0
             for line in done.stdout.splitlines():
                 if line.startswith("ran "):
                     totals[f"runs of C, {way}"] += int(line.split()[1])
@@ -271,8 +277,12 @@ def batch(command, ways, totals, folder, without=frozenset()):
                     print(f"{way} {line.split(':')[0]}: depends on where the stack lies: not compared")
                     totals["depends on where the stack lies"] += 1
                 else:
-                    print(way, line)
+                    wrong += 1
+                    if wrong <= 12:
+                        print(way, line)
                     failed = True
+            if wrong > 12:
+                print(f"{way}: {wrong} times wrong")
             if done.returncode not in (0, 1):
                 print(f"{way}: the runner ended with {done.returncode} {done.stderr[-500:]}")
                 failed = True
@@ -290,7 +300,10 @@ def main():
     p.add_argument("--file")
     p.add_argument("--plant")
     p.add_argument("--no-build", action="store_true")
+    p.add_argument("--no-warnings", action="store_true", help="compile without -Wall -Wextra, which take gcc most of its time")
     o = p.parse_args()
+    if o.no_warnings:
+        FLAGS[:] = [f for f in FLAGS if f not in ("-Wall", "-Wextra")] + ["-w"]
     if o.plant:
         missed = 0
         for name in PLANTS if o.plant == "all" else [o.plant]:
