@@ -1,0 +1,104 @@
+namespace ssa
+
+// Which arguments on the stack exist, seen from the function that gets them and from the one that hands them over.
+
+/// The offsets of the places on the stack that a function takes arguments in, and how many registers it takes.
+fn on_stack(text: str) -> (Vec<u32>, u64) needs { std.test.Asserts } {
+    let g = must_convert(test_image(), read_func(text), random_known())
+    let places: Vec<u32> = []
+    let registers: u64 = 0
+    if g.signature is .Some(s) {
+        for c in s.params { match c.place { .Stack { offset } => places.push(offset), .Register { .. } => registers += 1 } }
+    }
+    (places, registers)
+}
+
+fn touching(lines: str) -> str { "func 0x1000 machine\nb0:\n  v1:64 = get rsp\n$lines  return\n" }
+
+test "a place for an argument that is only written exists, and so do all before it" {
+    // The seventh.
+    assert on_stack(touching("  v2:64 = const 8\n  v3:64 = add v1 v2\n  v4:64 = get rdi\n  store v3 v4\n")) == ([8], 6)
+    // The ninth, of which only the lowest byte is written.
+    assert on_stack(touching("  v2:64 = const 24\n  v3:64 = add v1 v2\n  v4:8 = get dil\n  store v3 v4\n")) == ([8, 16, 24], 6)
+    // Read, but for nothing.
+    assert on_stack(touching("  v2:64 = const 16\n  v3:64 = add v1 v2\n  v4:32 = load v3\n")) == ([8, 16], 6)
+    // Below the stack pointer is nobody's argument.
+    assert on_stack(touching("  v2:64 = const -8\n  v3:64 = add v1 v2\n  v4:64 = get rdi\n  store v3 v4\n")).0 == []
+}
+
+test "arguments without end are refused" {
+    for far in ["8200", "9000000", "0x3ffffff0"] {
+        let f = read_func(touching("  v2:64 = const $far\n  v3:64 = add v1 v2\n  v4:64 = load v3\n  store v3 v4\n  put rax v4\n"))
+        let r = converted(test_image(), f, random_known())
+        if r.is_ok() { std.test.fail_msg("$far is taken") }
+    }
+}
+
+/// Converted, checked against the machine code with some inputs.
+fn same_as_before(text: str) -> core.Func needs { std.test.Asserts } {
+    let f = read_func(text)
+    let g = must_convert(test_image(), f, random_known())
+    let bad = trouble_between(test_image(), f, g, [], 12, 0)
+    if bad != "" { std.test.fail_msg("$bad\n${core.show(g, core.x86_64())}") }
+    g
+}
+
+test "an argument on the stack whose address is used is a variable that starts with it" {
+    let g = same_as_before("func 0x1000 machine\nb0:\n  v1:64 = get rsp\n  v2:64 = const 8\n  v3:64 = add v1 v2\n  put rdi v3\n  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  v5:64 = load v3\n  put rax v5\n  return\n")
+    assert g.slots == [core.Slot { offset: 8, size: 8 }]
+    let Some(s) = g.signature else { return }
+    assert s.params.len() == 7
+    // Callers have to know that there may be more than this one.
+    assert s.more
+    assert g.warnings.any({ w => w.text == "the argument on the stack whose address is used here may be larger" })
+}
+
+test "an index into the arguments reaches as many as it can" {
+    // rdi & 3 is the index of what is loaded, from the first place on.
+    let g = same_as_before(touching("  v2:64 = get rdi\n  v3:64 = const 3\n  v4:64 = and v2 v3\n  v5:64 = const 8\n  v6:64 = mul v4 v5\n  v7:64 = add v6 v5\n  v8:64 = add v7 v1\n  v9:64 = load v8\n  put rax v9\n"))
+    assert g.slots == [core.Slot { offset: 8, size: 32 }]
+    let Some(s) = g.signature else { return }
+    assert s.params.len() == 10 && !s.more
+    assert g.warnings.len() == 0
+}
+
+test "arguments of which one has its address used are one object" {
+    // They can be parts of a structure, and then the address of the second leads to the first as well.
+    let g = same_as_before("func 0x1000 machine\nb0:\n  v1:64 = get rsp\n  v2:64 = const 16\n  v3:64 = add v1 v2\n  put rdi v3\n  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  v4:64 = const 8\n  v5:64 = add v1 v4\n  v6:64 = load v5\n  put rax v6\n  return\n")
+    assert g.slots == [core.Slot { offset: 8, size: 16 }]
+}
+
+test "constants in a sum go to the address, also from under a product" {
+    // rsp - 24 + ((rdi & 3) + 4) * 8.
+    let small = same_as_before(touching("  v11:64 = get rdi\n  v2:64 = const 3\n  v3:64 = and v11 v2\n  v4:64 = const 4\n  v5:64 = add v3 v4\n  v6:64 = shl v5 v2\n  v7:64 = const -24\n  v8:64 = add v1 v7\n  v9:64 = add v6 v8\n  v10:64 = load v9\n  put rax v10\n"))
+    assert small.slots == [core.Slot { offset: 8, size: 32 }]
+    // rsp - 24 + (rdi + 4) * 8 leads to the arguments and not into the frame.
+    let text = touching("  v2:64 = get rdi\n  v3:64 = const 4\n  v4:64 = add v2 v3\n  v5:64 = const 3\n  v6:64 = shl v4 v5\n  v7:64 = const -24\n  v8:64 = add v1 v7\n  v9:64 = add v6 v8\n  v10:64 = load v9\n  put rax v10\n")
+    let g = must_convert(test_image(), read_func(text), random_known())
+    assert g.slots == [core.Slot { offset: 8, size: 8 }]
+    assert g.warnings.any({ w => w.text == "the argument on the stack whose address is used here may be larger" })
+}
+
+/// A call of a function that takes seven arguments or more, with the seventh and what else stands there.
+fn call_of_more(lines: str) -> core.Func needs { std.test.Asserts } {
+    let known = random_known()
+    let params: Vec<core.Carrier> = [in_register(l) for l in test_image().abi.integer_args]
+    params.push(core.Carrier { place: .Stack { offset: 8 }, bits: 64 })
+    known.functions[0].signature = .Some(core.Signature { params, result: .None, variadic: false, stops: false, origin: .Inferred, kept: [], more: true })
+    let at = known.functions[0].at.offset
+    must_convert(test_image(), read_func("func 0x1000 machine\nb0:\n  v1:64 = get rsp\n  v2:64 = const -40\n  v3:64 = add v1 v2\n  put rsp v3\n  v4:64 = const 7\n  store v3 v4\n${lines}  call $at keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  put rsp v1\n  return\n"), known)
+}
+
+fn guessed(g: core.Func) -> bool { g.warnings.any({ w => w.text.ends_with("takes is a guess") }) }
+
+fn places_given(g: core.Func) -> u64 { if g.calls[0].signature is .Some(s) { s.params.len() } else { 0 } }
+
+test "whoever calls a function that may take more looks behind the places that are known" {
+    let nothing = call_of_more("")
+    assert places_given(nothing) == 7 && !guessed(nothing)
+    let another = call_of_more("  v10:64 = const 8\n  v11:64 = add v3 v10\n  store v11 v4\n")
+    assert places_given(another) == 8 && guessed(another)
+    // Something else can have written there.
+    let filled = call_of_more("  v10:64 = const 8\n  v11:64 = add v3 v10\n  put rdi v11\n")
+    assert places_given(filled) == 7 && guessed(filled)
+}

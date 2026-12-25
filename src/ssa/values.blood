@@ -154,32 +154,53 @@ priv fn simpler(mut f: core.Func, mut at: Spot, id: core.OpId) -> Option<core.Op
     .Some(v)
 }
 
-/// An address in the frame plus something plus a constant, with the constant added to the address first. That tells better
-/// which object it leads into: code reaches x[i - 1] by adding i to the address of x, and then -1.
+/// A sum with an address in the frame and constants in it, with the constants added to the address first. That tells better
+/// which object it leads into: code reaches x[i - 1] by adding i to the address of x, and then -1, or the other way round.
+/// A constant that is added before something is multiplied counts as often.
 priv fn closer(mut f: core.Func, mut at: Spot, id: core.OpId) -> Option<core.OpId> {
     let bits = f.ops[id.index()].bits
-    let args: [core.OpId] = f.ops[id.index()].args
-    let first = if number_of(f, args[0]).is_some() { 1 } else { 0 }
-    let away = core.small_signed(number_of(f, args[1 - first])?, bits)
-    let rest: Vec<core.OpId> = []
-    let v = args[first]
-    for _ in 0..8 {
-        if f.ops[v.index()].kind != (core.Kind.Binary { op: .Add }) { return .None }
-        let a = f.ops[v.index()].args[0]
-        let b = f.ops[v.index()].args[1]
-        for pair in [(a, b), (b, a)] {
-            let .Frame { offset } = f.ops[pair.0.index()].kind else { continue }
-            let sum = make(mut f, mut at, .Frame { offset: (try offset.checked_add(away)).ok()? }, bits, [])
-            rest.push(pair.1)
-            while rest.try_pop() is .Some(x) { sum = make(mut f, mut at, .Binary { op: .Add }, bits, [sum, x]) }
-            return .Some(sum)
+    let base: Option<i64> = .None
+    let away: i64 = 0
+    // What is added, and how often.
+    let rest: Vec<(core.OpId, i64)> = []
+    let work: Vec<(core.OpId, i64)> = [(id, 1)]
+    for _ in 0..MOST_SUMMED {
+        let Some((v, times)) = work.try_pop() else { break }
+        let args: [core.OpId] = f.ops[v.index()].args
+        match f.ops[v.index()].kind {
+            .Frame { offset } if times == 1 && base.is_none() => base = .Some(offset)
+            .Const { .. } => away = plus(away, product(core.small_signed(number_of(f, v)?, bits), times)?)?
+            .Binary { op: .Add } => {
+                work.push((args[1], times))
+                work.push((args[0], times))
+            }
+            .Binary { op: .ShiftLeft | .Multiply } => {
+                let shift = f.ops[v.index()].kind == (core.Kind.Binary { op: .ShiftLeft })
+                let by = number_of(f, args[1])
+                // The sum stays whole unless one of its parts is a constant.
+                let inner = f.ops[args[0].index()].kind == (core.Kind.Binary { op: .Add }) && f.ops[args[0].index()].args.any({ a => number_of(f, a).is_some() })
+                if by is .Some(n) && inner && n < (if shift { 16u64 } else { 0x1_0000 }) {
+                    work.push((args[0], product(times, if shift { 1i64 << n.to_i64() } else { n.to_i64() })?))
+                } else { rest.push((v, times)) }
+            }
+            _ => rest.push((v, times))
         }
-        let deeper = f.ops[a.index()].kind == (core.Kind.Binary { op: .Add })
-        rest.push(if deeper { b } else { a })
-        v = if deeper { a } else { b }
     }
-    .None
+    let Some(offset) = base else { return .None }
+    if away == 0 || work.len() > 0 { return .None }
+    let sum = make(mut f, mut at, .Frame { offset: plus(offset, away)? }, bits, [])
+    for (v, times) in rest {
+        let more = v
+        if times != 1 {
+            let n = constant(mut f, mut at, core.Bits.from_i64(times, bits))
+            more = make(mut f, mut at, .Binary { op: .Multiply }, bits, [v, n])
+        }
+        sum = make(mut f, mut at, .Binary { op: .Add }, bits, [sum, more])
+    }
+    .Some(sum)
 }
+
+priv const MOST_SUMMED: u64 = 24
 
 /// The result of an operation all of whose operands are constants. Nothing if it would fault.
 priv fn known_result(f: core.Func, id: core.OpId) -> Option<core.Bits> {

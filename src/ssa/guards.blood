@@ -19,8 +19,12 @@ priv const MOST_CLAIMS: u64 = 1024
 /// Replace what cannot matter where phis take it. Says whether there was something.
 priv fn forget_guarded(im: core.Image, mut f: core.Func, tree: Tree) -> bool {
     let sources: Vec<core.OpId> = []
+    let seen = Set.new<u32>()
     for b in f.blocks {
-        for id in b.ops { if f.ops[id.index()].kind is .Entry { .. } | .After { .. } | .Undefined { sources.push(id) } }
+        for id in b.ops {
+            if f.ops[id.index()].kind != core.Kind.Phi { continue }
+            for a in f.ops[id.index()].args { if was_there(f, a) && seen.insert(a.raw) { sources.push(a) } }
+        }
     }
     if sources.len() == 0 { return false }
     let guards = guards_of(f)
@@ -54,6 +58,19 @@ priv fn forget_guarded(im: core.Image, mut f: core.Func, tree: Tree) -> bool {
     for id in f.blocks[0].ops { made.push(id) }
     f.blocks[0].ops = move made
     true
+}
+
+/// Whether a value is what some register held without being set, or a part of that.
+priv fn was_there(f: core.Func, v: core.OpId) -> bool {
+    let at = v
+    for _ in 0..4 {
+        match f.ops[at.index()].kind {
+            .Entry { .. } | .After { .. } | .Undefined => return true
+            .Extract { .. } | .ZeroExtend | .SignExtend => at = f.ops[at.index()].args[0]
+            _ => return false
+        }
+    }
+    false
 }
 
 /// What depends on a value that phis take. Nothing if no phi does, or if it is too much.
