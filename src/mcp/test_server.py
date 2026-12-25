@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import queue
+import re
 import shutil
 import socket
 import struct
@@ -25,6 +26,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 SYRINGE = os.environ.get("SYRINGE", str(ROOT / "build" / "bin" / "syringe"))
 MODERN, HANDSHAKE = "2026-07-28", ("2025-11-25", "2025-06-18")
 STANDIN = os.environ.get("STANDIN_HOST", str(ROOT / "build" / "bin" / "standin"))
+# The version of the project host's protocol, as the program itself has it.
+PROTOCOL = int(re.search(r"VERSION: u32 = (\d+)", (ROOT / "src/proto/messages.blood").read_text()).group(1))
 MAIN, PUTS, FUNCTION_9, DATA = "0x401000", "0x401080", "0x401480", "0x500000"
 REFUSED = "0x402c80"        # function 57: the stand-in refuses it
 FIRST = 4294967296          # the stand-in's first version does not fit in 32 bits
@@ -492,7 +495,7 @@ class Untrusted(Base):
     def as_user(self, name):
         """Rename main as the user would, with a name no tool of ours would accept."""
         sock = unix_socket(self.runtime / "syringe", socket_name(self.program))
-        sock.sendall(framed(varint(2) + varint(0)))
+        sock.sendall(framed(varint(PROTOCOL) + varint(0)))
         read_frame(sock)
         edit = varint(0) + varint(1) + varint(0) + varint(0x401000) + packed_text(name)
         sock.sendall(framed(varint(1) + varint(7) + varint(1) + edit + varint(FIRST)))
