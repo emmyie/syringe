@@ -1,0 +1,120 @@
+namespace ssa
+
+/// Clear an array on the stack as rep stos does, then use it. count is the number of elements, in text.
+fn cleared(count: view str, backwards: view str, start: view str) -> str {
+    r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const START
+  v2:64 = add v0 v1
+  v3:64 = const 0
+  COUNT
+  v5:1 = const BACK
+  fillmemory v2 v3 v4 v5
+  v7:64 = get rdi
+  v8:64 = const 7
+  v9:64 = and v7 v8
+  v10:64 = mul v9 v8
+  v11:64 = const -72
+  v12:64 = add v0 v11
+  v13:64 = add v12 v9
+  v14:8 = get sil
+  store v13 v14
+  v16:64 = const -80
+  v17:64 = add v0 v16
+  v18:32 = get edx
+  store v17 v18
+  v20:64 = load v12
+  v21:32 = load v17
+  v22:64 = zext v21
+  v23:64 = add v20 v22
+  put rax v23
+  return
+"#.replace("START", start).replace("COUNT", count).replace("BACK", backwards)
+}
+
+test "clearing an array of known size makes one slot of just that size" {
+    let forward = check_text(cleared("v4:64 = const 8", "0", "-72"), 30)
+    assert forward.slots == [core.Slot { offset: -72, size: 64 }]
+    let backward = check_text(cleared("v4:64 = const 8", "1", "-16"), 30)
+    assert backward.slots == [core.Slot { offset: -72, size: 64 }]
+}
+
+test "clearing an unknown amount can reach everything around" {
+    let text = cleared("v4:64 = get rcx", "0", "-72")
+    let g = must_convert(test_image(), read_func(text), core.Known.none())
+    assert g.slots == [core.Slot { offset: -80, size: 80 }]
+    let masked = cleared("v30:64 = get rcx\n  v31:64 = const 3\n  v4:64 = and v30 v31", "0", "-72")
+    let h = check_text(masked, 15)
+    // At most three elements, and the byte that is stored lies inside them.
+    assert h.slots == [core.Slot { offset: -72, size: 24 }]
+}
+
+test "copying from one array into another reaches both and no more" {
+    let g = check_text(r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const -40
+  v2:64 = add v0 v1
+  v3:64 = get rdi
+  store v2 v3
+  v5:64 = const -24
+  v6:64 = add v0 v5
+  v7:64 = get rsi
+  store v6 v7
+  v9:64 = const -8
+  v10:64 = add v0 v9
+  v11:64 = const 2
+  v12:1 = const 0
+  copymemory.32 v10 v2 v11 v12
+  v14:64 = load v10
+  v15:64 = load v6
+  v16:64 = sub v14 v15
+  put rax v16
+  return
+"#, 30)
+    assert g.slots == [core.Slot { offset: -40, size: 8 }, core.Slot { offset: -8, size: 8 }]
+}
+
+test "an atomic step on a variable keeps it in memory" {
+    let g = check_text(r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const -16
+  v2:64 = add v0 v1
+  v3:32 = get edi
+  store v2 v3
+  v5:32 = const 5
+  v6:32 = atomicadd v2 v5
+  v7:32 = const 9
+  v8:32 = cmpxchg v2 v3 v7
+  v9:32 = load v2
+  v10:64 = zext v9
+  put rax v10
+  return
+"#, 30)
+    assert g.slots == [core.Slot { offset: -16, size: 4 }]
+    // Nobody looks at the old values, but the steps stay.
+    assert count_ops(g, { k => k is .Atomic { .. } | .CompareExchange { .. } }) == 2
+}
+
+test "a variable that is only set before its address is given away stays set" {
+    let g = must_convert(test_image(), read_func(r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const 24
+  v2:64 = sub v0 v1
+  put rsp v2
+  v4:64 = const 8
+  v5:64 = add v2 v4
+  v6:64 = const 7
+  store v5 v6
+  store v2 v6
+  put rdi v5
+  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)
+  put rsp v0
+  return
+"#), core.Known.none())
+    assert core.show(g, core.x86_64()).contains("store v5 v6")
+    assert g.slots.any({ x => x.offset <= -16 && x.offset + x.size.to_i64() >= -8 })
+}

@@ -1,0 +1,131 @@
+namespace ssa
+
+/// What a format string of printf or scanf asks for after it, one entry for each argument.
+@derive(Copy, Eq, Show)
+priv enum Wanted {
+    /// A whole number or a pointer of this many bits, passed like one.
+    Integer { bits: u16 }
+    /// A double.
+    Float
+}
+
+/// The longest format string that is read, in bytes.
+priv const LONGEST_FORMAT: u64 = 65536
+
+/// The bytes up to a zero, if nobody can change them.
+priv fn constant_string(im: core.Image, at: core.Addr) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    for n in 0..LONGEST_FORMAT {
+        let Some(a) = at.plus(n) else { return .None }
+        let Some(byte) = im.constant(a, 1) else { return .None }
+        if byte == 0 { return .Some(move out) }
+        out.push(byte.to_u8())
+    }
+    .None
+}
+
+/// The arguments that a printf format reads, or nothing if it has something in it that is not standard C.
+priv fn printed(format: [u8], pointer: u16) -> Option<Vec<Wanted>> {
+    let out: Vec<Wanted> = []
+    let i: u64 = 0
+    while i < format.len() {
+        if format[i] != 0x25 {
+            i += 1
+            continue
+        }
+        i += 1
+        let digits_from = i
+        while i < format.len() && is_digit(format[i]) { i += 1 }
+        // "%2$d" takes its argument by number.
+        if i < format.len() && i > digits_from && format[i] == 0x24 { return .None }
+        i = digits_from
+        while i < format.len() && among(format[i], "-+ #0'") { i += 1 }
+        i = width(format, i, mut out)
+        if i < format.len() && format[i] == 0x2e { i = width(format, i + 1, mut out) }
+        let (size, after) = length(format, i, pointer)
+        i = after
+        if i >= format.len() { return .None }
+        let kind = format[i]
+        i += 1
+        if among(kind, "%") { continue }
+        if among(kind, "diouxXbB") {
+            // What is smaller than an int is passed as an int.
+            let bits = size ?? 32
+            if bits == 128 { return .None }
+            out.push(.Integer { bits: std.num.max(bits, 32u16) })
+        } else if among(kind, "cC") {
+            out.push(.Integer { bits: 32 })
+        } else if among(kind, "spnS") {
+            out.push(.Integer { bits: pointer })
+        } else if among(kind, "aAeEfFgG") {
+            if size is .Some(128) { return .None }
+            out.push(.Float)
+        } else if among(kind, "m") { continue } else { return .None }
+    }
+    .Some(move out)
+}
+
+/// The arguments that a scanf format wants: all of them are pointers.
+priv fn scanned(format: [u8], pointer: u16) -> Option<Vec<Wanted>> {
+    let out: Vec<Wanted> = []
+    let i: u64 = 0
+    while i < format.len() {
+        if format[i] != 0x25 {
+            i += 1
+            continue
+        }
+        i += 1
+        let skipped = i < format.len() && format[i] == 0x2a
+        if skipped { i += 1 }
+        while i < format.len() && is_digit(format[i]) { i += 1 }
+        if i < format.len() && format[i] == 0x24 { return .None }
+        while i < format.len() && among(format[i], "hlLqjzt") { i += 1 }
+        if i >= format.len() { return .None }
+        let kind = format[i]
+        i += 1
+        if kind == 0x25 { continue }
+        if kind == 0x5b {
+            // A set: "[^]abc]". The first bracket in it does not end it.
+            if i < format.len() && format[i] == 0x5e { i += 1 }
+            if i < format.len() && format[i] == 0x5d { i += 1 }
+            while i < format.len() && format[i] != 0x5d { i += 1 }
+            if i >= format.len() { return .None }
+            i += 1
+        } else if !among(kind, "diouxXbBaAeEfFgGscpnCS") { return .None }
+        if !skipped { out.push(.Integer { bits: pointer }) }
+    }
+    .Some(move out)
+}
+
+priv fn among(byte: u8, s: str) -> bool {
+    for n in 0..s.len() { if s.byte(n) == byte { return true } }
+    false
+}
+
+priv fn is_digit(byte: u8) -> bool { byte >= 0x30 && byte <= 0x39 }
+
+/// A width or precision: digits, or a star that takes an int.
+priv fn width(format: [u8], from: u64, mut out: Vec<Wanted>) -> u64 {
+    let i = from
+    if i < format.len() && format[i] == 0x2a {
+        out.push(.Integer { bits: 32 })
+        return i + 1
+    }
+    while i < format.len() && is_digit(format[i]) { i += 1 }
+    i
+}
+
+/// The size that letters such as "ll" give (a long is as wide as a pointer, which is not so on 64-bit Windows), 128 for a long double, and where they end.
+priv fn length(format: [u8], from: u64, pointer: u16) -> (Option<u16>, u64) {
+    if from >= format.len() { return (.None, from) }
+    let c = format[from]
+    let twice = from + 1 < format.len() && format[from + 1] == c
+    match c {
+        0x68 => (.Some(if twice { 8 } else { 16 }), if twice { from + 2 } else { from + 1 })
+        0x6c => if twice { (.Some(64), from + 2) } else { (.Some(pointer), from + 1) }
+        0x71 | 0x6a => (.Some(64), from + 1)
+        0x7a | 0x74 => (.Some(pointer), from + 1)
+        0x4c => (.Some(128), from + 1)
+        _ => (.None, from)
+    }
+}

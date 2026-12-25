@@ -1,0 +1,248 @@
+/// Turns lifted machine code, which works on registers and raw stack memory, into values, variables, arguments and
+/// results: a core.Func from stage Machine to stage Ssa. It knows no processor. Everything about registers and calling
+/// conventions comes from core.Arch and core.Abi.
+namespace ssa
+
+priv const NONE: u32 = 0xffffffff
+
+/// Which block lies on every path to which. All blocks have to be reachable from block 0.
+pub struct Tree {
+    /// Blocks in reverse postorder: a block stands after everything that dominates it.
+    order: Vec<u32>
+    /// The closest dominator other than the block itself. NONE for block 0.
+    idom: Vec<u32>
+    /// Steps from block 0 in the tree.
+    level: Vec<u32>
+    /// Children in the tree, as linked lists.
+    first_child: Vec<u32>
+    next_child: Vec<u32>
+    /// When a walk over the tree enters and leaves the block. a dominates b if b's time lies inside a's.
+    enter: Vec<u32>
+    leave: Vec<u32>
+}
+
+pub fn Tree.dominates(t: Tree, a: u32, b: u32) -> bool {
+    t.enter[a.to_u64()] <= t.enter[b.to_u64()] && t.leave[b.to_u64()] <= t.leave[a.to_u64()]
+}
+
+priv fn reverse_postorder(f: core.Func) -> Vec<u32> {
+    let seen: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    let out: Vec<u32> = []
+    if f.blocks.len() == 0 { return out }
+    let stack: Vec<(u32, u64)> = [(0, 0)]
+    seen[0] = true
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let (b, i) = stack[top]
+        if i < f.blocks[b.to_u64()].succs.len() {
+            stack[top] = (b, i + 1)
+            let s = f.blocks[b.to_u64()].succs[i].index()
+            if !seen[s] {
+                seen[s] = true
+                stack.push((s.to_u32(), 0))
+            }
+        } else {
+            out.push(b)
+            stack.truncate(top)
+        }
+    }
+    out.reverse()
+    out
+}
+
+/// State of the algorithm of Lengauer and Tarjan, the simple version: O(edges * log blocks) whatever the graph is.
+/// Everything is indexed by the number a depth-first walk gives a block.
+priv struct Forest {
+    semi: Vec<u32>
+    label: Vec<u32>
+    ancestor: Vec<u32>
+    path: Vec<u32>
+}
+
+/// The node with the smallest semidominator on the way from v up to, but without, the root of its tree in the forest.
+priv fn Forest.eval(mut s: Forest, v: u32) -> u32 {
+    if s.ancestor[v.to_u64()] == NONE { return v }
+    s.path.clear()
+    let x = v
+    while s.ancestor[s.ancestor[x.to_u64()].to_u64()] != NONE {
+        s.path.push(x)
+        x = s.ancestor[x.to_u64()]
+    }
+    while s.path.try_pop() is .Some(y) {
+        let a = s.ancestor[y.to_u64()].to_u64()
+        if s.semi[s.label[a].to_u64()] < s.semi[s.label[y.to_u64()].to_u64()] { s.label[y.to_u64()] = s.label[a] }
+        s.ancestor[y.to_u64()] = s.ancestor[a]
+    }
+    s.label[v.to_u64()]
+}
+
+priv fn immediate_dominators(f: core.Func) -> Vec<u32> {
+    let blocks = f.blocks.len()
+    let number: Vec<u32> = Vec.filled(blocks, NONE)
+    let vertex: Vec<u32> = []
+    let parent: Vec<u32> = []
+    let stack: Vec<(u32, u32)> = [(0, NONE)]
+    while stack.try_pop() is .Some((b, from)) {
+        if number[b.to_u64()] != NONE { continue }
+        let mine = vertex.len().to_u32()
+        number[b.to_u64()] = mine
+        vertex.push(b)
+        parent.push(from)
+        for s in f.blocks[b.to_u64()].succs { if number[s.index()] == NONE { stack.push((s.raw, mine)) } }
+    }
+    let n = vertex.len()
+    let all: Vec<u32> = Vec.from_fn(n) { i => i.to_u32() }
+    let s = Forest { semi: all.clone(), label: move all, ancestor: Vec.filled(n, NONE), path: [] }
+    let dom: Vec<u32> = Vec.filled(n, 0)
+    let bucket: Vec<u32> = Vec.filled(n, NONE)
+    let next: Vec<u32> = Vec.filled(n, NONE)
+    for back in 1..n {
+        let w = n - back
+        for p in f.blocks[vertex[w].to_u64()].preds {
+            let from = number[p.index()]
+            if from == NONE { continue }
+            let u = s.eval(from).to_u64()
+            if s.semi[u] < s.semi[w] { s.semi[w] = s.semi[u] }
+        }
+        let at = s.semi[w].to_u64()
+        next[w] = bucket[at]
+        bucket[at] = w.to_u32()
+        let p = parent[w]
+        s.ancestor[w] = p
+        let v = bucket[p.to_u64()]
+        bucket[p.to_u64()] = NONE
+        while v != NONE {
+            let u = s.eval(v)
+            dom[v.to_u64()] = if s.semi[u.to_u64()] < s.semi[v.to_u64()] { u } else { p }
+            v = next[v.to_u64()]
+        }
+    }
+    let out: Vec<u32> = Vec.filled(blocks, NONE)
+    for w in 1..n {
+        if dom[w] != s.semi[w] { dom[w] = dom[dom[w].to_u64()] }
+        out[vertex[w].to_u64()] = vertex[dom[w].to_u64()]
+    }
+    out
+}
+
+pub fn Tree.of(f: core.Func) -> Tree {
+    let n = f.blocks.len()
+    let order = reverse_postorder(f)
+    let idom = immediate_dominators(f)
+    let level: Vec<u32> = Vec.filled(n, 0)
+    let first_child: Vec<u32> = Vec.filled(n, NONE)
+    let next_child: Vec<u32> = Vec.filled(n, NONE)
+    for b in order {
+        let p = idom[b.to_u64()]
+        if p == NONE { continue }
+        level[b.to_u64()] = level[p.to_u64()] + 1
+        next_child[b.to_u64()] = first_child[p.to_u64()]
+        first_child[p.to_u64()] = b
+    }
+    let enter: Vec<u32> = Vec.filled(n, 0)
+    let leave: Vec<u32> = Vec.filled(n, 0)
+    let clock: u32 = 0
+    let walk: Vec<(u32, bool)> = [(0, true)]
+    while walk.try_pop() is .Some((b, entering)) {
+        clock += 1
+        if entering {
+            enter[b.to_u64()] = clock
+            walk.push((b, false))
+            let c = first_child[b.to_u64()]
+            while c != NONE {
+                walk.push((c, true))
+                c = next_child[c.to_u64()]
+            }
+        } else {
+            leave[b.to_u64()] = clock
+        }
+    }
+    Tree { order: move order, idom: move idom, level: move level, first_child: move first_child,
+        next_child: move next_child, enter: move enter, leave: move leave }
+}
+
+/// Working space for finding where a variable needs phis. Marks are numbers that grow, so nothing is cleared between
+/// variables.
+pub struct Placer {
+    mark: u32
+    needs: Vec<u32>
+    defines: Vec<u32>
+    seen: Vec<u32>
+    walked: Vec<u32>
+    by_level: Vec<Vec<u32>>
+    /// Steps taken so far, over all variables.
+    steps: u64
+}
+
+pub fn Placer.new(blocks: u64) -> Placer {
+    Placer { mark: 0, needs: Vec.filled(blocks, 0), defines: Vec.filled(blocks, 0), seen: Vec.filled(blocks, 0),
+        walked: Vec.filled(blocks, 0), by_level: Vec.from_fn(blocks) { _ => [] }, steps: 0 }
+}
+
+/// What a block does with a variable: exposed if it reads the value that came in, defines if it changes it.
+@derive(Copy)
+priv struct BlockUse { block: u32, exposed: bool, defines: bool }
+
+/// The blocks where a variable needs a phi: where different values of it meet, and it is still read afterwards. uses has
+/// at most one entry for each block. This is the iterated dominance frontier of the defining blocks, found as in Sreedhar
+/// and Gao, "A linear time algorithm for placing phi-nodes" (1995), cut down to where the variable is live.
+pub fn Placer.phis(mut w: Placer, f: core.Func, tree: Tree, uses: [BlockUse]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    w.mark += 1
+    let mark = w.mark
+    let work: Vec<u32> = []
+    for u in uses {
+        if u.defines { w.defines[u.block.to_u64()] = mark }
+        if u.exposed {
+            w.needs[u.block.to_u64()] = mark
+            work.push(u.block)
+        }
+    }
+    if work.len() == 0 { return out }
+    while work.try_pop() is .Some(b) {
+        for p in f.blocks[b.to_u64()].preds {
+            w.steps += 1
+            let at = p.index()
+            if w.needs[at] == mark || w.defines[at] == mark { continue }
+            w.needs[at] = mark
+            work.push(p.raw)
+        }
+    }
+    let deepest: u64 = 0
+    for u in uses {
+        if !u.defines { continue }
+        let l = tree.level[u.block.to_u64()].to_u64()
+        w.by_level[l].push(u.block)
+        deepest = std.num.max(deepest, l)
+    }
+    let l = deepest + 1
+    while l > 0 {
+        l -= 1
+        while w.by_level[l].try_pop() is .Some(root) {
+            work.push(root)
+            w.walked[root.to_u64()] = mark
+            while work.try_pop() is .Some(b) {
+                for s in f.blocks[b.to_u64()].succs {
+                    w.steps += 1
+                    let at = s.index()
+                    let low = tree.level[at].to_u64()
+                    if low > l || w.seen[at] == mark || w.needs[at] != mark { continue }
+                    w.seen[at] = mark
+                    out.push(s.raw)
+                    if w.defines[at] != mark { w.by_level[low].push(s.raw) }
+                }
+                let c = tree.first_child[b.to_u64()]
+                while c != NONE {
+                    w.steps += 1
+                    if w.walked[c.to_u64()] != mark {
+                        w.walked[c.to_u64()] = mark
+                        work.push(c)
+                    }
+                    c = tree.next_child[c.to_u64()]
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}

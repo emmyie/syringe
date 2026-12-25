@@ -1,0 +1,712 @@
+namespace ssa
+
+// Turns stack memory into values. A piece of the frame can become a variable if every load and store that touches it
+// does so at a constant offset. Whether that is so is only known when addresses that were themselves kept on the stack
+// have become values, and where an index can go is only known when the index is one. So this assumes that all pieces are
+// free, converts a copy, looks at where the addresses that are left in it can lead, and starts again without the pieces
+// that they reach. If nothing reaches a piece that was converted, the assumption holds: the first access that broke it
+// would have to follow from values that were still right.
+
+/// The frame as the stack pointer shows it.
+priv struct Frame {
+    /// The stack pointer at each call, by its index.
+    at_call: Vec<i64>
+    /// The lowest the stack pointer gets, and what is accessed below that.
+    bottom: i64
+    /// Pieces that are no part of any object: they only ever hold what the function saves for its caller, or arguments
+    /// for calls. In order, without overlaps.
+    apart: Vec<(i64, i64)>
+    slots: Vec<core.Slot>
+    /// Argument registers that are kept on the stack, with the width that is stored.
+    spilled: Vec<core.Carrier>
+    /// Values that stand for memory nobody had written, and for what a call may have written over.
+    unwritten: Vec<core.OpId>
+    lost: Vec<core.OpId>
+    /// An argument register was pushed that is popped as the function's result, unless that only made room.
+    doubtful: bool
+}
+
+/// Work out the stack pointer everywhere. It has to be a constant distance from where it started at every call, every
+/// return and every change.
+priv fn frame_of(im: core.Image, mut f: core.Func, r: Renamer, plans: Vec<Plan>, offered: Offered, ends: Ends, own: Option<core.Signature>) -> Frame fails { core.Refused } {
+    let out = Frame { at_call: Vec.filled(f.calls.len(), 0), bottom: 0, apart: [], slots: [], spilled: [], unwritten: [], lost: [], doubtful: false }
+    for m in r.moves {
+        let .Frame { offset } = f.ops[m.after.index()].kind else {
+            fail refusal(f, m.after, "the stack pointer moves by an amount that is not known")
+        }
+        out.bottom = std.num.min(out.bottom, offset)
+    }
+    for b in f.blocks {
+        for id in b.ops {
+            match f.ops[id.index()].kind {
+                .Call { index } => {
+                    let front: u64 = if f.calls[index.to_u64()].to is .Value { 1 } else { 0 }
+                    let .Frame { offset } = f.ops[f.ops[id.index()].args[front].index()].kind else {
+                        fail refusal(f, id, "the stack pointer is not the same on every path to the call")
+                    }
+                    out.at_call[index.to_u64()] = offset
+                }
+                .Return => {
+                    let sp = f.ops[f.ops[id.index()].args[0].index()].kind
+                    if sp != (core.Kind.Frame { offset: 0 }) {
+                        fail refusal(f, id, "the stack pointer is not back where it started at the return")
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    drop_garbage(im, mut f, r, plans, room_made(im, f, r, plans, stack_arguments(im, f, plans, offered, out.at_call), ends, own), mut out)
+    out
+}
+
+/// Making room by pushing any register stores a value that means nothing. Such a store can go if the register held
+/// nothing the function was given, because the memory was not in use before: it lies below the old stack pointer.
+///
+/// An argument register that some other instruction stores is an argument even if it is never loaded again: nobody
+/// stores what means nothing, and unoptimised code keeps all of them on the stack.
+priv fn drop_garbage(im: core.Image, mut f: core.Func, r: Renamer, plans: Vec<Plan>, room: Room, mut frame: Frame) {
+    for b in 0..f.blocks.len() {
+        let old = std.mem.take(mut f.blocks[b].ops)
+        let stay: Vec<core.OpId> = Vec.with_capacity(old.len())
+        for id in old {
+            if direct(f, id) is .Some((offset, size)) {
+                let pushed = room.steps.lookup(f.ops[id.index()].source.raw)
+                let padding = room.padding.contains(offset)
+                if f.ops[id.index()].args.len() == 2 {
+                    let v = f.ops[id.index()].args[1]
+                    if pushed is .Some((new, old_sp)) {
+                        if offset >= new && offset + size <= old_sp && (means_nothing(im, f, plans, v) || padding) {
+                            kill(mut f, id)
+                            continue
+                        }
+                    } else if argument_kept(im, f, v) is .Some(c) { frame.spilled.push(c) }
+                } else if padding {
+                    // The pop that takes the room away again.
+                    f.ops[id.index()].kind = .Undefined
+                    f.ops[id.index()].args.clear()
+                    frame.unwritten.push(id)
+                }
+            }
+            stay.push(id)
+        }
+        f.blocks[b].ops = move stay
+    }
+    frame.doubtful = room.doubtful
+}
+
+/// How pushes and pops make room.
+priv struct Room {
+    /// From where to where an instruction moves the stack pointer, by its source.
+    steps: Map<u32, (i64, i64)>
+    /// Where an argument register is pushed only to make room.
+    padding: Set<i64>
+    doubtful: bool
+}
+
+/// Find where an argument register is pushed once and only taken off again to get rid of it: by instructions that move
+/// the stack pointer over it, into registers that nothing reads before the function is over.
+///
+/// What is in handed is an argument for a call. Whoever needs room pushes a register that is free. So if the function also uses what the register held, the push
+/// keeps it. If the pop goes to the register for results, that can be a result: it is one if own says that there is one.
+priv fn room_made(im: core.Image, f: core.Func, r: Renamer, plans: Vec<Plan>, handed: Set<i64>, ends: Ends, own: Option<core.Signature>) -> Room {
+    let out = Room { steps: Map.new<u32, (i64, i64)>(), padding: Set.new<i64>(), doubtful: false }
+    for m in r.moves {
+        let source = f.ops[m.by.index()].source.raw
+        if source == core.NO_SOURCE.raw { continue }
+        if f.ops[m.before.index()].kind is .Frame { offset: old } && f.ops[m.after.index()].kind is .Frame { offset: new } {
+            // An instruction that moves it twice is not looked at.
+            if out.steps.contains(source) { out.steps.insert(source, (0, 0)) } else { out.steps.insert(source, (new, old)) }
+        }
+    }
+    let gives = if own is .Some(s) { s.result.is_some() } else { false }
+    let users = Users.of(f)
+    let free: Map<u32, bool> = Map.new<u32, bool>()
+    let good = Set.new<i64>()
+    let bad = Set.new<i64>()
+    let results = Set.new<i64>()
+    for b in f.blocks {
+        for id in b.ops {
+            let Some((offset, size)) = direct(f, id) else { continue }
+            let fits = false
+            let store = f.ops[id.index()].args.len() == 2
+            if out.steps.lookup(f.ops[id.index()].source.raw) is .Some((new, old)) {
+                if store {
+                    fits = new == offset && old == offset + size && !good.contains(offset) && !handed.contains(offset)
+                    if fits {
+                        let v = f.ops[id.index()].args[1]
+                        // Many pushes, but few registers.
+                        fits = free.lookup(v.raw) ?? was_free(im, f, users, plans, out.steps, v)
+                        free.insert(v.raw, fits)
+                    }
+                } else {
+                    // Moved the other way: up over it.
+                    fits = old == offset && new == offset + size
+                    for n in users.first[id.index()]..users.first[id.index() + 1] {
+                        let u = users.list[n.to_u64()].to_u64()
+                        if f.ops[u].kind != core.Kind.Return { fits = false } else if is_result(f, u, ends, id) {
+                            if gives { fits = false }
+                            let _ = results.insert(offset)
+                        }
+                    }
+                }
+            }
+            if !fits { for k in 0..size { let _ = bad.insert(offset + k) } } else if store { let _ = good.insert(offset) }
+        }
+    }
+    for x in good.items_view() {
+        if bad.contains(x) { continue }
+        let _ = out.padding.insert(x)
+        if results.contains(x) && own.is_none() { out.doubtful = true }
+    }
+    out
+}
+
+/// Where in the frame calls find their arguments. For a callee that nobody knows, everything above the stack pointer can
+/// be some, but only if the registers for arguments are full.
+priv fn stack_arguments(im: core.Image, f: core.Func, plans: Vec<Plan>, offered: Offered, at_call: Vec<i64>) -> Set<i64> {
+    let out = Set.new<i64>()
+    for b in f.blocks {
+        for id in b.ops {
+            let .Call { index } = f.ops[id.index()].kind else { continue }
+            let plan = plans[index.to_u64()]
+            let base = at_call[index.to_u64()] - im.arch.call_pushes.to_i64()
+            if plan.signature is .Some(s) { for c in s.params { if c.place is .Stack { offset } { let _ = out.insert(base + offset.to_i64()) } } }
+            let fixed = plan.signature is .Some(s) && !s.variadic
+            if fixed { continue }
+            let (integers, _) = free_registers(im, plan)
+            if guess_count(f, offered, id, 1, integers.len()) < integers.len() { continue }
+            for k in 0..MOST_GUESSED { let _ = out.insert(base + (im.abi.stack_args_at + k * im.abi.stack_arg_step).to_i64()) }
+        }
+    }
+    out
+}
+
+/// Whether this Return hands v over in the place for the first result.
+priv fn is_result(f: core.Func, ret: u64, ends: Ends, v: core.OpId) -> bool {
+    for place in [ends.integer, ends.float] { if place is .Some(k) { if f.ops[ret].args[1 + k] == v { return true } } }
+    false
+}
+
+/// Whether v is what an argument register held at the start, and nothing uses that but instructions that push it.
+/// At the head of a loop it can meet other contents of the register, which must not be used there either.
+priv fn was_free(im: core.Image, f: core.Func, users: Users, plans: Vec<Plan>, steps: Map<u32, (i64, i64)>, v: core.OpId) -> bool {
+    if !(f.ops[v.index()].kind is .Entry { .. }) || argument_kept(im, f, v).is_none() { return false }
+    let seen = Set.new<u32>()
+    let work: Vec<core.OpId> = [v]
+    while work.try_pop() is .Some(x) {
+        if !seen.insert(x.raw) { continue }
+        for n in users.first[x.index()]..users.first[x.index() + 1] {
+            let u = users.list[n.to_u64()].to_u64()
+            match f.ops[u].kind {
+                .Phi => work.push(core.OpId.of(u))
+                .Store { space: 0 } => if !steps.contains(f.ops[u].source.raw) || f.ops[u].args[0] == x { return false }
+                .Return => {}
+                .Call { index } => {
+                    // Behind the certain arguments are registers that were only left alone on the way to the call.
+                    let front: u64 = if f.calls[index.to_u64()].to is .Value { 2 } else { 1 }
+                    for k in 0..front + plans[index.to_u64()].certain { if f.ops[u].args[k] == x { return false } }
+                }
+                _ => return false
+            }
+        }
+    }
+    true
+}
+
+/// Whether a value is what a register held at the start that no convention gives a meaning to, or what a call left in one
+/// that has no result.
+priv fn means_nothing(im: core.Image, f: core.Func, plans: Vec<Plan>, v: core.OpId) -> bool {
+    if f.ops[v.index()].kind is .After { loc } && f.ops[f.ops[v.index()].args[0].index()].kind is .Call { index } {
+        return !plans[index.to_u64()].own && result_bits(im, plans[index.to_u64()], loc) == 0
+    }
+    let .Entry { loc } = f.ops[v.index()].kind else { return false }
+    !starts_at(im.abi.integer_args, loc) && !starts_at(im.abi.float_args, loc) && !starts_at(im.abi.preserved, loc)
+}
+
+/// The argument register whose first content v is, whole or its low part.
+priv fn argument_kept(im: core.Image, f: core.Func, v: core.OpId) -> Option<core.Carrier> {
+    let whole = if f.ops[v.index()].kind == (core.Kind.Extract { from: 0 }) { f.ops[v.index()].args[0] } else { v }
+    let .Entry { loc } = f.ops[whole.index()].kind else { return .None }
+    let places = if starts_at(im.abi.integer_args, loc) { im.abi.integer_args.clone() } else { im.abi.float_args.clone() }
+    for l in places { if l.offset == loc.offset { return .Some(core.Carrier { place: .Register { loc: l }, bits: f.ops[v.index()].bits }) } }
+    .None
+}
+
+/// Offset and size, if this loads or stores at a constant place in the frame.
+priv fn direct(f: core.Func, id: core.OpId) -> Option<(i64, i64)> {
+    let op = id.index()
+    let bits = match f.ops[op].kind {
+        .Load { space: 0 } => f.ops[op].bits
+        .Store { space: 0 } => f.ops[f.ops[op].args[1].index()].bits
+        _ => return .None
+    }
+    match f.ops[f.ops[op].args[0].index()].kind {
+        .Frame { offset } => .Some((offset, (bits / 8).to_i64()))
+        _ => .None
+    }
+}
+
+/// Sorted pieces that do not overlap: every byte of those given, and no other.
+priv fn united(move list: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    list.sort()
+    let out: Vec<(i64, i64)> = []
+    for x in list {
+        let last = out.len()
+        if last > 0 && x.0 < out[last - 1].1 { out[last - 1].1 = std.num.max(out[last - 1].1, x.1) } else { out.push(x) }
+    }
+    out
+}
+
+/// The position of the first piece that ends after low, in a list that united made.
+priv fn first_ending_after(list: [(i64, i64)], low: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if list[mid].1 <= low { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn overlaps(list: [(i64, i64)], low: i64, high: i64) -> bool {
+    let n = first_ending_after(list, low)
+    n < list.len() && list[n].0 < high
+}
+
+/// Whether one of the pieces has all of it.
+priv fn lies_in(list: [(i64, i64)], low: i64, high: i64) -> bool {
+    let n = first_ending_after(list, low)
+    n < list.len() && list[n].0 <= low && high <= list[n].1
+}
+
+/// A piece of the frame that is loaded and stored directly.
+@derive(Copy)
+priv struct Touch { low: i64, high: i64, op: core.OpId, store: bool }
+
+/// All direct accesses, by offset. Those to the return address are refused.
+priv fn touches_of(im: core.Image, f: core.Func) -> Vec<Touch> fails { core.Refused } {
+    let out: Vec<Touch> = []
+    let pushed = im.arch.call_pushes.to_i64()
+    for b in f.blocks {
+        for id in b.ops {
+            let Some((offset, size)) = direct(f, id) else { continue }
+            if offset < pushed && offset + size > 0 { fail refusal(f, id, "the function uses its own return address") }
+            out.push(Touch { low: offset, high: offset + size, op: id, store: f.ops[id.index()].args.len() == 2 })
+        }
+    }
+    out.sort_by_key { t => (t.low, t.high, t.op.raw) }
+    out
+}
+
+/// Find the pieces that are no part of any object. loaded are the loads that fetch arguments for calls whose signature
+/// is known: what lies there belongs to the callee.
+priv fn find_apart(im: core.Image, f: core.Func, touches: [Touch], arguments: [core.OpId]) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    let fetches = Set.new<u32>()
+    for id in arguments { let _ = fetches.insert(id.raw) }
+    let n: u64 = 0
+    while n < touches.len() {
+        // All that hang together by overlapping.
+        let high = touches[n].high
+        let end = n
+        let saved = true
+        let passed = true
+        let fetched = false
+        while end < touches.len() && touches[end].low < high {
+            let t = touches[end]
+            high = std.num.max(high, t.high)
+            if t.low != touches[n].low || t.high != touches[n].high { saved = false }
+            if t.store {
+                let v = f.ops[t.op.index()].args[1]
+                let keeps = match f.ops[v.index()].kind { .Entry { loc } => im.abi.preserved.contains(loc), _ => false }
+                if !keeps { saved = false }
+            } else if !fetches.contains(t.op.raw) { passed = false } else {
+                saved = false
+                fetched = true
+            }
+            end += 1
+        }
+        let stored = false
+        for k in n..end { if touches[k].store { stored = true } }
+        // What is stored and never loaded here can be a variable that others get the address of.
+        if touches[n].low < 0 && stored && (saved || (passed && fetched)) { out.push((touches[n].low, high)) }
+        n = end
+    }
+    out
+}
+
+/// The piece of the frame around low .. high in which an object that reaches there can lie, or nothing if it is not in
+/// the part that belongs to this function.
+priv fn object_around(im: core.Image, frame: Frame, low: i64, high: i64) -> Option<(i64, i64)> {
+    // Between the return address and the first argument there can be room that also belongs to the callee.
+    let pushed = im.arch.call_pushes.to_i64()
+    let first = im.abi.stack_args_at.to_i64()
+    let area: (i64, i64) = if high <= 0 { (std.num.min(frame.bottom, low), 0) } else if low >= pushed && high <= first && pushed < first { (pushed, first) } else { return .None }
+    // An address below everything else was made for something that is added to it. It does not tell where it leads.
+    if low < frame.bottom { return .Some(area) }
+    let from = area.0
+    let to = area.1
+    for x in frame.apart {
+        // An address at the start of such a piece is the end of what lies before it.
+        if x.1 <= low { from = std.num.max(from, x.1) } else if x.0 >= high { to = std.num.min(to, x.0) } else { return .Some(area) }
+    }
+    // An address between two of them, with no room for an object: then they are not what they seemed.
+    if from >= to {
+        // Not even that: then it can only lead below the stack pointer, where leaf functions may keep things.
+        return if area.0 < area.1 { .Some(area) } else { .Some((area.0 - im.abi.red_zone.to_i64(), area.1)) }
+    }
+    .Some((from, to))
+}
+
+/// Pieces that cannot become variables, and those that have to wait: later[n] may not be tried before round n + 1. Each
+/// list as united makes it.
+priv struct Doubts { never: Vec<(i64, i64)>, later: Vec<Vec<(i64, i64)>> }
+
+priv const ROUNDS: u64 = 5
+priv const ATTEMPTS: u64 = 12
+
+/// Turn as much of the frame into values as can be shown to be right. The rest is listed in frame.slots.
+priv fn memory_to_values(im: core.Image, mut f: core.Func, mut frame: Frame, arguments: [core.OpId]) -> () fails { core.Refused } {
+    let first = touches_of(im, f)?
+    frame.apart = find_apart(im, f, first, arguments)
+    if first.len() > 0 { frame.bottom = std.num.min(frame.bottom, first[0].low) }
+    let doubts = Doubts { never: [], later: Vec.from_fn(ROUNDS) { _ => [] } }
+    for attempt in 0..ATTEMPTS {
+        // The last attempts take fewer risks, and the very last one none.
+        if attempt == ATTEMPTS - 2 { doubts.never = outside(frame.apart) }
+        if attempt == ATTEMPTS - 1 { doubts.never = [(-FAR, FAR)] }
+        let g = f.clone()
+        let done: Vec<(i64, i64)> = []
+        let unwritten: Vec<core.OpId> = []
+        let lost: Vec<core.OpId> = []
+        for round in 0..ROUNDS {
+            let pieces = choose(im, g, doubts, round, done, touches_of(im, g)?)
+            // Cutting makes more stores of the same bytes, at places that do not change, so this ends.
+            while pieces.cuts.len() > 0 {
+                cut_stores(im, mut g, pieces.cuts, edges_of(pieces.cells))
+                pieces = choose(im, g, doubts, round, done, touches_of(im, g)?)
+            }
+            if pieces.cells.len() == 0 {
+                if pieces.waiting { continue }
+                break
+            }
+            let r = pieces_to_values(im, mut g, frame, mut pieces)
+            for p in pieces.whole { done.push(p) }
+            done = united(move done)
+            for id in r.unwritten { unwritten.push(id) }
+            for id in r.lost { lost.push(id) }
+            let tree = Tree.of(g)
+            settle(mut g, tree)
+            tidy(im, mut g, tree)
+            narrow(im, mut g, tree)
+        }
+        let found = reaches(im, g)
+        if conflicts(im, g, frame, found, done, mut doubts)? { continue }
+        frame.slots = slots_of(im, mut g, frame, found)
+        for x in frame.slots {
+            if x.offset + x.size.to_i64() > im.abi.stack_args_at.to_i64() {
+                fail core.Refused { reason: "arguments on the stack are used in a way that is not supported" }
+            }
+        }
+        for id in unwritten { frame.unwritten.push(id) }
+        frame.lost = move lost
+        f = move g
+        return
+    }
+    fail core.Refused { reason: "the use of stack memory is too tangled" }
+}
+
+/// Everything but these pieces.
+priv fn outside(apart: [(i64, i64)]) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    let at = -FAR
+    for x in apart {
+        if x.0 > at { out.push((at, x.0)) }
+        at = x.1
+    }
+    out.push((at, FAR))
+    out
+}
+
+/// Look for uses of memory that was turned into values, and remember not to do so next time.
+priv fn conflicts(im: core.Image, g: core.Func, frame: Frame, found: Vec<Reach>, done: [(i64, i64)], mut doubts: Doubts) -> bool fails { core.Refused } {
+    let never: Vec<(i64, i64)> = []
+    let late: Vec<(i64, i64)> = []
+    for r in found {
+        let low = r.low
+        let high = r.high
+        if r.way == Way.Open {
+            let Some((from, to)) = object_around(im, frame, r.low, r.high) else {
+                fail refusal(g, r.op, "the address of an argument on the stack is used")
+            }
+            low = from
+            high = to
+        }
+        // Nothing is touched between two equal addresses.
+        if low >= high || !overlaps(done, low, high) { continue }
+        // If the address became known only after the piece had gone, the piece can be tried one round later.
+        if r.way == Way.Direct { late.push((low, high)) } else { never.push((low, high)) }
+    }
+    if never.len() == 0 && late.len() == 0 { return false }
+    for x in united(move late) {
+        let round: u64 = 0
+        while round < ROUNDS && overlaps(doubts.later[round], x.0, x.1) { round += 1 }
+        if round + 1 >= ROUNDS { never.push(x) } else {
+            let list = std.mem.take(mut doubts.later[round])
+            list.push(x)
+            doubts.later[round] = united(move list)
+        }
+    }
+    for x in std.mem.take(mut doubts.never) { never.push(x) }
+    doubts.never = united(move never)
+    true
+}
+
+/// What stays memory, in pieces that do not overlap. Compilers set neighbours to constants with one wide store. That does
+/// not make one object of them: such stores are cut, and what they write where nothing else ever looks goes.
+priv fn slots_of(im: core.Image, mut f: core.Func, frame: Frame, found: Vec<Reach>) -> Vec<core.Slot> {
+    let all: Vec<(i64, i64)> = []
+    let plain: Vec<Reach> = []
+    for r in found {
+        if r.way == Way.Open {
+            if object_around(im, frame, r.low, r.high) is .Some(x) { all.push(x) }
+        } else if r.way == Way.Direct && r.high <= 0 && f.ops[r.op.index()].args.len() == 2 && f.constant_value(f.ops[r.op.index()].args[1]).is_some() {
+            plain.push(r)
+        } else if r.high > r.low { all.push((r.low, r.high)) }
+    }
+    all = united(move all)
+    let edges: Vec<i64> = []
+    for x in all {
+        edges.push(x.0)
+        edges.push(x.1)
+    }
+    let cuts: Vec<u32> = []
+    for r in plain {
+        if overlaps(all, r.low, r.high) && !lies_in(all, r.low, r.high) { cuts.push(r.op.raw) }
+    }
+    if plain.len() > 0 {
+        cut_stores(im, mut f, cuts, edges)
+        for b in 0..f.blocks.len() {
+            let old = std.mem.take(mut f.blocks[b].ops)
+            let stay: Vec<core.OpId> = Vec.with_capacity(old.len())
+            for id in old {
+                let useless = if direct(f, id) is .Some((low, size)) { f.ops[id.index()].args.len() == 2 && !overlaps(all, low, low + size) } else { false }
+                if useless { kill(mut f, id) } else { stay.push(id) }
+            }
+            f.blocks[b].ops = move stay
+        }
+    }
+    [core.Slot { offset: x.0, size: (x.1 - x.0).to_u64() } for x in all]
+}
+
+/// Pieces of the frame that become variables together.
+priv struct Pieces {
+    cells: Vec<Cell>
+    /// All the memory whose loads and stores go away: the cells, and what constant stores fill besides.
+    whole: Vec<(i64, i64)>
+    /// The loads and stores.
+    touches: Vec<Touch>
+    /// Something has to wait for a later round.
+    waiting: bool
+    /// Constant stores that also write what stays memory, by the numbers of their operations. They have to be cut at the
+    /// edges of the cells first.
+    cuts: Vec<u32>
+}
+
+/// Whether a store writes a constant, which can be cut into parts without leaving a trace.
+priv fn can_split(f: core.Func, t: Touch) -> bool { t.store && f.constant_value(f.ops[t.op.index()].args[1]).is_some() }
+
+/// The pieces that can be tried in this round. A piece is what overlapping accesses cover together, up to 8 bytes; a larger
+/// one only if all its accesses are of the same bytes. Stores of constants do not tie pieces together. done are the pieces
+/// of earlier rounds: an access to one of them came to light too late, and has to be found by conflicts.
+priv fn choose(im: core.Image, f: core.Func, doubts: Doubts, round: u64, done: [(i64, i64)], touches: Vec<Touch>) -> Pieces {
+    let first = im.abi.stack_args_at.to_i64()
+    let step = im.abi.stack_arg_step.to_i64()
+    let firm: Vec<(i64, i64)> = []
+    let split: Vec<(i64, i64)> = []
+    for t in touches {
+        if t.low >= first {
+            // An argument on the stack is one piece with what pads it.
+            let end = t.high - first
+            firm.push((t.low - (t.low - first) % step, first + (end + step - 1) / step * step))
+        } else if can_split(f, t) { split.push((t.low, t.high)) } else { firm.push((t.low, t.high)) }
+    }
+    // Where there are only constant stores, the pieces are what lies between any two of their edges.
+    let others = united(firm.clone())
+    let alone = split.filter { x => !overlaps(others, x.0, x.1) }
+    let edges: Vec<i64> = []
+    for x in alone {
+        edges.push(x.0)
+        edges.push(x.1)
+    }
+    edges.sort()
+    edges.dedup()
+    alone = united(move alone)
+    for k in 1..edges.len() { if overlaps(alone, edges[k - 1], edges[k]) { firm.push((edges[k - 1], edges[k])) } }
+    firm.sort()
+    let groups: Vec<(i64, i64)> = []
+    let good: Vec<bool> = []
+    let waiting = false
+    let n: u64 = 0
+    while n < firm.len() {
+        let (low, high) = firm[n]
+        let same = true
+        let end = n + 1
+        while end < firm.len() && firm[end].0 < high {
+            if firm[end] != firm[n] { same = false }
+            high = std.num.max(high, firm[end].1)
+            end += 1
+        }
+        let size = high - low
+        let fits = size > 0 && size <= 64 && (same || low >= first || size == 1 || size == 2 || size == 4 || size == 8)
+        let wait = false
+        for later in round..ROUNDS { if overlaps(doubts.later[later], low, high) { wait = true } }
+        if wait { waiting = true }
+        groups.push((low, high))
+        good.push(fits && !wait && !overlaps(done, low, high) && !overlaps(doubts.never, low, high))
+        n = end
+    }
+    let out = Pieces { cells: [], whole: [], touches: [], waiting, cuts: [] }
+    let stay = done.to_vec()
+    for n in 0..groups.len() {
+        let (low, high) = groups[n]
+        if !good[n] {
+            stay.push((low, high))
+            continue
+        }
+        out.cells.push(Cell { start: low, bits: ((high - low) * 8).to_u16() })
+        out.whole.push((low, high))
+    }
+    for later in round..ROUNDS { for x in doubts.later[later] { stay.push(x) } }
+    for x in doubts.never { stay.push(x) }
+    stay = united(move stay)
+    let chosen = out.whole.clone()
+    for t in touches {
+        if !overlaps(chosen, t.low, t.high) { continue }
+        if overlaps(stay, t.low, t.high) { out.cuts.push(t.op.raw) }
+        out.touches.push(t)
+        out.whole.push((t.low, t.high))
+    }
+    out.whole = united(std.mem.take(mut out.whole))
+    out
+}
+
+/// Write each of these stores of constants as several, so that none reaches over an edge.
+priv fn cut_stores(im: core.Image, mut f: core.Func, cuts: Vec<u32>, edges: Vec<i64>) {
+    let cut = Set.new<u32>()
+    for id in cuts { let _ = cut.insert(id) }
+    for b in 0..f.blocks.len() {
+        if !f.blocks[b].ops.any({ id => cut.contains(id.raw) }) { continue }
+        let old = std.mem.take(mut f.blocks[b].ops)
+        let at = Spot { block: core.BlockId.of(b), source: core.NO_SOURCE, out: [] }
+        for id in old {
+            if !cut.contains(id.raw) {
+                at.out.push(id)
+                continue
+            }
+            let Some((low, size)) = direct(f, id) else { continue }
+            let Some(value) = f.constant_value(f.ops[id.index()].args[1]) else { continue }
+            at.source = f.ops[id.index()].source
+            let from = low
+            while from < low + size {
+                let to = next_edge(edges, from, low + size)
+                let bytes = to - from
+                // The byte at the lowest address is the lowest of the value, or the highest.
+                let skip = if im.arch.big_endian { low + size - to } else { from - low }
+                let v = constant(mut f, mut at, core.eval_extract(value, (skip * 8).to_u16(), (bytes * 8).to_u16()))
+                let a = make(mut f, mut at, .Frame { offset: from }, im.arch.pointer_bits, [])
+                let _ = make(mut f, mut at, .Store { space: 0 }, 0, [a, v])
+                from = to
+            }
+            kill(mut f, id)
+        }
+        f.blocks[b].ops = std.mem.take(mut at.out)
+    }
+}
+
+/// How far a store that begins at from can reach: not over an edge, and by a usual size.
+priv fn next_edge(edges: Vec<i64>, from: i64, end: i64) -> i64 {
+    let lo: u64 = 0
+    let hi = edges.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if edges[mid] <= from { lo = mid + 1 } else { hi = mid }
+    }
+    let to = if lo < edges.len() { std.num.min(edges[lo], end) } else { end }
+    let size: i64 = 64
+    while size > to - from { size = size / 2 }
+    from + size
+}
+
+priv fn edges_of(cells: [Cell]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for c in cells {
+        out.push(c.start)
+        out.push(c.start + (c.bits / 8).to_i64())
+    }
+    out
+}
+
+/// Convert the chosen pieces.
+priv fn pieces_to_values(im: core.Image, mut f: core.Func, frame: Frame, mut pieces: Pieces) -> Renamer {
+    let tree = Tree.of(f)
+    let by_op: Map<u32, u64> = Map.new<u32, u64>()
+    for n in 0..pieces.touches.len() { by_op.insert(pieces.touches[n].op.raw, n) }
+    let accesses: Vec<Access> = []
+    let first: Vec<u64> = [0]
+    for b in f.blocks {
+        for id in b.ops {
+            if f.ops[id.index()].kind is .Call { index } {
+                // What lies below the stack pointer belongs to the callee while it runs.
+                let sp = frame.at_call[index.to_u64()]
+                for c in 0..pieces.cells.len() {
+                    if pieces.cells[c].start >= sp { break }
+                    if accesses.len() > MOST_LOSSES {
+                        // A function made to be expensive: leave its frame as it is.
+                        pieces.cells.clear()
+                        pieces.whole.clear()
+                        return Renamer.new(im, true, [], [], [])
+                    }
+                    accesses.push(Access { op: id, cell: c.to_u32(), from: 0, bits: pieces.cells[c].bits, act: .Lose })
+                }
+                continue
+            }
+            let Some(n) = by_op.lookup(id.raw) else { continue }
+            let t = pieces.touches[n]
+            let c = first_cell_ending_after(pieces.cells, t.low)
+            while c < pieces.cells.len() && pieces.cells[c].start < t.high {
+                let cell = pieces.cells[c]
+                let low = std.num.max(cell.start, t.low)
+                let high = std.num.min(cell.start + (cell.bits / 8).to_i64(), t.high)
+                // Which bits these bytes are, in the cell and in the value.
+                let end = cell.start + (cell.bits / 8).to_i64()
+                let from = if im.arch.big_endian { end - high } else { low - cell.start }
+                let skip = if im.arch.big_endian { t.high - high } else { low - t.low }
+                accesses.push(Access { op: id, cell: c.to_u32(), from: (from * 8).to_u16(), bits: ((high - low) * 8).to_u16(),
+                    act: if t.store { .Write } else { .Read }, skip: (skip * 8).to_u16() })
+                c += 1
+            }
+        }
+        first.push(accesses.len())
+    }
+    let r = Renamer.new(im, true, pieces.cells.clone(), move accesses, move first)
+    let done = r.place(mut f, tree, MOST_STEPS)
+    r.run(mut f, tree)
+    r
+}
+
+priv const MOST_LOSSES: u64 = 20_000_000
+
+/// Enough for any function people write. Beyond it the rest of the frame stays memory.
+priv const MOST_STEPS: u64 = 100_000_000
+
+priv fn first_cell_ending_after(cells: [Cell], low: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = cells.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if cells[mid].start + (cells[mid].bits / 8).to_i64() <= low { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}

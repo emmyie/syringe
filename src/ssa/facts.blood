@@ -1,0 +1,207 @@
+namespace ssa
+
+// What a branch says about the numbers it compares. Processors compare by subtracting and keeping flags, so a condition
+// can be a formula over the flags of a - b. Its meaning is found by trying the formula in every case there is.
+
+/// How a and b of one comparison can be related, each a set: bit 0 for a < b, bit 1 for a = b, bit 2 for a > b.
+@derive(Copy, Eq, Show)
+priv struct Relation { signed: u8, unsigned: u8 }
+
+/// In this block and all it dominates, value is related to limit, which is a constant or a place in the frame.
+@derive(Copy)
+priv struct Fact { value: core.OpId, limit: core.OpId, relation: Relation, block: u32, next: u32 }
+
+/// One of the things that can be the case when a is compared with b: the order as signed and as unsigned numbers (0, 1, 2
+/// for less, equal, greater) and whether a - b overflows as signed.
+@derive(Copy)
+priv struct Case { signed: u8, unsigned: u8, overflow: bool }
+
+priv const CASES: [Case; 9] = [
+    Case { signed: 1, unsigned: 1, overflow: false },
+    Case { signed: 0, unsigned: 0, overflow: false }, Case { signed: 0, unsigned: 2, overflow: false },
+    Case { signed: 2, unsigned: 0, overflow: false }, Case { signed: 2, unsigned: 2, overflow: false },
+    Case { signed: 0, unsigned: 0, overflow: true }, Case { signed: 0, unsigned: 2, overflow: true },
+    Case { signed: 2, unsigned: 0, overflow: true }, Case { signed: 2, unsigned: 2, overflow: true },
+]
+
+/// The two numbers that a comparison is about, seen through a subtraction whose result is compared with 0.
+priv fn compared(f: core.Func, id: core.OpId) -> Option<(core.OpId, core.OpId)> {
+    let op = id.index()
+    match f.ops[op].kind {
+        .Compare { .. } => {
+            let a = f.ops[op].args[0]
+            let b = f.ops[op].args[1]
+            if special(f, b) == Special.Zero && f.ops[a.index()].kind is .Binary { op: .Subtract } {
+                return .Some((f.ops[a.index()].args[0], f.ops[a.index()].args[1]))
+            }
+            .Some((a, b))
+        }
+        // The sign flag as the top bit of the difference.
+        .Extract { from } => {
+            let a = f.ops[op].args[0]
+            if from + 1 != f.ops[a.index()].bits { return .None }
+            if f.ops[a.index()].kind is .Binary { op: .Subtract } { .Some((f.ops[a.index()].args[0], f.ops[a.index()].args[1])) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Whether an operation that compared accepts is true in a case for the numbers a and b.
+priv fn holds(f: core.Func, id: core.OpId, a: core.OpId, b: core.OpId, c: Case) -> Option<bool> {
+    let (x, y) = compared(f, id)?
+    let straight = x == a && y == b
+    if !straight && !(x == b && y == a) { return .None }
+    let s = if straight { c.signed } else { 2 - c.signed }
+    let u = if straight { c.unsigned } else { 2 - c.unsigned }
+    let op = id.index()
+    let direct = f.ops[op].args[0] == x
+    // The difference is negative if exactly one of "a is less" and "it overflowed" is so. Overflow is not the same both
+    // ways round, so it is only used straight.
+    let negative = (s == 0) != c.overflow
+    match f.ops[op].kind {
+        .Compare { op: .Equal } => .Some(s == 1)
+        .Compare { op: .NotEqual } => .Some(s != 1)
+        .Compare { op: .LessUnsigned } => if direct { .Some(u == 0) } else { .None }
+        .Compare { op: .LessEqualUnsigned } => if direct { .Some(u != 2) } else { .None }
+        .Compare { op: .LessSigned } => if direct { .Some(s == 0) } else if straight { .Some(negative) } else { .None }
+        .Compare { op: .LessEqualSigned } => if direct { .Some(s != 2) } else if straight { .Some(negative || s == 1) } else { .None }
+        .Compare { op: .SubtractOverflowsSigned } => if direct && straight { .Some(c.overflow) } else { .None }
+        .Extract { .. } => if straight { .Some(negative) } else { .None }
+        _ => .None
+    }
+}
+
+/// The parts of a condition, each after those it uses, or nothing if it has more than 32.
+priv fn formula(f: core.Func, root: core.OpId) -> Option<Vec<core.OpId>> {
+    let out: Vec<core.OpId> = []
+    let stack: Vec<(core.OpId, bool)> = [(root, false)]
+    let steps: u64 = 0
+    while stack.try_pop() is .Some((id, ready)) {
+        steps += 1
+        if steps > 100 { return .None }
+        if out.contains(id) { continue }
+        if ready || !is_logic(f, id) {
+            if out.len() == 32 { return .None }
+            out.push(id)
+            continue
+        }
+        stack.push((id, true))
+        for a in f.ops[id.index()].args { stack.push((a, false)) }
+    }
+    .Some(move out)
+}
+
+/// An operation on conditions only.
+priv fn is_logic(f: core.Func, id: core.OpId) -> bool {
+    match f.ops[id.index()].kind {
+        .Binary { op: .And | .Or | .Xor } | .Unary { op: .Not } | .Select => f.ops[id.index()].bits == 1
+        .Compare { op: .Equal | .NotEqual } => f.ops[f.ops[id.index()].args[0].index()].bits == 1
+        _ => false
+    }
+}
+
+/// What it says about two numbers if a condition is true, and if it is false.
+priv fn read_condition(f: core.Func, root: core.OpId) -> Option<(core.OpId, core.OpId, Relation, Relation)> {
+    let parts = formula(f, root)?
+    let pair: Option<(core.OpId, core.OpId)> = .None
+    for id in parts {
+        if is_logic(f, id) { continue }
+        if compared(f, id) is .Some(p) {
+            // Overflow and sign only make sense in the order of their subtraction.
+            if pair.is_none() || f.ops[id.index()].kind is .Compare { op: .SubtractOverflowsSigned } { pair = .Some(p) }
+        }
+    }
+    let (a, b) = pair?
+    let yes = Relation { signed: 0, unsigned: 0 }
+    let no = Relation { signed: 0, unsigned: 0 }
+    for c in CASES {
+        let value: Vec<bool> = []
+        for id in parts {
+            let of = [(parts.find_index({ p => p == x }) ?? 0) for x in f.ops[id.index()].args if is_logic(f, id)]
+            let v = if is_logic(f, id) {
+                match f.ops[id.index()].kind {
+                    .Binary { op: .And } => value[of[0]] && value[of[1]]
+                    .Binary { op: .Or } => value[of[0]] || value[of[1]]
+                    .Binary { op: .Xor } | .Compare { op: .NotEqual } => value[of[0]] != value[of[1]]
+                    .Compare { op: .Equal } => value[of[0]] == value[of[1]]
+                    .Unary { .. } => !value[of[0]]
+                    _ => if value[of[0]] { value[of[1]] } else { value[of[2]] }
+                }
+            } else if number_of(f, id) is .Some(n) { n != 0 } else { holds(f, id, a, b, c)? }
+            value.push(v)
+        }
+        let set = if value[value.len() - 1] { yes } else { no }
+        set.signed = set.signed | (1u8 << c.signed)
+        set.unsigned = set.unsigned | (1u8 << c.unsigned)
+        if value[value.len() - 1] { yes = set } else { no = set }
+    }
+    .Some((a, b, yes, no))
+}
+
+priv fn turned(r: Relation) -> Relation { Relation { signed: turn(r.signed), unsigned: turn(r.unsigned) } }
+priv fn turn(set: u8) -> u8 { ((set & 1) << 2) | (set & 2) | (set >> 2) }
+
+/// All facts of a function, as one linked list for each value.
+pub struct Facts { head: Vec<u32>, all: Vec<Fact> }
+
+pub fn Facts.of(f: core.Func) -> Facts {
+    let out = Facts { head: Vec.filled(f.ops.len(), NONE), all: [] }
+    for b in 0..f.blocks.len() {
+        // Both ways of a branch to one block say nothing there.
+        if f.blocks[b].preds.len() != 1 { continue }
+        for x in facts_of_way(f, f.blocks[b].preds[0], core.BlockId.of(b)) {
+            out.all.push(Fact { next: out.head[x.value.index()], ..x })
+            out.head[x.value.index()] = (out.all.len() - 1).to_u32()
+        }
+    }
+    out
+}
+
+/// What is so after going from one block straight to another.
+priv fn facts_of_way(f: core.Func, from: core.BlockId, to: core.BlockId) -> Vec<Fact> {
+    let out: Vec<Fact> = []
+    let block = f.blocks[from.index()]
+    let last = block.ops[block.ops.len() - 1].index()
+    if f.ops[last].kind != core.Kind.Branch || block.succs[0] == block.succs[1] { return out }
+    let Some((a, b, yes, no)) = read_condition(f, f.ops[last].args[0]) else { return out }
+    let r = if block.succs[0] == to { yes } else { no }
+    if is_limit(f, b) { out.push(Fact { value: a, limit: b, relation: r, block: to.raw, next: NONE }) }
+    if is_limit(f, a) { out.push(Fact { value: b, limit: a, relation: turned(r), block: to.raw, next: NONE }) }
+    out
+}
+
+priv fn is_limit(f: core.Func, id: core.OpId) -> bool { f.ops[id.index()].kind is .Const { .. } | .Frame { .. } }
+
+/// What is left of a shape if a fact holds, or nothing if it cannot.
+priv fn refine(f: core.Func, s: Shape, fact: Fact) -> Option<Shape> {
+    let limit = fact.limit.index()
+    match (s, f.ops[limit].kind) {
+        (.Number { range }, .Const { value }) => {
+            let c = core.small_signed(value, f.ops[limit].bits)
+            let r = clip(range, c, fact.relation.signed)?
+            // As unsigned numbers, those with the top bit set are the largest.
+            let u = fact.relation.unsigned
+            if c >= 0 && u & 4 == 0 { r = within(r, 0, HIGHEST)? }
+            if r.low >= 0 && c >= 0 { r = clip(r, c, u)? }
+            .Some(.Number { range: r })
+        }
+        // The frame is one piece of memory that does not wrap around, so its addresses are ordered like the offsets.
+        (.Address { range, from, to }, .Frame { offset }) => {
+            let r = clip(range, offset, fact.relation.unsigned)?
+            .Some(.Address { range: clip(r, offset, fact.relation.signed)?, from, to })
+        }
+        _ => .Some(s)
+    }
+}
+
+/// The part of a range whose numbers are related to c by one of a set.
+priv fn clip(r: Range, c: i64, set: u8) -> Option<Range> {
+    let out = r
+    if set & 4 == 0 { out = within(out, LOWEST, if set & 2 == 0 { minus(c, 1)? } else { c })? }
+    if set & 1 == 0 { out = within(out, if set & 2 == 0 { plus(c, 1)? } else { c }, HIGHEST)? }
+    if set & 2 == 0 {
+        if out.low == c { out = within(out, plus(c, 1)?, HIGHEST)? }
+        if out.high == c { out = within(out, LOWEST, minus(c, 1)?)? }
+    }
+    .Some(out)
+}

@@ -1,0 +1,118 @@
+namespace ssa_real
+
+/// What is wrong about the functions of a program, compiled in one way. At least so many of them have to be judged.
+fn faults(name: str, least: u64, compiler: str, level: str, dir: str) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs, core.Cpu, std.test.Asserts } {
+    let out: Vec<str> = []
+    let program = "$dir/$name$compiler$level"
+    let source: str = "ssa_real/programs/$name.c"
+    if !compile(compiler, source, program, level) { return ["does not compile"] }
+    let bytes = try { std.sys.Fs.read(program)? } catch { std.sys.IoError { .. } => return ["cannot be read"] }
+    let text = try { std.sys.Fs.read_text(source)? } catch { std.sys.IoError { .. } => return ["no source"], _ => return ["source is no text"] }
+    let im = try { elf.load(bytes)? } catch { _ => return ["cannot be loaded"] }
+    let found = flow.functions(im)
+    let p = flow.prepare(im, core.Known.none())
+    let known = signatures(p, im, found)
+    let judged: u64 = 0
+    for t in truths(text) {
+        let k = known.functions.find_index { k => k.name == t.name }
+        let Some(at) = k else {
+            out.push("${t.name}: not there")
+            continue
+        }
+        if t.variadic {
+            judged += 1
+            let what = match known.functions[at].signature {
+                .Some(s) => if s.variadic { wrong_signature(im, t, s) } else { "not variadic" }
+                .None => "no signature"
+            }
+            if what != "" { out.push("$compiler $level ${t.name}: $what") }
+            continue
+        }
+        let own = p.duplicate()
+        let what = try {
+            let before = flow.build_in(mut own, im, known.functions[at].at)?
+            let after = before.clone()
+            ssa.convert(im, mut after, known, .None)?
+            judge(im, t, before, after)
+        } catch { core.Refused { reason } => "refused: $reason" }
+        // Nothing to judge here as long as there are instructions that cannot be lifted.
+        if what.starts_with("refused: not supported yet") { continue }
+        judged += 1
+        if what != "" { out.push("$compiler $level ${t.name}: $what") }
+    }
+    if judged < least { out.push("$compiler $level: only $judged functions could be looked at") }
+    out
+}
+
+/// What is wrong about a signature. The code does not show how whole numbers and floating-point ones were mixed, nor that
+/// a type is narrower than what is read or left in the register.
+fn wrong_signature(im: core.Image, t: Truth, s: core.Signature) -> str {
+    let kinds = [first_letter(carried(im, c)) for c in s.params]
+    let wanted = [first_letter(x) for x in t.params if x.starts_with("i")]
+    for x in t.params { if x.starts_with("f") { wanted.push("f") } }
+    let result: str = if s.result is .Some(c) { carried(im, c) } else { "-" }
+    let fits = t.result == "-" || (s.result is .Some(c) && first_letter(result) == first_letter(t.result) && c.bits >= width_of(t.result))
+    if kinds == wanted && fits { "" } else { "${[carried(im, c) for c in s.params]} > $result, not ${t.params} > ${t.result}. " }
+}
+
+fn judge(im: core.Image, t: Truth, before: core.Func, after: core.Func) -> str {
+    let out = ""
+    let bad = core.verify(after, im.arch)
+    if bad.len() > 0 { return bad[0].clone() }
+    let Some(s) = after.signature else { return "no signature" }
+    out.push(wrong_signature(im, t, s))
+    if t.extras.len() > 0 {
+        let extras: Vec<str> = []
+        for b in after.blocks {
+            for id in b.ops { if after.ops[id.index()].kind is .Call { index } { extras.push("${after.calls[index.to_u64()].extra}") } }
+        }
+        if extras != t.extras { out.push("extra arguments ${extras}, not ${t.extras}. ") }
+    }
+    for w in after.warnings {
+        // Clang clears or fills the array with xmm0 and keeps a copy of the result: the code speaks for both.
+        if (t.name == "histogram" || t.name == "ends") && w.text == "the function may return a floating-point number instead" { continue }
+        // GCC makes room with whatever register is free. If it takes it away again with rax, that could be a result.
+        if t.result == "-" && w.text == "the function may return the argument that it pushes" { continue }
+        // How many numbers there are is only in the first one, which means nothing to a reader of machine code.
+        if t.name == "sums" && w.text == "how many arguments total gets here is a guess" { continue }
+        // Nothing says what a function takes that is called through a pointer.
+        if t.name == "apply" && w.text == "what the function called here takes is a guess" { continue }
+        out.push("[${w.text}] ")
+    }
+    let c = core.compare(before, after, im.arch, 40, 1)
+    if c.difference != "" { out.push(c.difference) }
+    // To the comparison memcpy is a call like any other, which leaves the copy unset, and results that depend on what
+    // nothing has set are not compared.
+    if c.compared == 0 && t.name != "copied" { out.push("nothing compared") }
+    out
+}
+
+/// Compile a program in every way and collect what is wrong.
+fn judged(name: str, least: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, core.Cpu, std.test.Asserts } {
+    let dir = match run("mktemp", ["-d", "--tmpdir", "ssa_real-XXXXXX"]) { .Some(d) => d.trim().clone(), .None => return }
+    let text = ""
+    for compiler in ["gcc", "clang"] {
+        for level in ["-O0", "-O1", "-O2", "-Os"] {
+            for x in faults(name.clone(), least, compiler.clone(), level.clone(), dir.clone()) { text.push("$x\n") }
+        }
+    }
+    let _ = run("rm", ["-rf", dir.clone()])
+    if text.len() > 0 { std.test.fail_msg(text) }
+}
+
+test "functions of a real program take and give what their source says" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemFs, std.Unsafe, x86.Zx, x86.Cpu } { judged("plain", 25) }
+}
+
+test "variable arguments, addresses of arguments, cleared arrays and copied structures" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemFs, std.Unsafe, x86.Zx, x86.Cpu } { judged("more", 13) }
+}
+
+fn width_of(x: str) -> u16 {
+    let n: u16 = 0
+    let bytes: [u8] = x
+    for k in 1..bytes.len() { n = n * 10 + (bytes[k] - 48).to_u16() }
+    n
+}
+
+fn first_letter(x: str) -> str { x[0..1].clone() }

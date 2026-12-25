@@ -1,0 +1,392 @@
+namespace ssa
+
+// Replaces places that are read and written, registers or stack memory, by the values in them. Whoever calls this
+// has cut the places into cells that do not overlap and lists what each operation does to them.
+
+/// One place that becomes a variable. start is a byte offset in the register file or from the frame's origin.
+@derive(Copy)
+priv struct Cell { start: i64, bits: u16 }
+
+@derive(Copy, Eq)
+priv enum Act {
+    /// The program looks at it.
+    Read
+    /// Only we want to know: what a call or a return might look at. The value becomes an operand of the operation.
+    Try
+    Write
+    /// It holds something else afterwards, and nobody says what.
+    Lose
+}
+
+/// What an operation does to bits from .. from + bits of a cell. skip is for a store that reaches over several cells: how
+/// many bits of its value come before those for this one.
+@derive(Copy)
+priv struct Access { op: core.OpId, cell: u32, from: u16, bits: u16, act: Act, skip: u16 = 0 }
+
+@derive(Copy)
+priv enum Maker {
+    /// The cell as the function found it.
+    Start
+    Written { op: core.OpId }
+    /// A phi. The definitions that meet in it are Renamer.joined from first on, one for each way into the block.
+    Joined { block: u32, first: u64 }
+    Lost { op: core.OpId }
+}
+
+/// One moment at which a cell gets a value. value is NONE until somebody asks for it: most registers that a call
+/// destroys are never looked at.
+@derive(Copy)
+priv struct Definition { by: Maker, cell: u32, value: u32, looked_at: bool }
+
+/// A value that was handed to op because it might want it.
+@derive(Copy)
+priv struct Offer { op: core.OpId, definition: u32 }
+
+/// The stack pointer before and after, and the operation that wrote it.
+@derive(Copy)
+priv struct Move { before: core.OpId, after: core.OpId, by: core.OpId }
+
+pub struct Renamer {
+    /// Cells are stack memory, not registers.
+    memory: bool
+    cells: Vec<Cell>
+    accesses: Vec<Access>
+    /// The accesses of block b are those from first[b] up to first[b + 1], in the order of its operations.
+    first: Vec<u64>
+    definitions: Vec<Definition>
+    joined: Vec<u32>
+    phis_at: Vec<Vec<u32>>
+    /// The definition of each cell that holds now, and what to put back when the walk goes up again.
+    now: Vec<u32>
+    undo: Vec<(u32, u32)>
+    /// For each operation there was at the start: the value that took its place, or NONE.
+    becomes: Vec<u32>
+    at_start: Vec<core.OpId>
+    /// (operation, new operation that has to stand directly after it)
+    behind: Vec<(u32, u32)>
+    offers: Vec<Offer>
+    /// Values made up for memory that nobody had written, and for memory below the stack pointer after a call.
+    unwritten: Vec<core.OpId>
+    lost: Vec<core.OpId>
+    /// Every change of the stack pointer.
+    moves: Vec<Move>
+    /// Memory from here on was filled by the caller.
+    incoming_from: i64
+    /// Registers that hold 0 whenever a function starts and whenever a call returns.
+    zero: Vec<i64>
+    stack: core.Loc
+}
+
+pub fn Renamer.new(im: core.Image, memory: bool, move cells: Vec<Cell>, move accesses: Vec<Access>, move first: Vec<u64>) -> Renamer {
+    Renamer {
+        memory, cells: move cells, accesses: move accesses, first: move first, definitions: [], joined: [], phis_at: [],
+        now: [], undo: [], becomes: [], at_start: [], behind: [], offers: [], unwritten: [], lost: [], moves: [],
+        stack: im.arch.stack, incoming_from: im.abi.stack_args_at.to_i64(), zero: zero_registers(im),
+    }
+}
+
+/// The direction flag of x86 is 0 at every call and every return, by convention. Other processors have none.
+priv fn zero_registers(im: core.Image) -> Vec<i64> {
+    match im.arch.register("df") { .Some(l) => [l.offset.to_i64()], .None => [] }
+}
+
+/// How each block uses each cell.
+pub fn Renamer.uses(r: Renamer) -> Vec<Vec<BlockUse>> {
+    let out: Vec<Vec<BlockUse>> = Vec.from_fn(r.cells.len()) { _ => [] }
+    for b in 0..r.first.len() - 1 {
+        for n in r.first[b]..r.first[b + 1] {
+            let a = r.accesses[n]
+            let c = a.cell.to_u64()
+            let last = out[c].len()
+            if last == 0 || out[c][last - 1].block != b.to_u32() {
+                out[c].push(BlockUse { block: b.to_u32(), exposed: false, defines: false })
+                last += 1
+            }
+            let changes = a.act == Act.Write || a.act == Act.Lose
+            // Writing a part keeps the rest, which is a read of it.
+            if (!changes || a.bits < r.cells[c].bits) && !out[c][last - 1].defines { out[c][last - 1].exposed = true }
+            if changes { out[c][last - 1].defines = true }
+        }
+    }
+    out
+}
+
+/// Make the phis, for as many cells as limit steps allow, and forget the accesses to the others: those stay as they are.
+/// Returns how many cells were done.
+pub fn Renamer.place(mut r: Renamer, mut f: core.Func, tree: Tree, limit: u64) -> u64 {
+    let n = f.blocks.len()
+    r.phis_at = Vec.from_fn(n) { _ => [] }
+    for c in 0..r.cells.len() {
+        r.definitions.push(Definition { by: .Start, cell: c.to_u32(), value: NONE, looked_at: false })
+    }
+    let uses = r.uses()
+    let placer = Placer.new(n)
+    for c in 0..r.cells.len() {
+        if placer.steps > limit {
+            r.accesses.retain { a => a.cell.to_u64() < c }
+            // The bounds of the blocks have moved.
+            let at: u64 = 0
+            for b in 0..n {
+                r.first[b] = at
+                while at < r.accesses.len() && f.ops[r.accesses[at].op.index()].block.index() == b { at += 1 }
+            }
+            r.first[n] = at
+            return c
+        }
+        let places = placer.phis(f, tree, uses[c])
+        for b in places {
+            let ways = f.blocks[b.to_u64()].preds.len()
+            let phi = loose(mut f, core.BlockId.of(b.to_u64()), core.NO_SOURCE, .Phi, r.cells[c].bits,
+                Vec.filled(ways, core.OpId { raw: NONE }))
+            r.phis_at[b.to_u64()].push(r.definitions.len().to_u32())
+            r.definitions.push(Definition { by: .Joined { block: b, first: r.joined.len() }, cell: c.to_u32(), value: phi.raw, looked_at: false })
+            for _ in 0..ways { r.joined.push(NONE) }
+        }
+    }
+    r.cells.len()
+}
+
+/// The value of a definition, made now if nobody asked before.
+pub fn Renamer.value_of(mut r: Renamer, mut f: core.Func, d: u32) -> core.OpId {
+    let def = r.definitions[d.to_u64()]
+    if def.value != NONE { return core.OpId { raw: def.value } }
+    let cell = r.cells[def.cell.to_u64()]
+    let start = core.BlockId { raw: 0 }
+    if !r.memory && r.zero.contains(cell.start) && !(def.by is .Written { .. } | .Joined { .. }) {
+        let id = loose(mut f, start, core.NO_SOURCE, .Const { value: 0 }, cell.bits, [])
+        r.at_start.push(id)
+        r.definitions[d.to_u64()].value = id.raw
+        return id
+    }
+    let id = match def.by {
+        .Lost { op } => {
+            let source = f.ops[op.index()].source
+            let block = f.ops[op.index()].block
+            let id = if r.memory { loose(mut f, block, source, .Undefined, cell.bits, []) } else {
+                loose(mut f, block, source, .After { loc: core.Loc { offset: cell.start.to_u32(), bits: cell.bits } }, cell.bits, [op])
+            }
+            if r.memory { r.lost.push(id) }
+            r.behind.push((op.raw, id.raw))
+            id
+        }
+        _ => {
+            if r.memory && cell.start >= r.incoming_from {
+                r.incoming(mut f, cell)
+            } else {
+                let kind = if r.memory { core.Kind.Undefined } else if cell.start == r.stack.offset.to_i64() { core.Kind.Frame { offset: 0 } } else {
+                    core.Kind.Entry { loc: core.Loc { offset: cell.start.to_u32(), bits: cell.bits } }
+                }
+                let id = loose(mut f, start, core.NO_SOURCE, kind, cell.bits, [])
+                if r.memory { r.unwritten.push(id) }
+                r.at_start.push(id)
+                id
+            }
+        }
+    }
+    r.definitions[d.to_u64()].value = id.raw
+    id
+}
+
+/// Places of arguments on the stack are written as registers from here on until the arguments are known: an Entry whose
+/// offset is this plus the distance from the frame's origin.
+priv const ON_STACK: u32 = 0x8000_0000
+
+/// Memory that the caller filled, as the parts of it that are one argument each.
+pub fn Renamer.incoming(mut r: Renamer, mut f: core.Func, cell: Cell) -> core.OpId {
+    let at = Spot { block: core.BlockId { raw: 0 }, source: core.NO_SOURCE, out: [] }
+    let whole: Option<core.OpId> = .None
+    let done: u16 = 0
+    while done < cell.bits {
+        let bits = std.num.min(cell.bits - done, 64u16)
+        let offset = ON_STACK + (cell.start + (done / 8).to_i64()).to_u32()
+        let piece = make(mut f, mut at, .Entry { loc: core.Loc { offset, bits } }, bits, [])
+        whole = .Some(if whole is .Some(low) { join(mut f, mut at, piece, low) } else { piece })
+        done += bits
+    }
+    for id in at.out { r.at_start.push(id) }
+    whole ?? core.OpId { raw: 0 }
+}
+
+pub fn Renamer.set(mut r: Renamer, cell: u32, d: u32) {
+    r.undo.push((cell, r.now[cell.to_u64()]))
+    r.now[cell.to_u64()] = d
+}
+
+pub fn Renamer.write(mut r: Renamer, mut f: core.Func, mut at: Spot, a: Access, value: core.OpId) {
+    let v = value
+    if f.ops[v.index()].bits < a.bits { v = widen(mut f, mut at, v, a.bits) }
+    if a.bits < r.cells[a.cell.to_u64()].bits {
+        let old = r.value_of(mut f, r.now[a.cell.to_u64()])
+        v = insert(mut f, mut at, old, a.from, v)
+    }
+    r.definitions.push(Definition { by: .Written { op: a.op }, cell: a.cell, value: v.raw, looked_at: false })
+    r.set(a.cell, (r.definitions.len() - 1).to_u32())
+}
+
+/// One operation: its operands become values, and so does what it does to cells.
+pub fn Renamer.step(mut r: Renamer, mut f: core.Func, mut at: Spot, id: core.OpId, mut next: u64, end: u64) {
+    let i = id.index()
+    for a in mut f.ops[i].args {
+        if a.index() < r.becomes.len() && r.becomes[a.index()] != NONE { a = core.OpId { raw: r.becomes[a.index()] } }
+    }
+    at.source = f.ops[i].source
+    let kind = f.ops[i].kind
+    if next >= end || r.accesses[next].op != id {
+        if simpler(mut f, mut at, id) is .Some(v) { r.becomes[i] = v.raw } else { at.out.push(id) }
+        return
+    }
+    let gone = kind is .Get { .. } | .Put { .. } | .Load { .. } | .Store { .. }
+    if !gone { at.out.push(id) }
+    while next < end && r.accesses[next].op == id {
+        let a = r.accesses[next]
+        next += 1
+        match a.act {
+            .Read | .Try => {
+                let d = r.now[a.cell.to_u64()]
+                if a.act == Act.Read { r.definitions[d.to_u64()].looked_at = true } else { r.offers.push(Offer { op: id, definition: d }) }
+                let whole = r.value_of(mut f, d)
+                // Parts for a call have to be made in front of it.
+                let before = !gone && at.out.try_pop().is_some()
+                let v = part(mut f, mut at, whole, a.from, a.bits)
+                if before { at.out.push(id) }
+                if gone { r.becomes[i] = v.raw } else { f.ops[i].args.push(v) }
+            }
+            .Write => {
+                let v = f.ops[i].args[f.ops[i].args.len() - 1]
+                let sp = !r.memory && r.cells[a.cell.to_u64()].start == r.stack.offset.to_i64()
+                let before = r.now[a.cell.to_u64()]
+                let bits = std.num.min(a.bits, f.ops[v.index()].bits - a.skip)
+                let piece = part(mut f, mut at, v, a.skip, bits)
+                r.write(mut f, mut at, a, piece)
+                if sp {
+                    let after = r.value_of(mut f, r.now[a.cell.to_u64()])
+                    let was = r.value_of(mut f, before)
+                    r.moves.push(Move { before: was, after, by: id })
+                }
+            }
+            .Lose => {
+                let cell = r.cells[a.cell.to_u64()]
+                if a.bits == cell.bits || r.memory {
+                    r.definitions.push(Definition { by: .Lost { op: id }, cell: a.cell, value: NONE, looked_at: false })
+                    r.set(a.cell, (r.definitions.len() - 1).to_u32())
+                } else {
+                    let loc = core.Loc { offset: cell.start.to_u32() + (a.from / 8).to_u32(), bits: a.bits }
+                    let v = loose(mut f, at.block, at.source, .After { loc }, a.bits, [id])
+                    r.behind.push((id.raw, v.raw))
+                    r.write(mut f, mut at, a, v)
+                }
+            }
+        }
+    }
+    if gone {
+        f.ops[i].kind = .Dead
+        f.ops[i].args.clear()
+    }
+}
+
+pub fn Renamer.block(mut r: Renamer, mut f: core.Func, b: u32) {
+    let n = b.to_u64()
+    let old = std.mem.take(mut f.blocks[n].ops)
+    let at = Spot { block: core.BlockId { raw: b }, source: core.NO_SOURCE, out: [] }
+    for k in 0..r.phis_at[n].len() {
+        let d = r.phis_at[n][k]
+        at.out.push(core.OpId { raw: r.definitions[d.to_u64()].value })
+        r.set(r.definitions[d.to_u64()].cell, d)
+    }
+    let next = r.first[n]
+    let end = r.first[n + 1]
+    for id in old { r.step(mut f, mut at, id, mut next, end) }
+    f.blocks[n].ops = std.mem.take(mut at.out)
+}
+
+/// Hand the definitions that hold at the end of block b to the phis of the blocks after it. ways lists those blocks, with
+/// the position of b among those that come before them.
+pub fn Renamer.leave(mut r: Renamer, mut f: core.Func, ways: [(u32, u32)]) {
+    for way in ways {
+        let (s, position) = way
+        for k in 0..r.phis_at[s.to_u64()].len() {
+            let phi = r.definitions[r.phis_at[s.to_u64()][k].to_u64()]
+            let d = r.now[phi.cell.to_u64()]
+            let v = r.value_of(mut f, d)
+            f.ops[phi.value.to_u64()].args[position.to_u64()] = v
+            if phi.by is .Joined { first, .. } { r.joined[first + position.to_u64()] = d }
+        }
+    }
+}
+
+/// Go through the function and replace. place has been called.
+pub fn Renamer.run(mut r: Renamer, mut f: core.Func, tree: Tree) {
+    let n = f.blocks.len()
+    r.becomes = Vec.filled(f.ops.len(), NONE)
+    r.now = Vec.from_fn(r.cells.len()) { c => c.to_u32() }
+    let ways: Vec<Vec<(u32, u32)>> = Vec.from_fn(n) { _ => [] }
+    for s in 0..n {
+        for i in 0..f.blocks[s].preds.len() { ways[f.blocks[s].preds[i].index()].push((s.to_u32(), i.to_u32())) }
+    }
+    // (block, how long undo was before it, or NONE if it has not been entered)
+    let walk: Vec<(u32, Option<u64>)> = [(0, .None)]
+    while walk.try_pop() is .Some((b, state)) {
+        if state is .Some(length) {
+            while r.undo.len() > length {
+                let Some((cell, d)) = r.undo.try_pop() else { break }
+                r.now[cell.to_u64()] = d
+            }
+            continue
+        }
+        walk.push((b, .Some(r.undo.len())))
+        r.block(mut f, b)
+        r.leave(mut f, ways[b.to_u64()])
+        let c = tree.first_child[b.to_u64()]
+        while c != NONE {
+            walk.push((c, .None))
+            c = tree.next_child[c.to_u64()]
+        }
+    }
+    r.finish(mut f)
+}
+
+pub fn Renamer.finish(mut r: Renamer, mut f: core.Func) {
+    // Phis that were there before can use what was replaced after them.
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            if f.ops[id.index()].kind != core.Kind.Phi { continue }
+            for a in mut f.ops[id.index()].args {
+                if a.index() < r.becomes.len() && r.becomes[a.index()] != NONE { a = core.OpId { raw: r.becomes[a.index()] } }
+            }
+        }
+    }
+    if r.at_start.len() > 0 {
+        let list = std.mem.take(mut r.at_start)
+        for id in f.blocks[0].ops { list.push(id) }
+        f.blocks[0].ops = move list
+    }
+    if r.behind.len() == 0 { return }
+    r.behind.sort()
+    let blocks: Vec<u32> = [f.ops[pair.0.to_u64()].block.raw for pair in r.behind]
+    blocks.sort()
+    blocks.dedup()
+    for b in blocks {
+        let old = std.mem.take(mut f.blocks[b.to_u64()].ops)
+        let new: Vec<core.OpId> = Vec.with_capacity(old.len() + 8)
+        for id in old {
+            new.push(id)
+            if !(f.ops[id.index()].kind is .Call { .. } | .Intrinsic { .. }) { continue }
+            let lo = r.first_behind(id.raw)
+            while lo < r.behind.len() && r.behind[lo].0 == id.raw {
+                new.push(core.OpId { raw: r.behind[lo].1 })
+                lo += 1
+            }
+        }
+        f.blocks[b.to_u64()].ops = move new
+    }
+}
+
+pub fn Renamer.first_behind(r: Renamer, op: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = r.behind.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if r.behind[mid].0 < op { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}

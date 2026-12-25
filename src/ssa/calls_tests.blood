@@ -1,0 +1,147 @@
+namespace ssa
+
+fn bytes_of(text: view str) -> Vec<u8> {
+    let raw: [u8] = text
+    [b for b in raw]
+}
+
+/// A program with one constant string and the imports printf, sscanf, open and exit.
+fn image_with(text: view str) -> core.Image {
+    let im = test_image()
+    let bytes = bytes_of(text)
+    bytes.push(0)
+    im.segments.push(core.Segment { start: core.Addr.at(0x2000), size: 4096, bytes, access: core.Access { read: true } })
+    for name in ["printf", "sscanf", "open", "exit", "nobody_knows"] {
+        im.imports.push(core.Import { name: name.clone(), version: "", kind: .Function, slot: .None, stubs: [] })
+    }
+    im
+}
+
+test "format strings tell what follows them" {
+    let i32_: Wanted = .Integer { bits: 32 }
+    let i64_: Wanted = .Integer { bits: 64 }
+    assert printed(bytes_of("%d %5.2f%% %-08lx %hhu %s %zu %*d"), 64) == .Some([i32_, .Float, i64_, i32_, i64_, i64_, i32_, i32_])
+    assert printed(bytes_of("nothing"), 64) == .Some([])
+    assert printed(bytes_of("%.*s"), 64) == .Some([i32_, i64_])
+    assert printed(bytes_of("%2$$d %1$$d"), 64) == .None
+    assert printed(bytes_of("%Lf"), 64) == .None
+    assert printed(bytes_of("ends in %"), 64) == .None
+    assert printed(bytes_of("%y"), 64) == .None
+    assert scanned(bytes_of("%d%*d %[]a-z%d] %5s"), 64) == .Some([i64_, i64_, i64_])
+    assert scanned(bytes_of("%[abc"), 64) == .None
+}
+
+const PRINTS: str = r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const 24
+  v2:64 = sub v0 v1
+  put rsp v2
+  v4:64 = get rdi
+  put rsi v4
+  v6:64 = const 5
+  put r8 v6
+  v8:64 = global 0x2000
+  put rdi v8
+  v10:32 = const 1
+  v11:64 = zext v10
+  put rax v11
+  call import 0 keeps(rbx, rsp, rbp, r12, r13, r14, r15)
+  put rsp v0
+  return
+"#
+
+test "a constant format decides the arguments of a call" {
+    let im = image_with("%d and %f")
+    let g = must_convert(im, read_func(PRINTS), core.Known.none())
+    assert g.warnings.len() == 0
+    assert g.calls[0].extra == 2
+    let Some(s) = g.calls[0].signature else { return }
+    assert s.variadic && s.origin == .Library && s.params.len() == 1
+    let args: Vec<u16> = []
+    for op in g.ops { if op.kind is .Call { .. } { for a in op.args { args.push(g.ops[a.index()].bits) } } }
+    assert args == [64, 32, 64]
+    // Without a format there is only a guess, and it says so.
+    let other = image_with("%y")
+    let .Ok(h) = converted(other, read_func(PRINTS), core.Known.none()) else { return }
+    assert h.warnings.len() == 1
+    assert h.warnings[0].text == "how many arguments printf gets here is a guess"
+}
+
+test "a call to somebody unknown takes what was set up for it" {
+    let im = image_with("")
+    let f = read_func(r#"func 0x1000 machine
+b0:
+  v0:32 = const 3
+  v1:64 = zext v0
+  put rsi v1
+  call import 4 keeps(rbx, rsp, rbp, r12, r13, r14, r15)
+  v4:32 = get eax
+  v5:64 = global 0x600000
+  store v5 v4
+  v7:64 = const 1
+  put rax v7
+  return
+"#)
+    let g = must_convert(im, f, core.Known.none())
+    let Some(s) = g.calls[0].signature else { return }
+    // rsi is set, so rdi, which holds the first argument still, is one too.
+    if s.params.len() != 2 { std.test.fail_msg(core.show(g, im.arch)) }
+    assert s.result == .Some(core.Carrier { place: .Register { loc: reg("rax") }, bits: 32 })
+    assert g.warnings.len() == 1
+    assert bits_looked_at(g) == [32]
+}
+
+test "nothing goes on behind a function that ends the program" {
+    let im = image_with("")
+    let f = read_func(r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const 8
+  v2:64 = sub v0 v1
+  put rsp v2
+  call import 3 keeps(rbx, rsp, rbp, r12, r13, r14, r15)
+  return
+"#)
+    let g = must_convert(im, f, core.Known.none())
+    let Some(s) = g.signature else { return }
+    assert s.stops && s.result == .None
+    assert s.params.len() == 1 && s.params[0].bits == 32
+}
+
+test "a pushed argument for a call is no room" {
+    let im = test_image()
+    let known = core.Known.none()
+    let params = [core.Carrier { place: .Register { loc: l }, bits: 64 } for l in im.abi.integer_args]
+    params.push(core.Carrier { place: .Stack { offset: 8 }, bits: 64 })
+    known.functions.push(core.KnownFunction { at: core.Addr.at(0x9000), name: "f",
+        signature: .Some(core.Signature { params, result: .None, variadic: false, stops: false, kept: [], origin: .Inferred }) })
+    let text = r#"func 0x1000 machine
+  source 1 = 0x1000
+  source 2 = 0x1002
+  source 3 = 0x1005
+  source 4 = 0x100a
+b0:
+  v0:64 = get rsp @1
+  v1:64 = const 8 @1
+  v2:64 = sub v0 v1 @1
+  v3:64 = get r9 @1
+  put rsp v2 @1
+  store v2 v3 @1
+  v6:64 = get r8 @2
+  put r9 v6 @2
+  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15) @3
+  v9:64 = get rsp @4
+  v10:64 = load v9 @4
+  v11:64 = add v9 v1 @4
+  put rdx v10 @4
+  put rsp v11 @4
+  return
+"#
+    // The callee's signature is known, or everything that it gets has to be guessed.
+    let g = must_convert(im, read_func(text), known)
+    assert g.warnings.len() == 0
+    if g.signature is .Some(s) { assert s.params.len() == 6 }
+    let guessed = must_convert(im, read_func(text), core.Known.none())
+    assert guessed.calls[0].signature is .Some(s) && s.params.len() == 7
+}

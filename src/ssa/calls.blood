@@ -1,0 +1,486 @@
+namespace ssa
+
+// What each call takes. Three cases: the callee's signature is known; it is known and variadic, and the format string
+// tells the rest; or nobody knows, and what is set up in front of the call has to tell. The last one is a guess and
+// always gives a warning.
+
+priv fn plan_calls(im: core.Image, mut f: core.Func, known: core.Known, own: Option<core.Signature>) -> Vec<Plan> {
+    let written = written_bytes(im, f)
+    let seen = written.clone()
+    for op in f.ops { if op.kind is .Get { loc } { mark_bytes(mut seen, loc) } }
+    // Looking a name up takes a while, so each is looked up once.
+    let library: Vec<(Option<core.Signature>, Format)> = Vec.from_fn(im.imports.len()) { _ => (.None, .None) }
+    let asked = Vec.filled(im.imports.len(), false)
+    let out: Vec<Plan> = []
+    while out.len() < f.calls.len() {
+        let plan = Plan { signature: .None, own: false, name: "", reads: [], certain: 0, takes: [], extra: 0, guessed: false, format: .None }
+        match f.calls[out.len()].to {
+            .Function { at } => {
+                if known.find(at) is .Some(k) {
+                    plan.name = k.name.clone()
+                    plan.signature = k.signature.clone()
+                }
+                if at == f.entry {
+                    plan.signature = own.clone()
+                    plan.own = own.is_none()
+                }
+            }
+            .Import { index } => {
+                if index.to_u64() < im.imports.len() {
+                    plan.name = im.imports[index.to_u64()].name.clone()
+                    if !asked[index.to_u64()] {
+                        asked[index.to_u64()] = true
+                        library[index.to_u64()] = library_facts(im, plan.name)
+                    }
+                    plan.signature = library[index.to_u64()].0.clone()
+                    plan.format = library[index.to_u64()].1
+                }
+            }
+            .Value => {}
+        }
+        let guess = true
+        if plan.signature is .Some(s) {
+            for c in s.params {
+                if c.place is .Register { loc } { plan.reads.push(core.Loc { offset: loc.offset, bits: whole_bytes(c.bits) }) }
+            }
+            guess = s.variadic
+        }
+        for l in kept_by(plan.signature) { if !call_keeps(f, out.len(), l) { f.calls[out.len()].preserved.push(l) } }
+        plan.certain = plan.reads.len()
+        if guess {
+            let fixed = plan.reads.clone()
+            for l in im.abi.integer_args { if !starts_at(fixed, l) { plan.reads.push(l) } }
+            for l in im.abi.float_args {
+                // Not every function has to carry all vector registers around. But one that never touches them can still
+                // hand its own arguments on to printf.
+                if plan.signature.is_some() || touches(if plan.own { seen } else { written }, l) && !starts_at(fixed, l) { plan.reads.push(core.Loc { offset: l.offset, bits: 64 }) }
+            }
+        }
+        if plan.signature is .Some(s) { if s.variadic && im.abi.variadic_count is .Some(l) { if !starts_at(plan.reads, l) { plan.reads.push(l) } } }
+        out.push(move plan)
+    }
+    out
+}
+
+priv fn kept_by(s: Option<core.Signature>) -> Vec<core.Loc> { match s { .Some(s) => s.kept.clone(), .None => [] } }
+
+priv fn call_keeps(f: core.Func, call: u64, l: core.Loc) -> bool { f.calls[call].preserved.contains(l) }
+
+/// Whether one of the places begins at the same byte as l.
+priv fn starts_at(places: [core.Loc], l: core.Loc) -> bool {
+    for p in places { if p.offset == l.offset { return true } }
+    false
+}
+
+/// What the C library says about an import: its signature, and which argument is a format string, if one is.
+@derive(Copy, Eq)
+priv enum Format { Prints { position: u64 }, Scans { position: u64 }, None }
+
+/// Those of the functions with a format like printf's whose name does not tell.
+priv const PRINTING: [str; 6] = ["syslog", "err", "errx", "warn", "warnx", "error"]
+
+priv fn is_printing(name: str) -> bool {
+    for n in PRINTING { if n == name { return true } }
+    false
+}
+
+priv fn library_facts(im: core.Image, name: str) -> (Option<core.Signature>, Format) {
+    let Some(known) = core.library(name) else { return (.None, .None) }
+    let format: Format = .None
+    // The C standard's functions that work by a format have it as the last argument in front of the others. There are
+    // other functions that take a variable number of arguments, such as execl, so the names decide.
+    if known.variadic && known.params.len() > 0 && known.params[known.params.len() - 1].contains("const char") {
+        let position = known.params.len() - 1
+        let plain = known.name
+        if plain.contains("scanf") { format = .Scans { position } } else if plain.contains("printf") || is_printing(plain) {
+            format = .Prints { position }
+        }
+    }
+    (known.signature(im.abi), format)
+}
+
+/// What can reach a definition, joined over all paths.
+@derive(Copy, Eq)
+priv struct Traits {
+    /// A value that this function computed and that nothing else looks at.
+    only_here: bool = false
+    /// One that nothing else looks at, but made by an instruction that did something else besides, as a division leaves its
+    /// remainder and a comparison the difference.
+    beside: bool = false
+    /// One that something looks at besides.
+    used: bool = false
+    /// What was there when the function started.
+    start: bool = false
+    /// Whatever a call left there.
+    lost: bool = false
+    /// The result of a call.
+    result: bool = false
+}
+
+priv fn both(a: Traits, b: Traits) -> Traits {
+    Traits { only_here: a.only_here || b.only_here, beside: a.beside || b.beside, used: a.used || b.used, start: a.start || b.start,
+        lost: a.lost || b.lost, result: a.result || b.result }
+}
+
+/// The traits of all definitions of registers.
+priv fn traits_of(im: core.Image, f: core.Func, r: Renamer, plans: Vec<Plan>) -> Vec<Traits> {
+    let count = r.definitions.len()
+    let looked: Vec<bool> = [d.looked_at for d in r.definitions]
+    let work: Vec<u32> = []
+    for d in 0..count { if looked[d] { work.push(d.to_u32()) } }
+    // Looking at a phi is looking at everything that can be in it.
+    while work.try_pop() is .Some(d) {
+        let .Joined { block, first } = r.definitions[d.to_u64()].by else { continue }
+        for k in 0..f.blocks[block.to_u64()].preds.len() {
+            let a = r.joined[first + k]
+            if !looked[a.to_u64()] {
+                looked[a.to_u64()] = true
+                work.push(a)
+            }
+        }
+    }
+    let out: Vec<Traits> = Vec.filled(count, Traits {})
+    // How many registers each instruction writes, without flags and the stack pointer.
+    let written: Map<u32, u32> = Map.new<u32, u32>()
+    for n in 0..count {
+        let d = r.definitions[n]
+        let .Written { op } = d.by else { continue }
+        let cell = r.cells[d.cell.to_u64()]
+        let source = f.ops[op.index()].source.raw
+        // Whoever tests the result of an instruction may have made it for nothing else.
+        if cell.bits == 1 && looked[n] && source != core.NO_SOURCE.raw { written.insert(source, 2) }
+        if cell.bits == 1 || cell.start == im.arch.stack.offset.to_i64() || source == core.NO_SOURCE.raw { continue }
+        written.insert(source, (written.lookup(source) ?? 0) + 1)
+    }
+    // Who gets a definition through a phi, as linked lists.
+    let next: Vec<u32> = Vec.filled(r.joined.len(), NONE)
+    let into: Vec<u32> = Vec.filled(r.joined.len(), NONE)
+    let head: Vec<u32> = Vec.filled(count, NONE)
+    for d in 0..count {
+        match r.definitions[d].by {
+            .Start => out[d].start = true
+            .Written { op } => if looked[d] { out[d].used = true } else if (written.lookup(f.ops[op.index()].source.raw) ?? 0) > 1 { out[d].beside = true } else { out[d].only_here = true }
+            .Lost { op } => out[d] = lost_traits(im, f, r, plans, d, op)
+            .Joined { block, first } => {
+                for k in 0..f.blocks[block.to_u64()].preds.len() {
+                    let at = first + k
+                    let a = r.joined[at].to_u64()
+                    into[at] = d.to_u32()
+                    next[at] = head[a]
+                    head[a] = at.to_u32()
+                }
+            }
+        }
+        work.push(d.to_u32())
+    }
+    // Every definition gains a trait at most six times.
+    while work.try_pop() is .Some(d) {
+        let at = head[d.to_u64()]
+        while at != NONE {
+            let p = into[at.to_u64()].to_u64()
+            let sum = both(out[p], out[d.to_u64()])
+            if sum != out[p] {
+                out[p] = sum
+                work.push(p.to_u32())
+            }
+            at = next[at.to_u64()]
+        }
+    }
+    out
+}
+
+/// What a call left in a register: its result, or nothing that means anything.
+priv fn lost_traits(im: core.Image, f: core.Func, r: Renamer, plans: Vec<Plan>, d: u64, op: core.OpId) -> Traits {
+    let .Call { index } = f.ops[op.index()].kind else { return Traits { only_here: true } }
+    let cell = r.cells[r.definitions[d].cell.to_u64()]
+    // What a function that calls itself returns there says nothing new about whether it returns anything.
+    if plans[index.to_u64()].own { return Traits {} }
+    let results: Vec<core.Loc> = []
+    if plans[index.to_u64()].signature is .Some(s) {
+        if s.result is .Some(c) { if c.place is .Register { loc } { results.push(loc) } }
+    } else {
+        if im.abi.integer_results.len() > 0 { results.push(im.abi.integer_results[0]) }
+        if im.abi.float_results.len() > 0 { results.push(im.abi.float_results[0]) }
+    }
+    for l in results { if l.offset.to_i64() == cell.start { return Traits { result: true } } }
+    Traits { lost: true }
+}
+
+/// The traits of what was offered to each operation, in the order of its places.
+pub struct Offered { first: Map<u32, u64>, traits: Vec<Traits> }
+
+priv fn offered_of(im: core.Image, f: core.Func, r: Renamer, plans: Vec<Plan>) -> Offered {
+    let all = traits_of(im, f, r, plans)
+    let out = Offered { first: Map.new<u32, u64>(), traits: [] }
+    for o in r.offers {
+        if !out.first.contains(o.op.raw) { out.first.insert(o.op.raw, out.traits.len()) }
+        out.traits.push(all[o.definition.to_u64()])
+    }
+    out
+}
+
+/// What the n-th of the places was that op might look at. Only the uncertain ones count.
+priv fn offer(o: Offered, op: core.OpId, n: u64) -> Traits {
+    let Some(first) = o.first.lookup(op.raw) else { return Traits {} }
+    if first + n < o.traits.len() { o.traits[first + n] } else { Traits {} }
+}
+
+/// The register arguments an unknown callee seems to get, as a count of the convention's places.
+///
+/// A compiler sets the arguments of a call right before it, so a value that was written and that nobody else looks at is
+/// one, and so is everything in front of it. What a call before this one destroyed is none, and neither is anything
+/// behind that. In between, values that something else looks at too are counted: handing over too much changes nothing
+/// for the callee, too little does.
+///
+/// The address of a function that is called through a register was put there for the call, not for the callee.
+priv fn guess_count(f: core.Func, o: Offered, op: core.OpId, from: u64, places: u64) -> u64 {
+    let count: u64 = 0
+    let args: [core.OpId] = f.ops[op.index()].args
+    let .Call { index } = f.ops[op.index()].kind else { return 0 }
+    let front: u64 = if f.calls[index.to_u64()].to is .Value { 1 } else { 0 }
+    for n in 0..places {
+        let t = offer(o, op, from + n)
+        if t.lost || t.result { break }
+        if front == 1 && same(f, args[0], args[front + from + n]) { continue }
+        if t.only_here || t.beside || t.used { count = n + 1 }
+    }
+    count
+}
+
+priv fn in_register(loc: core.Loc) -> core.Carrier { core.Carrier { place: .Register { loc }, bits: loc.bits } }
+
+/// Decide what every call takes. sp[index] is the stack pointer at the call.
+priv fn decide_arguments(im: core.Image, mut f: core.Func, mut plans: Vec<Plan>, offered: Offered, sp: Vec<i64>) {
+    let calls: Vec<core.OpId> = []
+    for b in f.blocks { for id in b.ops { if f.ops[id.index()].kind is .Call { .. } { calls.push(id) } } }
+    let stored = stored_offsets(im, f)
+    for id in calls {
+        let .Call { index } = f.ops[id.index()].kind else { continue }
+        let n = index.to_u64()
+        if plans[n].signature is .Some(s) {
+            let takes = s.params.clone()
+            if s.variadic {
+                let extra: Vec<core.Carrier> = []
+                let said = vectors_said(im, f, plans[n], id)
+                let wanted = format_of(im, f, plans[n], id)
+                if plans[n].format == Format.None && wanted is .Some(list) { if !format_fits(im, f, plans[n], offered, id, list, said) { wanted = .None } }
+                if wanted is .Some(list) { extra = by_format(im, s, plans[n], list) } else {
+                    extra = guess_extras(im, f, plans[n], offered, id, sp[n], stored, said)
+                    plans[n].guessed = true
+                    warn(mut f, id, "how many arguments ${plans[n].name} gets here is a guess")
+                }
+                plans[n].extra = extra.len()
+                takes.append_move(move extra)
+            }
+            plans[n].takes = move takes
+        } else if plans[n].own {
+            let takes = [in_register(l) for l in plans[n].reads]
+            for k in 0..incoming_count(im, f) {
+                takes.push(core.Carrier { place: .Stack { offset: im.abi.stack_args_at + k * im.abi.stack_arg_step }, bits: (im.abi.stack_arg_step * 8).to_u16() })
+            }
+            plans[n].takes = move takes
+        } else {
+            let count = im.abi.integer_args.len()
+            let used = guess_count(f, offered, id, 1, count)
+            let takes = [in_register(im.abi.integer_args[k]) for k in 0..used]
+            let vectors = guess_count(f, offered, id, 1 + count, plans[n].reads.len() - count)
+            for k in 0..vectors { takes.push(in_register(plans[n].reads[count + k])) }
+            if used == count { guess_stack(im, mut takes, sp[n], stored) }
+            plans[n].takes = move takes
+            plans[n].guessed = true
+            let what = if plans[n].name.len() > 0 { plans[n].name.clone() } else { "the function called here" }
+            warn(mut f, id, "what $what takes is a guess")
+        }
+    }
+}
+
+/// How many arguments on the stack the function itself loads or stores directly, at most 64.
+priv fn incoming_count(im: core.Image, f: core.Func) -> u32 {
+    let most: u32 = 0
+    let first = im.abi.stack_args_at.to_i64()
+    for b in f.blocks {
+        for id in b.ops {
+            if direct(f, id) is .Some((offset, size)) {
+                let end = (offset + size - first + im.abi.stack_arg_step.to_i64() - 1) / im.abi.stack_arg_step.to_i64()
+                if offset >= first { most = std.num.max(most, std.num.min(end, 64i64).to_u32()) }
+            }
+        }
+    }
+    most
+}
+
+/// Where in the frame something is stored that can be for a callee, and how many bytes: the function does not load it
+/// again itself, except to get rid of it, and it is no register that is kept for the caller.
+priv fn stored_offsets(im: core.Image, f: core.Func) -> Map<i64, i64> {
+    let users = Users.of(f)
+    let out = Map.new<i64, i64>()
+    let own = Set.new<i64>()
+    for b in f.blocks {
+        for id in b.ops {
+            let Some((offset, size)) = direct(f, id) else { continue }
+            if f.ops[id.index()].args.len() == 2 {
+                let keeps = match f.ops[f.ops[id.index()].args[1].index()].kind { .Entry { loc } => im.abi.preserved.contains(loc), _ => false }
+                if keeps { let _ = own.insert(offset) }
+                // One store can fill several places.
+                let step = im.abi.stack_arg_step.to_i64()
+                let at: i64 = 0
+                while at < size && !keeps {
+                    out.insert(offset + at, std.num.max(std.num.min(size - at, step), out.lookup(offset + at) ?? 0))
+                    at += step
+                }
+                continue
+            }
+            for n in users.first[id.index()]..users.first[id.index() + 1] {
+                if f.ops[users.list[n.to_u64()].to_u64()].kind != core.Kind.Return { let _ = own.insert(offset) }
+            }
+        }
+    }
+    for x in own.items_view() { let _ = out.remove(x) }
+    out
+}
+
+/// How many arguments on the stack are looked for if nobody knows how many there are.
+priv const MOST_GUESSED: u32 = 64
+
+/// Arguments beyond the registers, as far as something was stored where they would be.
+priv fn guess_stack(im: core.Image, mut takes: Vec<core.Carrier>, sp: i64, stored: Map<i64, i64>) {
+    for k in 0..MOST_GUESSED {
+        let offset = im.abi.stack_args_at + k * im.abi.stack_arg_step
+        let Some(size) = stored.lookup(sp - im.arch.call_pushes.to_i64() + offset.to_i64()) else { break }
+        takes.push(core.Carrier { place: .Stack { offset }, bits: (size * 8).to_u16() })
+    }
+}
+
+/// The registers that a variadic call may use beyond the signature: for whole numbers, and for floating-point ones.
+priv fn free_registers(im: core.Image, plan: Plan) -> (Vec<core.Loc>, Vec<core.Loc>) {
+    let integers: Vec<core.Loc> = []
+    let floats: Vec<core.Loc> = []
+    for k in plan.certain..plan.reads.len() {
+        let l = plan.reads[k]
+        if starts_at(im.abi.integer_args, l) { integers.push(l) } else if starts_at(im.abi.float_args, l) { floats.push(l) }
+    }
+    (move integers, move floats)
+}
+
+/// What a variadic call seems to take beyond the signature.
+priv fn guess_extras(im: core.Image, f: core.Func, plan: Plan, offered: Offered, id: core.OpId, sp: i64, stored: Map<i64, i64>, said: Option<u64>) -> Vec<core.Carrier> {
+    let (integers, floats) = free_registers(im, plan)
+    let used = guess_count(f, offered, id, 1, integers.len())
+    let out = [in_register(integers[k]) for k in 0..used]
+    // The caller has to say how many vector registers it uses, or more, those for fixed arguments among them.
+    let most = if said is .Some(n) { std.num.min(floats.len(), n - std.num.min(n, im.abi.float_args.len() - floats.len())) } else { floats.len() }
+    let vectors = guess_count(f, offered, id, 1 + integers.len(), most)
+    for k in 0..vectors { out.push(in_register(floats[k])) }
+    if used == integers.len() { guess_stack(im, mut out, sp, stored) }
+    out
+}
+
+/// Where the convention puts what a format string asks for.
+priv fn by_format(im: core.Image, s: core.Signature, plan: Plan, wanted: [Wanted]) -> Vec<core.Carrier> {
+    let (integers, _) = free_registers(im, plan)
+    let out: Vec<core.Carrier> = []
+    let stack = im.abi.stack_args_at
+    let next_integer: u64 = 0
+    let next_float: u64 = 0
+    for c in s.params {
+        match c.place {
+            .Stack { offset } => stack = std.num.max(stack, offset + im.abi.stack_arg_step)
+            .Register { loc } => if starts_at(im.abi.float_args, loc) { next_float += 1 }
+        }
+    }
+    for w in wanted {
+        let place: Option<core.Loc> = .None
+        let bits: u16 = 64
+        match w {
+            .Integer { bits: b } => {
+                bits = b
+                if next_integer < integers.len() { place = .Some(integers[next_integer]) }
+                next_integer += 1
+            }
+            .Float => {
+                if next_float < im.abi.float_args.len() { place = .Some(im.abi.float_args[next_float]) }
+                next_float += 1
+            }
+        }
+        if place is .Some(loc) { out.push(core.Carrier { place: .Register { loc }, bits }) } else {
+            out.push(core.Carrier { place: .Stack { offset: stack }, bits })
+            stack += im.abi.stack_arg_step
+        }
+    }
+    out
+}
+
+/// What the constant format string of a call asks for, if its callee takes one and it can be read. A function of the
+/// program has it where C's own functions have it, if at all: as the last of the fixed arguments.
+priv fn format_of(im: core.Image, f: core.Func, plan: Plan, id: core.OpId) -> Option<Vec<Wanted>> {
+    let (position, scans) = match plan.format {
+        .Prints { position } => (position, false)
+        .Scans { position } => (position, true)
+        .None => {
+            let .Call { index } = f.ops[id.index()].kind else { return .None }
+            if !(f.calls[index.to_u64()].to is .Function { .. }) { return .None }
+            let Some(s) = plan.signature else { return .None }
+            if s.params.len() == 0 || s.params.len() != plan.certain || s.params[s.params.len() - 1].bits != im.arch.pointer_bits { return .None }
+            (s.params.len() - 1, false)
+        }
+    }
+    // In front of the arguments stands the stack pointer. A callee with a name is no operand.
+    let v = f.ops[id.index()].args.get_cloned(1 + position)?
+    let at = match f.ops[v.index()].kind {
+        .Global { at } => at
+        // In a program that is loaded at a fixed place an address is a plain number.
+        .Const { value } => core.Addr.at(value)
+        _ => return .None
+    }
+    let text = constant_string(im, at)?
+    if scans { scanned(text, im.arch.pointer_bits) } else { printed(text, im.arch.pointer_bits) }
+}
+
+/// Give each call exactly the operands that takes names, in that order. Returns the loads that fetch arguments from the
+/// stack for calls about which there is no guess.
+priv fn hand_over(im: core.Image, mut f: core.Func, plans: Vec<Plan>, sp: Vec<i64>) -> Vec<core.OpId> {
+    let fetches: Vec<core.OpId> = []
+    let missing: Vec<core.OpId> = []
+    for b in 0..f.blocks.len() {
+        let old = std.mem.take(mut f.blocks[b].ops)
+        let at = Spot { block: core.BlockId.of(b), source: core.NO_SOURCE, out: [] }
+        for id in old {
+            let i = id.index()
+            let .Call { index } = f.ops[i].kind else {
+                at.out.push(id)
+                continue
+            }
+            let n = index.to_u64()
+            at.source = f.ops[i].source
+            let had = std.mem.take(mut f.ops[i].args)
+            let args: Vec<core.OpId> = []
+            let front: u64 = if f.calls[n].to is .Value { 1 } else { 0 }
+            if front == 1 { args.push(had[0]) }
+            for c in plans[n].takes {
+                match c.place {
+                    .Register { loc } => {
+                        let Some(from) = plans[n].reads.find_index({ l => l.offset == loc.offset }) else {
+                            args.push(make(mut f, mut at, .Undefined, c.bits, []))
+                            missing.push(id)
+                            continue
+                        }
+                        let bits = std.num.min(c.bits, plans[n].reads[from].bits)
+                        args.push(part(mut f, mut at, had[front + 1 + from], 0, bits))
+                    }
+                    .Stack { offset } => {
+                        let where = sp[n] - im.arch.call_pushes.to_i64() + offset.to_i64()
+                        let address = make(mut f, mut at, .Frame { offset: where }, im.arch.pointer_bits, [])
+                        let loaded = make(mut f, mut at, .Load { space: core.MEMORY }, whole_bytes(c.bits), [address])
+                        if !plans[n].guessed { fetches.push(loaded) }
+                        args.push(part(mut f, mut at, loaded, 0, c.bits))
+                    }
+                }
+            }
+            f.ops[i].args = move args
+            at.out.push(id)
+        }
+        f.blocks[b].ops = std.mem.take(mut at.out)
+    }
+    for id in missing { warn(mut f, id, "an argument of this call was not found") }
+    fetches
+}

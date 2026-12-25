@@ -1,0 +1,110 @@
+namespace ssa
+
+test "a register that is cleared by itself is not read" {
+    let g = check_text(r#"func 0x1000 machine
+b0:
+  v0:32 = get eax
+  v1:32 = get eax
+  v2:32 = xor v0 v1
+  v3:64 = zext v2
+  put rax v3
+  v5:32 = get edx
+  v6:32 = sub v5 v5
+  v7:64 = zext v6
+  put rdx v7
+  v9:32 = get esi
+  v10:32 = const 0
+  v11:1 = lesseqs v9 v10
+  branch v11 b2 b1
+b1: preds b0 b1
+  v13:64 = get rdi
+  v14:64 = get rdx
+  v15:64 = const 4
+  v16:64 = mul v14 v15
+  v17:64 = add v13 v16
+  v18:32 = load v17
+  v19:32 = get eax
+  v20:32 = add v19 v18
+  v21:64 = zext v20
+  put rax v21
+  v23:64 = const 1
+  v24:64 = add v14 v23
+  put rdx v24
+  v26:32 = extract v24 0
+  v27:32 = get esi
+  v28:1 = less v26 v27
+  branch v28 b1 b2
+b2: preds b0 b1
+  return
+"#.replace("less v26", "lesss v26"), 0)
+    let Some(s) = g.signature else { return }
+    let bits = [p.bits for p in s.params]
+    assert bits == [64, 32]
+    assert s.result == .Some(core.Carrier { place: .Register { loc: reg("rax") }, bits: 64 })
+    assert g.warnings.len() == 0
+}
+
+test "a result made from nothing is a result with a warning" {
+    let g = must_convert(test_image(), read_func(r#"func 0x1000 machine
+b0:
+  v0:64 = get r10
+  v1:64 = const 3
+  v2:64 = mul v0 v1
+  put rax v2
+  return
+"#), core.Known.none())
+    let Some(s) = g.signature else { return }
+    assert s.result == .Some(core.Carrier { place: .Register { loc: reg("rax") }, bits: 64 })
+    let made = g.warnings.any { w => w.text == "what the function returns is made from something that nothing has set" }
+    assert made
+}
+
+test "vector registers and the borrow of a subtraction are cleared too" {
+    let g = check_text(r#"func 0x1000 machine
+b0:
+  v0:32 = get edi
+  v1:32 = get esi
+  v2:1 = lessu v0 v1
+  put cf v2
+  v4:32 = get eax
+  v5:32 = get eax
+  v6:32 = sub v4 v5
+  v7:1 = get cf
+  v8:32 = zext v7
+  v9:32 = sub v6 v8
+  v10:64 = zext v9
+  put rax v10
+  v12:128 = get xmm0
+  v13:128 = get xmm0
+  v14:128 = xor v12 v13
+  put xmm0 v14
+  v16:64 = get rax
+  v17:128 = get xmm0
+  v18:64 = extract v17 0
+  v19:64 = or v16 v18
+  put rax v19
+  return
+"#, 30)
+    let Some(s) = g.signature else { return }
+    let bits = [p.bits for p in s.params]
+    assert bits == [32, 32]
+    assert s.result == .Some(core.Carrier { place: .Register { loc: reg("rax") }, bits: 64 })
+    assert g.warnings.len() == 0
+}
+
+test "a byte that is masked in a register read as 32 bits needs nothing of the rest" {
+    let g = check_text(r#"func 0x1000 machine
+b0:
+  v0:64 = const 0x600000
+  v1:8 = load v0
+  put dl v1
+  v3:32 = get edx
+  v4:32 = const 7
+  v5:32 = and v3 v4
+  v6:64 = zext v5
+  put rax v6
+  return
+"#, 30)
+    assert g.warnings.len() == 0
+    assert !body(g).contains("entry")
+}

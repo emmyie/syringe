@@ -1,0 +1,140 @@
+namespace ssa
+
+// Functions that take a variable number of arguments, seen from inside. Such a function cannot know which registers its
+// caller filled, so it stores all that come after its fixed arguments in one area, each at the place that belongs to the
+// register, and keeps two addresses: that of the area, and that of the first argument on the stack. From these it later
+// fetches one argument after the other.
+
+/// How many of the registers for whole numbers and for floating-point numbers hold fixed arguments. For the second kind
+/// only if the function saves those registers at all.
+priv struct Fixed { integers: u64, floats: Option<u64> }
+
+/// Recognise the area. counted says that the function looks at the number of vector registers in use, which nobody else
+/// gets. Without that both addresses have to be there: no structure is made of arguments and then addressed by the
+/// place in front of its first member.
+priv fn fixed_arguments(im: core.Image, f: core.Func, counted: bool) -> Option<Fixed> {
+    // Where arguments share their places, the area is that of the arguments on the stack. That is not done yet.
+    if im.abi.args_share_places || im.abi.integer_args.len() < 2 { return .None }
+    let step = im.abi.stack_arg_step.to_i64()
+    let count = im.abi.integer_args.len()
+    let saved: Vec<Set<i64>> = Vec.from_fn(count) { _ => Set.new<i64>() }
+    let vectors: Vec<Set<i64>> = Vec.from_fn(im.abi.float_args.len()) { _ => Set.new<i64>() }
+    for b in f.blocks {
+        for id in b.ops {
+            if f.ops[id.index()].args.len() != 2 { continue }
+            let Some((offset, _)) = direct(f, id) else { continue }
+            let .Entry { loc } = f.ops[f.ops[id.index()].args[1].index()].kind else { continue }
+            for k in 0..count { if im.abi.integer_args[k] == loc { let _ = saved[k].insert(offset) } }
+            for k in 0..vectors.len() { if im.abi.float_args[k].offset == loc.offset { let _ = vectors[k].insert(offset) } }
+        }
+    }
+    let kept = addresses_kept(f)
+    let on_stack = kept.contains(im.abi.stack_args_at.to_i64())
+    let found: Option<Fixed> = .None
+    for last in saved[count - 1].items_view() {
+        let area = last - (count - 1).to_i64() * step
+        let first = count - 1
+        while first > 0 && saved[first - 1].contains(area + (first - 1).to_i64() * step) { first -= 1 }
+        // C wants at least one fixed argument.
+        if first == 0 { continue }
+        if !(kept.contains(area) && on_stack) && !(counted && (kept.contains(area) || on_stack)) { continue }
+        if found.is_some() { return .None }
+        let floats: Option<u64> = .None
+        for k in 0..vectors.len() {
+            let at = area + count.to_i64() * step + k.to_i64() * (im.abi.float_args[k].bits / 8).to_i64()
+            if floats.is_none() && vectors[k].contains(at) { floats = .Some(k) }
+        }
+        found = .Some(Fixed { integers: first, floats })
+    }
+    found
+}
+
+/// Offsets in the frame whose address is used for more than loading or storing right there.
+priv fn addresses_kept(f: core.Func) -> Set<i64> {
+    let out = Set.new<i64>()
+    for b in f.blocks {
+        for id in b.ops {
+            let place = direct(f, id).is_some()
+            for k in 0..f.ops[id.index()].args.len() {
+                if place && k == 0 { continue }
+                if f.ops[f.ops[id.index()].args[k].index()].kind is .Frame { offset } { let _ = out.insert(offset) }
+            }
+        }
+    }
+    out
+}
+
+/// Those of the arguments that are fixed. all is what the function looks at when it takes every register for one.
+priv fn only_fixed(im: core.Image, move all: Vec<core.Carrier>, fixed: Fixed) -> Vec<core.Carrier> {
+    let out: Vec<core.Carrier> = []
+    for c in all {
+        let .Register { loc } = c.place else { continue }
+        let integer = im.abi.integer_args.find_index { l => l.offset == loc.offset }
+        let float = im.abi.float_args.find_index { l => l.offset == loc.offset }
+        if integer is .Some(k) { if k < fixed.integers { out.push(c) } }
+        if float is .Some(k) { if k < (fixed.floats ?? im.abi.float_args.len()) { out.push(c) } }
+    }
+    out
+}
+
+/// How many vector registers a call says that it uses, if it has to say so and the number is a constant.
+priv fn vectors_said(im: core.Image, f: core.Func, plan: Plan, id: core.OpId) -> Option<u64> {
+    let l = im.abi.variadic_count?
+    let at = plan.reads.find_index({ r => r == l })?
+    let front: u64 = if f.ops[id.index()].kind is .Call { index } { if f.calls[index.to_u64()].to is .Value { 1 } else { 0 } } else { 0 }
+    let v = f.ops[id.index()].args.get_cloned(front + 1 + at)?
+    number_of(f, v)
+}
+
+/// Whether what the format string asks for is what the caller has set. Other functions than the C library's can use a
+/// string with percent signs for something else, or pass the arguments on in another way.
+priv fn format_fits(im: core.Image, f: core.Func, plan: Plan, offered: Offered, id: core.OpId, wanted: [Wanted], said: Option<u64>) -> bool {
+    let (integers, _) = free_registers(im, plan)
+    let floats: u64 = 0
+    let n: u64 = 0
+    for w in wanted {
+        let .Integer { bits } = w else {
+            floats += 1
+            continue
+        }
+        if n < integers.len() {
+            let t = offer(offered, id, 1 + n)
+            // Nobody has set it since another call destroyed it.
+            if t == (Traits { lost: true }) { return false }
+            let Some(from) = plan.reads.find_index({ l => l.offset == integers[n].offset }) else { return false }
+            let v = f.ops[id.index()].args[1 + from]
+            if bits < im.arch.pointer_bits && f.ops[v.index()].kind is .Frame { .. } | .Global { .. } { return false }
+        }
+        n += 1
+    }
+    if said is .Some(count) { if count != std.num.min(floats, im.abi.float_args.len()) { return false } }
+    // Somebody took the trouble to set one more.
+    for k in std.num.min(n, integers.len())..integers.len() {
+        let t = offer(offered, id, 1 + k)
+        if t.only_here && !t.lost && !t.start { return false }
+    }
+    true
+}
+
+/// Whether the function compares or calculates with the number of vector registers in use that it found at its start. Early
+/// on, when every register can still be a result or an argument, only that tells that it looks at it.
+priv fn calculates_count(im: core.Image, f: core.Func) -> bool {
+    let Some(l) = im.abi.variadic_count else { return false }
+    let users = Users.of(f)
+    let work: Vec<core.OpId> = []
+    for id in f.blocks[0].ops { if f.ops[id.index()].kind is .Entry { loc } { if loc.offset == l.offset { work.push(id) } } }
+    let seen = Set.new<u32>()
+    while work.try_pop() is .Some(x) {
+        if !seen.insert(x.raw) { continue }
+        for n in users.first[x.index()]..users.first[x.index() + 1] {
+            let u = users.list[n.to_u64()].to_u64()
+            match f.ops[u].kind {
+                .Binary { .. } | .Compare { .. } => return true
+                .Phi | .ZeroExtend => work.push(core.OpId.of(u))
+                .Extract { from } => if from.to_u32() < l.bits.to_u32() { work.push(core.OpId.of(u)) }
+                _ => {}
+            }
+        }
+    }
+    false
+}

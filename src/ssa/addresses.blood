@@ -1,0 +1,123 @@
+namespace ssa
+
+/// What a value is on every path, as far as constants and the frame go.
+@derive(Copy, Eq)
+priv enum Known {
+    /// Nothing has reached it yet.
+    Unseen
+    Number { value: u64 }
+    /// The frame's origin plus this.
+    Frame { offset: i64 }
+    Varies
+}
+
+/// Frames beyond this are not believed: 1 GiB in each direction.
+priv const FAR: i64 = 0x4000_0000
+
+priv fn at_offset(offset: i64) -> Known { if offset > -FAR && offset < FAR { .Frame { offset } } else { .Varies } }
+
+priv fn meet(a: Known, b: Known) -> Known {
+    if a == Known.Unseen { b } else if b == Known.Unseen || a == b { a } else { .Varies }
+}
+
+priv fn known_after(f: core.Func, known: Vec<Known>, id: core.OpId) -> Known {
+    let op = id.index()
+    let bits = f.ops[op].bits
+    let width = if bits == 0 { 1u16 } else { bits }
+    match f.ops[op].kind {
+        .Const { value } => return .Number { value }
+        .Frame { offset } => return at_offset(offset)
+        .Phi => {
+            let all: Known = .Unseen
+            for a in f.ops[op].args { all = meet(all, known[a.index()]) }
+            return all
+        }
+        .Select => return meet(known[f.ops[op].args[1].index()], known[f.ops[op].args[2].index()])
+        .Binary { .. } | .Unary { .. } | .ZeroExtend | .SignExtend | .Extract { .. } | .Concat | .Compare { .. } => {}
+        _ => return .Varies
+    }
+    let values: Vec<core.Bits> = []
+    let frame: Option<(u64, i64)> = .None
+    for n in 0..f.ops[op].args.len() {
+        let a = f.ops[op].args[n].index()
+        match known[a] {
+            .Unseen => return .Unseen
+            .Varies => return .Varies
+            .Number { value } => values.push(core.Bits.from_u64(value, f.ops[a].bits))
+            .Frame { offset } => {
+                if frame.is_some() { return .Varies }
+                frame = .Some((n, offset))
+            }
+        }
+    }
+    if frame is .Some((position, offset)) {
+        // An address is as wide as a pointer, and so is what is added to it.
+        let .Binary { op: how } = f.ops[op].kind else { return .Varies }
+        let distance = core.small_signed(values[0].low(), width)
+        if distance <= -FAR || distance >= FAR { return .Varies }
+        return match how {
+            .Add => at_offset(offset + distance)
+            .Subtract => if position == 0 { at_offset(offset - distance) } else { .Varies }
+            _ => .Varies
+        }
+    }
+    if width > 64 { return .Varies }
+    match core.evaluate(f.ops[op].kind, width, values) {
+        .Some(.Ok(v)) => .Number { value: v.low() }
+        _ => .Varies
+    }
+}
+
+/// Find the values that are the same constant or the same place in the frame on every path, and write them as that.
+priv fn settle(mut f: core.Func, tree: Tree) {
+    let known: Vec<Known> = Vec.filled(f.ops.len(), .Unseen)
+    let users = Users.of(f)
+    let queued: Vec<bool> = Vec.filled(f.ops.len(), false)
+    let work: Vec<core.OpId> = []
+    for b in tree.order {
+        for id in f.blocks[b.to_u64()].ops {
+            if f.ops[id.index()].bits == 0 { continue }
+            work.push(id)
+            queued[id.index()] = true
+        }
+    }
+    work.reverse()
+    // Every value changes at most twice, from unseen to known to varying.
+    while work.try_pop() is .Some(id) {
+        queued[id.index()] = false
+        let new = meet(known[id.index()], known_after(f, known, id))
+        if new == known[id.index()] { continue }
+        known[id.index()] = new
+        for n in users.first[id.index()]..users.first[id.index() + 1] {
+            let u = users.list[n.to_u64()].to_u64()
+            if f.ops[u].bits != 0 && !queued[u] {
+                queued[u] = true
+                work.push(core.OpId.of(u))
+            }
+        }
+    }
+    for b in 0..f.blocks.len() {
+        let moved: Vec<core.OpId> = []
+        for k in 0..f.blocks[b].ops.len() {
+            let id = f.blocks[b].ops[k]
+            let kind: core.Kind = match known[id.index()] {
+                .Number { value } => .Const { value }
+                .Frame { offset } => .Frame { offset }
+                _ => continue
+            }
+            if f.ops[id.index()].kind == core.Kind.Phi { moved.push(id) }
+            f.ops[id.index()].kind = kind
+            f.ops[id.index()].args.clear()
+        }
+        if moved.len() > 0 { phis_first(mut f, b) }
+    }
+}
+
+/// Put the phis of a block in front again after some have become something else.
+priv fn phis_first(mut f: core.Func, b: u64) {
+    let phis: Vec<core.OpId> = []
+    let rest: Vec<core.OpId> = []
+    for id in f.blocks[b].ops { if f.ops[id.index()].kind == core.Kind.Phi { phis.push(id) } else { rest.push(id) } }
+    phis.append_move(move rest)
+    f.blocks[b].ops = move phis
+}
