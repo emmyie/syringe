@@ -121,6 +121,7 @@ b4: preds b3 b3
     set(mut m, "rsi", 3)
     assert returned(m.step_until(f, 1000)) == 2
     m.reset(0)
+    set(mut m, "rdi", 0)
     set(mut m, "rsi", 3)
     assert returned(m.step_until(f, 1000)) == 1
 }
@@ -143,8 +144,9 @@ b0:
     let m = Machine.new(f, x86_64())
     set(mut m, "rdi", 0xffff_ff05)
     set(mut m, "rbx", 1000)
-    assert m.write(Addr.at(FRAME + 16), Bits.from_u64(70000, 32))
-    assert returned(m.step_until(f, 100)) == 5 + 70000 + 1000 + FRAME
+    let sp = entry_stack_pointer(x86_64())
+    assert m.write(Addr.at(sp + 16), Bits.from_u64(70000, 32))
+    assert returned(m.step_until(f, 100)) == 5 + 70000 + 1000 + sp
 }
 
 test "memory: slots, byte order, spaces, faults and what changed" {
@@ -178,8 +180,9 @@ b0:
     set(mut m, "rdi", 0x600000)
     assert m.write(Addr { space: FS, offset: 0x600000 }, Bits.from_u64(5, 32))
     assert returned(m.step_until(f, 100)) == 5 + 0x44
-    assert m.read(Addr.at(FRAME - 16), 4) == .Some(Bits.from_u64(0x11223344, 32))
-    assert m.read(Addr.at(FRAME - 15), 1) == .Some(Bits.from_u64(0x33, 8))
+    let sp = m.entry_stack()
+    assert m.read(Addr.at(sp - 16), 4) == .Some(Bits.from_u64(0x11223344, 32))
+    assert m.read(Addr.at(sp - 15), 1) == .Some(Bits.from_u64(0x33, 8))
     assert m.read(Addr.at(0x6000fe), 4) == .None
     let changes = m.changes()
     let shown = ""
@@ -226,22 +229,19 @@ b0:
   return v5
 "#)
     let m = Machine.new(f, x86_64())
-    set(mut m, "rdi", 100)
-    set(mut m, "rdx", 7)
-    assert returned(m.step_until(f, 100)) == 2
-    m.reset(0)
-    set(mut m, "rdi", 100)
-    assert m.step_until(f, 100) == .Fault { op: OpId.of(4), fault: .DivideByZero }
-    m.reset(0)
-    set(mut m, "rsi", 1)
-    set(mut m, "rdx", 2)
+    assert returned(divide(mut m, f, 100, 0, 7)) == 2
+    assert divide(mut m, f, 100, 0, 0) == .Fault { op: OpId.of(4), fault: .DivideByZero }
     // 2^32 / 2 does not fit a signed 32-bit number.
-    assert m.step_until(f, 100) == .Fault { op: OpId.of(4), fault: .DivideOverflow }
+    assert divide(mut m, f, 0, 1, 2) == .Fault { op: OpId.of(4), fault: .DivideOverflow }
+    assert divide(mut m, f, 0x8000_0000, 0xffff_ffff, 0xffff_ffff) == .Fault { op: OpId.of(4), fault: .DivideOverflow }
+}
+
+fn divide(mut m: Machine, f: Func, low: u64, high: u64, by: u64) -> Stop {
     m.reset(0)
-    set(mut m, "rdi", 0x8000_0000)
-    set(mut m, "rsi", 0xffff_ffff)
-    set(mut m, "rdx", 0xffff_ffff)
-    assert m.step_until(f, 100) == .Fault { op: OpId.of(4), fault: .DivideOverflow }
+    set(mut m, "rdi", low)
+    set(mut m, "rsi", high)
+    set(mut m, "rdx", by)
+    m.step_until(f, 100)
 }
 
 test "calls and intrinsics stop, and the caller's writes are seen" {
@@ -274,6 +274,59 @@ b0:
     assert returned(m.step_until(f, 100)) == 42
 }
 
+test "the stack pointer is aligned as after a call, the other registers hold anything" {
+    assert entry_stack_pointer(x86_64()) % 16 == 8
+    let arch = x86_64()
+    arch.call_pushes = 0
+    assert entry_stack_pointer(arch) % 16 == 0
+    let f = made(SUM)
+    let m = Machine.new(f, x86_64())
+    let names = ["rax", "rbx", "rbp", "r15", "xmm3", "cf", "zf", "of"]
+    let first = [m.register(register(n)) for n in names]
+    assert get(m, "rsp") == entry_stack_pointer(x86_64())
+    // Wide registers are not 0, and flags are one bit.
+    for i in 0..5u64 { assert !first[i].is_zero() }
+    for i in 5..8u64 { assert m.register(Loc { offset: register(names[i]).offset, bits: 8 }).low() <= 1 }
+    m.reset(0)
+    for i in 0..names.len() { assert m.register(register(names[i])) == first[i] }
+    m.reset(1)
+    assert m.register(register("rbx")) != first[1]
+    // Over many seeds a flag is both.
+    let ones: u64 = 0
+    for seed in 0..64u64 {
+        m.reset(seed)
+        ones += get(m, "cf")
+    }
+    assert ones > 10 && ones < 54
+}
+
+test "a call clobbers what it does not keep" {
+    let f = made(r#"func 0x10 ssa
+  signature () -> rax:64
+b0:
+  v0 = call 0x20 () keeps(rbx, r12)
+  v1 = call 0x20 () keeps(rbx)
+  v2:64 = after v1 rax
+  return v2
+"#)
+    let m = Machine.new(f, x86_64())
+    let before = [get(m, "rbx"), get(m, "r12"), get(m, "rcx"), get(m, "rsp"), get(m, "r13")]
+    assert m.step_until(f, 100) is .Call { .. }
+    m.clobber(f.calls[0].preserved)
+    assert get(m, "rbx") == before[0] && get(m, "r12") == before[1] && get(m, "rsp") == before[3]
+    let first = get(m, "rcx")
+    assert first != before[2] && get(m, "r13") != before[4]
+    assert m.step_until(f, 100) is .Call { .. }
+    m.clobber(f.calls[1].preserved)
+    // The second call's noise is not the first's, and it gives up r12.
+    assert get(m, "rcx") != first && get(m, "r12") != before[1] && get(m, "rbx") == before[0]
+    assert get(m, "zf") <= 1
+    // Half a register kept: the other half is gone.
+    let rbx = get(m, "rbx")
+    m.clobber([register("ebx")])
+    assert get(m, "rbx") & 0xffff_ffff == rbx & 0xffff_ffff && get(m, "rbx") != rbx
+}
+
 test "stage machine reads and writes registers, and calls take nothing" {
     let f = made(r#"func 0x10 machine
 b0:
@@ -298,7 +351,7 @@ b0:
     set(mut m, "rax", 0x1111_2222_3333_4444)
     assert m.step_until(f, 100) == .Call { op: f.blocks[0].ops[8], index: 0, target: .None, args: [] }
     // The stack pointer is what the code made it, and the other bytes of rax are as they were.
-    assert get(m, "rsp") == FRAME - 8
+    assert get(m, "rsp") == entry_stack_pointer(x86_64()) - 8
     assert get(m, "rax") == 0x1111_2222_3333_7f44
     set(mut m, "rbx", 0)
     assert m.step_until(f, 100) == .Returned { value: .None }
