@@ -1,0 +1,132 @@
+namespace x86
+
+// The operations of one instruction, collected apart from the function: an instruction that turns out to have no
+// meaning half-way through leaves nothing behind.
+
+/// This instruction, or this form of it, has no meaning here.
+struct Unlifted {}
+
+struct Made { kind: core.Kind, bits: u16, args: Vec<core.OpId> }
+
+struct Build {
+    /// The id that the first of these operations gets.
+    base: u64
+    made: Vec<Made>
+    /// The index that a call gets, and the call if the instruction makes one.
+    calls_before: u64
+    call: Option<core.Call>
+}
+
+fn Build.new(base: u64, calls_before: u64) -> Build { Build { base, made: [], calls_before, call: .None } }
+
+fn Build.op(mut b: Build, kind: core.Kind, bits: u16, move args: Vec<core.OpId>) -> core.OpId {
+    let id = core.OpId.of(b.base + b.made.len())
+    b.made.push(Made { kind, bits, args: move args })
+    id
+}
+
+fn Build.width(b: Build, v: core.OpId) -> u16 { b.made[v.index() - b.base].bits }
+
+/// The constant value, cut to bits. Above 64 bits the upper part is zero.
+fn Build.konst(mut b: Build, value: u64, bits: u16) -> core.OpId {
+    if bits > 64 {
+        let low = b.op(.Const { value }, 64, [])
+        return b.op(.ZeroExtend, bits, [low])
+    }
+    b.op(.Const { value: value & core_mask(bits) }, bits, [])
+}
+
+/// The low bits bits set, for 1 to 64 of them.
+fn core_mask(bits: u16) -> u64 { if bits >= 64 { u64.MAX } else { (1u64 << bits.to_u64()) - 1 } }
+
+fn Build.get(mut b: Build, loc: core.Loc) -> core.OpId { b.op(.Get { loc }, loc.bits, []) }
+
+fn Build.put(mut b: Build, loc: core.Loc, v: core.OpId) { let _ = b.op(.Put { loc }, 0, [v]) }
+
+fn Build.unary(mut b: Build, op: core.Unary, a: core.OpId) -> core.OpId {
+    let w = b.width(a)
+    b.op(.Unary { op }, w, [a])
+}
+
+fn Build.not(mut b: Build, a: core.OpId) -> core.OpId { b.unary(.Not, a) }
+
+fn Build.bin(mut b: Build, op: core.Binary, a: core.OpId, c: core.OpId) -> core.OpId {
+    let w = b.width(a)
+    b.op(.Binary { op }, w, [a, c])
+}
+
+fn Build.add(mut b: Build, a: core.OpId, c: core.OpId) -> core.OpId { b.bin(.Add, a, c) }
+fn Build.sub(mut b: Build, a: core.OpId, c: core.OpId) -> core.OpId { b.bin(.Subtract, a, c) }
+fn Build.and(mut b: Build, a: core.OpId, c: core.OpId) -> core.OpId { b.bin(.And, a, c) }
+fn Build.or(mut b: Build, a: core.OpId, c: core.OpId) -> core.OpId { b.bin(.Or, a, c) }
+fn Build.xor(mut b: Build, a: core.OpId, c: core.OpId) -> core.OpId { b.bin(.Xor, a, c) }
+fn Build.shl(mut b: Build, a: core.OpId, n: core.OpId) -> core.OpId { b.bin(.ShiftLeft, a, n) }
+fn Build.shr(mut b: Build, a: core.OpId, n: core.OpId) -> core.OpId { b.bin(.ShiftRight, a, n) }
+fn Build.sar(mut b: Build, a: core.OpId, n: core.OpId) -> core.OpId { b.bin(.ShiftRightSigned, a, n) }
+
+fn Build.compare(mut b: Build, op: core.Compare, a: core.OpId, c: core.OpId) -> core.OpId {
+    b.op(.Compare { op }, 1, [a, c])
+}
+
+fn Build.eq(mut b: Build, a: core.OpId, c: core.OpId) -> core.OpId { b.compare(.Equal, a, c) }
+
+fn Build.is_zero(mut b: Build, a: core.OpId) -> core.OpId {
+    let w = b.width(a)
+    let zero = b.konst(0, w)
+    b.eq(a, zero)
+}
+
+/// Widen with zeros to bits, which is not below the width of a.
+fn Build.zext(mut b: Build, a: core.OpId, bits: u16) -> core.OpId {
+    if b.width(a) == bits { a } else { b.op(.ZeroExtend, bits, [a]) }
+}
+
+fn Build.sext(mut b: Build, a: core.OpId, bits: u16) -> core.OpId {
+    if b.width(a) == bits { a } else { b.op(.SignExtend, bits, [a]) }
+}
+
+/// bits bits of a from bit from on.
+fn Build.extract(mut b: Build, a: core.OpId, from: u16, bits: u16) -> core.OpId {
+    if from == 0 && b.width(a) == bits { a } else { b.op(.Extract { from }, bits, [a]) }
+}
+
+/// The highest bit.
+fn Build.top(mut b: Build, a: core.OpId) -> core.OpId {
+    let w = b.width(a)
+    b.extract(a, w - 1, 1)
+}
+
+fn Build.concat(mut b: Build, high: core.OpId, low: core.OpId) -> core.OpId {
+    let w = b.width(high) + b.width(low)
+    b.op(.Concat, w, [high, low])
+}
+
+fn Build.select(mut b: Build, when: core.OpId, then: core.OpId, other: core.OpId) -> core.OpId {
+    let w = b.width(then)
+    b.op(.Select, w, [when, then, other])
+}
+
+fn Build.undefined(mut b: Build, bits: u16) -> core.OpId { b.op(.Undefined, bits, []) }
+
+fn Build.load(mut b: Build, space: u16, address: core.OpId, bits: u16) -> core.OpId {
+    b.op(.Load { space }, bits, [address])
+}
+
+fn Build.store(mut b: Build, space: u16, address: core.OpId, v: core.OpId) {
+    let _ = b.op(.Store { space }, 0, [address, v])
+}
+
+/// The pieces of v, each w bits, the lowest first.
+fn Build.split(mut b: Build, v: core.OpId, w: u16) -> Vec<core.OpId> {
+    let out: Vec<core.OpId> = []
+    let whole = b.width(v)
+    for i in 0..(whole / w) { out.push(b.extract(v, i * w, w)) }
+    out
+}
+
+/// The pieces put together, the first one lowest.
+fn Build.join(mut b: Build, parts: [core.OpId]) -> core.OpId {
+    let all = parts[0]
+    for i in 1..parts.len() { all = b.concat(parts[i], all) }
+    all
+}

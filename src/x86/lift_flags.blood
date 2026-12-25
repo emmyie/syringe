@@ -1,0 +1,72 @@
+namespace x86
+
+// The flags and the conditions that read them. A flag that an instruction changes is always written: exactly, or
+// as Undefined where the processor's manual leaves it open.
+
+const CF: core.Loc = core.Loc { offset: 128, bits: 1 }
+const PF: core.Loc = core.Loc { offset: 129, bits: 1 }
+const AF: core.Loc = core.Loc { offset: 130, bits: 1 }
+const ZF: core.Loc = core.Loc { offset: 131, bits: 1 }
+const SF: core.Loc = core.Loc { offset: 132, bits: 1 }
+const DF: core.Loc = core.Loc { offset: 133, bits: 1 }
+const OF: core.Loc = core.Loc { offset: 134, bits: 1 }
+
+fn put_flag(mut b: Build, flag: core.Loc, value: u64) {
+    let v = b.konst(value, 1)
+    b.put(flag, v)
+}
+
+fn put_undefined(mut b: Build, flag: core.Loc) {
+    let v = b.undefined(1)
+    b.put(flag, v)
+}
+
+/// PF: 1 if the low byte has an even number of ones.
+fn parity(mut b: Build, r: core.OpId) -> core.OpId {
+    let low = b.extract(r, 0, 8)
+    let ones = b.unary(.CountOnes, low)
+    let odd = b.extract(ones, 0, 1)
+    b.not(odd)
+}
+
+/// ZF, SF and PF as a result sets them.
+fn result_flags(mut b: Build, r: core.OpId) {
+    let zero = b.is_zero(r)
+    b.put(ZF, zero)
+    let sign = b.top(r)
+    b.put(SF, sign)
+    let even = parity(mut b, r)
+    b.put(PF, even)
+}
+
+/// AF, the carry or borrow out of bit 3, for r = x + y, x - y and both with a carry: bit 4 of x ^ y ^ r.
+fn adjust(mut b: Build, x: core.OpId, y: core.OpId, r: core.OpId) -> core.OpId {
+    let mixed = b.xor(x, y)
+    let into = b.xor(mixed, r)
+    b.extract(into, 4, 1)
+}
+
+/// The condition with the number cc of the processor's encoding: o, no, b, nb, z, nz, be, nbe, s, ns, p, np, l,
+/// nl, le, nle. An odd number is the opposite of the even one before it.
+fn flags_hold(mut b: Build, cc: u8) -> core.OpId {
+    let base = cc / 2
+    let v = if base == 0 { b.get(OF) }
+        else if base == 1 { b.get(CF) }
+        else if base == 2 { b.get(ZF) }
+        else if base == 3 {
+            let c = b.get(CF)
+            let z = b.get(ZF)
+            b.or(c, z)
+        } else if base == 4 { b.get(SF) }
+        else if base == 5 { b.get(PF) }
+        else {
+            let s = b.get(SF)
+            let o = b.get(OF)
+            let less = b.xor(s, o)
+            if base == 6 { less } else {
+                let z = b.get(ZF)
+                b.or(z, less)
+            }
+        }
+    if cc % 2 == 1 { b.not(v) } else { v }
+}

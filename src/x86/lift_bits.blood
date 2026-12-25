@@ -1,0 +1,324 @@
+namespace x86
+
+// Single bits, counting, and the BMI operations.
+
+@derive(Copy, Eq)
+enum Change { Keep, Set, Reset, Flip }
+
+@derive(Copy, Eq)
+enum Isolation {
+    /// blsi: the lowest 1 alone.
+    Lowest
+    /// blsr: everything but the lowest 1.
+    Rest
+    /// blsmsk: ones up to and including the lowest 1.
+    Below
+}
+
+@derive(Copy)
+enum BitAct {
+    /// bt, bts, btr, btc.
+    Test { change: Change }
+    /// bsf and bsr.
+    Scan { forward: bool }
+    /// tzcnt and lzcnt.
+    CountZeros { trailing: bool }
+    CountOnes
+    AndNot
+    Field
+    Isolate { which: Isolation }
+    ZeroHigh
+    /// shlx, shrx, sarx.
+    Shift { op: core.Binary }
+    Rotate
+    Multiply
+}
+
+fn bit_action(op: u16) -> Option<BitAct> {
+    let act: BitAct = match op {
+        x86.op.BT => .Test { change: .Keep },
+        x86.op.BTS => .Test { change: .Set },
+        x86.op.BTR => .Test { change: .Reset },
+        x86.op.BTC => .Test { change: .Flip },
+        x86.op.BSF => .Scan { forward: true },
+        x86.op.BSR => .Scan { forward: false },
+        x86.op.TZCNT => .CountZeros { trailing: true },
+        x86.op.LZCNT => .CountZeros { trailing: false },
+        x86.op.POPCNT => .CountOnes,
+        x86.op.ANDN => .AndNot,
+        x86.op.BEXTR => .Field,
+        x86.op.BLSI => .Isolate { which: .Lowest },
+        x86.op.BLSR => .Isolate { which: .Rest },
+        x86.op.BLSMSK => .Isolate { which: .Below },
+        x86.op.BZHI => .ZeroHigh,
+        x86.op.SHLX => .Shift { op: .ShiftLeft },
+        x86.op.SHRX => .Shift { op: .ShiftRight },
+        x86.op.SARX => .Shift { op: .ShiftRightSigned },
+        x86.op.RORX => .Rotate,
+        x86.op.MULX => .Multiply,
+        _ => return .None,
+    }
+    .Some(act)
+}
+
+fn bit_group(mut b: Build, im: core.Image, insn: core.Insn, act: BitAct) fails { Unlifted } {
+    match act {
+        .Test { change } => bit_test(mut b, im, insn, change)?,
+        .Scan { forward } => scan(mut b, im, insn, forward)?,
+        .CountZeros { trailing } => count_zeros(mut b, im, insn, trailing)?,
+        .CountOnes => count_ones(mut b, im, insn)?,
+        .AndNot => and_not(mut b, im, insn)?,
+        .Field => field(mut b, im, insn)?,
+        .Isolate { which } => isolate(mut b, im, insn, which)?,
+        .ZeroHigh => zero_high(mut b, im, insn)?,
+        .Shift { op } => shift_quietly(mut b, im, insn, op)?,
+        .Rotate => rotate_quietly(mut b, im, insn)?,
+        .Multiply => multiply_quietly(mut b, im, insn)?,
+    }
+}
+
+/// The destination register and the width of an operation that is 16, 32 or 64 bits wide.
+fn word_register(mut b: Build, im: core.Image, insn: core.Insn) -> Place fails { Unlifted } {
+    let d = general(mut b, im, insn, 0)?
+    let w = d.width()?
+    if !(d is .Reg { .. }) || w == 8 { fail Unlifted {} }
+    d
+}
+
+/// The bit that a register or number picks. In memory a register reaches beyond the operand: the address moves by
+/// whole operands, with the number read as signed and the division rounding down.
+fn bit_test(mut b: Build, im: core.Image, insn: core.Insn, change: Change) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = general(mut b, im, insn, 0)?
+    let s = general(mut b, im, insn, 1)?
+    let w = d.width()?
+    if w != 16 && w != 32 && w != 64 { fail Unlifted {} }
+    let index = read(mut b, s, w)?
+    let target = d
+    if d is .Mem { space, address, bits } && s is .Reg { .. } {
+        if insn.address_bits != 64 { fail Unlifted {} }
+        let log: u64 = if w == 16 { 4 } else if w == 32 { 5 } else { 6 }
+        let count = b.konst(log, w)
+        let words = b.sar(index, count)
+        let size = b.konst((w / 8).to_u64(), w)
+        let bytes = b.bin(.Multiply, words, size)
+        let wide = b.sext(bytes, 64)
+        target = .Mem { space, address: b.add(address, wide), bits }
+    }
+    let mask = b.konst((w - 1).to_u64(), w)
+    let bit = b.and(index, mask)
+    let v = read(mut b, target, w)?
+    let moved = b.shr(v, bit)
+    let cf = b.extract(moved, 0, 1)
+    if change != .Keep {
+        let one = b.konst(1, w)
+        let chosen = b.shl(one, bit)
+        let r = match change {
+            .Set => b.or(v, chosen),
+            .Flip => b.xor(v, chosen),
+            _ => b.and(v, b.not(chosen)),
+        }
+        write(mut b, target, r)?
+    }
+    b.put(CF, cf)
+    for flag in [OF, SF, AF, PF] { put_undefined(mut b, flag) }
+}
+
+/// bsf and bsr. A source of 0 sets ZF and leaves the destination open, all 64 bits of it for a 32-bit one: the
+/// makers disagree about whether it is written.
+fn scan(mut b: Build, im: core.Image, insn: core.Insn, forward: bool) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = word_register(mut b, im, insn)?
+    let s = general(mut b, im, insn, 1)?
+    let w = d.width()?
+    let x = read(mut b, s, w)?
+    let none = b.is_zero(x)
+    let index = if forward {
+        b.unary(.TrailingZeros, x)
+    } else {
+        let above = b.unary(.LeadingZeros, x)
+        let last = b.konst((w - 1).to_u64(), w)
+        b.sub(last, above)
+    }
+    let Some(loc) = register_of(d) else { fail Unlifted {} }
+    let whole: u16 = if w == 16 { 16 } else { 64 }
+    let wide = b.zext(index, whole)
+    let open = b.undefined(whole)
+    let r = b.select(none, open, wide)
+    b.put(core.Loc { offset: loc.offset, bits: whole }, r)
+    b.put(ZF, none)
+    for flag in [CF, OF, SF, AF, PF] { put_undefined(mut b, flag) }
+}
+
+fn register_of(p: Place) -> Option<core.Loc> {
+    match p { .Reg { loc } => .Some(loc), _ => .None }
+}
+
+fn count_zeros(mut b: Build, im: core.Image, insn: core.Insn, trailing: bool) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = word_register(mut b, im, insn)?
+    let s = general(mut b, im, insn, 1)?
+    let w = d.width()?
+    let x = read(mut b, s, w)?
+    let r = b.unary(if trailing { core.Unary.TrailingZeros } else { core.Unary.LeadingZeros }, x)
+    write(mut b, d, r)?
+    let none = b.is_zero(x)
+    b.put(CF, none)
+    let zero = b.is_zero(r)
+    b.put(ZF, zero)
+    for flag in [OF, SF, AF, PF] { put_undefined(mut b, flag) }
+}
+
+fn count_ones(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = word_register(mut b, im, insn)?
+    let s = general(mut b, im, insn, 1)?
+    let w = d.width()?
+    let x = read(mut b, s, w)?
+    let r = b.unary(.CountOnes, x)
+    write(mut b, d, r)?
+    let none = b.is_zero(x)
+    b.put(ZF, none)
+    for flag in [CF, OF, SF, AF, PF] { put_flag(mut b, flag, 0) }
+}
+
+/// The width of a BMI operation: 32 or 64.
+fn bmi_width(d: Place) -> u16 fails { Unlifted } {
+    let w = d.width()?
+    if !(d is .Reg { .. }) || (w != 32 && w != 64) { fail Unlifted {} }
+    w
+}
+
+/// ZF and SF from the result, OF 0, AF and PF open, as andn and its relatives leave them.
+fn bmi_flags(mut b: Build, r: core.OpId) {
+    let zero = b.is_zero(r)
+    b.put(ZF, zero)
+    let sign = b.top(r)
+    b.put(SF, sign)
+    put_flag(mut b, OF, 0)
+    put_undefined(mut b, AF)
+    put_undefined(mut b, PF)
+}
+
+fn and_not(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 3)?
+    let d = general(mut b, im, insn, 0)?
+    let w = bmi_width(d)?
+    let first = general(mut b, im, insn, 1)?
+    let second = general(mut b, im, insn, 2)?
+    let x = read(mut b, first, w)?
+    let y = read(mut b, second, w)?
+    let r = b.and(b.not(x), y)
+    write(mut b, d, r)?
+    put_flag(mut b, CF, 0)
+    bmi_flags(mut b, r)
+}
+
+/// bextr: the control register holds the first bit in its low byte and the number of bits in the next.
+fn field(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 3)?
+    let d = general(mut b, im, insn, 0)?
+    let w = bmi_width(d)?
+    let source = general(mut b, im, insn, 1)?
+    let control = general(mut b, im, insn, 2)?
+    let x = read(mut b, source, w)?
+    let c = read(mut b, control, w)?
+    let start = b.zext(b.extract(c, 0, 8), w)
+    let length = b.zext(b.extract(c, 8, 8), w)
+    let moved = b.shr(x, start)
+    let ones = b.konst(u64.MAX, w)
+    let beyond = b.shl(ones, length)
+    let r = b.and(moved, b.not(beyond))
+    write(mut b, d, r)?
+    let zero = b.is_zero(r)
+    b.put(ZF, zero)
+    put_flag(mut b, CF, 0)
+    put_flag(mut b, OF, 0)
+    for flag in [SF, AF, PF] { put_undefined(mut b, flag) }
+}
+
+fn isolate(mut b: Build, im: core.Image, insn: core.Insn, which: Isolation) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = general(mut b, im, insn, 0)?
+    let w = bmi_width(d)?
+    let s = general(mut b, im, insn, 1)?
+    let x = read(mut b, s, w)?
+    let one = b.konst(1, w)
+    let r = match which {
+        .Lowest => b.and(b.unary(.Negate, x), x),
+        .Rest => b.and(b.sub(x, one), x),
+        .Below => b.xor(b.sub(x, one), x),
+    }
+    write(mut b, d, r)?
+    let none = b.is_zero(x)
+    let cf = if which == .Lowest { b.not(none) } else { none }
+    b.put(CF, cf)
+    // blsmsk's result is never 0, so ZF from the result is the 0 that the manual states.
+    bmi_flags(mut b, r)
+}
+
+/// bzhi: clear the bits from the number in the second source on. CF says that the number was too big to clear any.
+fn zero_high(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 3)?
+    let d = general(mut b, im, insn, 0)?
+    let w = bmi_width(d)?
+    let source = general(mut b, im, insn, 1)?
+    let index = general(mut b, im, insn, 2)?
+    let x = read(mut b, source, w)?
+    let i = read(mut b, index, w)?
+    let n = b.zext(b.extract(i, 0, 8), w)
+    let ones = b.konst(u64.MAX, w)
+    let above = b.shl(ones, n)
+    let r = b.and(x, b.not(above))
+    write(mut b, d, r)?
+    let width = b.konst(w.to_u64(), w)
+    let cf = b.compare(.LessEqualUnsigned, width, n)
+    b.put(CF, cf)
+    bmi_flags(mut b, r)
+}
+
+fn shift_quietly(mut b: Build, im: core.Image, insn: core.Insn, op: core.Binary) fails { Unlifted } {
+    takes(insn, 3)?
+    let d = general(mut b, im, insn, 0)?
+    let w = bmi_width(d)?
+    let source = general(mut b, im, insn, 1)?
+    let count = general(mut b, im, insn, 2)?
+    let x = read(mut b, source, w)?
+    let c = read(mut b, count, w)?
+    let mask = b.konst((w - 1).to_u64(), w)
+    let n = b.and(c, mask)
+    let r = b.bin(op, x, n)
+    write(mut b, d, r)?
+}
+
+fn rotate_quietly(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 3)?
+    let d = general(mut b, im, insn, 0)?
+    let w = bmi_width(d)?
+    let source = general(mut b, im, insn, 1)?
+    let .Immediate { value } = insn.operands[2].value else { fail Unlifted {} }
+    let x = read(mut b, source, w)?
+    let n = b.konst(value & (w - 1).to_u64(), w)
+    let r = b.bin(.RotateRight, x, n)
+    write(mut b, d, r)?
+}
+
+/// mulx: rdx times the source, unsigned, without flags. The high half is written last and stays if both
+/// destinations are one register.
+fn multiply_quietly(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 3)?
+    let high = general(mut b, im, insn, 0)?
+    let w = bmi_width(high)?
+    let low_register = general(mut b, im, insn, 1)?
+    if bmi_width(low_register)? != w { fail Unlifted {} }
+    let source = general(mut b, im, insn, 2)?
+    let x = get_gpr(mut b, DX, w)
+    let y = read(mut b, source, w)?
+    let wx = b.zext(x, w * 2)
+    let wy = b.zext(y, w * 2)
+    let product = b.bin(.Multiply, wx, wy)
+    let lower = b.extract(product, 0, w)
+    let upper = b.extract(product, w, w)
+    write(mut b, low_register, lower)?
+    write(mut b, high, upper)?
+}
