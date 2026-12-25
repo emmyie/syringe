@@ -148,8 +148,13 @@ priv fn to_offset(mut f: core.Func, mut s: State, id: core.OpId, base: core.OpId
 @overflow(wrap)
 pub fn negate_at(value: u64, width: u16) -> u64 { (0u64 - value) & core.low_mask(width) }
 
+/// Whether the number can be a place in the program: in one of its segments, and not one of the low numbers.
+priv fn may_be_place(im: core.Image, w: u16, value: u64) -> bool {
+    w == 64 && value >= 0x1000 && im.segment_of(core.Addr.at(value)) is .Some(_)
+}
+
 @overflow(wrap)
-pub fn constants_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+pub fn constants_rule(im: core.Image, mut f: core.Func, mut s: State, id: core.OpId) -> bool {
     let Some((op, a, b)) = binary(f, id) else { return false }
     let w = width(f, id)
     if w > 64 { return false }
@@ -172,6 +177,12 @@ pub fn constants_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
             }
             let l = linear(f, a)
             let Some(base) = l.base else { return false }
+            // A step back from an array stays a step: added into the address it can give a number in front of the
+            // array, which no instruction contains and nothing is declared for.
+            let place = l.add & core.low_mask(w)
+            if may_be_place(im, w, place) && add & sign_bit(w) != 0 && !may_be_place(im, w, add & core.low_mask(w)) {
+                return false
+            }
             to_offset(mut f, mut s, id, base, l.add + add)
         }
         .And | .Or | .Xor | .Multiply => {

@@ -1,0 +1,306 @@
+/// What an index can be: a range for each whole number, as far as the code shows it. For choosing names only,
+/// which keeps the value of every address.
+namespace opt
+
+/// How far into phis and additions an address or an index is followed.
+const MOST_WALK: u32 = 8
+/// Offsets beyond this are not the offsets of anything.
+const MOST_DISTANCE: i64 = 0x100_0000_0000
+/// The most values looked at to find out what one index can be.
+const MOST_SPAN_STEPS: u64 = 256
+
+/// The values something can have, where it is known: at least lo, at most hi.
+@derive(Copy)
+struct Span {
+    lo: Option<i64>
+    hi: Option<i64>
+}
+
+fn unknown_span() -> Span { Span { lo: .None, hi: .None } }
+
+fn exactly(v: i64) -> Span { Span { lo: .Some(v), hi: .Some(v) } }
+
+fn bounded(v: i64) -> Option<i64> { if v > MOST_DISTANCE || v < 0 - MOST_DISTANCE { .None } else { .Some(v) } }
+
+fn sum(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    bounded((a?) + (b?))
+}
+
+fn spans_added(a: Span, b: Span) -> Span { Span { lo: sum(a.lo, b.lo), hi: sum(a.hi, b.hi) } }
+
+fn spans_joined(a: Span, b: Span) -> Span {
+    let lo: Option<i64> = if a.lo is .Some(x) && b.lo is .Some(y) { .Some(std.num.min(x, y)) } else { .None }
+    let hi: Option<i64> = if a.hi is .Some(x) && b.hi is .Some(y) { .Some(std.num.max(x, y)) } else { .None }
+    Span { lo, hi }
+}
+
+fn scaled_span(a: Span, k: i64) -> Span {
+    if k < 0 || k > 0x10_0000 { return unknown_span() }
+    Span { lo: times(a.lo, k), hi: times(a.hi, k) }
+}
+
+fn times(v: Option<i64>, k: i64) -> Option<i64> {
+    let v = v?
+    if v > 0x4000_0000 || v < -0x4000_0000 { .None } else { .Some(v * k) }
+}
+
+/// A constant as a signed number.
+@overflow(wrap)
+fn signed_of(f: core.Func, v: core.OpId) -> Option<i64> {
+    let c = const_of(f, v)?
+    let w = width(f, v)
+    if w > 64 { return .None }
+    let c = if w < 64 && c & sign_bit(w) != 0 { c | (0xffff_ffff_ffff_ffff ^ core.low_mask(w)) } else { c }
+    bounded(c.to_i64())
+}
+
+/// The most values looked at to take apart what flows into a phi.
+const MOST_LEAVES: u64 = 64
+
+/// What flows into a phi: the steps of the ways that lead back to it, and the values that come in from elsewhere,
+/// each with what is added to it on the way. Ways may split and meet again inside the loop: every phi and select in
+/// between is looked into.
+struct Leaves {
+    steps: Vec<i64>
+    starts: Vec<(core.OpId, i64)>
+}
+
+/// .None if there is more than is looked at.
+fn leaves_of(f: core.Func, v: core.OpId) -> Option<Leaves> {
+    let out = Leaves { steps: [], starts: [] }
+    let todo: Vec<(core.OpId, i64)> = [(a, 0) for a in f.ops[v.index()].args]
+    let seen: Vec<(core.OpId, i64)> = []
+    let looked: u64 = 0
+    while todo.try_pop() is .Some(one) {
+        let (at, total) = one
+        looked += 1
+        if looked > MOST_LEAVES { return .None }
+        if at == v {
+            if total != 0 { out.steps.push(total) }
+            continue
+        }
+        let o = f.ops[at.index()]
+        match o.kind {
+            .Binary { op } => {
+                let step: Option<i64> = if op == .Add || op == .Subtract { signed_of(f, o.args[1]) } else { .None }
+                match step {
+                    .Some(c) => {
+                        let sum = bounded(if op == .Add { total + c } else { total - c })?
+                        todo.push((o.args[0], sum))
+                    }
+                    .None => out.starts.push(one)
+                }
+            }
+            // The low part of a counter, and the same counter wider again.
+            .Extract { from: 0 } | .ZeroExtend | .SignExtend => todo.push((o.args[0], total))
+            .Phi | .Select => {
+                if already(seen, one) { continue }
+                seen.push(one)
+                let first: u64 = if o.kind is .Select { 1 } else { 0 }
+                for k in first..o.args.len() { todo.push((o.args[k], total)) }
+            }
+            _ => out.starts.push(one)
+        }
+    }
+    .Some(out)
+}
+
+priv fn already(seen: Vec<(core.OpId, i64)>, one: (core.OpId, i64)) -> bool {
+    for other in seen { if other.0 == one.0 && other.1 == one.1 { return true } }
+    false
+}
+
+/// For each phi of a loop that counts up to zero, its step; 0 for every other operation. Compilers walk an array
+/// from its end with a number that is below zero until the loop's own test says that it is done: the value
+/// that the loop ends on is one step short of zero, or the next one is zero. All that the counter holds is below zero.
+fn counters_of(f: core.Func) -> Vec<i64> {
+    let out: Vec<i64> = Vec.filled(f.ops.len(), 0i64)
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let o = f.ops[id.index()]
+            let .Compare { op } = o.kind else { continue }
+            if op != .Equal && op != .NotEqual { continue }
+            let Some(end) = signed_of(f, o.args[1]) else { continue }
+            // The compared value is a phi, or a phi plus a number.
+            let v = o.args[0]
+            let added: i64 = 0
+            if binary(f, v) is .Some((inner, x, k)) && inner == .Add && signed_of(f, k) is .Some(more) {
+                v = x
+                added = more
+            }
+            if !(f.ops[v.index()].kind == core.Kind.Phi) { continue }
+            if leaves_of(f, v) is .Some(leaves) {
+                for step in leaves.steps {
+                    if step > 0 && end - added + step == 0 { out[v.index()] = step }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What is known about the whole function, and how many steps the question at hand may still take.
+struct Indexes {
+    counters: Vec<i64>
+    /// What is stored into the frame: the offset and the store, sorted by offset.
+    stores: Vec<(i64, core.OpId)>
+    steps: u64
+}
+
+/// The first of the stores at or after the offset.
+fn first_store(stores: Vec<(i64, core.OpId)>, offset: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = stores.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if stores[mid].0 < offset { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The k of a value that is what is loaded from the slot plus k: the step of a counter kept in the frame.
+fn slot_step(f: core.Func, v: core.OpId, offset: i64, bits: u16) -> Option<i64> {
+    let at = v
+    let total: i64 = 0
+    for _ in 0..MOST_WALK {
+        let o = f.ops[at.index()]
+        match o.kind {
+            .Load { .. } => {
+                let same_slot = kind(f, o.args[0]) is .Frame { offset: other } && other == offset
+                return if same_slot && o.bits == bits && total != 0 { .Some(total) } else { .None }
+            }
+            .Binary { op } => {
+                if op != .Add && op != .Subtract { return .None }
+                let c = signed_of(f, o.args[1])?
+                total = bounded(if op == .Add { total + c } else { total - c })?
+                at = o.args[0]
+            }
+            .Extract { from: 0 } | .ZeroExtend | .SignExtend => { at = o.args[0] }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// The values of what is loaded from the frame: those that this function itself stores there. Not proof, since a
+/// callee given the address could write others; the names chosen from it keep the value of every address.
+fn slot_span(f: core.Func, mut known: Indexes, v: core.OpId, depth: u32) -> Span {
+    let o = f.ops[v.index()]
+    let .Load { space } = o.kind else { return unknown_span() }
+    let .Frame { offset } = kind(f, o.args[0]) else { return unknown_span() }
+    if space != core.MEMORY || (o.bits != 32 && o.bits != 64) { return unknown_span() }
+    let joined: Option<Span> = .None
+    let up = false
+    let down = false
+    let n = first_store(known.stores, offset - 7)
+    let first = n
+    while n < known.stores.len() && known.stores[n].0 < offset + o.bits.to_i64() / 8 {
+        let (at, store) = known.stores[n]
+        let value = f.ops[store.index()].args[1]
+        n += 1
+        // Something that writes a part of the slot, or so much that it is not a plain variable.
+        if at != offset || width(f, value) != o.bits || n - first > MOST_WALK.to_u64() { return unknown_span() }
+        if slot_step(f, value, offset, o.bits) is .Some(step) {
+            up = up || step > 0
+            down = down || step < 0
+            continue
+        }
+        let one = span_of(f, mut known, value, depth)
+        joined = .Some(match joined { .Some(j) => spans_joined(j, one), .None => one })
+    }
+    let Some(j) = joined else { return unknown_span() }
+    Span { lo: if down { .None } else { j.lo }, hi: if up { .None } else { j.hi } }
+}
+
+/// The values of a whole number. A heuristic for choosing names: a counter is taken not to go round.
+fn span_of(f: core.Func, mut known: Indexes, v: core.OpId, depth: u32) -> Span {
+    if signed_of(f, v) is .Some(c) { return exactly(c) }
+    if depth == 0 || known.steps == 0 { return unknown_span() }
+    known.steps -= 1
+    let o = f.ops[v.index()]
+    let d = depth - 1
+    match o.kind {
+        .ZeroExtend => {
+            let inner = span_of(f, mut known, o.args[0], d)
+            if inner.lo is .Some(x) && x >= 0 { return inner }
+            let w = width(f, o.args[0])
+            Span { lo: .Some(0), hi: if w < 32 { .Some(core.low_mask(w).to_i64()) } else { .None } }
+        }
+        .SignExtend | .Extract { from: 0 } => span_of(f, mut known, o.args[0], d)
+        .Phi => {
+            let Some(leaves) = leaves_of(f, v) else { return unknown_span() }
+            let joined: Option<Span> = .None
+            let up = false
+            let down = false
+            for step in leaves.steps {
+                up = up || step > 0
+                down = down || step < 0
+            }
+            for start in leaves.starts {
+                let one = spans_added(span_of(f, mut known, start.0, d), exactly(start.1))
+                joined = .Some(match joined { .Some(j) => spans_joined(j, one), .None => one })
+            }
+            let Some(j) = joined else { return unknown_span() }
+            let top: Option<i64> = if v.index() < known.counters.len() && known.counters[v.index()] > 0 {
+                .Some(0 - known.counters[v.index()])
+            } else if up {
+                .None
+            } else {
+                j.hi
+            }
+            Span { lo: if down { .None } else { j.lo }, hi: top }
+        }
+        .Load { .. } => slot_span(f, mut known, v, d)
+        .Select => spans_joined(span_of(f, mut known, o.args[1], d), span_of(f, mut known, o.args[2], d))
+        .Binary { op } => match op {
+            .Add => spans_added(span_of(f, mut known, o.args[0], d), span_of(f, mut known, o.args[1], d))
+            .Subtract => {
+                let b = span_of(f, mut known, o.args[1], d)
+                let negated = Span {
+                    lo: if b.hi is .Some(x) { .Some(0 - x) } else { .None },
+                    hi: if b.lo is .Some(x) { .Some(0 - x) } else { .None },
+                }
+                spans_added(span_of(f, mut known, o.args[0], d), negated)
+            }
+            .And => match signed_of(f, o.args[1]) {
+                .Some(m) => if m >= 0 { Span { lo: .Some(0), hi: .Some(m) } } else { unknown_span() }
+                .None => unknown_span()
+            }
+            .ShiftRight => match signed_of(f, o.args[1]) {
+                .Some(k) => if k > 0 { Span { lo: .Some(0), hi: .None } } else { unknown_span() }
+                .None => unknown_span()
+            }
+            .RemainderUnsigned => match signed_of(f, o.args[1]) {
+                .Some(m) => if m > 0 { Span { lo: .Some(0), hi: .Some(m - 1) } } else { unknown_span() }
+                .None => unknown_span()
+            }
+            .Multiply => match signed_of(f, o.args[1]) {
+                .Some(k) => scaled_span(span_of(f, mut known, o.args[0], d), k)
+                .None => unknown_span()
+            }
+            .ShiftLeft => match signed_of(f, o.args[1]) {
+                .Some(k) => if k >= 0 && k < 20 { scaled_span(span_of(f, mut known, o.args[0], d), (1u64 << k.to_u64()).to_i64()) } else {
+                    unknown_span()
+                }
+                .None => unknown_span()
+            }
+            _ => unknown_span()
+        }
+        _ => unknown_span()
+    }
+}
+
+/// What is stored into the frame: the offset and the store, sorted by offset.
+fn frame_stores(f: core.Func) -> Vec<(i64, core.OpId)> {
+    let out: Vec<(i64, core.OpId)> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let o = f.ops[id.index()]
+            let .Store { space } = o.kind else { continue }
+            if space != core.MEMORY { continue }
+            if kind(f, o.args[0]) is .Frame { offset } { out.push((offset, id)) }
+        }
+    }
+    out.sort_unstable_by { a, b => a.0.cmp(b.0).then(a.1.index().cmp(b.1.index())) }
+    out
+}

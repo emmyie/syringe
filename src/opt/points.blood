@@ -1,0 +1,382 @@
+/// For every value, which places of the program it can point into: a fixed point over the function. A place comes
+/// into the function as a number that an operation takes as it stands, a source. From there it goes through sums and
+/// differences with numbers, phis however they are nested, selects, extensions and variables kept in the frame.
+namespace opt
+
+/// So many sources in one value are not told apart.
+const MOST_SOURCES: u64 = 4
+/// An offset whose bound has moved this often is given up on that side: the value goes through a loop.
+const MOST_GROWTH: u32 = 3
+/// Loads and stores of one variable of the frame that are followed.
+const MOST_SLOT_USES: u64 = 64
+/// A smaller number is not the address of anything.
+const LEAST_PLACE: u64 = 0x1000
+
+/// A number as an operand of an operation: the operation, which operand, and the number.
+@derive(Copy)
+struct Source {
+    user: core.OpId
+    k: u64
+    at: u64
+    /// A constant that is only compared with: it is not followed, only named if a pointer meets it.
+    compared: bool
+}
+
+/// A value as a source plus an offset.
+@derive(Copy)
+struct Into {
+    source: u32
+    offset: Span
+}
+
+/// What a value can point into.
+struct Points {
+    /// Sorted by source, one entry each.
+    into: Vec<Into>
+    /// It can also be a pointer about which nothing is known.
+    other: bool
+    /// More sources than are told apart.
+    many: bool
+    /// It goes through a loop.
+    looped: bool
+    grown: u32
+}
+
+fn no_points() -> Points { Points { into: [], other: false, many: false, looped: false, grown: 0 } }
+
+fn unknown_points() -> Points { Points { into: [], other: true, many: false, looped: false, grown: 0 } }
+
+fn one_source(source: u32) -> Points {
+    Points { into: [Into { source, offset: exactly(0) }], other: false, many: false, looped: false, grown: 0 }
+}
+
+fn copied(p: Points) -> Points {
+    Points { into: p.into.clone(), other: p.other, many: p.many, looped: p.looped, grown: 0 }
+}
+
+/// What both can be.
+fn join_points(mut a: Points, b: Points) {
+    a.other = a.other || b.other
+    a.many = a.many || b.many
+    a.looped = a.looped || b.looped
+    for one in b.into {
+        let n: u64 = 0
+        while n < a.into.len() && a.into[n].source < one.source { n += 1 }
+        if n < a.into.len() && a.into[n].source == one.source {
+            a.into[n].offset = spans_joined(a.into[n].offset, one.offset)
+        } else if a.into.len() >= MOST_SOURCES {
+            a.many = true
+        } else {
+            a.into.push(one)
+            let k = a.into.len() - 1
+            while k > n {
+                a.into[k] = a.into[k - 1]
+                k -= 1
+            }
+            a.into[n] = one
+        }
+    }
+}
+
+fn shifted_points(p: Points, by: Span) -> Points {
+    let out = copied(p)
+    for n in 0..out.into.len() { out.into[n].offset = spans_added(out.into[n].offset, by) }
+    out
+}
+
+fn negated_span(a: Span) -> Span {
+    Span {
+        lo: if a.hi is .Some(x) { .Some(0 - x) } else { .None },
+        hi: if a.lo is .Some(x) { .Some(0 - x) } else { .None },
+    }
+}
+
+struct Graph {
+    sources: Vec<Source>
+    /// For each operation 1 plus the position of its first source, or 0 for none. Those of one stand together.
+    first: Vec<u64>
+    values: Vec<Points>
+}
+
+/// The source that operand k of the operation is, if it is one.
+fn source_at(g: Graph, user: core.OpId, k: u64) -> Option<u64> {
+    let n = g.first[user.index()]
+    if n == 0 { return .None }
+    let i = n - 1
+    while i < g.sources.len() && g.sources[i].user == user {
+        if g.sources[i].k == k { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// What operand k of the operation can point into.
+fn contribution(f: core.Func, g: Graph, user: core.OpId, k: u64) -> Points {
+    if source_at(g, user, k) is .Some(i) {
+        return if g.sources[i].compared { no_points() } else { one_source(i.to_u32()) }
+    }
+    copied(g.values[f.ops[user.index()].args[k].index()])
+}
+
+fn add_source(mut g: Graph, user: core.OpId, k: u64, at: u64, compared: bool) {
+    if g.sources.len() >= 0x10_0000 { return }
+    if g.first[user.index()] == 0 { g.first[user.index()] = g.sources.len() + 1 }
+    g.sources.push(Source { user, k, at, compared })
+}
+
+/// The operand of a sum that is a number with an index below zero from it: a loop that counts up to zero has the end
+/// of its array in the instruction, which need not lie among the data at all.
+@overflow(wrap)
+priv fn end_operand(im: core.Image, f: core.Func, mut known: Indexes, id: core.OpId) -> Option<(u64, u64)> {
+    if im.movable { return .None }
+    let Some((op, a, b)) = binary(f, id) else { return .None }
+    if op != .Add { return .None }
+    for pair in [(a, b, 0u64), (b, a, 1u64)] {
+        let (number, index, k) = pair
+        let .Const { value } = kind(f, number) else { continue }
+        if width(f, number) != 64 { continue }
+        known.steps = MOST_SPAN_STEPS
+        let span = span_of(f, mut known, index, MOST_WALK)
+        let off = match (span.lo, span.hi) {
+            (.Some(lo), _) if lo < 0 => lo
+            (_, .Some(hi)) if hi < 0 => hi
+            _ => continue
+        }
+        let Some(segment) = im.segment_of(core.Addr.at(value + off.to_u64())) else { continue }
+        if !im.segments[segment].access.execute { return .Some((k, value)) }
+    }
+    .None
+}
+
+priv fn sources_of(im: core.Image, f: core.Func, mut known: Indexes, mut g: Graph) {
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let end = end_operand(im, f, mut known, id)
+            let meets = f.ops[id.index()].kind is .Compare { .. }
+                || (binary(f, id) is .Some((op, _, _)) && op == .Subtract)
+            for k in 0..f.ops[id.index()].args.len() {
+                let a = f.ops[id.index()].args[k]
+                if kind(f, a) is .Global { at } {
+                    if at.space == core.MEMORY { add_source(mut g, id, k, at.offset, false) }
+                } else if end is .Some((which, value)) && which == k {
+                    add_source(mut g, id, k, value, false)
+                } else if meets && !im.movable && width(f, a) == 64 && const_of(f, a) is .Some(c) && c >= LEAST_PLACE {
+                    add_source(mut g, id, k, c, true)
+                }
+            }
+        }
+    }
+}
+
+/// The offset of the frame that a load of eight bytes reads, if it is one.
+priv fn slot_read(f: core.Func, id: core.OpId) -> Option<i64> {
+    let o = f.ops[id.index()]
+    let .Load { space } = o.kind else { return .None }
+    if space != core.MEMORY || o.bits != 64 { return .None }
+    let .Frame { offset } = kind(f, o.args[0]) else { return .None }
+    .Some(offset)
+}
+
+/// Frame offsets whose address is used for more than loading and storing there, sorted.
+priv fn escaped_slots(f: core.Func) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let o = f.ops[id.index()]
+            for k in 0..o.args.len() {
+                if kind(f, o.args[k]) is .Frame { offset } && !(k == 0 && o.kind is .Load { .. } | .Store { .. }) {
+                    out.push(offset)
+                }
+            }
+        }
+    }
+    out.sort_unstable()
+    out
+}
+
+/// What is loaded from a variable of the frame: what the function stores there. Where its address is used
+/// otherwise, or something writes a part of it, it can also be anything.
+priv fn slot_points(f: core.Func, g: Graph, known: Indexes, escaped: Vec<i64>, offset: i64) -> Points {
+    let out = no_points()
+    let n = first_store(known.stores, offset - 7)
+    let stores: u64 = 0
+    while n < known.stores.len() && known.stores[n].0 < offset + 8 {
+        let (at, store) = known.stores[n]
+        n += 1
+        stores += 1
+        if at != offset || width(f, f.ops[store.index()].args[1]) != 64 || stores > MOST_SLOT_USES {
+            return unknown_points()
+        }
+        join_points(mut out, contribution(f, g, store, 1))
+    }
+    if stores == 0 || holds_offset(escaped, offset) { out.other = true }
+    out
+}
+
+priv fn holds_offset(sorted: Vec<i64>, v: i64) -> bool {
+    let lo: u64 = 0
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if sorted[mid] == v { return true }
+        if sorted[mid] < v { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+/// A mask that only clears low bits, as for rounding a pointer down.
+priv fn rounds_down(f: core.Func, mask: core.OpId) -> bool {
+    const_of(f, mask) is .Some(c) && c >= 0xffff_ffff_ffff_f000
+}
+
+/// What the value of an operation can point into, from what its operands can.
+priv fn points_at(f: core.Func, g: Graph, mut known: Indexes, escaped: Vec<i64>, id: core.OpId) -> Points {
+    let o = f.ops[id.index()]
+    match o.kind {
+        .Binary { op } => {
+            if op != .Add && op != .Subtract && op != .And { return no_points() }
+            let a = contribution(f, g, id, 0)
+            let b = contribution(f, g, id, 1)
+            summed(f, mut known, id, op, move a, move b)
+        }
+        .Phi => {
+            let out = no_points()
+            for k in 0..o.args.len() { join_points(mut out, contribution(f, g, id, k)) }
+            out
+        }
+        .Select => {
+            let out = contribution(f, g, id, 1)
+            join_points(mut out, contribution(f, g, id, 2))
+            out
+        }
+        .ZeroExtend | .SignExtend => contribution(f, g, id, 0)
+        .Extract { from } => if from == 0 { contribution(f, g, id, 0) } else { no_points() }
+        .Load { .. } => match slot_read(f, id) {
+            .Some(offset) => slot_points(f, g, known, escaped, offset)
+            .None => unknown_points()
+        }
+        .Param { .. } | .Entry { .. } | .After { .. } | .Get { .. } | .Undefined => unknown_points()
+        _ => no_points()
+    }
+}
+
+/// A sum, a difference or a rounding of two operands.
+priv fn summed(f: core.Func, mut known: Indexes, id: core.OpId, op: core.Binary, move a: Points, move b: Points) -> Points {
+    let left = a.into.len() > 0 || a.many
+    let right = b.into.len() > 0 || b.many
+    let x = f.ops[id.index()].args[0]
+    let y = f.ops[id.index()].args[1]
+    // A difference of two pointers is a number. So is what else has no pointer in it.
+    if op == .Subtract && right { return no_points() }
+    if !left && !right {
+        let out = no_points()
+        out.other = a.other || b.other
+        return out
+    }
+    if left && right {
+        let out = no_points()
+        out.many = true
+        out.looped = a.looped || b.looped
+        return out
+    }
+    if op == .And {
+        let mask = if left { y } else { x }
+        if !rounds_down(f, mask) { return no_points() }
+        return shifted_points(if left { a } else { b }, unknown_span())
+    }
+    known.steps = MOST_SPAN_STEPS
+    let index = span_of(f, mut known, if left { y } else { x }, MOST_WALK)
+    if op == .Subtract { return shifted_points(a, negated_span(index)) }
+    shifted_points(if left { a } else { b }, index)
+}
+
+/// Joins the new into the old value. Returns whether that changed it, after giving up the bounds that keep moving.
+priv fn grow(mut g: Graph, id: core.OpId, move new: Points) -> bool {
+    let i = id.index()
+    let joined = copied(g.values[i])
+    join_points(mut joined, new)
+    let changed = joined.other != g.values[i].other || joined.many != g.values[i].many
+        || joined.looped != g.values[i].looped || joined.into.len() != g.values[i].into.len()
+    let moved = false
+    for one in joined.into {
+        for old in g.values[i].into {
+            if old.source != one.source { continue }
+            moved = moved || !same_bound(old.offset.lo, one.offset.lo) || !same_bound(old.offset.hi, one.offset.hi)
+        }
+    }
+    if !changed && !moved { return false }
+    joined.grown = g.values[i].grown
+    if moved { joined.grown += 1 }
+    if joined.grown > MOST_GROWTH {
+        for n in 0..joined.into.len() {
+            for old in g.values[i].into {
+                if old.source != joined.into[n].source { continue }
+                if !same_bound(old.offset.lo, joined.into[n].offset.lo) { joined.into[n].offset.lo = .None }
+                if !same_bound(old.offset.hi, joined.into[n].offset.hi) { joined.into[n].offset.hi = .None }
+            }
+        }
+        joined.looped = true
+    }
+    g.values[i] = joined
+    true
+}
+
+priv fn same_bound(a: Option<i64>, b: Option<i64>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+/// For each value the operations whose own value comes from it: its users, and the loads of what is stored.
+priv fn followers(f: core.Func, known: Indexes) -> Vec<Vec<core.OpId>> {
+    let out: Vec<Vec<core.OpId>> = [[] for _ in 0..f.ops.len()]
+    let reads: u64 = 0
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            for a in f.ops[id.index()].args { out[a.index()].push(id) }
+            let Some(offset) = slot_read(f, id) else { continue }
+            let n = first_store(known.stores, offset)
+            while n < known.stores.len() && known.stores[n].0 == offset && reads < MOST_SLOT_USES * MOST_SLOT_USES {
+                out[f.ops[known.stores[n].1.index()].args[1].index()].push(id)
+                n += 1
+                reads += 1
+            }
+        }
+    }
+    out
+}
+
+/// What every value of the function can point into.
+fn points_of(im: core.Image, f: core.Func, mut known: Indexes) -> Graph {
+    let g = Graph { sources: [], first: Vec.filled(f.ops.len(), 0u64), values: [no_points() for _ in 0..f.ops.len()] }
+    sources_of(im, f, mut known, mut g)
+    if g.sources.len() == 0 { return g }
+    let escaped = escaped_slots(f)
+    let after = followers(f, known)
+    let queued = Vec.filled(f.ops.len(), false)
+    let todo: Vec<core.OpId> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            todo.push(id)
+            queued[id.index()] = true
+        }
+    }
+    // Last in, first out: turned round, the operations are first looked at in the order of the blocks.
+    todo.reverse()
+    let fuel = 16 * f.ops.len() + 1000
+    while todo.try_pop() is .Some(id) && fuel > 0 {
+        fuel -= 1
+        queued[id.index()] = false
+        let new = points_at(f, g, mut known, escaped, id)
+        if !grow(mut g, id, move new) { continue }
+        for user in after[id.index()] {
+            if !queued[user.index()] {
+                queued[user.index()] = true
+                todo.push(user)
+            }
+        }
+    }
+    g
+}
