@@ -43,13 +43,22 @@ enum VectorAct {
     /// Two vectors of signed lanes of w bits, saturated to half the width.
     Pack { w: u16, signed: bool }
     Widen { from: u16, to: u16, signed: bool }
-    BlendWords
+    /// pblendw, blendps, blendpd: lanes of w bits from the source where the number's bit is set.
+    Blend { w: u16 }
+    BlendByMask { w: u16 }
+    MultiplyAddBytes
+    MultiplyRounded
+    Sign { w: u16 }
+    Horizontal { w: u16, subtract: bool, saturate: bool }
+    DuplicateSingles { odd: bool }
+    InsertSingle
     Test
 }
 
 fn vector_action(op: u16) -> Option<VectorAct> {
     if move_action(op) is .Some(v) { return .Some(v) }
     if lane_action(op) is .Some(v) { return .Some(v) }
+    if later_action(op) is .Some(v) { return .Some(v) }
     order_action(op)
 }
 
@@ -57,6 +66,8 @@ fn move_action(op: u16) -> Option<VectorAct> {
     let act: VectorAct = match op {
         x86.op.MOVUPS | x86.op.MOVAPS | x86.op.MOVUPD | x86.op.MOVAPD => .Move,
         x86.op.MOVDQA | x86.op.MOVDQU | x86.op.LDDQU | x86.op.MOVNTDQA => .Move,
+        // The non-temporal stores are ordered more weakly than others, never more strongly.
+        x86.op.MOVNTDQ | x86.op.MOVNTPS | x86.op.MOVNTPD => .Move,
         x86.op.MOVD => .MoveLow { w: 32 },
         x86.op.MOVQ => .MoveLow { w: 64 },
         x86.op.MOVSS => .MoveScalar { w: 32 },
@@ -99,6 +110,9 @@ fn vector(mut b: Build, im: core.Image, insn: core.Insn, act: VectorAct) fails {
         .LaneIn { w } => lane_in(mut b, im, insn, w)?,
         .Widen { from, to, signed } => widen_lanes(mut b, im, insn, from, to, signed)?,
         .Test => test_vector(mut b, im, insn)?,
+        .BlendByMask { w } => blend_by_mask(mut b, im, insn, w)?,
+        .DuplicateSingles { odd } => duplicate_singles(mut b, im, insn, odd)?,
+        .InsertSingle => insert_single(mut b, im, insn)?,
         _ => reorder(mut b, im, insn, act)?,
     }
 }

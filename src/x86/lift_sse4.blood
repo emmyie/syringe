@@ -1,0 +1,144 @@
+namespace x86
+
+// What SSE3, SSSE3 and SSE4.1 add to the integer work on 128 bits, and the moves of single floating point numbers,
+// which only carry bits.
+
+fn later_action(op: u16) -> Option<VectorAct> {
+    let act: VectorAct = match op {
+        x86.op.PBLENDVB => .BlendByMask { w: 8 },
+        x86.op.BLENDVPS => .BlendByMask { w: 32 },
+        x86.op.BLENDVPD => .BlendByMask { w: 64 },
+        x86.op.PMADDUBSW => .MultiplyAddBytes,
+        x86.op.PMULHRSW => .MultiplyRounded,
+        x86.op.PSIGNB => .Sign { w: 8 },
+        x86.op.PSIGNW => .Sign { w: 16 },
+        x86.op.PSIGND => .Sign { w: 32 },
+        x86.op.PHADDW => .Horizontal { w: 16, subtract: false, saturate: false },
+        x86.op.PHADDD => .Horizontal { w: 32, subtract: false, saturate: false },
+        x86.op.PHADDSW => .Horizontal { w: 16, subtract: false, saturate: true },
+        x86.op.PHSUBW => .Horizontal { w: 16, subtract: true, saturate: false },
+        x86.op.PHSUBD => .Horizontal { w: 32, subtract: true, saturate: false },
+        x86.op.PHSUBSW => .Horizontal { w: 16, subtract: true, saturate: true },
+        x86.op.MOVSLDUP => .DuplicateSingles { odd: false },
+        x86.op.MOVSHDUP => .DuplicateSingles { odd: true },
+        x86.op.INSERTPS => .InsertSingle,
+        x86.op.EXTRACTPS => .LaneOut { w: 32 },
+        _ => return .None,
+    }
+    .Some(act)
+}
+
+/// pblendvb, blendvps and blendvpd: a lane comes from the source if xmm0's lane has its top bit set.
+fn blend_by_mask(mut b: Build, im: core.Image, insn: core.Insn, w: u16) fails { Unlifted } {
+    let (d, x, y) = two_vectors(mut b, im, insn, 3)?
+    let m = vector_register(mut b, im, insn, 2)?
+    let mask = read(mut b, m, 128)?
+    let out: Vec<core.OpId> = []
+    for i in 0..(128 / w) {
+        let chosen = b.top(b.extract(mask, i * w, w))
+        let theirs = b.extract(y, i * w, w)
+        let ours = b.extract(x, i * w, w)
+        out.push(b.select(chosen, theirs, ours))
+    }
+    write(mut b, d, b.join(out))?
+}
+
+/// pmaddubsw: unsigned bytes of the destination times signed bytes of the source, neighbours added, held to a
+/// signed word.
+fn multiply_add_bytes(mut b: Build, x: core.OpId, y: core.OpId) -> core.OpId {
+    let parts: Vec<core.OpId> = []
+    for i in 0..8u64 {
+        let products: Vec<core.OpId> = []
+        for j in 0..2u64 {
+            let from = (2 * i + j).to_u32().to_u16() * 8
+            let a = b.zext(b.extract(x, from, 8), 32)
+            let c = b.sext(b.extract(y, from, 8), 32)
+            products.push(b.bin(.Multiply, a, c))
+        }
+        let sum = b.add(products[0], products[1])
+        parts.push(narrowed_lane(mut b, sum, true))
+    }
+    b.join(parts)
+}
+
+/// pmulhrsw: the product of two signed words, divided by 2 to the 15th and rounded to the nearest.
+fn multiply_rounded(mut b: Build, x: core.OpId, y: core.OpId) -> core.OpId {
+    let parts: Vec<core.OpId> = []
+    for i in 0..8u64 {
+        let from = i.to_u32().to_u16() * 16
+        let a = b.sext(b.extract(x, from, 16), 32)
+        let c = b.sext(b.extract(y, from, 16), 32)
+        let product = b.bin(.Multiply, a, c)
+        let fourteen = b.konst(14, 32)
+        let one = b.konst(1, 32)
+        let doubled = b.add(b.sar(product, fourteen), one)
+        parts.push(b.extract(doubled, 1, 16))
+    }
+    b.join(parts)
+}
+
+/// psign: the destination's lane negated, cleared or kept, as the source's lane is below, at or above 0.
+fn sign_of(mut b: Build, x: core.OpId, y: core.OpId, w: u16) -> core.OpId {
+    let parts: Vec<core.OpId> = []
+    for i in 0..(128 / w) {
+        let a = b.extract(x, i * w, w)
+        let c = b.extract(y, i * w, w)
+        let zero = b.konst(0, w)
+        let below = b.compare(.LessSigned, c, zero)
+        let turned = b.unary(.Negate, a)
+        let signed = b.select(below, turned, a)
+        let none = b.is_zero(c)
+        parts.push(b.select(none, zero, signed))
+    }
+    b.join(parts)
+}
+
+/// phadd and phsub: the pairs of neighbours of the destination, then those of the source; the lower lane minus
+/// the higher.
+fn horizontal(mut b: Build, x: core.OpId, y: core.OpId, w: u16, subtract: bool, saturate: bool) -> core.OpId {
+    let parts: Vec<core.OpId> = []
+    for source in [x, y] {
+        for i in 0..(64 / w) {
+            let a = b.extract(source, 2 * i * w, w)
+            let c = b.extract(source, (2 * i + 1) * w, w)
+            let r = if saturate {
+                if subtract { saturated_subtract(mut b, a, c, true) } else { saturated_add(mut b, a, c, true) }
+            } else {
+                if subtract { b.sub(a, c) } else { b.add(a, c) }
+            }
+            parts.push(r)
+        }
+    }
+    b.join(parts)
+}
+
+/// movsldup and movshdup: every even or every odd lane of 32 bits, twice.
+fn duplicate_singles(mut b: Build, im: core.Image, insn: core.Insn, odd: bool) fails { Unlifted } {
+    let (d, _, y) = two_vectors(mut b, im, insn, 2)?
+    let first: u16 = if odd { 32 } else { 0 }
+    let low_one = b.extract(y, first, 32)
+    let high_one = b.extract(y, first + 64, 32)
+    write(mut b, d, b.join([low_one, low_one, high_one, high_one]))?
+}
+
+/// insertps: 32 bits from the source, a register's lane chosen by the number or all of memory, into a lane of the
+/// destination; then the lanes that the number names are cleared.
+fn insert_single(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 3)?
+    let d = vector_register(mut b, im, insn, 0)?
+    let s = place(mut b, im, insn, 1)?
+    let n = immediate(insn, 2)?
+    let value = if is_vector(s) {
+        let whole = read(mut b, s, 128)?
+        b.extract(whole, ((n >> 6) & 3).to_u32().to_u16() * 32, 32)
+    } else {
+        read(mut b, s, 32)?
+    }
+    let x = read(mut b, d, 128)?
+    let parts = b.split(x, 32)
+    parts[(n >> 4) & 3] = value
+    for i in 0..4u64 {
+        if (n >> i) & 1 == 1 { parts[i] = b.konst(0, 32) }
+    }
+    write(mut b, d, b.join(parts))?
+}

@@ -28,6 +28,8 @@ enum BitAct {
     Field
     Isolate { which: Isolation }
     ZeroHigh
+    /// crc32, of the polynomial of SSE4.2.
+    Checksum
     /// shlx, shrx, sarx.
     Shift { op: core.Binary }
     Rotate
@@ -46,6 +48,7 @@ fn bit_action(op: u16) -> Option<BitAct> {
         x86.op.LZCNT => .CountZeros { trailing: false },
         x86.op.POPCNT => .CountOnes,
         x86.op.ANDN => .AndNot,
+        x86.op.CRC32 => .Checksum,
         x86.op.BEXTR => .Field,
         x86.op.BLSI => .Isolate { which: .Lowest },
         x86.op.BLSR => .Isolate { which: .Rest },
@@ -74,6 +77,7 @@ fn bit_group(mut b: Build, im: core.Image, insn: core.Insn, act: BitAct) fails {
         .Shift { op } => shift_quietly(mut b, im, insn, op)?,
         .Rotate => rotate_quietly(mut b, im, insn)?,
         .Multiply => multiply_quietly(mut b, im, insn)?,
+        .Checksum => checksum(mut b, im, insn)?,
     }
 }
 
@@ -321,4 +325,32 @@ fn multiply_quietly(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlif
     let upper = b.extract(product, w, w)
     write(mut b, low_register, lower)?
     write(mut b, high, upper)?
+}
+
+/// crc32: the Castagnoli polynomial, bits from the lowest up, one step for each bit of the source. The 32 bits of
+/// the destination carry the sum so far; no flag changes.
+fn checksum(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = general(mut b, im, insn, 0)?
+    let s = general(mut b, im, insn, 1)?
+    let dw = d.width()?
+    let w = s.width()?
+    if !(d is .Reg { .. }) || (dw != 32 && dw != 64) || w > 64 { fail Unlifted {} }
+    let whole = read(mut b, d, dw)?
+    let crc = b.extract(whole, 0, 32)
+    let source = read(mut b, s, w)?
+    let bits = std.num.min(w, 32u16)
+    for part in 0..(w / bits) {
+        let piece = b.extract(source, part * bits, bits)
+        crc = b.xor(crc, b.zext(piece, 32))
+        for _ in 0..bits {
+            let low = b.extract(crc, 0, 1)
+            let one = b.konst(1, 32)
+            let shifted = b.shr(crc, one)
+            let polynomial = b.konst(0x82f63b78, 32)
+            let taken = b.and(b.sext(low, 32), polynomial)
+            crc = b.xor(shifted, taken)
+        }
+    }
+    write(mut b, d, b.zext(crc, dw))?
 }
