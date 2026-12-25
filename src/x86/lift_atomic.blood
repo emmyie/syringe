@@ -1,0 +1,134 @@
+namespace x86
+
+// What reads and writes memory in one indivisible step: xchg with memory, which locks without a prefix, and the
+// instructions that take a lock prefix. The flags and the registers come from the old value that the step gives.
+
+/// An instruction with a lock prefix. lock neg, not, bts, btr, btc, adc and sbb are refused.
+fn locked(mut b: Build, im: core.Image, insn: core.Insn, act: Act) fails { Unlifted } {
+    match act {
+        .Data { d } => {
+            if !(d is .Exchange) { fail Unlifted {} }
+            exchange(mut b, im, insn)?
+        }
+        .Math { m } => match m {
+            .Add { carry } => {
+                if carry { fail Unlifted {} }
+                locked_add(mut b, im, insn)?
+            }
+            .Subtract { carry, store } => {
+                if carry || !store { fail Unlifted {} }
+                locked_subtract(mut b, im, insn)?
+            }
+            .Step { down } => locked_step(mut b, im, insn, down)?,
+            .Logic { op, store } => {
+                if !store { fail Unlifted {} }
+                locked_logic(mut b, im, insn, op)?
+            }
+            .ExchangeAdd => locked_exchange_add(mut b, im, insn)?,
+            .CompareExchange => locked_compare_exchange(mut b, im, insn)?,
+            _ => fail Unlifted {},
+        },
+        _ => fail Unlifted {},
+    }
+}
+
+/// A memory operand that an indivisible step works on.
+struct Cell { space: u16, address: core.OpId, bits: u16 }
+
+fn cell(p: Place) -> Cell fails { Unlifted } {
+    let .Mem { space, address, bits } = p else { fail Unlifted {} }
+    if bits > 64 { fail Unlifted {} }
+    Cell { space, address, bits }
+}
+
+/// The memory gets op(old, value); the answer is old.
+fn atomic(mut b: Build, c: Cell, op: core.AtomicOp, value: core.OpId) -> core.OpId fails { Unlifted } {
+    if b.width(value) != c.bits { fail Unlifted {} }
+    b.op(.Atomic { space: c.space, op }, c.bits, [c.address, value])
+}
+
+/// The memory cell of the first operand and the value of the second, for an instruction of two operands.
+fn cell_and_value(mut b: Build, im: core.Image, insn: core.Insn) -> (Cell, core.OpId) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = general(mut b, im, insn, 0)?
+    let s = general(mut b, im, insn, 1)?
+    let c = cell(d)?
+    let value = read(mut b, s, c.bits)?
+    (c, value)
+}
+
+/// xchg of a register with memory, in either order of the operands.
+fn exchange_with_memory(mut b: Build, x: Place, y: Place) fails { Unlifted } {
+    let (memory, register) = if x is .Mem { .. } { (x, y) } else { (y, x) }
+    if !(register is .Reg { .. }) || is_vector(register) { fail Unlifted {} }
+    let c = cell(memory)?
+    let value = read(mut b, register, c.bits)?
+    let old = atomic(mut b, c, .Exchange, value)?
+    write(mut b, register, old)?
+}
+
+fn locked_add(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    let (c, y) = cell_and_value(mut b, im, insn)?
+    let x = atomic(mut b, c, .Add, y)?
+    let sum = plus(mut b, x, y, .None)
+    b.put(CF, sum.unsigned)
+    sum_flags(mut b, x, y, sum.result, sum.signed)
+}
+
+fn locked_subtract(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    let (c, y) = cell_and_value(mut b, im, insn)?
+    let x = atomic(mut b, c, .Subtract, y)?
+    let difference = minus(mut b, x, y, .None)
+    b.put(CF, difference.unsigned)
+    sum_flags(mut b, x, y, difference.result, difference.signed)
+}
+
+/// inc and dec, which leave CF alone.
+fn locked_step(mut b: Build, im: core.Image, insn: core.Insn, down: bool) fails { Unlifted } {
+    takes(insn, 1)?
+    let d = general(mut b, im, insn, 0)?
+    let c = cell(d)?
+    let one = b.konst(1, c.bits)
+    let x = atomic(mut b, c, if down { core.AtomicOp.Subtract } else { core.AtomicOp.Add }, one)?
+    let s = if down { minus(mut b, x, one, .None) } else { plus(mut b, x, one, .None) }
+    sum_flags(mut b, x, one, s.result, s.signed)
+}
+
+fn locked_logic(mut b: Build, im: core.Image, insn: core.Insn, op: core.Binary) fails { Unlifted } {
+    let (c, y) = cell_and_value(mut b, im, insn)?
+    let step: core.AtomicOp = match op {
+        .And => .And,
+        .Or => .Or,
+        .Xor => .Xor,
+        _ => fail Unlifted {},
+    }
+    let x = atomic(mut b, c, step, y)?
+    let r = b.bin(op, x, y)
+    logic_flags(mut b, r)
+}
+
+fn locked_exchange_add(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = general(mut b, im, insn, 0)?
+    let s = general(mut b, im, insn, 1)?
+    let c = cell(d)?
+    if !(s is .Reg { .. }) { fail Unlifted {} }
+    let y = read(mut b, s, c.bits)?
+    let x = atomic(mut b, c, .Add, y)?
+    write(mut b, s, x)?
+    let sum = plus(mut b, x, y, .None)
+    b.put(CF, sum.unsigned)
+    sum_flags(mut b, x, y, sum.result, sum.signed)
+}
+
+fn locked_compare_exchange(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = general(mut b, im, insn, 0)?
+    let s = general(mut b, im, insn, 1)?
+    let c = cell(d)?
+    if !(s is .Reg { .. }) { fail Unlifted {} }
+    let new = read(mut b, s, c.bits)?
+    let expected = get_gpr(mut b, AX, c.bits)
+    let old = b.op(.CompareExchange { space: c.space }, c.bits, [c.address, expected, new])
+    let _ = compared_with_accumulator(mut b, expected, old)
+}

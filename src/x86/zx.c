@@ -93,12 +93,27 @@ uint32_t zx_decode(uint32_t mode, const uint8_t *code, size_t len, uint64_t addr
         ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
     else
         return out->status = ZX_BAD_ARGUMENT;
+    /* 0f 18 /6 and /7 are left as the nops they are on the processors without instruction prefetch. */
+    ZydisDecoderEnableMode(&decoder, ZYDIS_DECODER_MODE_IPREFETCH, ZYAN_FALSE);
     if (len == 0) return out->status = ZX_TRUNCATED;
 
     ZyanStatus status = ZydisDecoderDecodeFull(&decoder, code, len, &in, operands);
     if (!ZYAN_SUCCESS(status)) return out->status = (uint8_t)status_of(status);
 
+    /* Instructions that only Xeon Phi KNC has: the same bytes are nothing on any x86-64 of today. */
+    if (in.meta.isa_ext == ZYDIS_ISA_EXT_KNC || in.meta.isa_ext == ZYDIS_ISA_EXT_KNCE
+        || in.meta.isa_ext == ZYDIS_ISA_EXT_KNCV)
+        return out->status = ZX_INVALID;
+
+    /* 66 on a near jump, call or return is ignored here, as Intel's processors do in 64-bit code. AMD's read
+     * them differently, even in the length: they make the instruction pointer 16 bits wide and take a 16-bit
+     * distance. Whoever gives these instructions a meaning has to refuse them; the prefix shows in the bytes. */
     out->op = zx_opmap[in.mnemonic];
+    if (in.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR) {
+        if (in.meta.category == ZYDIS_CATEGORY_RET) out->op = ZX_OP_RETF;
+        if (in.meta.category == ZYDIS_CATEGORY_CALL) out->op = ZX_OP_CALLF;
+        if (in.meta.category == ZYDIS_CATEGORY_UNCOND_BR) out->op = ZX_OP_JMPF;
+    }
     out->length = in.length;
     out->address_bits = in.address_width;
     out->operand_bits = in.operand_width;
@@ -133,7 +148,9 @@ uint32_t zx_decode(uint32_t mode, const uint8_t *code, size_t len, uint64_t addr
         convert_operand(&operands[i], &out->operands[i]);
         if (operands[i].encoding == ZYDIS_OPERAND_ENCODING_MASK) {
             out->operands[i].flags |= ZX_MASK_OPERAND;
-            if (in.avx.mask.mode == ZYDIS_MASK_MODE_ZEROING || in.avx.mask.mode == ZYDIS_MASK_MODE_CONTROL_ZEROING)
+            /* The bit of the prefix. The library's "zeroing mode" also covers compares into a mask register,
+             * which write no {z}. */
+            if (in.encoding == ZYDIS_INSTRUCTION_ENCODING_EVEX && in.raw.evex.z)
                 out->operands[i].flags |= ZX_ZEROING;
         }
         if (operands[i].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && operands[i].imm.is_relative) {

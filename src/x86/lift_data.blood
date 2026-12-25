@@ -201,11 +201,12 @@ fn leave(mut b: Build, insn: core.Insn) fails { Unlifted } {
     set_gpr(mut b, BP, v)
 }
 
-/// Registers only: with memory the processor locks the bus even without a prefix, and that cannot be said.
+/// With memory the processor locks even without a prefix.
 fn exchange(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
     takes(insn, 2)?
     let x = place(mut b, im, insn, 0)?
     let y = place(mut b, im, insn, 1)?
+    if x is .Mem { .. } || y is .Mem { .. } { return exchange_with_memory(mut b, x, y)? }
     if !(x is .Reg { .. }) || !(y is .Reg { .. }) || is_vector(x) || is_vector(y) { fail Unlifted {} }
     let w = x.width()?
     let a = read(mut b, x, w)?
@@ -293,21 +294,17 @@ fn move_if(mut b: Build, im: core.Image, insn: core.Insn, cc: u8) fails { Unlift
     write(mut b, d, r)?
 }
 
-/// A string step without a repeat prefix. With one it is a loop, which one block cannot hold.
-fn plain_string(insn: core.Insn) fails { Unlifted } {
-    if insn.prefixes.rep || insn.prefixes.repe || insn.prefixes.repne || insn.address_bits != 64 {
-        fail Unlifted {}
-    }
+/// movs and stos, one step or repeated by rep. repe, repne and 32-bit addressing are refused.
+fn string_form(insn: core.Insn) fails { Unlifted } {
+    if insn.prefixes.repe || insn.prefixes.repne || insn.address_bits != 64 { fail Unlifted {} }
     if shown(insn) != 0 { fail Unlifted {} }
 }
 
-/// Move rsi or rdi on by one element: down if DF is set.
-@overflow(wrap)
-fn advance(mut b: Build, register: u32, at: core.OpId, bytes: u64) {
+/// Move rsi or rdi on by this many bytes: down if DF is set.
+fn advance(mut b: Build, register: u32, at: core.OpId, bytes: core.OpId) {
     let down = b.get(DF)
-    let back = b.konst(0u64 - bytes, 64)
-    let on = b.konst(bytes, 64)
-    let step = b.select(down, back, on)
+    let back = b.unary(.Negate, bytes)
+    let step = b.select(down, back, bytes)
     let next = b.add(at, step)
     set_gpr(mut b, register, next)
 }
@@ -321,22 +318,53 @@ fn source_space(insn: core.Insn) -> u16 fails { Unlifted } {
 }
 
 fn string_move(mut b: Build, insn: core.Insn, bytes: u64) fails { Unlifted } {
-    plain_string(insn)?
+    string_form(insn)?
     let space = source_space(insn)?
     let w = bytes.to_u32().to_u16() * 8
     let from = get_gpr(mut b, SI, 64)
     let to = get_gpr(mut b, DI, 64)
-    let v = b.load(space, from, w)
-    b.store(core.MEMORY, to, v)
-    advance(mut b, SI, from, bytes)
-    advance(mut b, DI, to, bytes)
+    let moved = if insn.prefixes.rep {
+        // The repeated copy is one operation on ordinary memory only.
+        if space != core.MEMORY { fail Unlifted {} }
+        let count = get_gpr(mut b, CX, 64)
+        let down = b.get(DF)
+        let _ = b.op(.CopyMemory { bits: w }, 0, [to, from, count, down])
+        bytes_of(mut b, count, bytes)
+    } else {
+        let v = b.load(space, from, w)
+        b.store(core.MEMORY, to, v)
+        b.konst(bytes, 64)
+    }
+    advance(mut b, SI, from, moved)
+    advance(mut b, DI, to, moved)
+    if insn.prefixes.rep { count_used_up(mut b) }
 }
 
 fn string_store(mut b: Build, insn: core.Insn, bytes: u64) fails { Unlifted } {
-    plain_string(insn)?
+    string_form(insn)?
     let w = bytes.to_u32().to_u16() * 8
     let to = get_gpr(mut b, DI, 64)
     let v = get_gpr(mut b, AX, w)
-    b.store(core.MEMORY, to, v)
-    advance(mut b, DI, to, bytes)
+    let moved = if insn.prefixes.rep {
+        let count = get_gpr(mut b, CX, 64)
+        let down = b.get(DF)
+        let _ = b.op(.FillMemory, 0, [to, v, count, down])
+        bytes_of(mut b, count, bytes)
+    } else {
+        b.store(core.MEMORY, to, v)
+        b.konst(bytes, 64)
+    }
+    advance(mut b, DI, to, moved)
+    if insn.prefixes.rep { count_used_up(mut b) }
+}
+
+fn bytes_of(mut b: Build, count: core.OpId, each: u64) -> core.OpId {
+    let size = b.konst(each, 64)
+    b.bin(.Multiply, count, size)
+}
+
+/// rep ends with nothing left to count.
+fn count_used_up(mut b: Build) {
+    let zero = b.konst(0, 64)
+    set_gpr(mut b, CX, zero)
 }

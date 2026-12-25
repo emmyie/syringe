@@ -22,7 +22,9 @@ missing = [n.lower() for n in names if n.lower() not in ids]
 if missing:
     sys.exit(f"not in ops.txt, append them: {' '.join(missing)}")
 table = ["static const uint16_t zx_opmap[ZYDIS_MNEMONIC_MAX_VALUE + 1] = {",
-         *[f"    [ZYDIS_MNEMONIC_{n}] = {ids[n.lower()]}," for n in names], "};"]
+         *[f"    [ZYDIS_MNEMONIC_{n}] = {ids[n.lower()]}," for n in names], "};",
+         # Names of our own: the library says ret, call and jmp for the far forms too.
+         *[f"#define ZX_OP_{n.upper()} {ids[n]}" for n in ("retf", "callf", "jmpf")]]
 constants = [f"pub const {n.upper()}: u16 = {i}" for n, i in ids.items()]
 lookup = [f"const NAMES: [str; {len(known) + 1}] = [", '    "",', *[f'    "{n}",' for n in known], "]", "",
           "/// The decoder library's name of an operation, or nothing for a number that is none.",

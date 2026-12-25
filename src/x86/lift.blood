@@ -2,7 +2,7 @@ namespace x86
 
 // What each instruction does, in the intermediate form. One table says which operations have a meaning and which
 // group of code gives it, so that what is listed as supported and what is lifted cannot differ. The meaning is that
-// of the processor in 64-bit mode on one thread: what cannot be said exactly is refused.
+// of the processor in 64-bit mode, indivisible where it locks: what cannot be said exactly is refused.
 
 /// The group of code that lifts an operation, with what tells it apart from its relatives.
 @derive(Copy)
@@ -23,28 +23,31 @@ fn action_of(op: u16) -> Option<Act> {
     .None
 }
 
-/// Whether this operation is lifted at all. Some forms of a supported operation are still refused: a lock prefix,
-/// an operand with no place in the register file, a string operation with a repeat prefix.
+/// Whether this operation is lifted at all. Some forms of a supported operation are still refused: a lock prefix on
+/// most, an operand with no place in the register file, a repne prefix on a string operation.
 pub fn supported(op: u16) -> bool { action_of(op) is .Some(_) }
 
 /// Add what the instruction does to the end of a block, in stage Machine. The contract is that of core.Cpu.lift:
 /// no operation that ends a block is added, and nothing at all if the answer is Unsupported.
 pub fn lift(im: core.Image, insn: core.Insn, mut f: core.Func, block: core.BlockId) -> core.Lifted {
     let Some(act) = action_of(insn.op) else { return refusal(insn) }
-    if insn.prefixes.lock || has_evex(im, insn) { return refusal(insn) }
+    if has_evex(im, insn) { return refusal(insn) }
     if act is .Flow { f: way } && is_branch(way) && has_narrowing_prefix(im, insn) {
         let name = x86.op.name(insn.op)
         return .Unsupported { why: "$name with a 66 prefix, which Intel and AMD read differently" }
     }
     let b = Build.new(f.ops.len(), f.calls.len())
     let answer = try {
-        match act {
+        if insn.prefixes.lock {
+            locked(mut b, im, insn, act)?
+            core.Lifted.Next
+        } else { match act {
             .Data { d } => { data(mut b, im, insn, d)?; core.Lifted.Next }
             .Flow { f: way } => flow(mut b, im, insn, way)?,
             .Math { m } => { math(mut b, im, insn, m)?; core.Lifted.Next }
             .Shift { s } => { shifting(mut b, im, insn, s)?; core.Lifted.Next }
             .Vector { v } => { vector(mut b, im, insn, v)?; core.Lifted.Next }
-        }
+        } }
     } catch {
         Unlifted { .. } => return refusal(insn)
     }

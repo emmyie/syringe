@@ -203,6 +203,13 @@ fn correct(r: Insn, mut operands: Vec<core.Operand>) {
                 operands[k].hidden = false
             }
         }
+        // With a 16-bit operand size movsxd moves 16 bits; the library reads 32 there.
+        if r.op == x86.op.MOVSXD && r.operand_bits == 16 && k == 1 {
+            operands[k].bits = 16
+            if operands[k].value is .Register { loc } {
+                operands[k].value = .Register { loc: core.Loc { bits: 16, ..loc } }
+            }
+        }
         // xlat reads the byte at rbx plus al; the library leaves al out of the address.
         if r.op == x86.op.XLAT {
             if operands[k].value is .Memory { address } {
@@ -210,6 +217,18 @@ fn correct(r: Insn, mut operands: Vec<core.Operand>) {
                 operands[k].value = .Memory { address: with_al }
             }
         }
+    }
+}
+
+/// Assembly text has the rounding mode behind the operands, but before an immediate.
+fn before_immediate(mut out: Vec<core.Operand>, code: u16) {
+    let n = out.len()
+    if n > 0 && out[n - 1].value is .Immediate { .. } {
+        let last = out[n - 1]
+        out[n - 1] = decoration(code)
+        out.push(last)
+    } else {
+        out.push(decoration(code))
     }
 }
 
@@ -228,9 +247,9 @@ fn operands_of(r: Insn, at: core.Addr, target: Option<core.Addr>) -> Vec<core.Op
     }
     let rounding = (r.evex >> 4) & 7
     if rounding != 0 {
-        out.push(decoration(x86.code.ROUNDING + rounding.to_u16()))
+        before_immediate(mut out, x86.code.ROUNDING + rounding.to_u16())
     } else if (r.evex & 0x80) != 0 {
-        out.push(decoration(x86.code.SAE))
+        before_immediate(mut out, x86.code.SAE)
     }
     correct(r, mut out)
     out
