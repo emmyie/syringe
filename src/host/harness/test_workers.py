@@ -90,7 +90,6 @@ def test_workers_killed(lab):
     expected = all_c(c, n)
     lab.kill(lab.hosts[0])
     c.close()
-    os.unlink(prog + ".syringe")
     for folder, _, files in os.walk(lab.path("cache")):
         for f in files:
             os.unlink(os.path.join(folder, f))
@@ -142,9 +141,9 @@ def test_stopped_worker(lab):
 
 
 def test_number_of_workers(lab):
-    """The same answers with one worker and with six, on a program with circles, also some that never settle."""
+    """The same answers with one worker and with six, on a program with circles, also one that never settles."""
     n = 70
-    extra = "f 9000 alone callees=9000 mode=flip\n"
+    extra = "f 9000 alone callees=9000 mode=grow\nf 9100 turns callees=9100 mode=flip\n"
     prog = lab.program(many(n, modes={55: "crash-summarise"}) + extra)
 
     def answers(workers):
@@ -157,14 +156,13 @@ def test_number_of_workers(lab):
         s = c.status()
         lab.kill(host)
         c.close()
-        os.unlink(prog + ".syringe")
         for folder, _, files in os.walk(lab.path("cache")):
             for f in files:
                 os.unlink(os.path.join(folder, f))
         return out, s["notes"], s["given_up"]
 
     one, six = answers(1), answers(6)
-    assert any("would not settle" in note for note in one[1]), one[1]
+    assert any("about 1 of their signatures" in note for note in one[1]), one[1]
     for i, (a, b) in enumerate(zip(one[0], six[0])):
         assert a == b, "function %d differs:\n%s\n---\n%s" % (i, a, b)
     assert one[1:] == six[1:], (one[1:], six[1:])

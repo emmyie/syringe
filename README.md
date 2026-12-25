@@ -1,10 +1,10 @@
 # Syringe
 
-A decompiler in [Blood](https://github.com/anomalyco/blood): it will open a compiled program and show it as readable C, next to the disassembly, the control-flow graph and the raw bytes. Planned: a native desktop app, an MCP server for AI tools, and plugins.
+A decompiler in [Blood](https://github.com/anomalyco/blood): it opens a compiled program and shows it as C, next to the disassembly. It has a desktop window, a command line and an MCP server for AI tools. Plugins, a graph view and a view of the raw bytes are planned.
 
-**There is nothing to use yet.** The project is at the stage of small experiments in `spikes/`, which test whether the risky parts of the plan work at all. They are throwaway code.
+**This is an early version, and most of the work is ahead.** It reads x86-64 Linux programs. Some functions it refuses, among them all that calculate with floating-point numbers, and it says why each time. Do not rely on its C yet: it can be wrong. Where Syringe knows that something is doubtful, it says so in a warning.
 
-First targets: x86-64 Linux programs, ARM64 Linux programs, and x86-64 Windows programs.
+Planned next: ARM64 Linux programs and x86-64 Windows programs.
 
 ## Set up
 
@@ -13,9 +13,29 @@ You need x86-64 Linux, Python 3.12 or newer, and Clang 19 or newer.
 ```sh
 python3 tools/setup.py
 . .tools/env.sh
+python3 tools/build.py build syringe window
 ```
 
-This downloads the pinned Blood compiler and the graphics library its UI needs, checks their hashes, and puts everything in `.tools/`. Nothing is installed system-wide. Build results are cached in `~/.cache/syringe`.
+The first command downloads the pinned Blood compiler and the graphics library its UI needs, checks their hashes, and puts everything in `.tools/`. Nothing is installed system-wide. Build results are cached in `~/.cache/syringe`.
+
+## Use
+
+```sh
+build/bin/window PROGRAM                     # the desktop window
+build/bin/syringe functions PROGRAM          # what functions there are
+build/bin/syringe decompile PROGRAM main     # one function, by name or address
+build/bin/syringe mcp                        # the MCP server, on standard input and output
+```
+
+## Test
+
+```sh
+python3 tools/build.py check
+python3 tools/build.py test
+python3 tools/build.py test window            # opens windows of its own
+```
+
+`gate/` holds the judge: it makes new C programs, compiles them with GCC and Clang, has Syringe decompile them, compiles the result and runs it against the original. Whoever works on the engine does not look at those programs.
 
 To look for newer versions of the pinned tools, and to update and test them:
 

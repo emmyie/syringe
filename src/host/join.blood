@@ -1,0 +1,66 @@
+/// Two answers about one function, brought together so that the result can only grow: the arguments of both with the
+/// wider width, a result if one of them says so, and as kept only the registers that both keep. Functions in a circle
+/// that swap their answers back and forth agree this way.
+namespace host
+
+/// None if the two together take more than any answer may.
+fn joined(old: core.Signature, new: core.Signature) -> Option<core.Signature> {
+    let params = joined_params(old.params, new.params)
+    if params.len() > MOST_PARAMS { return .None }
+    let kept: Vec<core.Loc> = []
+    for l in old.kept {
+        if new.kept.contains(l) { kept.push(l) }
+    }
+    .Some(core.Signature {
+        params: move params, result: joined_result(old.result, new.result),
+        variadic: old.variadic || new.variadic, stops: old.stops && new.stops, kept: move kept, origin: new.origin,
+    })
+}
+
+/// Each place once: whole-number registers, then vector registers, then the stack from the bottom up. Registers of one
+/// sort stay in the order in which they came.
+fn joined_params(old: [core.Carrier], new: [core.Carrier]) -> Vec<core.Carrier> {
+    let all: Vec<core.Carrier> = []
+    let at: Map<core.Place, u64> = Map.new()
+    for list in [old, new] {
+        for c in list {
+            if at.lookup(c.place) is .Some(i) {
+                all[i].bits = std.num.max(all[i].bits, c.bits)
+            } else {
+                at.insert(c.place, all.len())
+                all.push(c)
+            }
+        }
+    }
+    let out: Vec<core.Carrier> = []
+    for c in all {
+        if c.place is .Register { loc } { if loc.bits <= 64 { out.push(c) } }
+    }
+    for c in all {
+        if c.place is .Register { loc } { if loc.bits > 64 { out.push(c) } }
+    }
+    let offsets: Vec<u32> = []
+    for c in all {
+        if c.place is .Stack { offset } { offsets.push(offset) }
+    }
+    offsets.sort_unstable()
+    for offset in offsets {
+        if at.lookup(.Stack { offset }) is .Some(i) { out.push(all[i]) }
+    }
+    out
+}
+
+/// Where two answers name different places, a whole-number register wins, then the lower one.
+fn joined_result(old: Option<core.Carrier>, new: Option<core.Carrier>) -> Option<core.Carrier> {
+    let Some(a) = old else { return new }
+    let Some(b) = new else { return old }
+    if a.place == b.place { return .Some(core.Carrier { place: a.place, bits: std.num.max(a.bits, b.bits) }) }
+    if rank(a.place) <= rank(b.place) { .Some(a) } else { .Some(b) }
+}
+
+fn rank(p: core.Place) -> u64 {
+    match p {
+        .Register { loc } => (loc.bits.to_u64() << 32) + loc.offset.to_u64(),
+        .Stack { offset } => (1u64 << 60) + offset.to_u64(),
+    }
+}

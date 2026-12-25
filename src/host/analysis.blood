@@ -1,14 +1,15 @@
 /// What every function takes and gives back, worked out from the bottom of the call graph up: a function after those
 /// it calls. Functions that call each other in a circle are done in rounds: every member of a round is judged by what
-/// was known when the round began, so the order in which workers finish cannot change the result. A round's answers
-/// replace those before, since an answer given while a callee was unknown is only a first one. Rounds go on until
-/// nothing changes; a circle that does not get there within its limit is given the cautious answer as a whole.
+/// was known when the round began, so the order in which workers finish cannot change the result. In the first rounds
+/// an answer replaces the one before, since one given while a callee was unknown is only a first one. After those it is
+/// joined with it, so that nothing goes back and forth. Rounds go on until nothing changes, or until the circle has had
+/// the work it may have: then nothing is assumed about the members that still change.
 namespace host
 
 pub enum Sig {
     Unknown
     Value(core.Signature)
-    /// Its circle would not settle: nothing is assumed about it.
+    /// Still changing when its circle had had its work: nothing is assumed about it.
     Conflict
 }
 
@@ -25,6 +26,8 @@ struct Circle {
     /// Someone is waiting for it: it goes before the rest.
     urgent: bool
     round: u64
+    /// Summaries of the rounds so far.
+    spent: u64
     /// Summaries of this round that are not in yet.
     left: u64
     results: Vec<(u64, Option<core.Signature>)>
@@ -63,13 +66,17 @@ pub struct Analysis {
     done: u64
     /// Circles finished since the host last looked.
     finished: Vec<u64>
-    /// Circles that would not settle.
+    /// Functions about which nothing is assumed because they would not settle.
     unsettled: u64
 }
 
-/// A circle may take this many rounds, and two for each member: what is found at one end of a long circle needs a
-/// round for each step to the other.
-const MORE_ROUNDS: u64 = 16
+/// From this round of a circle on, a new answer is joined with the one before.
+const JOIN_FROM: u64 = 5
+/// The summaries a circle may take before the members that still change are left: MORE_WORK, and WORK_EACH for each
+/// member. What is found at one end of a long circle needs a round for each step to the other, with a summary or two in
+/// each, so the work grows with the circle and not with its square.
+const MORE_WORK: u64 = 16
+const WORK_EACH: u64 = 8
 
 pub fn Analysis.empty() -> Analysis {
     Analysis {
@@ -89,7 +96,7 @@ pub fn Analysis.new(x: Index) -> Analysis {
         for m in groups[c] { a.circle_of[m] = c }
         a.circles.push(Circle {
             members: groups[c].clone(), recursive: groups[c].len() > 1, waits: 0, users: [], done: false,
-            started: false, urgent: false, round: 0, left: 0, results: [],
+            started: false, urgent: false, round: 0, spent: 0, left: 0, results: [],
         })
     }
     // Circles come callees first, so the callees of circle c have smaller numbers.
@@ -186,46 +193,73 @@ pub fn Analysis.result(mut a: Analysis, f: u64, move signature: Option<core.Sign
     if a.circles[c].left == 0 { a.end_round(c, x) }
 }
 
-/// Take a new answer in place of the one before. True if what a caller would be told has changed.
-fn Analysis.take(mut a: Analysis, f: u64, signature: Option<core.Signature>) -> bool {
+/// Take a new answer: in place of the one before, or joined with it. True if what a caller would be told has changed.
+fn Analysis.take(mut a: Analysis, f: u64, signature: Option<core.Signature>, join: bool) -> bool {
+    let next: Sig = match a.states[f] {
+        .Unknown => match signature { .Some(s) => .Value(s.clone()), .None => return false },
+        .Value(old) => match signature {
+            .Some(s) => if join {
+                match joined(old, s) { .Some(j) => .Value(j.clone()), .None => .Conflict }
+            } else {
+                .Value(s.clone())
+            },
+            .None => if join { return false } else { .Unknown },
+        },
+        .Conflict => return false,
+    }
     let same: bool = match a.states[f] {
-        .Unknown => signature is .None,
-        .Value(old) => match signature { .Some(s) => old == s, .None => false },
-        .Conflict => true,
+        .Value(old) => match next { .Value(s) => old == s, _ => false },
+        _ => false,
     }
     if same { return false }
-    a.states[f] = match signature { .Some(s) => .Value(s.clone()), .None => .Unknown }
+    if next is .Conflict { a.unsettled += 1 }
+    a.states[f] = move next
     true
+}
+
+/// The members of circle c that call one of those that changed.
+fn Analysis.affected(a: Analysis, c: u64, changed: Set<u64>, x: Index) -> Vec<u64> {
+    let next: Vec<u64> = []
+    for m in a.circles[c].members {
+        for callee in x.calls[m] {
+            if changed.contains(callee) {
+                next.push(m)
+                break
+            }
+        }
+    }
+    next
+}
+
+/// The circle has had its work: nothing is assumed about the members whose answer still changed.
+fn Analysis.give_up_on(mut a: Analysis, c: u64, changed: Set<u64>) {
+    let members = a.circles[c].members.clone()
+    for m in members {
+        if changed.contains(m) && !(a.states[m] is .Conflict) {
+            a.states[m] = .Conflict
+            a.unsettled += 1
+        }
+    }
 }
 
 fn Analysis.end_round(mut a: Analysis, c: u64, x: Index) {
     let results = std.mem.take(mut a.circles[c].results)
+    a.circles[c].spent += results.len()
+    let join = a.circles[c].round >= JOIN_FROM
     let changed: Set<u64> = Set.new()
     for r in results {
-        if a.take(r.0, r.1.clone()) { let _ = changed.insert(r.0) }
+        if a.take(r.0, r.1.clone(), join) { let _ = changed.insert(r.0) }
     }
     if a.circles[c].recursive {
-        let next: Vec<u64> = []
-        for m in a.circles[c].members {
-            for callee in x.calls[m] {
-                if changed.contains(callee) {
-                    next.push(m)
-                    break
-                }
-            }
-        }
-        let limit = MORE_ROUNDS + 2 * a.circles[c].members.len()
-        if next.len() > 0 && a.circles[c].round < limit {
+        let next = a.affected(c, changed, x)
+        let allowed = MORE_WORK + WORK_EACH * a.circles[c].members.len()
+        if next.len() > 0 && a.circles[c].spent < allowed {
             a.circles[c].round += 1
             a.circles[c].left = next.len()
             for m in next { a.put(m) }
             return
         }
-        if next.len() > 0 {
-            let members = a.circles[c].members.clone()
-            for m in members { a.states[m] = .Conflict }
-            a.unsettled += 1
-        }
+        if next.len() > 0 { a.give_up_on(c, changed) }
     }
     a.finish(c)
 }

@@ -169,7 +169,8 @@ def test_not_ours(lab):
     assert read(prog + ".syringe") == before
     projects = os.listdir(lab.path("data", "syringe", "projects")) if os.path.isdir(
         lab.path("data", "syringe", "projects")) else os.listdir(lab.path("data", "syringe"))
-    assert len([p for p in projects if p.endswith(".syringe")]) == 3, projects
+    # Nothing was changed in the third, so nothing was made for it.
+    assert len([p for p in projects if p.endswith(".syringe")]) == 2, projects
 
 
 def test_folder_not_writable(lab):
@@ -177,13 +178,78 @@ def test_folder_not_writable(lab):
     os.chmod(lab.path("closed"), 0o500)
     host, c = lab.open(prog, "--idle", "1")
     notes = " ".join(c.status()["notes"])
-    assert "the project is in " + lab.path("data") in notes, notes
+    assert "changes are saved in " + lab.path("data") in notes, notes
     assert c.edit([rename(function(0x1100), "helper")], 0)["_"] == "Accepted"
     lab.stop(c, host)
     host, c = lab.open(prog, "--idle", "1")
+    assert "the project is in " + lab.path("data") in " ".join(c.status()["notes"]), c.status()
     assert "helper(" in c_text(c.decompile(addr(0x1000)))
     lab.stop(c, host)
     assert os.listdir(lab.path("closed")) == ["prog"]
+
+
+def projects_under(folder):
+    return [f for _, _, files in os.walk(folder) for f in files if ".syringe" in f]
+
+
+def test_looking_leaves_nothing(lab):
+    """A project file is made by the first change, not by opening a program."""
+    prog = lab.program(SMALL)
+    host, c = lab.open(prog, "--idle", "1")
+    start = c.status()["version"]
+    c.decompile(addr(0x1000))
+    assert c.ask({"_": "History", "from": 0, "count": 10})["total"] == 0
+    assert c.ask({"_": "Undo", "group": None})["_"] == "Failed"
+    assert c.edit([], start)["_"] in ("Accepted", "Failed")
+    assert os.listdir(lab.path("work")) == ["prog"] and projects_under(lab.path("data")) == []
+    lab.stop(c, host)
+    assert os.listdir(lab.path("work")) == ["prog"] and projects_under(lab.path("data")) == []
+    # The first change makes it, and the change is in it when that is said.
+    host, c = lab.open(prog, "--idle", "1")
+    a = c.edit([rename(function(0x1100), "helper")], c.status()["version"])
+    assert a["_"] == "Accepted", a
+    c.on_disk(a["version"])
+    assert sorted(os.listdir(lab.path("work")))[:2] == ["prog", "prog.syringe"]
+    lab.stop(c, host)
+    assert sorted(os.listdir(lab.path("work"))) == ["prog", "prog.syringe"]
+
+
+def test_no_place_at_first_change(lab):
+    """The folders are looked at again when the file is made: they may not be what they were when it was opened."""
+    prog = lab.program(SMALL, folder="closing")
+    host, c = lab.open(prog, "--idle", "1")
+    c.status()
+    os.chmod(lab.path("closing"), 0o500)
+    a = c.edit([rename(function(0x1100), "helper")], 0)
+    assert a["_"] == "Accepted", a
+    c.on_disk(a["version"])
+    assert "it is in " + lab.path("data") in " ".join(c.status()["notes"]), c.status()
+    lab.stop(c, host)
+    assert os.listdir(lab.path("closing")) == ["prog"] and len(projects_under(lab.path("data"))) == 1
+    host, c = lab.open(prog, "--idle", "1")
+    assert "helper(" in c_text(c.decompile(addr(0x1000)))
+
+
+def test_nowhere_to_write(lab):
+    """Neither place can be written: the change is not lost while the host runs, and is written when it can be."""
+    prog = lab.program(SMALL, folder="shut")
+    host, c = lab.open(prog, "--idle", "1")
+    c.status()
+    c.ask("Watch")
+    data = lab.path("data", "syringe")
+    os.makedirs(data, exist_ok=True)
+    for folder in (lab.path("shut"), data):
+        os.chmod(folder, 0o500)
+    a = c.edit([rename(function(0x1100), "helper")], 0)
+    assert a["_"] == "Accepted", a
+    c.event(lambda e: e["_"] == "SaveFailed")
+    assert c.edit([comment(0x1001, "x")], a["version"])["_"] == "Failed"
+    assert "cannot be made" in " ".join(c.status()["notes"]), c.status()
+    os.chmod(data, 0o700)
+    c.on_disk(a["version"])
+    assert c.edit([comment(0x1001, "x")], a["version"])["_"] == "Accepted"
+    lab.stop(c, host)
+    assert len(projects_under(lab.path("data"))) == 1
 
 
 def test_read_only_project(lab):
@@ -222,4 +288,4 @@ def test_program(lab):
 
 
 TESTS = [test_cache, test_damaged_project, test_not_ours, test_folder_not_writable, test_read_only_project,
-         test_program]
+         test_looking_leaves_nothing, test_no_place_at_first_change, test_nowhere_to_write, test_program]

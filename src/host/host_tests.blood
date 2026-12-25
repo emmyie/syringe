@@ -105,24 +105,39 @@ test "circles are found, callees before callers, also along a very long chain" {
 }
 
 priv fn graph(n: u64) -> Index {
-    let status = proto.Status {
-        path: "", arch: "", version: 0, functions: n, lines: 0, entry: .None, notes: [], given_up: [],
-    }
-    let functions: Vec<proto.FunctionRow> = [proto.FunctionRow {
-        at: at(i), name: "f$i", size: 1, from: .Inferred, import: false,
-    } for i in 0..n]
     let calls: Vec<(core.Addr, core.Addr)> = []
     for i in 0..n {
         if i + 1 < n { calls.push((at(i), at(i + 1))) }
         if i % 7 == 6 { calls.push((at(i), at(i - 4))) }
         if i % 11 == 3 { calls.push((at(i), at(i))) }
     }
+    called(n, move calls)
+}
+
+/// A program of n functions with these calls, in the order of the callers.
+priv fn called(n: u64, move calls: Vec<(core.Addr, core.Addr)>) -> Index {
+    let status = proto.Status {
+        path: "", arch: "", version: 0, functions: n, lines: 0, entry: .None, notes: [], given_up: [],
+    }
+    let functions: Vec<proto.FunctionRow> = [proto.FunctionRow {
+        at: at(i), name: "f$i", size: 1, from: .Inferred, import: false,
+    } for i in 0..n]
     Index.new(move status, move functions, [], calls, [])
 }
 
-priv fn with_params(n: u64) -> core.Signature {
-    let c = core.Carrier { place: .Stack { offset: 0 }, bits: 64 }
-    core.Signature { params: [c for _i in 0..n], result: .None, variadic: false, stops: false, kept: [], origin: .Inferred }
+priv fn on_stack(k: u64) -> core.Carrier { core.Carrier { place: .Stack { offset: k.to_u32() * 8 }, bits: 64 } }
+
+priv fn of_params(move params: Vec<core.Carrier>) -> core.Signature {
+    core.Signature { params: move params, result: .None, variadic: false, stops: false, kept: [], origin: .Inferred }
+}
+
+priv fn with_params(n: u64) -> core.Signature { of_params([on_stack(k) for k in 0..n]) }
+
+priv fn told(a: Analysis, x: Index, f: u64, g: u64) -> Vec<core.Carrier> {
+    for k in a.known(f, x, false).functions {
+        if k.at == at(g) && k.signature is .Some(s) { return s.params.clone() }
+    }
+    []
 }
 
 /// An engine of signatures: one less than the callees take, five at the bottom. flips calls itself and takes one or
@@ -143,7 +158,7 @@ priv fn summary(a: Analysis, x: Index, f: u64, flips: u64) -> core.Signature {
 
 /// Run the whole analysis, taking the answers of up to width jobs in an order made from the seed.
 @overflow(wrap)
-priv fn analysed(x: Index, width: u64, seed: u64) -> Vec<u8> {
+priv fn analysed(x: Index, width: u64, seed: u64, grows: bool) -> Vec<u8> {
     let a = Analysis.new(x)
     let random = seed
     let out: Vec<(u64, core.Signature)> = []
@@ -151,7 +166,7 @@ priv fn analysed(x: Index, width: u64, seed: u64) -> Vec<u8> {
     while !a.complete() {
         while out.len() < width {
             let Some(f) = a.next() else { break }
-            out.push((f, summary(a, x, f, 25)))
+            out.push((f, if grows { growing(a, x, f) } else { summary(a, x, f, 25) }))
         }
         assert out.len() > 0
         random = random * 6364136223846793005 + 1442695040888963407
@@ -170,7 +185,7 @@ priv fn Analysis.known_all(a: Analysis, x: Index) -> core.Known {
     core.Known { functions: [a.known_one(f, x) for f in 0..x.functions.len()] }
 }
 
-test "what is found at the bottom travels round a circle to every member, and a circle that will not settle is left" {
+test "what is found at the bottom travels round a circle to every member, and two answers by turns are joined" {
     let x = graph(60)
     let a = Analysis.new(x)
     while !a.complete() {
@@ -182,7 +197,89 @@ test "what is found at the bottom travels round a circle to every member, and a 
     assert params(a, 59) == 5 && params(a, 55) == 1
     // 20 to 16 call each other in a circle through 20 -> 16; each takes one less than its callee.
     assert params(a, 20) == 2 && params(a, 19) == 1 && params(a, 16) == 1
-    assert a.unsettled == 1 && params(a, 25) == 99
+    // 25 answers one and two by turns: what both say stays.
+    assert a.unsettled == 0 && params(a, 25) == 2
+}
+
+test "two functions that take each other's answers agree instead of swapping for ever" {
+    // Each takes what the other was last said to take, and at first one argument of its own.
+    let x = called(2, [(at(0), at(1)), (at(1), at(0))])
+    let a = Analysis.new(x)
+    let steps = 0u64
+    while a.next() is .Some(f) {
+        let taken = told(a, x, f, 1 - f)
+        if taken.len() == 0 { taken.push(on_stack(f)) }
+        a.result(f, .Some(of_params(move taken)), x)
+        steps += 1
+        assert steps < 100
+    }
+    assert a.complete() && a.unsettled == 0
+    assert params(a, 0) == 2 && params(a, 1) == 2
+}
+
+/// 0 and 1 call each other and each takes one more than the other was said to; 2 is in their circle and takes three.
+priv fn growing(a: Analysis, x: Index, f: u64) -> core.Signature {
+    if f == 2 { return with_params(3) }
+    with_params(told(a, x, f, 1 - f).len() + 1)
+}
+
+test "a circle that has had its work leaves those members that still change, and no others" {
+    let x = called(3, [(at(0), at(1)), (at(1), at(0)), (at(1), at(2)), (at(2), at(1))])
+    let a = Analysis.new(x)
+    let steps = 0u64
+    while a.next() is .Some(f) {
+        a.result(f, .Some(growing(a, x, f)), x)
+        steps += 1
+        assert steps < 1000
+    }
+    assert a.complete() && a.unsettled == 2
+    assert params(a, 0) == 99 && params(a, 1) == 99 && params(a, 2) == 3
+    // 16 and 8 for each of the three, and at most one round more.
+    assert steps >= 40 && steps <= 43
+}
+
+test "what is found at one end of a long circle reaches the other within its work" {
+    let n = 300u64
+    let calls: Vec<(core.Addr, core.Addr)> = [(at(i), at((i + 1) % n)) for i in 0..n]
+    let x = called(n, move calls)
+    let a = Analysis.new(x)
+    while a.next() is .Some(f) {
+        // The last one takes 100, every other one less than the one it calls.
+        let taken = told(a, x, f, (f + 1) % n).len()
+        a.result(f, .Some(with_params(if f + 1 == n { 100 } else if taken > 0 { taken - 1 } else { 0 })), x)
+    }
+    assert a.complete() && a.unsettled == 0
+    assert params(a, n - 2) == 99 && params(a, n - 100) == 1 && params(a, n - 101) == 0
+}
+
+priv fn whole(offset: u32, bits: u16) -> core.Carrier {
+    core.Carrier { place: .Register { loc: core.Loc { offset, bits: 64 } }, bits }
+}
+
+priv fn kept_at(offset: u32) -> core.Loc { core.Loc { offset, bits: 64 } }
+
+test "joined answers hold the arguments of both, whole numbers first, and only what both promise" {
+    let vector = core.Carrier { place: .Register { loc: core.Loc { offset: 256, bits: 128 } }, bits: 64 }
+    let old = core.Signature {
+        params: [whole(56, 32), vector, on_stack(1)], result: .None, variadic: true, stops: true,
+        kept: [kept_at(16), kept_at(8)], origin: .Inferred,
+    }
+    let new = core.Signature {
+        params: [whole(56, 64), whole(48, 64), on_stack(0)], result: .Some(whole(0, 32)), variadic: false,
+        stops: false, kept: [kept_at(8), kept_at(64)], origin: .Inferred,
+    }
+    let both = match joined(old, new) { .Some(s) => s.clone(), .None => with_params(0) }
+    assert both == core.Signature {
+        params: [whole(56, 64), whole(48, 64), vector, on_stack(0), on_stack(1)], result: .Some(whole(0, 32)),
+        variadic: true, stops: false, kept: [kept_at(8)], origin: .Inferred,
+    }
+    // A whole number wins over a vector register, whichever came first, and a wider result over a narrower one.
+    assert joined_result(.Some(vector), .Some(whole(0, 8))) == .Some(whole(0, 8))
+    assert joined_result(.Some(whole(0, 8)), .Some(vector)) == .Some(whole(0, 8))
+    assert joined_result(.Some(whole(0, 8)), .Some(whole(0, 32))) == .Some(whole(0, 32))
+    // More arguments than any answer may have are no answer.
+    let many = of_params([on_stack(k) for k in 100u64..200])
+    assert joined(with_params(100), many) is .None
 }
 
 priv fn params(a: Analysis, f: u64) -> u64 {
@@ -191,10 +288,11 @@ priv fn params(a: Analysis, f: u64) -> u64 {
 
 test "the signatures do not depend on how many jobs run at once or in which order they end" {
     let x = graph(60)
-    let one = analysed(x, 1, 1)
-    for seed in 2u64..12 { assert analysed(x, 1 + seed % 7, seed * 977) == one }
-    let small = analysed(graph(3), 1, 1)
-    assert small.len() > 0
+    let one = analysed(x, 1, 1, false)
+    for seed in 2u64..12 { assert analysed(x, 1 + seed % 7, seed * 977, false) == one }
+    let ring = called(3, [(at(0), at(1)), (at(1), at(0)), (at(1), at(2)), (at(2), at(1))])
+    let left = analysed(ring, 1, 1, true)
+    for seed in 2u64..12 { assert analysed(ring, 1 + seed % 3, seed * 977, true) == left }
 }
 
 priv fn line(n: u64) -> proto.Line { proto.Line { at: at(n), tokens: [] } }
