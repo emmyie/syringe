@@ -1,0 +1,258 @@
+/// What every function takes and gives back, worked out from the bottom of the call graph up: a function after those
+/// it calls. Functions that call each other in a circle are done in rounds: every member of a round is judged by what
+/// was known when the round began, so the order in which workers finish cannot change the result. A round's answers
+/// replace those before, since an answer given while a callee was unknown is only a first one. Rounds go on until
+/// nothing changes; a circle that does not get there within its limit is given the cautious answer as a whole.
+namespace host
+
+pub enum Sig {
+    Unknown
+    Value(core.Signature)
+    /// Its circle would not settle: nothing is assumed about it.
+    Conflict
+}
+
+struct Circle {
+    members: Vec<u64>
+    /// A group of more than one, or a function that calls itself.
+    recursive: bool
+    /// How many of the circles it calls are not done.
+    waits: u64
+    /// The circles that call into this one.
+    users: Vec<u64>
+    done: bool
+    started: bool
+    /// Someone is waiting for it: it goes before the rest.
+    urgent: bool
+    round: u64
+    /// Summaries of this round that are not in yet.
+    left: u64
+    results: Vec<(u64, Option<core.Signature>)>
+}
+
+pub struct Queue { items: Vec<u64>, head: u64 }
+
+pub fn Queue.new() -> Queue { Queue { items: [], head: 0 } }
+
+pub fn Queue.push(mut q: Queue, n: u64) { q.items.push(n) }
+
+pub fn Queue.len(q: Queue) -> u64 { q.items.len() - q.head }
+
+pub fn Queue.pop(mut q: Queue) -> Option<u64> {
+    if q.head >= q.items.len() { return .None }
+    let n = q.items[q.head]
+    q.head += 1
+    if q.head >= q.items.len() {
+        q.items.clear()
+        q.head = 0
+    } else if q.head >= 4096 && q.head >= q.items.len() / 2 {
+        q.items = [q.items[i] for i in q.head..q.items.len()]
+        q.head = 0
+    }
+    .Some(n)
+}
+
+pub struct Analysis {
+    circles: Vec<Circle>
+    circle_of: Vec<u64>
+    states: Vec<Sig>
+    /// Functions whose summary waits for a worker.
+    queued: Vec<bool>
+    urgent: Queue
+    ready: Queue
+    done: u64
+    /// Circles finished since the host last looked.
+    finished: Vec<u64>
+    /// Circles that would not settle.
+    unsettled: u64
+}
+
+/// A circle may take this many rounds, and two for each member: what is found at one end of a long circle needs a
+/// round for each step to the other.
+const MORE_ROUNDS: u64 = 16
+
+pub fn Analysis.empty() -> Analysis {
+    Analysis {
+        circles: [], circle_of: [], states: [], queued: [], urgent: Queue.new(), ready: Queue.new(), done: 0,
+        finished: [], unsettled: 0,
+    }
+}
+
+pub fn Analysis.new(x: Index) -> Analysis {
+    let a = Analysis.empty()
+    let n = x.functions.len()
+    a.circle_of = Vec.filled(n, 0u64)
+    a.states = [Sig.Unknown for _i in 0..n]
+    a.queued = Vec.filled(n, false)
+    let groups = circles(x.calls)
+    for c in 0..groups.len() {
+        for m in groups[c] { a.circle_of[m] = c }
+        a.circles.push(Circle {
+            members: groups[c].clone(), recursive: groups[c].len() > 1, waits: 0, users: [], done: false,
+            started: false, urgent: false, round: 0, left: 0, results: [],
+        })
+    }
+    // Circles come callees first, so the callees of circle c have smaller numbers.
+    let last: Vec<u64> = Vec.filled(a.circles.len(), std.u64.MAX)
+    for c in 0..a.circles.len() {
+        for i in 0..groups[c].len() {
+            let m = groups[c][i]
+            for callee in x.calls[m] {
+                let d = a.circle_of[callee]
+                if d == c {
+                    a.circles[c].recursive = true
+                } else if last[d] != c {
+                    last[d] = c
+                    a.circles[c].waits += 1
+                    a.circles[d].users.push(c)
+                }
+            }
+        }
+    }
+    for c in 0..a.circles.len() {
+        if a.circles[c].waits == 0 { a.start(c) }
+    }
+    a
+}
+
+fn Analysis.put(mut a: Analysis, f: u64) {
+    a.queued[f] = true
+    if a.circles[a.circle_of[f]].urgent { a.urgent.push(f) } else { a.ready.push(f) }
+}
+
+fn Analysis.start(mut a: Analysis, c: u64) {
+    a.circles[c].started = true
+    a.circles[c].round = 1
+    a.circles[c].left = a.circles[c].members.len()
+    let members = a.circles[c].members.clone()
+    for m in members { a.put(m) }
+}
+
+pub fn Analysis.settled(a: Analysis, f: u64) -> bool { a.circles[a.circle_of[f]].done }
+
+pub fn Analysis.total(a: Analysis) -> u64 { a.states.len() }
+
+pub fn Analysis.complete(a: Analysis) -> bool { a.done >= a.states.len() }
+
+/// The next function to summarise, those that someone waits for first.
+pub fn Analysis.next(mut a: Analysis) -> Option<u64> {
+    while a.urgent.pop() is .Some(f) {
+        if a.queued[f] {
+            a.queued[f] = false
+            return .Some(f)
+        }
+    }
+    while a.ready.pop() is .Some(f) {
+        if a.queued[f] {
+            a.queued[f] = false
+            return .Some(f)
+        }
+    }
+    .None
+}
+
+pub fn Analysis.waiting(a: Analysis) -> u64 { a.urgent.len() + a.ready.len() }
+
+/// A summary that was handed out has to be handed out again.
+pub fn Analysis.again(mut a: Analysis, f: u64) {
+    if !a.circles[a.circle_of[f]].done { a.put(f) }
+}
+
+/// Everything that f's signature depends on goes first from now on.
+pub fn Analysis.hurry(mut a: Analysis, f: u64, x: Index) {
+    let stack: Vec<u64> = [a.circle_of[f]]
+    while stack.len() > 0 {
+        let c = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if a.circles[c].done || a.circles[c].urgent { continue }
+        a.circles[c].urgent = true
+        let members = a.circles[c].members.clone()
+        for m in members {
+            if a.queued[m] { a.urgent.push(m) }
+            for callee in x.calls[m] {
+                let d = a.circle_of[callee]
+                if d != c && !a.circles[d].done { stack.push(d) }
+            }
+        }
+    }
+}
+
+/// The summary of f is in. None: it could not tell.
+pub fn Analysis.result(mut a: Analysis, f: u64, move signature: Option<core.Signature>, x: Index) {
+    let c = a.circle_of[f]
+    if a.circles[c].done || a.circles[c].left == 0 { return }
+    a.circles[c].results.push((f, move signature))
+    a.circles[c].left -= 1
+    if a.circles[c].left == 0 { a.end_round(c, x) }
+}
+
+/// Take a new answer in place of the one before. True if what a caller would be told has changed.
+fn Analysis.take(mut a: Analysis, f: u64, signature: Option<core.Signature>) -> bool {
+    let same: bool = match a.states[f] {
+        .Unknown => signature is .None,
+        .Value(old) => match signature { .Some(s) => old == s, .None => false },
+        .Conflict => true,
+    }
+    if same { return false }
+    a.states[f] = match signature { .Some(s) => .Value(s.clone()), .None => .Unknown }
+    true
+}
+
+fn Analysis.end_round(mut a: Analysis, c: u64, x: Index) {
+    let results = std.mem.take(mut a.circles[c].results)
+    let changed: Set<u64> = Set.new()
+    for r in results {
+        if a.take(r.0, r.1.clone()) { let _ = changed.insert(r.0) }
+    }
+    if a.circles[c].recursive {
+        let next: Vec<u64> = []
+        for m in a.circles[c].members {
+            for callee in x.calls[m] {
+                if changed.contains(callee) {
+                    next.push(m)
+                    break
+                }
+            }
+        }
+        let limit = MORE_ROUNDS + 2 * a.circles[c].members.len()
+        if next.len() > 0 && a.circles[c].round < limit {
+            a.circles[c].round += 1
+            a.circles[c].left = next.len()
+            for m in next { a.put(m) }
+            return
+        }
+        if next.len() > 0 {
+            let members = a.circles[c].members.clone()
+            for m in members { a.states[m] = .Conflict }
+            a.unsettled += 1
+        }
+    }
+    a.finish(c)
+}
+
+fn Analysis.finish(mut a: Analysis, c: u64) {
+    a.circles[c].done = true
+    a.done += a.circles[c].members.len()
+    a.finished.push(c)
+    let users = a.circles[c].users.clone()
+    for u in users {
+        a.circles[u].waits -= 1
+        if a.circles[u].waits == 0 { a.start(u) }
+    }
+}
+
+fn Analysis.known_one(a: Analysis, f: u64, x: Index) -> core.KnownFunction {
+    let signature: Option<core.Signature> = match a.states[f] { .Value(s) => .Some(s.clone()), _ => .None }
+    core.KnownFunction { at: x.functions[f].at, name: x.functions[f].name.clone(), signature }
+}
+
+/// What a job about f is told: the functions it calls, and itself if with_self. The names are the file's own, never
+/// the user's: a rename must not change what is derived.
+pub fn Analysis.known(a: Analysis, f: u64, x: Index, with_self: bool) -> core.Known {
+    let list: Vec<u64> = x.calls[f].clone()
+    if with_self && !list.contains(f) {
+        list.push(f)
+        list.sort_unstable()
+    }
+    core.Known { functions: [a.known_one(g, x) for g in list] }
+}

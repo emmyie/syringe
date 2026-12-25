@@ -1,0 +1,105 @@
+/// Index and Analysis are public for a command that analyses in its own process: it then goes in the same order as
+/// a host and gives the same C.
+///
+/// What the engine found when it loaded the program, in a form that can be searched: the functions, who calls whom,
+/// who uses what, and the names the file itself gives.
+namespace host
+
+pub struct Index {
+    status: proto.Status
+    /// In address order, each address once.
+    functions: Vec<proto.FunctionRow>
+    /// Positions of the functions each one calls, and of those that call it. Sorted, without repeats.
+    calls: Vec<Vec<u64>>
+    callers: Vec<Vec<u64>>
+    /// Sorted by the address used, then the instruction.
+    uses: Vec<(core.Addr, proto.Use)>
+    /// The functions that each use lies in, by the address used: what a rename of it changes.
+    globals: Vec<(core.Addr, str)>
+    /// The names of the file, of functions and data, and where each belongs.
+    file_names: Map<str, core.Addr>
+}
+
+pub fn Index.empty() -> Index {
+    let status = proto.Status {
+        path: "", arch: "", version: 0, functions: 0, lines: 0, entry: .None, notes: [], given_up: [],
+    }
+    Index {
+        status: move status, functions: [], calls: [], callers: [], uses: [], globals: [], file_names: Map.new(),
+    }
+}
+
+/// The function whose code holds this address.
+pub fn Index.holding(x: Index, at: core.Addr) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = x.functions.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if x.functions[mid].at <= at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    let f = x.functions[lo - 1]
+    if f.at.space == at.space && at.offset - f.at.offset < std.num.max(f.size, 1) { .Some(lo - 1) } else { .None }
+}
+
+pub fn Index.find(x: Index, at: core.Addr) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = x.functions.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if x.functions[mid].at < at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < x.functions.len() && x.functions[lo].at == at { .Some(lo) } else { .None }
+}
+
+/// The position of the first use of this address in x.uses, or where it would be.
+pub fn Index.first_use(x: Index, of: core.Addr) -> u64 {
+    let lo: u64 = 0
+    let hi = x.uses.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if x.uses[mid].0 < of { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn add_once(mut list: Vec<u64>, n: u64) {
+    if !list.contains(n) { list.push(n) }
+}
+
+fn sorted_without_repeats(move list: Vec<u64>) -> Vec<u64> {
+    list.sort_unstable()
+    let out: Vec<u64> = []
+    for n in list {
+        if out.len() == 0 || out[out.len() - 1] != n { out.push(n) }
+    }
+    out
+}
+
+/// Build the index from what a worker sent; check.blood has looked at it already.
+pub fn Index.new(move status: proto.Status, move functions: Vec<proto.FunctionRow>, move globals: Vec<(core.Addr, str)>,
+    pairs: Vec<(core.Addr, core.Addr)>, move uses: Vec<(core.Addr, proto.Use)>) -> Index {
+    let x = Index {
+        status: move status, functions: move functions, calls: [], callers: [], uses: move uses,
+        globals: move globals, file_names: Map.new(),
+    }
+    let n = x.functions.len()
+    let calls: Vec<Vec<u64>> = [Vec.new() for _i in 0..n]
+    let callers: Vec<Vec<u64>> = [Vec.new() for _i in 0..n]
+    for p in pairs {
+        let from = x.find(p.0)
+        let to = x.find(p.1)
+        if from is .Some(a) && to is .Some(b) {
+            calls[a].push(b)
+            callers[b].push(a)
+        }
+    }
+    for i in 0..n {
+        x.calls.push(sorted_without_repeats(std.mem.take(mut calls[i])))
+        x.callers.push(sorted_without_repeats(std.mem.take(mut callers[i])))
+    }
+    x.uses.sort_by { a, b => a.0.cmp(b.0).then(a.1.at.cmp(b.1.at)) }
+    for f in x.functions { x.file_names.insert(f.name.clone(), f.at) }
+    for g in x.globals { x.file_names.insert(g.1.clone(), g.0) }
+    x
+}

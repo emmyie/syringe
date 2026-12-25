@@ -1,0 +1,173 @@
+/// What the host accepts as a name or a comment. A name appears in C that has to compile, and two things of one name
+/// would make it say something else than the program does.
+namespace host
+
+pub const MOST_NAME: u64 = 200
+
+const RESERVED: [str; 63] = [
+    "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float",
+    "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed", "sizeof",
+    "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "bool", "true", "false",
+    "asm", "typeof", "NULL", "offsetof", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t",
+    "uint64_t", "size_t", "ssize_t", "intptr_t", "uintptr_t", "ptrdiff_t", "float32_t", "float64_t", "int128_t",
+    "uint128_t", "alignas", "alignof", "nullptr", "static_assert", "thread_local",
+]
+
+/// The forms of the names the host and the engine make up: FUN_, DAT_ or LAB_ and an address.
+fn made_up(name: str) -> bool {
+    let bytes: [u8] = name
+    if bytes.len() < 5 { return false }
+    let start = std.text.starts_with(name, "FUN_") || std.text.starts_with(name, "DAT_")
+        || std.text.starts_with(name, "LAB_")
+    if !start { return false }
+    for i in 4..bytes.len() {
+        let b = bytes[i]
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    true
+}
+
+fn letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
+
+/// Why this is no name, if it is none. original is what the thing is called without the user.
+pub fn bad_name(name: str, original: str) -> Option<str> {
+    let bytes: [u8] = name
+    if bytes.len() > MOST_NAME { return .Some("a name has at most $MOST_NAME bytes") }
+    if bytes.len() == 0 { return .None }
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if !(letter(b) || (i > 0 && b >= '0' && b <= '9')) {
+            return .Some("a name is letters, digits and _, and does not start with a digit: $name")
+        }
+    }
+    for word in RESERVED { if word == name { return .Some("$name is a word of C") } }
+    if bytes.len() >= 2 && bytes[0] == '_' && (bytes[1] == '_' || (bytes[1] >= 'A' && bytes[1] <= 'Z')) {
+        return .Some("names that start with __ or _ and a capital belong to the C compiler: $name")
+    }
+    if made_up(name) && name != original {
+        return .Some("$name has the form of the names made from addresses")
+    }
+    .None
+}
+
+pub fn bad_comment(text: str) -> Option<str> {
+    let bytes: [u8] = text
+    if bytes.len() > MOST_COMMENT { return .Some("a comment has at most $MOST_COMMENT bytes") }
+    for b in bytes {
+        if (b < 32 && b != '\n' && b != '\t') || b == 127 { return .Some("a comment has no control characters") }
+    }
+    .None
+}
+
+fn where_(at: core.Addr) -> str { "0x${hex(at.offset, 1)}" }
+
+/// The user's names as they would be after the changes.
+struct Named {
+    /// Each name of a function or of data, and where.
+    global: Map<str, core.Addr>
+    /// Each name of a variable, and in which function with which key.
+    local: Map<str, Vec<(core.Addr, u64)>>
+    twice: Option<str>
+}
+
+fn named(f: Facts, changes: Vec<Change>) -> Named {
+    let after: Map<Thing, str> = Map.new()
+    for c in changes { after.insert(c.thing, c.after.clone()) }
+    let n = Named { global: Map.new(), local: Map.new(), twice: .None }
+    let things = f.things.keys_view()
+    let values = f.things.values_view()
+    for i in 0..things.len() {
+        if !after.contains(things[i]) { n.add(things[i], values[i].value) }
+    }
+    for c in changes { n.add(c.thing, c.after) }
+    n
+}
+
+fn Named.add(mut n: Named, thing: Thing, name: str) {
+    if name == "" { return }
+    match thing {
+        .Name { at } => {
+            if n.global.contains_str(name) { n.twice = .Some(name.clone()) }
+            n.global.insert(name.clone(), at)
+        }
+        .Local { of, key } => {
+            if !n.local.contains_str(name) { n.local.insert(name.clone(), Vec.new()) }
+            let list: Vec<(core.Addr, u64)> = match n.local.get_view_str(name) { .Some(v) => v.to_owned(), .None => [] }
+            list.push((of, key))
+            n.local.insert(name.clone(), list)
+        }
+        .Comment { .. } => {}
+    }
+}
+
+/// The variables of one function as its C has them: key and the engine's name.
+pub struct Variables { of: core.Addr, known: Vec<(u64, str)> }
+
+fn variables(list: Vec<Variables>, of: core.Addr) -> Option<u64> {
+    for i in 0..list.len() { if list[i].of == of { return .Some(i) } }
+    .None
+}
+
+fn check_local(x: Index, n: Named, of: core.Addr, key: u64, name: str, list: Vec<Variables>) -> Option<str> {
+    if x.find(of) is .None { return .Some("no function starts at ${where_(of)}") }
+    let have = variables(list, of)
+    if have is .Some(i) {
+        let found = false
+        for v in list[i].known {
+            if v.0 == key { found = true } else if v.1 == name && name != "" {
+                return .Some("$name is already a variable of this function")
+            }
+        }
+        if !found && name != "" { return .Some("this function has no such variable") }
+    }
+    if name == "" { return .None }
+    if bad_name(name, "") is .Some(why) { return .Some(why) }
+    if n.global.contains_str(name) || x.file_names.contains_str(name) {
+        return .Some("$name is already the name of a function or of data")
+    }
+    if n.local.get_view_str(name) is .Some(uses) {
+        for u in uses.to_owned() {
+            if u.0 == of && u.1 != key { return .Some("$name is already a variable of this function") }
+        }
+    }
+    .None
+}
+
+fn check_global(x: Index, n: Named, at: core.Addr, name: str) -> Option<str> {
+    if name == "" { return .None }
+    let original: str = match x.find(at) { .Some(i) => x.functions[i].name.clone(), .None => global_name(x, at) }
+    if bad_name(name, original) is .Some(why) { return .Some(why) }
+    if x.file_names.get_view_str(name) is .Some(other) && other.to_owned() != at {
+        return .Some("$name is already the name of what is at ${where_(other.to_owned())}")
+    }
+    if n.global.get_view_str(name) is .Some(other) && other.to_owned() != at {
+        return .Some("$name is already the name of what is at ${where_(other.to_owned())}")
+    }
+    if n.local.contains_str(name) { return .Some("$name is already the name of a variable") }
+    .None
+}
+
+fn global_name(x: Index, at: core.Addr) -> str {
+    for g in x.globals { if g.0 == at { return g.1.clone() } }
+    ""
+}
+
+/// Why a group of changes cannot be accepted, if it cannot. It is judged by what would hold after all of it, so that
+/// two names can be exchanged in one group.
+pub fn refuse(x: Index, f: Facts, changes: Vec<Change>, list: Vec<Variables>) -> Option<str> {
+    let n = named(f, changes)
+    if n.twice is .Some(name) { return .Some("$name would be the name of two things") }
+    for c in changes {
+        let why: Option<str> = match c.thing {
+            .Name { at } => {
+                if at.space != core.MEMORY { .Some("this address cannot be named") } else { check_global(x, n, at, c.after) }
+            }
+            .Local { of, key } => check_local(x, n, of, key, c.after, list),
+            .Comment { at } => {
+                if at.space != core.MEMORY { .Some("this address cannot have a comment") } else { bad_comment(c.after) }
+            }
+        }
+        if why is .Some(w) { return .Some(w.clone()) }
+    }
+    .None
+}

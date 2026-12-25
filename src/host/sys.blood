@@ -1,0 +1,76 @@
+/// The system calls of the host beyond those of proto: the disk thread (disk.c) and worker processes (proc.c).
+namespace host
+
+pub extern service Os {
+    fn disk_start() -> i32 = "hx_disk_start"
+    fn spawner_start() -> i32 = "hx_spawner_start"
+    fn spawn(id: u64, args: [u8], program: i32) -> i32 = "hx_spawn"
+    fn wait(pid: i64) -> i64 = "hx_wait"
+    fn kill(pid: i64) = "hx_kill"
+    fn cpu_ms(pid: i64) -> u64 = "hx_cpu_ms"
+    fn worker_setup(memory_mb: u32) -> i32 = "hx_worker_setup"
+    fn user_dir(kind: u32, mut out: [u8]) -> i64 = "hx_user_dir"
+    fn cores() -> u32 = "hx_cores"
+    fn self_hash(mut out: [u8]) -> i32 = "hx_self_hash"
+}
+
+pub fn user_dir(kind: u32) -> Option<str> needs { Os } {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = Os.user_dir(kind, mut buf.slice_mut(0, 4096))
+    if n <= 0 || n > 4096 { return .None }
+    text_of(buf.view_of()[0..n.to_u64()])
+}
+
+/// Which build of Syringe this is, or nothing: results derived by another build are never used.
+pub fn build_id() -> Option<str> needs { Os } {
+    let digest: Vec<u8> = Vec.filled(32, 0u8)
+    if Os.self_hash(mut digest.slice_mut(0, 32)) != 0 { return .None }
+    .Some(hex_of(digest.view_of()))
+}
+
+pub fn hex_of(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes { out.push_hex(b.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn text_of(bytes: [u8]) -> Option<str> {
+    try {
+        Option.Some(std.text.from_utf8_slice(bytes)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+pub fn hex(x: u64, width: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(x, width, .Lower)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// FNV-1a, 64 bits, of some bytes: it finds damage in what is stored.
+@overflow(wrap)
+pub fn checksum(seed: u64, bytes: [u8]) -> u64 {
+    let h: u64 = seed ^ 14695981039346656037
+    for b in bytes { h = (h ^ b.to_u64()) * 1099511628211 }
+    h
+}
+
+pub fn packed<T: bind.Pack>(value: T) -> Vec<u8> {
+    let out: Vec<u8> = []
+    bind.Pack.pack(value, mut out.items)
+    out
+}
+
+/// The value these bytes hold, or nothing if they are not exactly one.
+pub fn unpacked<T: bind.Pack>(body: [u8]) -> Option<T> {
+    try {
+        let r = bind.reader_with_limit(body, proto.LONGEST.to_u64())?
+        let v: T = bind.Pack.unpack(body, mut r)?
+        bind.finished(body, r)?
+        Option.Some(move v)
+    } catch {
+        std.Malformed { .. } => Option.None,
+        bind.TooLarge { .. } => Option.None,
+    }
+}

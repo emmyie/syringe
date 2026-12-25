@@ -1,0 +1,192 @@
+/// Derived results kept between runs, in a file in the user's cache folder that may be deleted at any time. A file
+/// belongs to one program (its name is the program's hash) and one build of Syringe (its hash); an entry is used only if
+/// what it relied on is what would be told to the engine now. Anything wrong with the file makes it start anew.
+namespace host
+
+pub const KIND_SUMMARY: u8 = 1
+pub const KIND_CODE: u8 = 2
+
+const C_OPEN: u64 = 1
+const C_SCHEMA: u64 = 2
+const C_ENGINE: u64 = 3
+const C_ROWS: u64 = 4
+const C_WRITE: u64 = 5
+const C_REMOVE: u64 = 6
+const C_RESET: u64 = 7
+const MOST_PENDING: u64 = 67108864
+
+@derive(Copy, Eq, Hash)
+pub struct CacheKey { at: core.Addr, kind: u8 }
+
+pub struct Entry { known: Vec<u8>, value: Vec<u8> }
+
+pub struct Cache {
+    disk: Disk
+    path: str
+    engine: str
+    on: bool
+    /// Loading is over, well or not.
+    loaded: bool
+    /// The file has been thrown away once already.
+    retried: bool
+    entries: Map<CacheKey, Entry>
+    pending: Payload
+}
+
+pub fn Cache.off() -> Cache {
+    Cache {
+        disk: Disk { fd: -1, out: std.bytes.Bytes.new(), sent: 0, inbuf: std.bytes.Bytes.new(), tags: [], broken: true },
+        path: "", engine: "", on: false, loaded: true, retried: false, entries: Map.new(), pending: Payload.new(),
+    }
+}
+
+pub fn Cache.open(path: str, engine: str) -> Cache needs { Os } {
+    let c = Cache.off()
+    c.disk = Disk.start()
+    if c.disk.broken { return c }
+    c.path = path.clone()
+    c.engine = engine.clone()
+    c.on = true
+    c.loaded = false
+    c.start()
+    c
+}
+
+fn Cache.start(mut c: Cache) {
+    let at = Payload.new()
+    at.byte(OPEN_CREATE | OPEN_RELAXED)
+    at.path(c.path)
+    c.disk.send(C_OPEN, OP_OPEN, at)
+}
+
+/// Delete the file and begin again, once; after that do without.
+fn Cache.renew(mut c: Cache) {
+    c.entries = Map.new()
+    c.pending = Payload.new()
+    if c.retried {
+        c.on = false
+        c.loaded = true
+        return
+    }
+    c.retried = true
+    let at = Payload.new()
+    at.path(c.path)
+    c.disk.send(C_REMOVE, OP_REMOVE, at)
+}
+
+fn Cache.run(mut c: Cache, tag: u64, op: u8, sql: str) {
+    let q = Payload.new()
+    q.statement(sql, 0u16)
+    c.disk.send(tag, op, q)
+}
+
+pub fn Cache.step(mut c: Cache, reply: DiskReply) {
+    if !c.on { return }
+    let tag = reply.tag
+    if reply.code != 0 {
+        // Another host has it open: two copies of one program. It is theirs.
+        if reply.code & 255 == 5 {
+            c.on = false
+            c.loaded = true
+            return
+        }
+        // Writing may fail for want of room: that is no reason to lose what is there.
+        if tag == C_WRITE { c.on = false } else if tag == C_REMOVE {
+            c.on = false
+            c.loaded = true
+        } else {
+            c.renew()
+        }
+        return
+    }
+    if tag == C_REMOVE {
+        c.start()
+    } else if tag == C_OPEN {
+        let schema = Payload.new()
+        schema.statement("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value BLOB NOT NULL)", 0u16)
+        schema.statement("CREATE TABLE IF NOT EXISTS results(at BLOB NOT NULL, kind INTEGER NOT NULL, known BLOB NOT NULL, value BLOB NOT NULL, sum INTEGER NOT NULL, PRIMARY KEY(at, kind))", 0u16)
+        c.disk.send(C_SCHEMA, OP_RUN, schema)
+    } else if tag == C_SCHEMA {
+        c.run(C_ENGINE, OP_QUERY, "SELECT value FROM meta WHERE key = 'engine'")
+    } else if tag == C_ENGINE {
+        let rows = Rows.new(reply.body.clone())
+        if rows.count == 1 && rows.text() == c.engine {
+            c.run(C_ROWS, OP_QUERY, "SELECT at, kind, known, value, sum FROM results LIMIT 2000000")
+        } else {
+            let reset = Payload.new()
+            reset.statement("DELETE FROM results", 0u16)
+            reset.statement("INSERT OR REPLACE INTO meta VALUES('engine', ?)", 1u16)
+            reset.text(c.engine)
+            c.disk.send(C_RESET, OP_RUN, reset)
+        }
+    } else if tag == C_RESET {
+        c.loaded = true
+    } else if tag == C_ROWS {
+        c.take_rows(reply.body.clone())
+    }
+}
+
+fn entry_sum(at: [u8], kind: u64, known: [u8], value: [u8]) -> u64 {
+    checksum(checksum(checksum(kind, at), known), value)
+}
+
+fn Cache.take_rows(mut c: Cache, move body: Vec<u8>) {
+    let rows = Rows.new(move body)
+    for _i in 0..rows.count {
+        let at = rows.bytes()
+        let kind = rows.int()
+        let known = rows.bytes()
+        let value = rows.bytes()
+        let sum = rows.int()
+        let addr: Option<core.Addr> = unpacked(at.view_of())
+        if rows.bad {
+            c.renew()
+            return
+        }
+        // A damaged row is left out and written again later.
+        if addr is .Some(a) && sum == entry_sum(at.view_of(), kind, known.view_of(), value.view_of()) {
+            c.entries.insert(CacheKey { at: a, kind: kind.to_u8() }, Entry { known, value })
+        }
+    }
+    c.loaded = true
+}
+
+/// The stored result for this function, if it was made from exactly what is known now.
+pub fn Cache.get(c: Cache, at: core.Addr, kind: u8, known: [u8]) -> Option<Vec<u8>> {
+    match c.entries.get_view(CacheKey { at, kind }) {
+        .Some(e) => {
+            let same: [u8] = e.known.view_of()
+            if same.eq(known) { .Some(e.value.clone()) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+/// What the function's C was last made from, whatever is known now: for finding what a rename of a variable is about.
+pub fn Cache.last(c: Cache, at: core.Addr, kind: u8) -> Option<Vec<u8>> {
+    match c.entries.get_view(CacheKey { at, kind }) {
+        .Some(e) => .Some(e.value.clone()),
+        .None => .None,
+    }
+}
+
+pub fn Cache.put(mut c: Cache, at: core.Addr, kind: u8, move known: Vec<u8>, move value: Vec<u8>) {
+    if c.on && c.pending.bytes.len() < MOST_PENDING {
+        let key = packed(at)
+        c.pending.statement("INSERT OR REPLACE INTO results VALUES(?, ?, ?, ?, ?)", 5u16)
+        c.pending.blob(key.view_of())
+        c.pending.int(kind.to_u64())
+        c.pending.blob(known.view_of())
+        c.pending.blob(value.view_of())
+        c.pending.int(entry_sum(key.view_of(), kind.to_u64(), known.view_of(), value.view_of()))
+    }
+    c.entries.insert(CacheKey { at, kind }, Entry { known: move known, value: move value })
+}
+
+pub fn Cache.flush(mut c: Cache) {
+    if !c.on || !c.loaded || c.disk.busy() || c.pending.bytes.len() == 0 { return }
+    let batch = std.mem.replace(mut c.pending, Payload.new())
+    c.disk.send(C_WRITE, OP_RUN, batch)
+}
+
+pub fn Cache.settled(c: Cache) -> bool { !c.on || (c.pending.bytes.len() == 0 && !c.disk.busy()) }

@@ -1,0 +1,54 @@
+/// The host with a made-up engine, for tests of the host and of its clients.
+///
+///   standin [--workers N] [--idle SECONDS] [--memory MB] [--job-seconds N] [--hard-seconds N] host PROGRAM
+///   standin fake ... host PROGRAM      a fake host with no files and no workers (fake.blood)
+///   standin probe PROGRAM              try proto.Client against the fake
+///   standin start PROGRAM              let proto.Client start a host, and ask it how many functions there are
+///
+/// PROGRAM is a text file that describes a program (engine.blood).
+namespace standin
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let args = std.os.args()
+    provide { proto.Sys, host.Os } {
+        if args.len() > 0 && args[0] == "worker" { return worker(args) }
+        if args.len() > 0 && args[0] == "fake" { return fake(args) }
+        if args.len() == 2 && args[0] == "probe" { return probe(args[1]) }
+        if args.len() == 2 && args[0] == "start" { return start(args[1]) }
+        let Some(path) = program_argument(args) else {
+            std.sys.Stdio.eprintln("usage: standin [options] host PROGRAM")
+            return 2
+        }
+        let config = host.Config.new(path)
+        config.apply(args)
+        host.serve(move config)
+    }
+}
+
+/// What follows "host".
+fn program_argument(args: Vec<str>) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == "host" && i + 1 < args.len() { return .Some(args[i + 1].clone()) }
+    }
+    .None
+}
+
+/// As a client of the real host does it: connect, starting the host if nobody answers.
+fn start(program: str) -> u8 needs { proto.Sys, std.sys.Stdio } {
+    let launch: Vec<str> = ["/proc/self/exe", "--idle", "1"]
+    let c = proto.Client.start(program, .Script, launch)
+    let asked = c.ask(.Status)
+    let until = proto.Sys.now_ms() + 20000
+    while proto.Sys.now_ms() < until {
+        for m in c.wait(1000) {
+            if m is .Reply { id, answer } && id == asked && answer is .Status { status } {
+                say("functions ${status.functions}\n")
+                c.stop()
+                return 0
+            }
+        }
+        if c.state() is .Closed { .. } { break }
+    }
+    c.stop()
+    1
+}

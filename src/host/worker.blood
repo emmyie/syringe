@@ -1,0 +1,89 @@
+/// The other side of a worker process: jobs come in one at a time, and each gets a result, until the host closes the
+/// socket. The process has a memory limit before it reads anything, and ends when the host does.
+///
+///     let w = host.Desk.start(args)
+///     while w.next() is .Some(job) { w.reply(answer(job)) }
+///     w.status()
+///
+/// A job is a Load (read the file at this path; answered with Loaded, or Failed with words for the user), then any
+/// number of Summarise, Decompile and Lines, one at a time.
+///
+/// Whoever answers must not trap on a hostile program: it refuses instead. If it traps all the same, the host starts
+/// another worker and leaves the function alone.
+namespace host
+
+pub struct Desk {
+    conn: proto.Conn
+    greeted: bool
+    /// What the process ends with.
+    code: u8
+}
+
+/// The socket a worker is given.
+const HOST_FD: i32 = 3
+
+/// args are those of the command line; "--memory MEGABYTES" limits what may be allocated.
+pub fn Desk.start(args: Vec<str>) -> Desk needs { Os, proto.Sys } {
+    proto.Sys.ignore_signals()
+    let memory = std.num.clamp(number_after(args, "--memory") ?? 2048, 64, 1048576)
+    if Os.worker_setup(memory.to_u32()) != 0 {
+        return Desk { conn: proto.Conn.new(-1, 0), greeted: false, code: 1 }
+    }
+    let w = Desk { conn: proto.Conn.new(HOST_FD, proto.LONGEST.to_u64()), greeted: false, code: 0 }
+    let _ = w.conn.send(proto.Hello { version: proto.VERSION, who: .Engine })
+    w.send_all()
+    w
+}
+
+/// Send all that is queued, waiting as long as it takes.
+fn Desk.send_all(mut w: Desk) needs { proto.Sys } {
+    while !w.conn.closed && w.conn.pending() > 0 {
+        w.conn.flush()
+        if w.conn.pending() > 0 { wait_for(w.conn.fd, 2u32) }
+    }
+}
+
+fn wait_for(fd: i32, what: u32) needs { proto.Sys } {
+    let fds: Vec<i32> = [fd]
+    let want: Vec<u32> = [what]
+    let got: Vec<u32> = [0u32]
+    let _ = proto.Sys.poll(fds.view_of(), want.view_of(), mut got.slice_mut(0, 1), -1)
+}
+
+/// The next job, waited for as long as it takes. None: there will be no more.
+pub fn Desk.next(mut w: Desk) -> Option<proto.Job> needs { proto.Sys } {
+    if w.code != 0 { return .None }
+    loop {
+        if !w.greeted {
+            let hello: proto.Take<proto.Hello> = w.conn.take()
+            match hello {
+                .Got(h) => {
+                    if h.version != proto.VERSION { w.code = 1; return .None }
+                    w.greeted = true
+                    continue
+                }
+                .Bad(_) => { w.code = 1; return .None }
+                .More => {}
+            }
+        } else {
+            let next: proto.Take<proto.Job> = w.conn.take()
+            match move next {
+                .Got(job) => return .Some(move job),
+                .Bad(_) => { w.code = 1; return .None }
+                .More => {}
+            }
+        }
+        if w.conn.closed { return .None }
+        wait_for(w.conn.fd, 1u32)
+        w.conn.fill(proto.LONGEST.to_u64())
+    }
+}
+
+pub fn Desk.reply(mut w: Desk, result: proto.Result) needs { proto.Sys } {
+    if !w.conn.send(result) {
+        let _ = w.conn.send(proto.Result.Failed { why: "the result is too large to send" })
+    }
+    w.send_all()
+}
+
+pub fn Desk.status(w: Desk) -> u8 { w.code }

@@ -1,0 +1,118 @@
+/// Changes by users and tools. They all go the same way: judged, applied in memory, written down, told to everyone.
+namespace host
+
+/// Beyond this many functions a change is not listed function by function.
+const MOST_CHANGED: u64 = 1000
+
+/// Why nothing may be changed now, if nothing may.
+fn Host.sealed(h: Host) -> Option<str> {
+    if h.project.readonly { return .Some("the project file cannot be written, so nothing can be changed") }
+    if h.project.save_error != "" {
+        return .Some("nothing more can be changed until the earlier changes are saved: ${h.project.save_error}")
+    }
+    .None
+}
+
+/// The variables that the functions of these changes have, as far as their C has been made.
+fn Host.variables(h: Host, changes: Vec<Change>) -> Vec<Variables> {
+    let out: Vec<Variables> = []
+    let seen: Set<u64> = Set.new()
+    for c in changes {
+        let Thing.Local { of, .. } = c.thing else { continue }
+        if !seen.insert(of.offset) { continue }
+        if h.stored_code(of) is .Some(code) { out.push(variables_of(of, code.clone())) }
+    }
+    out
+}
+
+/// The latest C of a function, if any has been made.
+pub fn Host.stored_code(h: Host, at: core.Addr) -> Option<core.Code> {
+    let Some(bytes) = h.cache.last(at, KIND_CODE) else { return .None }
+    let outcome: Option<core.Outcome> = unpacked(bytes.view_of())
+    match move outcome {
+        .Some(o) if outcome_fits(o) => match o { .Code { code } => .Some(code.clone()), .Refused { .. } => .None },
+        _ => .None,
+    }
+}
+
+fn Host.refused(mut h: Host, serial: u64, id: u64, r: Refusal) {
+    match r {
+        .Outdated { version } => h.reply(serial, id, .Outdated { version })
+        .Failed { why } => h.failed(serial, id, why)
+    }
+}
+
+pub fn Host.edit(mut h: Host, serial: u64, id: u64, move edits: Vec<proto.Edit>, seen: u64, who: proto.Author) {
+    if h.sealed() is .Some(why) {
+        h.failed(serial, id, why)
+        return
+    }
+    match h.facts.plan(edits, seen) {
+        .Err(r) => h.refused(serial, id, r.clone())
+        .Ok(changes) => {
+            let list = h.variables(changes)
+            if refuse(h.index, h.facts, changes, list) is .Some(why) {
+                h.failed(serial, id, why)
+                return
+            }
+            let altered = h.facts.apply(move edits, changes.clone(), who)
+            h.accepted(serial, id, altered)
+        }
+    }
+}
+
+pub fn Host.turn(mut h: Host, serial: u64, id: u64, group: Option<u64>, who: proto.Author, undo: bool) {
+    if h.sealed() is .Some(why) {
+        h.failed(serial, id, why)
+        return
+    }
+    // Taking a name back must not give two things one name either.
+    let changes = h.facts.preview(group, who, undo)
+    let list = h.variables(changes)
+    let clash = refuse(h.index, h.facts, changes, list)
+    if clash is .Some(why) {
+        h.failed(serial, id, why)
+        return
+    }
+    match h.facts.turn(group, who, undo) {
+        .Err(r) => h.refused(serial, id, r.clone())
+        .Ok(altered) => h.accepted(serial, id, altered.clone())
+    }
+}
+
+fn Host.accepted(mut h: Host, serial: u64, id: u64, altered: Altered) {
+    h.project.record(h.facts, altered)
+    if h.peer(serial) is .Some(i) { h.peers[i].version = altered.version }
+    h.reply(serial, id, .Accepted { group: altered.group, version: altered.version })
+    let (functions, everything) = h.changed(altered.things)
+    h.broadcast(.Changed { version: altered.version, functions: functions.clone(), everything }, false)
+}
+
+/// The functions that look different after these things have changed.
+fn Host.changed(h: Host, things: Vec<Thing>) -> (Vec<core.Addr>, bool) {
+    let found: Set<u64> = Set.new()
+    for thing in things {
+        match thing {
+            .Name { at } => {
+                if h.index.find(at) is .Some(f) {
+                    let _ = found.insert(f)
+                    for c in h.index.callers[f] { let _ = found.insert(c) }
+                } else if h.index.holding(at) is .Some(f) {
+                    let _ = found.insert(f)
+                }
+                let i = h.index.first_use(at)
+                while i < h.index.uses.len() && h.index.uses[i].0 == at && found.len() <= MOST_CHANGED {
+                    if h.index.uses[i].1.function is .Some(a) && h.index.find(a) is .Some(f) { let _ = found.insert(f) }
+                    i += 1
+                }
+            }
+            .Local { of, .. } => if h.index.find(of) is .Some(f) { let _ = found.insert(f) }
+            .Comment { at } => if h.index.holding(at) is .Some(f) { let _ = found.insert(f) }
+        }
+        if found.len() > MOST_CHANGED { return ([], true) }
+    }
+    let list: Vec<u64> = []
+    for f in found.items_view() { list.push(f) }
+    list.sort_unstable()
+    ([h.index.functions[f].at for f in list], false)
+}

@@ -1,11 +1,11 @@
-/// A stand-in for the project host: the same socket and messages over a made-up program, for those who build a
-/// client before the host is there.
+/// A fake of the project host: the same socket and messages over a made-up program, all in one process, with no
+/// files. For those who build a client and want it to misbehave on demand.
 ///
-///   proto [--functions N] [--delay-ms N] [--die-after N] [--event-ms N] [--idle SECONDS] host PROGRAM
+///   standin fake [--functions N] [--delay-ms N] [--die-after N] [--event-ms N] [--idle SECONDS] host PROGRAM
 ///
 /// PROGRAM is any file that exists. --delay-ms holds every answer back, --die-after ends the process without a word
 /// after that many questions, --event-ms sends Progress and Changed events to those who watch.
-namespace proto.standin
+namespace standin
 
 @derive(Copy)
 struct Options { functions: u64, delay_ms: u64, die_after: u64, event_ms: u64, idle_ms: u64 }
@@ -50,8 +50,7 @@ fn program(args: Vec<str>) -> str {
     ""
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    let args = std.os.args()
+pub fn fake(args: Vec<str>) -> u8 needs { std.sys.Stdio, proto.Sys } {
     let options = Options {
         functions: std.num.clamp(number(args, "--functions", 3000), 20, 200000),
         delay_ms: number(args, "--delay-ms", 0),
@@ -59,21 +58,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         event_ms: number(args, "--event-ms", 0),
         idle_ms: number(args, "--idle", 60) * 1000,
     }
-    let asked = program(args)
-    provide { proto.Sys } {
-        proto.Sys.ignore_signals()
-        if args.len() == 2 && args[0] == "probe" { return probe(args[1]) }
-        let Some(path) = proto.canonical(asked) else {
-            std.sys.Stdio.eprintln("usage: proto [options] host PROGRAM (a file that exists)")
-            return 2
-        }
-        match proto.listen(path) {
-            .Ready(listener) => serve(move listener, options, path),
-            .Taken => 0,
-            .Failed(why) => {
-                std.sys.Stdio.eprintln(why)
-                1
-            }
+    proto.Sys.ignore_signals()
+    let Some(path) = proto.canonical(program(args)) else {
+        std.sys.Stdio.eprintln("usage: standin fake [options] host PROGRAM (a file that exists)")
+        return 2
+    }
+    match proto.listen(path) {
+        .Ready(listener) => serve(move listener, options, path),
+        .Taken => 0,
+        .Failed(why) => {
+            std.sys.Stdio.eprintln(why)
+            1
         }
     }
 }

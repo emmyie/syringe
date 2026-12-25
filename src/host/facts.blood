@@ -1,0 +1,249 @@
+/// What the user and tools have said about the program (names and comments), and the log of the groups of edits that
+/// said it. Everything here is in memory; store.blood writes it down.
+///
+/// A thing (a name, a comment) has a value, the group that gave it, and the version at which it last changed. A group
+/// is a list of edits that happen together or not at all, and keeps what each thing was before it. A group can be
+/// undone only while it is still the one that gave every thing it touched, and redone only while those things are
+/// still as it found them. So the value of a thing is always that of the latest group, not undone, that touched it.
+namespace host
+
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+pub enum Thing {
+    Name { at: core.Addr }
+    Local { of: core.Addr, key: u64 }
+    Comment { at: core.Addr }
+}
+
+/// value is empty for "no name" or "no comment"; setter is 0 if no group gave it.
+@derive(Eq, Show, bind.Pack)
+pub struct Fact { value: str, setter: u64, changed: u64 }
+
+@derive(Eq, Show, bind.Pack)
+pub struct Change { thing: Thing, before: str, before_setter: u64, after: str }
+
+@derive(Eq, Show, bind.Pack)
+pub struct GroupRecord {
+    /// The version at which it was made. No two groups ever get the same, also across restarts.
+    number: u64
+    author: proto.Author
+    edits: Vec<proto.Edit>
+    changes: Vec<Change>
+    /// The version at which it was undone, 0 while it is not.
+    undone: u64
+    /// Its author has edited since it was undone: plain redo passes it by.
+    dead: bool
+}
+
+pub struct Facts {
+    /// The version of the latest change.
+    version: u64
+    /// Versions of this run of the host are above base, and those of everything it loaded are at most floor.
+    base: u64
+    floor: u64
+    things: Map<Thing, Fact>
+    groups: Vec<GroupRecord>
+}
+
+/// What a change to the facts altered, so that it can be written and told to clients.
+pub struct Altered {
+    group: u64
+    version: u64
+    things: Vec<Thing>
+    /// Positions in Facts.groups that have to be written again.
+    groups: Vec<u64>
+}
+
+pub enum Refusal {
+    Outdated { version: u64 }
+    Failed { why: str }
+}
+
+pub const MOST_EDITS: u64 = 10000
+pub const MOST_COMMENT: u64 = 4000
+
+pub fn Facts.new() -> Facts { Facts { version: 0, base: 0, floor: 0, things: Map.new(), groups: [] } }
+
+/// Begin a run: epoch counts the runs on this project and is never used twice.
+pub fn Facts.begin(mut f: Facts, floor: u64, epoch: u64) {
+    f.floor = floor
+    f.base = epoch << 32
+    f.version = f.base
+}
+
+pub fn Facts.value(f: Facts, thing: Thing) -> str {
+    match f.things.get_view(thing) { .Some(v) => v.value.clone(), .None => "" }
+}
+
+fn Facts.setter(f: Facts, thing: Thing) -> u64 {
+    match f.things.get_view(thing) { .Some(v) => v.setter, .None => 0 }
+}
+
+/// Whether the thing may have changed since an author who was looking at version seen looked.
+fn Facts.stale(f: Facts, thing: Thing, seen: u64) -> bool {
+    match f.things.get_view(thing) { .Some(v) => v.changed > seen, .None => false }
+}
+
+/// A version that the host never wrote down: its author saw something that was lost.
+fn Facts.lost(f: Facts, seen: u64) -> bool { (seen > f.floor && seen < f.base) || seen > f.version }
+
+pub fn thing_of(e: proto.Edit) -> Option<Thing> {
+    match e {
+        .Rename { what, .. } => match what {
+            .Function { at } | .Global { at } | .Place { at } => .Some(.Name { at }),
+            .Local { of, key } => .Some(.Local { of, key }),
+            .None => .None,
+        },
+        .Comment { at, .. } => .Some(.Comment { at }),
+    }
+}
+
+fn value_of(e: proto.Edit) -> str {
+    match e {
+        .Rename { name, .. } => name.clone(),
+        .Comment { text, .. } => text.clone(),
+    }
+}
+
+/// The changes a group of edits would make, each thing once with what it was before the group and what it is after.
+/// Nothing is altered. check sees every change and may refuse the group.
+pub fn Facts.plan(f: Facts, edits: Vec<proto.Edit>, seen: u64) -> Result<Vec<Change>, Refusal> {
+    if edits.len() == 0 { return .Err(.Failed { why: "there is nothing to change" }) }
+    if edits.len() > MOST_EDITS { return .Err(.Failed { why: "more than $MOST_EDITS edits at once" }) }
+    if f.lost(seen) { return .Err(.Outdated { version: f.version }) }
+    let changes: Vec<Change> = []
+    let index: Map<Thing, u64> = Map.new()
+    for e in edits {
+        let Some(thing) = thing_of(e) else { return .Err(.Failed { why: "this cannot be renamed" }) }
+        if f.stale(thing, seen) { return .Err(.Outdated { version: f.version }) }
+        match index.get_view(thing) {
+            .Some(i) => {
+                let at = i.to_owned()
+                changes[at].after = value_of(e)
+            }
+            .None => {
+                index.insert(thing, changes.len())
+                changes.push(Change { thing, before: f.value(thing), before_setter: f.setter(thing), after: value_of(e) })
+            }
+        }
+    }
+    .Ok(changes)
+}
+
+fn Facts.set(mut f: Facts, thing: Thing, value: str, setter: u64) {
+    f.things.insert(thing, Fact { value: value.clone(), setter, changed: f.version })
+}
+
+/// Make the planned changes as a new group of this author.
+pub fn Facts.apply(mut f: Facts, move edits: Vec<proto.Edit>, move changes: Vec<Change>, author: proto.Author) -> Altered {
+    f.version += 1
+    let number = f.version
+    let things: Vec<Thing> = []
+    for c in changes {
+        f.set(c.thing, c.after, number)
+        things.push(c.thing)
+    }
+    let altered: Vec<u64> = []
+    for i in 0..f.groups.len() {
+        if f.groups[i].author == author && f.groups[i].undone != 0 && !f.groups[i].dead {
+            f.groups[i].dead = true
+            altered.push(i)
+        }
+    }
+    altered.push(f.groups.len())
+    f.groups.push(GroupRecord { number, author, edits: move edits, changes: move changes, undone: 0, dead: false })
+    Altered { group: number, version: number, things, groups: altered }
+}
+
+/// The position of the group with this number. Groups are in the order they were made, so numbers rise.
+pub fn Facts.find(f: Facts, number: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = f.groups.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if f.groups[mid].number < number { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < f.groups.len() && f.groups[lo].number == number { .Some(lo) } else { .None }
+}
+
+/// The group to undo: the one asked for, else the author's latest that is not undone.
+fn Facts.to_undo(f: Facts, number: Option<u64>, author: proto.Author) -> Option<u64> {
+    if number is .Some(n) { return f.find(n) }
+    let i = f.groups.len()
+    while i > 0 {
+        i -= 1
+        if f.groups[i].author == author && f.groups[i].undone == 0 { return .Some(i) }
+    }
+    .None
+}
+
+/// The group to redo: of the author's undone ones, the one undone last.
+fn Facts.to_redo(f: Facts, author: proto.Author) -> Option<u64> {
+    let best: Option<u64> = .None
+    let when: u64 = 0
+    for i in 0..f.groups.len() {
+        if f.groups[i].author == author && f.groups[i].undone > when && !f.groups[i].dead {
+            best = .Some(i)
+            when = f.groups[i].undone
+        }
+    }
+    best
+}
+
+/// Why group i cannot be turned back (undo) or forth (redo) now, if it cannot.
+fn Facts.blocked(f: Facts, i: u64, undo: bool) -> Option<str> {
+    for c in f.groups[i].changes {
+        let now = f.setter(c.thing)
+        let wanted = if undo { f.groups[i].number } else { c.before_setter }
+        if now != wanted {
+            let word = if undo { "undone" } else { "redone" }
+            return .Some("group ${f.groups[i].number} cannot be $word: group $now has changed the same thing since")
+        }
+    }
+    .None
+}
+
+/// What undo or redo would make of the things, so that the names can be judged before it is done.
+pub fn Facts.preview(f: Facts, number: Option<u64>, author: proto.Author, undo: bool) -> Vec<Change> {
+    let found = if undo { f.to_undo(number, author) } else { f.to_redo(author) }
+    let Some(i) = found else { return [] }
+    let out: Vec<Change> = []
+    for c in f.groups[i].changes {
+        let after: str = if undo { c.before.clone() } else { c.after.clone() }
+        out.push(Change { thing: c.thing, before: "", before_setter: 0, after })
+    }
+    out
+}
+
+/// Undo or redo. A group number is only for undo; redo takes the author's last undone group.
+pub fn Facts.turn(mut f: Facts, number: Option<u64>, author: proto.Author, undo: bool) -> Result<Altered, Refusal> {
+    let found = if undo { f.to_undo(number, author) } else { f.to_redo(author) }
+    let Some(i) = found else {
+        let why = if !undo { "there is nothing to redo" } else if number is .Some(_) { "there is no such group" }
+            else { "there is nothing to undo" }
+        return .Err(.Failed { why })
+    }
+    if undo && f.groups[i].undone != 0 { return .Err(.Failed { why: "that group is undone already" }) }
+    if f.blocked(i, undo) is .Some(why) { return .Err(.Failed { why }) }
+    f.version += 1
+    let things: Vec<Thing> = []
+    let changes = f.groups[i].changes.clone()
+    let number = f.groups[i].number
+    for c in changes {
+        if undo { f.set(c.thing, c.before, c.before_setter) } else { f.set(c.thing, c.after, number) }
+        things.push(c.thing)
+    }
+    f.groups[i].undone = if undo { f.version } else { 0 }
+    f.groups[i].dead = false
+    .Ok(Altered { group: number, version: f.version, things, groups: [i] })
+}
+
+pub fn Facts.history(f: Facts, from: u64, count: u64) -> Vec<proto.Group> {
+    let out: Vec<proto.Group> = []
+    let at = from
+    while at < f.groups.len() && out.len() < count {
+        let g = f.groups[at]
+        out.push(proto.Group { number: g.number, author: g.author, edits: g.edits.clone(), undone: g.undone != 0 })
+        at += 1
+    }
+    out
+}
