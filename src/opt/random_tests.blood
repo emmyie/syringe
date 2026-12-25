@@ -82,11 +82,23 @@ test "all rules but the removal keep every fault" {
 
 @timeout(ms: 600000)
 test "each rule alone on random functions" {
+    let idle = ""
     for rule in all_rules() {
         let s = sweep(40_000, 40, 20, Rules.only([rule]), quiet_options(), true)
         let said = verdict(s, 300)
         assert said == ""
+        // These need shapes that random functions do not make: each has tests of its own that see it act.
+        let own = match rule {
+            .Divide | .Abs | .Rotate | .Extension | .ByteSwap | .Negation | .ConstantLoad | .Address
+                | .StackGuard => true
+            _ => false
+        }
+        if !own && s.fired[rule.index()] == 0 {
+            let n = rule.index()
+            idle.push("$n ")
+        }
     }
+    assert idle == ""
 }
 
 @timeout(ms: 600000)
@@ -105,5 +117,34 @@ test "groups of rules on random functions" {
         let said = verdict(s, 1500)
         assert said == ""
         start += 1000
+    }
+}
+
+/// The long run: more than a million runs of simplified functions against the originals, most with every rule
+/// and the rest with faults kept and the removal off.
+@timeout(ms: 1800000)
+test "a million runs of random functions" {
+    let all = sweep(100_000, 6000, 180, Rules.all(), quiet_options(), false)
+    let said = verdict(all, 800_000)
+    assert said == ""
+    let faulting = sweep(200_000, 3000, 120, without(.Dead), core.RandomOptions.default(), false)
+    let kept = verdict(faulting, 200_000)
+    assert kept == ""
+    let total = all.compared + faulting.compared
+    assert total >= 1_000_000
+}
+
+/// Found by the long run: a load whose value nobody reads kept its place, and got a narrowed address.
+test "a load that stays keeps its whole address" {
+    let s = sweep(200_544, 1, 120, without(.Dead), core.RandomOptions.default(), true)
+    let said = verdict(s, 1)
+    assert said == ""
+}
+
+/// Dividing by 0, and the smallest number by -1, stops a program whether or not somebody reads the result.
+test "a division that may fault stays although nobody reads it" {
+    for op in ["divu", "divs", "remu", "rems"] {
+        let text = "func 0x10 ssa\n  signature (dil:8, sil:8) -> al:8\nb0:\n  v0:8 = param 0\n  v1:8 = param 1\n  v2:8 = $op v0 v1\n  return v0\n"
+        let _ = checked_with(text, Rules.all(), test_image(false), 65536)
     }
 }

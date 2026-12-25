@@ -1,0 +1,50 @@
+/// A function far longer than most: simplification settles within its budget. The time it takes is printed.
+namespace opt
+
+/// About 100,000 operations: a chain of blocks, each with arithmetic on the last results, loads, stores and a way
+/// out.
+priv fn long_function(blocks: u64) -> str {
+    let text = "func 0x10 ssa\n  signature (rdi:64, rsi:64) -> rax:64\n  slot -64 64\nb0:\n  v0:64 = param 0\n  v1:64 = param 1\n  v2:64 = frame -64\n  v3:64 = global 0x601000\n  jump b1\n"
+    let a = "v0"
+    let b = "v1"
+    let next: u64 = 4
+    for i in 0..blocks {
+        let block = 1 + 2 * i
+        let before = if i == 0 { 0 } else { block - 2 }
+        text.push("b$block: preds b$before\n")
+        for k in 0..10u64 {
+            let n = next
+            text.push("  v$n:64 = const ${8 * (k % 4) + 1}\n  v${n + 1}:64 = add $a v$n\n  v${n + 2}:64 = xor v${n + 1} $b\n  v${n + 3}:64 = and v${n + 2} $a\n")
+            text.push("  v${n + 4}:64 = load v3\n  store v2 v${n + 3}\n  v${n + 5}:64 = load v2\n  v${n + 6}:64 = add v${n + 4} v${n + 5}\n")
+            a = "v${n + 3}"
+            b = "v${n + 6}"
+            next = n + 7
+        }
+        text.push("  v$next:1 = lessu $a $b\n")
+        let on = block + 2
+        let out = block + 1
+        text.push("  branch v$next b$on b$out\n")
+        next += 1
+        text.push("b$out: preds b$block\n  return $b\n")
+    }
+    text.push("b${1 + 2 * blocks}: preds b${2 * blocks - 1}\n  return $a\n")
+    text
+}
+
+@timeout(ms: 600000)
+test "a function of 100,000 operations" {
+    let text = long_function(1210)
+    let f = parsed(text)
+    let count = f.ops.len()
+    let start = std.perf.now_ns()
+    let report = simplify_report(test_image(false), mut f, Rules.all(), false)
+    let took = (std.perf.now_ns() - start) / 1_000_000
+    dbg("operations $count, rounds ${report.rounds}, steps ${report.steps}, milliseconds $took")
+    let stopped = match report.stopped {
+        .Some(why) => why
+        .None => ""
+    }
+    assert stopped == ""
+    assert count >= 100_000
+    assert problems_of(f) == ""
+}

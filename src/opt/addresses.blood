@@ -22,8 +22,35 @@ enum Evidence {
     Accessed
     /// A text that C could have written starts there.
     Text
+    /// It is handed to a function of the C library where that takes a pointer.
+    Handed
     /// Only that it lies among the data.
     Weak
+}
+
+/// Whether argument k of the call is one that the C library declares as a pointer.
+priv fn pointer_argument(im: core.Image, f: core.Func, user: core.OpId, k: u64) -> bool {
+    let .Call { index } = f.ops[user.index()].kind else { return false }
+    let .Import { index: import } = f.calls[index.to_u64()].to else { return false }
+    if import.to_u64() >= im.imports.len() { return false }
+    let Some(declared) = core.library(im.imports[import.to_u64()].name) else { return false }
+    k < declared.params.len() && std.text.contains(declared.params[k], "*")
+}
+
+/// Whether the value, itself or after phis and selects, is handed to such an argument.
+priv fn handed_as_pointer(im: core.Image, f: core.Func, uses: Vec<Vec<Use>>, v: core.OpId) -> bool {
+    let todo: Vec<core.OpId> = [v]
+    let looked: u64 = 0
+    while todo.try_pop() is .Some(x) {
+        looked += 1
+        if looked > 16 { return false }
+        for u in uses[x.index()] {
+            if pointer_argument(im, f, u.user, u.k) { return true }
+            let kind = f.ops[u.user.index()].kind
+            if kind is .Phi || (kind is .Select && u.k > 0) { todo.push(u.user) }
+        }
+    }
+    false
 }
 
 /// The linker's own tables, which no program has the address of as a constant.
@@ -108,6 +135,17 @@ fn symbol_around(im: core.Image, order: Vec<u32>, v: u64, labels: bool) -> Optio
     found
 }
 
+/// The first symbol with a size that begins behind v.
+fn symbol_after(im: core.Image, order: Vec<u32>, v: u64) -> Option<u64> {
+    let n = symbols_up_to(im, order, core.Addr.at(v))
+    for k in n..std.num.min(n + MOST_NESTED, im.symbols.len()) {
+        let i = nth(order, k)
+        if im.symbols[i].at.space != core.MEMORY { break }
+        if im.symbols[i].size > 0 { return .Some(i) }
+    }
+    .None
+}
+
 priv fn starts_function(im: core.Image, order: Vec<u32>, v: u64) -> bool {
     let at = core.Addr.at(v)
     if holds_sorted(im.listed_starts, at) || (im.entry is .Some(e) && e == at) { return true }
@@ -131,7 +169,7 @@ const MOST_TEXT: u64 = 16384
 /// ends. Compilers let a text that another one ends with share its bytes, so it may start in the middle of one;
 /// an empty one is the 0 behind a text.
 @overflow(wrap)
-priv fn text_starts(im: core.Image, v: u64) -> bool {
+fn text_starts(im: core.Image, v: u64) -> bool {
     let Some(n) = im.segment_of(core.Addr.at(v)) else { return false }
     if im.segments[n].access.write { return false }
     for i in 0..MOST_TEXT {
@@ -439,6 +477,7 @@ priv fn name_places(im: core.Image, order: Vec<u32>, places: core.Places, mut f:
         if !inside && !code && !used && !(compared && among_data(im, v, true)) { continue }
         looked += 1
         let known: Evidence = if looked <= MOST_NUMBERS { evidence(im, order, accessed, places, v) } else { .Weak }
+        if known == .Weak && inside && looked <= MOST_NUMBERS && handed_as_pointer(im, f, uses, c) { known = .Handed }
         let global: Option<core.OpId> = .None
         for u in uses[c.index()] {
             // Behind the end of a section it is an address only to be compared with.
