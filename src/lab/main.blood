@@ -1,0 +1,71 @@
+namespace lab
+
+// Our side of the instruction check: every case is decoded, lifted into a function of one block and run in the
+// interpreter from the same state as the processor had.
+//
+//     lab CASES RESULTS [FIRST [MODE]]
+//
+// One result for each case from FIRST on, written as soon as it is known, so that the caller can tell which case
+// ended the program if one does. MODE is "show" to write the lifted function of each case as text instead, or the
+// name of a planted fault (see plant.blood).
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let Some(cases) = std.sys.Env.arg(0) else { return usage() }
+    let Some(results) = std.sys.Env.arg(1) else { return usage() }
+    let first = match std.sys.Env.arg(2) { .Some(t) => number(t), .None => 0 }
+    let mode = match std.sys.Env.arg(3) { .Some(t) => t, .None => "" }
+    try {
+        provide { std.Unsafe, x86.Zx, x86.Cpu } { run(cases, results, first, mode)? }
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("lab: $e")
+            1
+        }
+    }
+}
+
+fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: lab CASES RESULTS [FIRST [show|PLANT]]")
+    2
+}
+
+fn number(text: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(text) {
+        if b < 48u8 || b > 57u8 { return n }
+        n = n.wrapping_mul(10).wrapping_add((b - 48u8).to_u64())
+    }
+    n
+}
+
+fn run(cases: str, results: str, first: u64, mode: str) -> ()
+    needs { core.Cpu, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let data = std.sys.Fs.read(cases)?
+    let how: std.sys.OpenHow = if first == 0 { .Truncate } else { .Append }
+    let out: std.os.Fd = std.sys.Fs.open(results, how)?
+    defer std.sys.Fs.close_quiet(move out)
+    let r = std.bytes.Reader.new(data)
+    let lab = Lab.new(mode)
+    let index: u64 = 0
+    loop {
+        let Some(length) = r.u16_le() else { break }
+        let Some(body) = r.take(length.to_u64()) else { break }
+        if index >= first {
+            if mode == "show" {
+                std.sys.Fs.write_all(out, std.bytes.of_str(lab.show(body)))?
+            } else {
+                let record = lab.answer(body).encode()
+                let framed = Vec.with_capacity(record.len() + 4)
+                let size = record.len()
+                for k in 0..4u64 { framed.push(((size >> (8 * k)) & 0xff).to_u8()) }
+                for b in record { framed.push(b) }
+                std.sys.Fs.write_all(out, framed)?
+            }
+        }
+        index += 1
+    }
+    if lab.plant.len() != 0 && mode != "show" { std.sys.Stdio.eprintln("planted ${lab.planted} times") }
+}
