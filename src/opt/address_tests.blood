@@ -402,3 +402,122 @@ test "an index of unknown sign on the border of two objects is said" {
     let out = checked_with(text, Rules.all(), two_objects(true, objects), 100)
     assert naming(out.f, GLOBALS + 16) == 1 && warned(out.f, "may stand for")
 }
+
+/// A loop that walks down the second object, from a place and to a place to which the same index is added.
+priv fn down_from_an_index() -> str {
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = const 7\n  v2:64 = and v0 v1\n  v3:64 = global ${GLOBALS + 32}\n  v4:64 = add v2 v3\n  v5:64 = global ${GLOBALS + 28}\n  v6:64 = add v2 v5\n  v7:64 = const 0\n  v8:64 = const 1\n  v9:64 = const 3\n  jump b1\nb1: preds b0 b1\n  v11:64 = phi v4 v13\n  v12:64 = phi v7 v16\n  v13:64 = sub v11 v8\n  v14:64 = add v11 v9\n  v15:8 = load v14\n  v17:64 = zext v15\n  v16:64 = add v12 v17\n  v18:1 = ne v13 v6\n  branch v18 b1 b2\nb2: preds b1\n  return v16\n"
+}
+
+test "a stop value belongs to the object of the pointer it is compared with, also with an index on both" {
+    let objects: [(u64, u64); 2] = [(GLOBALS, 32), (GLOBALS + 32, 32)]
+    for symbols in [true, false] {
+        let (said, f) = alike_elsewhere(down_from_an_index(), symbols, objects)
+        assert said == ""
+        assert naming(f, ELSEWHERE) == 0
+    }
+}
+
+/// Loads at the start of the second object plus 8 times an index that was put in the frame before a call.
+priv fn from_the_frame(index: view str) -> str {
+    address_function("$index  v1:64 = frame -16\n  store v1 v2\n  v3 = call 0x500030 (rdi:64) [v1] keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  v4:64 = load v1\n  v5:64 = const 8\n  v6:64 = mul v4 v5\n  v7:64 = global ${GLOBALS + 16}\n  v8:64 = add v7 v6\n  v9:64 = load v8\n", "v9").replace("b0:", "  slot -16 8\nb0:")
+}
+
+test "an index from the frame is what this function stores there" {
+    let im = two_objects(true, [(GLOBALS, 16), (GLOBALS + 16, 32)])
+    let masked = checked_with(from_the_frame("  v10:64 = const 1\n  v2:64 = and v0 v10\n"), Rules.all(), im, 50)
+    assert masked.f.warnings.len() == 0
+    let unknown = checked_with(from_the_frame("  v10:64 = const 1\n  v2:64 = sub v0 v10\n"), Rules.all(), im, 50)
+    assert warned(unknown.f, "may stand for")
+}
+
+test "another use of the number settles a border, unless one reaches back" {
+    let im = two_objects(true, [(GLOBALS, 16), (GLOBALS + 16, 32)])
+    let first = "  v1:64 = const 8\n  v2:64 = mul v0 v1\n  v3:64 = global ${GLOBALS + 16}\n  v4:64 = add v3 v2\n  v5:64 = load v4\n"
+    let forward = "  v6:64 = const 1\n  v7:64 = and v0 v6\n  v8:64 = mul v7 v1\n  v9:64 = add v3 v8\n  v10:64 = load v9\n  v11:64 = add v5 v10\n"
+    let settled = checked_with(address_function("$first$forward", "v11"), Rules.all(), im, 50)
+    assert settled.f.warnings.len() == 0
+    let back = "  v12:64 = const 0xfffffffffffffff0\n  v13:64 = add v8 v12\n  v14:64 = add v3 v13\n  v15:64 = load v14\n  v16:64 = add v11 v15\n"
+    let both = checked_with(address_function("$first$forward$back", "v16"), Rules.all(), im, 50)
+    assert warned(both.f, "may stand for")
+}
+
+test "an array of wider elements cannot end inside one" {
+    let text = address_function("  v1:64 = const 8\n  v2:64 = mul v0 v1\n  v3:64 = global ${GLOBALS + 16}\n  v4:64 = add v3 v2\n  v5:64 = load v4\n", "v5")
+    let out = checked_with(text, Rules.all(), two_objects(true, [(GLOBALS + 4, 12), (GLOBALS + 16, 32)]), 50)
+    assert out.f.warnings.len() == 0
+}
+
+test "a number handed to the library where it takes a pointer is an address, and is not doubted" {
+    let im = test_image(false)
+    im.imports.push(core.Import { name: "memcpy", version: "", kind: .Function, slot: .None, stubs: [] })
+    let number = GLOBALS + 24
+    let call = "  v5 = call import 0 (rdi:64, rsi:64, rdx:64) -> rax:64 "
+    let kept = " keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n"
+    let source = checked_with(address_function("  v1:64 = const $number\n$call[v0 v1 v0]$kept", "v0"), Rules.all(), im, 20)
+    assert naming(source.f, number) == 1 && source.f.warnings.len() == 0
+    // The same number as the length is not known to be an address.
+    let length = checked_with(address_function("  v1:64 = const $number\n$call[v0 v0 v1]$kept", "v0"), Rules.all(), im, 20)
+    assert warned(length.f, "is taken for an address")
+}
+
+test "an index that starts above zero leaves a number that nothing speaks against where it is" {
+    let im = test_image(false)
+    // Two bytes on from a number that is as round as the place reached: a table whose first entries are skipped.
+    let skipped = "  v1:64 = const 2\n  v2:64 = and v0 v1\n  v3:64 = add v2 v1\n  v4:64 = global ${GLOBALS + 33}\n  v5:64 = add v4 v3\n  v6:8 = load v5\n  v7:64 = zext v6\n"
+    let kept = checked_with(address_function(skipped, "v7"), Rules.all(), im, 20)
+    assert naming(kept.f, GLOBALS + 33) == 1 && kept.f.warnings.len() == 0
+    // The place reached is rounder than the number: an array may begin there, and that is said.
+    let rounder = checked_with(address_function(std.text.replace(skipped.clone(), "global ${GLOBALS + 33}", "global ${GLOBALS + 38}"), "v7"), Rules.all(), im, 20)
+    assert warned(rounder.f, "may stand for")
+}
+
+test "a comparison with a chosen number is the choice or its opposite" {
+    for yes in [3u64, 5] {
+        for no in [3u64, 5] {
+            for k in [3u64, 5, 7] {
+                for op in ["eq", "ne"] {
+                    let text = "func 0x10 ssa\n  signature (dil:8) -> zf:1\nb0:\n  v0:8 = param 0\n  v1:8 = const 10\n  v2:1 = lessu v0 v1\n  v3:8 = const $yes\n  v4:8 = const $no\n  v5:8 = select v2 v3 v4\n  v6:8 = const $k\n  v7:1 = $op v5 v6\n  return v7\n"
+                    let _ = checked_with(text, Rules.only([.Select]), test_image(false), 256)
+                    let _ = checked_with(text, Rules.all(), test_image(false), 256)
+                }
+            }
+        }
+    }
+}
+
+/// The second argument plus two, times 8, added to a number; the result is what is loaded there.
+priv fn two_back_at(number: u64) -> str {
+    address_function("  v1:64 = const 2\n  v2:64 = add v0 v1\n  v3:64 = const 8\n  v4:64 = mul v2 v3\n  v5:64 = global $number\n  v6:64 = add v5 v4\n  v7:64 = load v6\n", "v7")
+}
+
+test "an object of one element is not what an index goes through" {
+    // The number is the start of an object of 8 bytes; 16 bytes behind it the array begins.
+    let objects: [(u64, u64); 2] = [(GLOBALS, 8), (GLOBALS + 16, 48)]
+    let (said, f) = alike_elsewhere(two_back_at(GLOBALS), true, objects)
+    assert said == ""
+    assert naming(f, ELSEWHERE) == 0 && warned(f, "may stand for")
+    // Where the one behind is out of reach of the index, the number keeps its name.
+    let bounded = "  v1:64 = const 1\n  v2:64 = and v0 v1\n  v3:64 = const 8\n  v4:64 = mul v2 v3\n  v5:64 = global $GLOBALS\n  v6:64 = add v5 v4\n  v7:64 = load v6\n"
+    let out = checked_with(address_function(bounded, "v7"), Rules.all(), two_objects(true, objects), 20)
+    assert naming(out.f, GLOBALS) == 1 && out.f.warnings.len() == 0
+}
+
+test "a small object in front of another is doubted where the index can leave it" {
+    // Two elements, and the next object begins behind them.
+    let small = checked_with(two_back_at(GLOBALS), Rules.all(), two_objects(true, [(GLOBALS, 16), (GLOBALS + 16, 64)]), 20)
+    assert naming(small.f, GLOBALS) == 1 && warned(small.f, "may stand for")
+    // The number lies two elements before the end of an object that goes on far before it.
+    let end = checked_with(two_back_at(GLOBALS + 16), Rules.all(), two_objects(true, [(GLOBALS, 32), (GLOBALS + 32, 64)]), 20)
+    assert naming(end.f, GLOBALS + 16) == 1 && warned(end.f, "may stand for")
+    // A large array with an index that nothing bounds is what it looks like.
+    let large = checked_with(two_back_at(GLOBALS), Rules.all(), two_objects(true, [(GLOBALS, 40), (GLOBALS + 48, 16)]), 20)
+    assert naming(large.f, GLOBALS) == 1 && large.f.warnings.len() == 0
+}
+
+test "an index written as x + x has elements of 2" {
+    let lines = "  v1:64 = const 3\n  v2:64 = and v0 v1\n  v3:64 = global ${GLOBALS + 14}\n  v4:64 = add v3 v2\n  v5:64 = add v4 v2\n  v6:8 = load v5\n  v7:64 = zext v6\n"
+    for text in [lines.clone(), std.text.replace(lines.clone(), "v4:64 = add v3 v2\n  v5:64 = add v4 v2", "v4:64 = add v2 v2\n  v5:64 = add v3 v4")] {
+        let out = checked_with(address_function(text, "v7"), Rules.all(), two_objects(true, [(GLOBALS, 4), (GLOBALS + 16, 32)]), 20)
+        assert naming(out.f, GLOBALS + 16) == 1
+    }
+}
