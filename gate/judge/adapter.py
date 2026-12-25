@@ -106,6 +106,15 @@ def invoke(engine, program, inside_name, addresses, limits, jobs):
     return parse_response(result.stdout, set(addresses))
 
 
+def _writable(text):
+    """A lone surrogate is valid JSON but cannot be written to a file."""
+    try:
+        text.encode("utf-8")
+    except UnicodeError:
+        return False
+    return True
+
+
 def parse_response(data, asked):
     def bad(why):
         return Answer("bad_response", {}, why)
@@ -134,7 +143,7 @@ def parse_response(data, asked):
         status = entry.get("status")
         if status == "refused":
             reason = entry.get("reason")
-            if not isinstance(reason, str) or not reason.strip():
+            if not isinstance(reason, str) or not reason.strip() or not _writable(reason):
                 return bad(f"{entry['address']} is refused without a reason")
             results[address] = {"status": "refused", "reason": reason[:500]}
         elif status == "ok":
@@ -146,6 +155,11 @@ def parse_response(data, asked):
                 return bad(f"{entry['address']}: no usable code")
             if not isinstance(warnings, list) or not all(isinstance(w, str) for w in warnings):
                 return bad(f"{entry['address']}: warnings must be a list of strings")
+            # A blank warning is a mistake in the engine, not a mark: a mark must say something.
+            if not all(any(c.isalnum() for c in w) for w in warnings):
+                return bad(f"{entry['address']}: a warning needs at least one letter or digit")
+            if not all(map(_writable, [code, *warnings])):
+                return bad(f"{entry['address']}: text that cannot be written as UTF-8")
             if not isinstance(refs, dict) or len(refs) > 1000 or not all(
                     IDENTIFIER.match(k) and isinstance(v, str) and ADDRESS.match(v) for k, v in refs.items()):
                 return bad(f"{entry['address']}: refs must map names to addresses")

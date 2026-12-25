@@ -2,6 +2,7 @@
 import copy
 import json
 import pathlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -75,6 +76,20 @@ class Bars(unittest.TestCase):
                       {**entry, "reasons": ["dirty_tree", "bar_changed"]}):
             self.assertIsNone(ledger.failed_before("g", [other], "c", "a", "j"), other)
 
+    def test_a_new_gate_needs_a_decision(self):
+        a, b, c = "a" * 16, "b" * 16, "c" * 16
+        self.assertFalse(ledger.declared("g", a, set(), set()))
+        self.assertTrue(ledger.declared("g", a, {("g", a)}, set()))
+        self.assertFalse(ledger.declared("other", a, {("g", a)}, set()))
+        self.assertFalse(ledger.declared("g", b, {("g", a)}, set()))
+        self.assertTrue(ledger.declared("g", c, {("g", a)}, {("g", a, b), ("g", b, c)}))
+        self.assertFalse(ledger.declared("g", c, set(), {("g", a, b), ("g", b, c)}))
+
+    def test_runs_without_a_result_are_counted(self):
+        started = {"gate": "g", "stage": "started", "run": "1"}
+        failed = {"gate": "g", "stage": "result", "run": "2", "verdict": "fail"}
+        self.assertEqual(ledger.tally("g", [started, {**started, "run": "2"}, failed]), (2, 1, 1))
+
     def test_decision_lines(self):
         with tempfile.TemporaryDirectory() as folder:
             path = pathlib.Path(folder) / "d.md"
@@ -136,7 +151,8 @@ class Versions(unittest.TestCase):
         older = copy.deepcopy(now["pins"])
         older["tools/deps.json"]["blood"]["version"] = "v0.0.1"
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(common, "git", wraps=common.git) as git, \
-                mock.patch.object(common, "installed_problems", return_value=[]):
+                mock.patch.object(common, "installed_problems", return_value=[]), \
+                mock.patch.object(common, "differs_from_commit", return_value=[]):
             # As if nothing had changed since the commit of the result; listing files stays real.
             real = git._mock_wraps
             git.side_effect = lambda root, *args: "" if args[:2] in (("diff", "--name-only"),
@@ -242,6 +258,16 @@ class HostileCandidates(unittest.TestCase):
         object_file.write_bytes((self.made.directory / "module.o").read_bytes())
         compare.poison(object_file, [self.made.names(self.key)])
         self.assertIn(b"\xcc" * 8, object_file.read_bytes())
+
+
+class CompilerFaults(unittest.TestCase):
+    def test_gcc_does_what_the_source_says_with_the_judges_flags(self):
+        source = GATE / "tests" / "data" / "gcc_split_loops.c"
+        with tempfile.TemporaryDirectory() as folder:
+            program = pathlib.Path(folder) / "program"
+            flags = build.compiler_faults("gcc", "O3")
+            subprocess.run(["gcc", "-std=gnu17", "-O3", *flags, "-w", str(source), "-o", str(program)], check=True)
+            self.assertEqual(subprocess.run([str(program)], capture_output=True, text=True).stdout, "done\n")
 
 
 class Variants(unittest.TestCase):

@@ -12,6 +12,14 @@ SHARES = ("min_handled", "min_passed", "max_wrong_silent", "max_wrong", "max_war
 CODE_KINDS = ("flip_return", "change_global", "change_memory", "extra_call")
 OPTIONAL_CODE_KINDS = ("overrun",)
 SCORE_KINDS = ("refuse_all", "omit_case", "all_silent", "warn_all")
+# What a gate may ask at the very least. A gate outside these would pass work that nobody should call passed.
+AT_LEAST = {"min_handled": 0.5, "min_passed": 0.5}
+AT_MOST = {"max_wrong_silent": 0.02, "max_wrong": 0.1, "max_warned": 0.5, "max_did_not_build": 0.5}
+MAX_VARIANT_DISAGREEMENT = 0.1
+MIN_BRANCH_COVERAGE = 0.5
+MIN_DETECTED = 0.3
+MIN_INPUTS = 256
+
 LIMITS = ("engine_cpu_s", "engine_wall_s", "engine_memory_mb", "engine_processes", "engine_output_mb",
           "run_cpu_s", "run_wall_s", "run_memory_mb", "compile_cpu_s", "compile_memory_mb")
 
@@ -87,7 +95,7 @@ def validate(data):
     _need(isinstance(data["decisions"], str) and data["decisions"], "decisions must name a file")
 
     _keys(data["input"], ("parts", "inputs_per_function"), (), "input")
-    _whole(data["input"]["inputs_per_function"], 32, "inputs_per_function")
+    _whole(data["input"]["inputs_per_function"], MIN_INPUTS, "inputs_per_function")
     parts = data["input"]["parts"]
     _need(isinstance(parts, list) and parts, "input needs at least one part")
     names = set()
@@ -123,10 +131,17 @@ def validate(data):
         _whole(group["min_cases"], 1, "min_cases")
         for share in SHARES:
             _share(group[share], f"{group['name']}.{share}")
+        for share, floor in AT_LEAST.items():
+            _need(group[share] >= floor, f"{group['name']}.{share} may not be below {floor}")
+        for share, limit in AT_MOST.items():
+            _need(group[share] <= limit, f"{group['name']}.{share} may not be above {limit}")
 
     _share(data["max_variant_disagreement"], "max_variant_disagreement")
+    _need(data["max_variant_disagreement"] <= MAX_VARIANT_DISAGREEMENT,
+          f"max_variant_disagreement may not be above {MAX_VARIANT_DISAGREEMENT}")
     _share(data["min_branch_coverage"], "min_branch_coverage")
-    _need(data["min_branch_coverage"] > 0, "min_branch_coverage of 0 would not check the inputs at all")
+    _need(data["min_branch_coverage"] >= MIN_BRANCH_COVERAGE,
+          f"min_branch_coverage may not be below {MIN_BRANCH_COVERAGE}")
 
     planted = data["planted"]
     _need(isinstance(planted, list), "planted must be a list")
@@ -144,7 +159,7 @@ def validate(data):
             _keys(fault, ("id", "kind", "cases", "min_detected"), (), "a planted fault")
             _whole(fault["cases"], 20, "cases")
             _share(fault["min_detected"], "min_detected")
-            _need(fault["min_detected"] > 0, "min_detected of 0 checks nothing")
+            _need(fault["min_detected"] >= MIN_DETECTED, f"min_detected may not be below {MIN_DETECTED}")
         elif kind in SCORE_KINDS:
             _keys(fault, ("id", "kind"), (), "a planted fault")
         elif kind == "engine":

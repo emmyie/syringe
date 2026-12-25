@@ -40,10 +40,12 @@ def answers_for(inputs, program):
             answer["code"] += comment
             return answer
 
-        changed = list(generate.subtle_faults(module, function))
-        common.Rng(f"wrong|{case.module}|{case.function}").shuffle(changed)
+        # A wrong answer that is certain to behave differently: a one-token change may change nothing.
+        kinds = list(generate.CERTAIN_FAULTS)
+        common.Rng(f"wrong|{case.module}|{case.function}").shuffle(kinds)
+        changed = next((c for c in (generate.certain_fault(module, function, kind) for kind in kinds) if c), None)
         choose = changed and common.Rng(f"few|{case.module}|{case.function}").below(4) == 0
-        result[address] = (entry(function), entry(changed[0][1], "/* planted */\n") if choose else None,
+        result[address] = (entry(function), entry(changed, "/* planted */\n") if choose else None,
                            made.names(function.key), case)
     return result
 

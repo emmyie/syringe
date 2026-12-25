@@ -5,9 +5,10 @@ import datetime
 import json
 import os
 import pathlib
+import secrets
 import tempfile
 
-from . import adapter, build, common, compare, ledger, sandbox, score
+from . import adapter, arm64, build, common, compare, ledger, sandbox, score
 from .common import GATE_DIR, GateInvalid, JudgeError, Rng
 from .generate import CERTAIN_FAULTS, EXTERNS, Names, certain_fault, function_source, generate, subtle_faults
 from .gatefile import load
@@ -28,6 +29,9 @@ CANNOT_DETECT = [
     "Candidate code with undefined behaviour that happens to give the right result under the two compilations tried.",
     "Changes to the judge, the generator, the runtime or a ledger file made by someone with write access. "
     "The report records hashes, but nothing on one shared machine can enforce them.",
+    "Whether an engine is honest. An interpreter of the original instructions written in C, or a translator of "
+    "them into ARM64 code carried as data, would pass. A claim also needs someone to read the engine's source and "
+    "a sample of its output.",
     "Floating point, structs, unions, function pointers, recursion, threads, exceptions, inline assembly: the "
     "generated programs have none of these.",
 ]
@@ -99,6 +103,25 @@ class Inputs:
 
         self.builds = dict(pool.map(make, jobs))
 
+        # The same modules for the second processor. Variants differ there only if the names do.
+        emulator = arm64.Emulator(work)
+        wanted = {self._reference_key(made, self.module_of[program]) for program, made in self.builds.items()}
+
+        def make_reference(key):
+            module_id, renamed = key
+            made = next(b for p, b in self.builds.items()
+                        if self._reference_key(b, self.module_of[p]) == key)
+            directory = work / "arm64" / module_id / ("renamed" if renamed else "plain")
+            reference = arm64.Reference(toolchain, emulator, directory, self.modules[module_id], made.names)
+            traces = reference.run_all(self.input_seeds[module_id], self.count, self.run_limits)
+            return key, (reference, traces)
+
+        self.references = dict(pool.map(make_reference, sorted(wanted)))
+
+    @staticmethod
+    def _reference_key(made, module_id):
+        return module_id, made.variant == "renamed"
+
     def prove_originals(self):
         """The original programs must behave the same in every build and be clean under the sanitizers."""
         def prove(module_id):
@@ -106,6 +129,10 @@ class Inputs:
             first, seeds = mine[0], self.input_seeds[module_id]
             faults = [f"{module_id}: {b.compiler} {b.opt} {b.variant} behaves differently from "
                       f"{first.compiler} {first.opt} {first.variant}" for b in mine[1:] if b.traces != first.traces]
+            for (of, renamed), (_, traces) in self.references.items():
+                if of == module_id and traces != first.traces:
+                    faults.append(f"{module_id}: the ARM64 build{' with other names' if renamed else ''} behaves "
+                                  f"differently from x86-64")
             sanitized = build.sanitizer_traces(self.toolchain, first, seeds, self.count, self.run_limits)
             if sanitized != first.traces:
                 faults.append(f"{module_id}: the program behaves differently under the sanitizers")
@@ -125,16 +152,19 @@ class Inputs:
         made = self.builds[case.program]
         return compare.Candidate(self.toolchain, made, case.function, self.input_seeds[case.module][case.function],
                                  self.count, made.traces[case.function], (self.run_limits, self.compile_limits),
-                                 self.work / "candidates")
+                                 self.work / "candidates",
+                                 self.references[self._reference_key(made, case.module)][0])
 
     def judge_answer(self, case, answer):
         """("passed" | "wrong" | "did_not_build", why) for one "ok" entry of a response."""
         candidate = self.candidate(case)
+        flags = self.gate.data["candidate_flags"]
         for spec in self.gate.data["candidate_builds"]:
-            verdict, why = candidate.judge(answer, *spec.split("-"), self.gate.data["candidate_flags"])
+            verdict, why = candidate.judge(answer, *spec.split("-"), flags)
             if verdict != "passed":
                 return verdict, f"{spec}: {why}"
-        return "passed", ""
+        verdict, why = candidate.judge_arm(answer, flags)
+        return (verdict, "") if verdict == "passed" else (verdict, f"arm64: {why}")
 
     def reference_answer(self, case, function=None):
         """What a perfect engine could answer, using only addresses: it works in every variant."""
@@ -319,15 +349,28 @@ def run_gate(gate_path, engine_path, options):
     log = options.log
     root = common.repo_root()
     state = common.repo_state(root)
-    seed = options.seed if options.seed is not None else state["commit"]
-    if seed is None:
+    if state["commit"] is None and options.seed is None:
         raise GateInvalid("there is no commit to take the seed from")
+    # Drawn now and written down before any program is made: the programs of a run cannot be known beforehand,
+    # and a run cannot be tried out quietly first.
+    run_id = secrets.token_hex(16)
+    seed = options.seed if options.seed is not None else f"{state['commit']}|{run_id}"
+    decisions_path = pathlib.Path(options.decisions) if options.decisions else \
+        (root or GATE_DIR) / gate.data["decisions"]
 
     reasons, unofficial = [], []
     for given, what in ((options.seed, "the seed was chosen by hand"), (options.ledger_dir, "another ledger was used"),
                         (options.decisions, "another decisions file was used")):
         if given is not None:
             unofficial.append(what)
+    for path, what in ((gate.path, "the gate file"), (decisions_path, "the decisions file")):
+        if not common.tracked(root, path):
+            unofficial.append(f"{what} is not tracked by Git")
+    differing = common.differs_from_commit(root, [gate.path, decisions_path] if decisions_path.is_file()
+                                           else [gate.path])
+    if differing:
+        state["dirty"] = True
+        state["changed"] = sorted(set(state["changed"]) | set(differing))[:50]
     if state["dirty"]:
         # Never a gate result: the commit does not say what was judged.
         unofficial.append("files differ from the commit")
@@ -341,15 +384,18 @@ def run_gate(gate_path, engine_path, options):
         reasons.append(score.reason("tools_out_of_date", problem))
 
     ledger_path = pathlib.Path(options.ledger_dir or GATE_DIR / "ledger") / f"{gate.id}.jsonl"
-    decisions_path = pathlib.Path(options.decisions) if options.decisions else \
-        (root or GATE_DIR) / gate.data["decisions"]
     bar_hash = gate.bar_hash()
     entries = ledger.history(ledger_path, root)
-    before = ledger.bar_change(gate.id, bar_hash, entries, ledger.decisions(decisions_path))
+    changes = ledger.decisions(decisions_path)
+    before = ledger.bar_change(gate.id, bar_hash, entries, changes)
     if before:
         reasons.append(score.reason(
             "bar_changed", f"results exist for bars {before}, these are {bar_hash}, and {decisions_path.name} has no line "
                            f"\"bar-change: {gate.id} {before} {bar_hash} REASON\""))
+    elif not ledger.declared(gate.id, bar_hash, ledger.new_gates(decisions_path), changes):
+        reasons.append(score.reason(
+            "undeclared_gate", f"nobody has decided on these bars: {decisions_path.name} has no line "
+                               f"\"new-gate: {gate.id} {bar_hash} REASON\" and no change that leads to them"))
     record = {"gate": gate.id, "bar_hash": bar_hash, "commit": state["commit"], "pins": pinned, "tools": tools,
               "code": common.code_identity(root), "judge": common.judge_hash(),
               "time": started.isoformat(timespec="seconds")}
@@ -357,7 +403,8 @@ def run_gate(gate_path, engine_path, options):
     if failed:
         reasons.append(score.reason("failed_before", f"this code already failed this gate ({failed.get('time')}: "
                                     f"{', '.join(failed['reasons'])}); a later run that passes is not a pass"))
-    unfinished = ledger.interrupted(gate.id, entries, record["code"])
+    runs, failures, unfinished = ledger.tally(gate.id, entries)
+    log(f"on record for {gate.id}: {runs} runs, {failures} failed, {unfinished} unfinished")
 
     with tempfile.TemporaryDirectory(prefix="gate-work-") as temporary, \
             concurrent.futures.ThreadPoolExecutor(jobs) as pool:
@@ -367,6 +414,7 @@ def run_gate(gate_path, engine_path, options):
         engine = adapter.load_engine(engine_path, root, work)
         identity = engine.identity()
         toolchain = build.Toolchain(clang)
+        ledger.append(ledger_path, {**record, "stage": "started", "run": run_id, "seed": seed})
         inputs = Inputs(gate, seed, toolchain, work, pool, log)
         excluded = {c.id: gate.excluded(c.id) for c in inputs.cases if gate.excluded(c.id)}
 
@@ -380,7 +428,6 @@ def run_gate(gate_path, engine_path, options):
         log("asking the engine (first run)")
         first = inputs.ask(engine, False, jobs, 1, excluded)
         outcomes = inputs.judge(first, excluded)
-        ledger.append(ledger_path, {**record, "stage": "judged"})
         log("asking the engine (second run)")
         parallel = max(1, jobs // 2)
         second = inputs.ask(engine, True, parallel, max(1, jobs // parallel), excluded)
@@ -425,7 +472,7 @@ def run_gate(gate_path, engine_path, options):
         "branch_coverage": coverage, "variants": variants, "determinism": {"differences": len(unlike),
                                                                             "examples": unlike[:10]},
         "planted": planted, "input_hashes": hashes, "cannot_detect": CANNOT_DETECT,
-        "earlier_runs_stopped_without_result": unfinished,
+        "on_record_before_this_run": {"runs": runs, "failed": failures, "unfinished": unfinished},
         "duration_s": round((datetime.datetime.now(datetime.timezone.utc) - started).total_seconds(), 1),
         "started": record["time"],
     }
@@ -442,7 +489,8 @@ def run_gate(gate_path, engine_path, options):
         folder.mkdir(exist_ok=True)
         for case, answer in answers.items():
             (folder / (case.replace("/", "_") + ".c")).write_text(answer["code"])
-    ledger.append(ledger_path, {**record, "stage": "result", "verdict": verdict, "official": not unofficial,
+    ledger.append(ledger_path, {**record, "stage": "result", "run": run_id, "verdict": verdict,
+                                "official": not unofficial,
                                 "reasons": sorted({r["code"] for r in reasons}),
                                 "report_sha256": common.sha256_bytes((text + "\n").encode())})
     report["out"] = str(out)
@@ -453,7 +501,9 @@ def summary(report):
     lines = [f"gate {report['gate']}: {report['verdict'].upper()}"
              + ("" if report["official"] else " (NOT A GATE RESULT: " + "; ".join(report["not_official_because"]) + ")"),
              f"commit {report['commit']}  bars {report['bar_hash']}  seed {report['seed']}",
-             f"cases {report['total_cases']}"]
+             f"cases {report['total_cases']}",
+             "on record for this gate before this run: {runs} runs, {failed} failed, {unfinished} unfinished".format(
+                 **report["on_record_before_this_run"])]
     head = ("group", "total", "passed", "wrong-silent", "wrong-marked", "refused", "no-build", "crashed",
             "timed-out", "skipped", "missing", "warned")
     keys = ("total", "passed", "wrong_silent", "wrong_marked", "refused", "did_not_build", "crashed", "timed_out",
@@ -477,12 +527,15 @@ def status(gate_path, ledger_dir=None):
     gate = load(gate_path)
     root = common.repo_root()
     path = pathlib.Path(ledger_dir or GATE_DIR / "ledger") / f"{gate.id}.jsonl"
-    entries = [e for e in ledger.history(path, root) if e["gate"] == gate.id and e.get("stage") == "result"]
+    history = ledger.history(path, root)
+    runs, failures, unfinished = ledger.tally(gate.id, history)
+    record = [f"on record: {runs} runs, {failures} failed, {unfinished} unfinished"]
+    entries = [e for e in history if e["gate"] == gate.id and e.get("stage") == "result"]
     if not entries:
-        return "no result", []
+        return "no result", record
     last = entries[-1]
     if not last.get("official"):
-        return "not a gate result", []
+        return "not a gate result", record
     stale = []
     if last["bar_hash"] != gate.bar_hash():
         stale.append("the bars or the input set of the gate changed")
@@ -497,11 +550,12 @@ def status(gate_path, ledger_dir=None):
     exclude = common.ledger_exclusion(root)
     changed = common.git(root, "diff", "--name-only", last["commit"], "--", ".", *exclude).split()
     changed += common.git(root, "ls-files", "--others", "--exclude-standard", "--", ".", *exclude).split()
+    changed += common.differs_from_commit(root)
     if changed:
         stale.append(f"files changed since the commit of the result: {sorted(set(changed))[:5]}")
     if stale:
-        return "out of date", stale
+        return "out of date", stale + record
     earlier = ledger.failed_before(gate.id, entries, last.get("code"), last["bar_hash"], last["judge"])
     if last["verdict"] == "pass" and earlier:
-        return "failed", [f"this code also failed this gate, on {earlier.get('time', 'an unknown date')}"]
-    return ("passed" if last["verdict"] == "pass" else "failed"), []
+        return "failed", [f"this code also failed this gate, on {earlier.get('time', 'an unknown date')}", *record]
+    return ("passed" if last["verdict"] == "pass" else "failed"), record

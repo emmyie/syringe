@@ -105,13 +105,14 @@ def parse_ranges(text):
 
 
 def line_table(text, source):
-    """(address, line) rows of one source file. Line 0 and end markers are left out."""
-    rows = []
+    """(address, line) rows of one source file. Line 0 and end markers are left out. Of several rows at one
+    address only the last is true: an earlier one is left over from the code before it."""
+    rows = {}
     for line in text.splitlines():
         found = re.match(r"^(\S+)\s+(\d+)\s+(0x[0-9a-f]+)", line)
-        if found and found.group(1).rsplit("/", 1)[-1] == source and int(found.group(2)):
-            rows.append((int(found.group(3), 16), int(found.group(2))))
-    return sorted(set(rows))
+        if found and int(found.group(2)):
+            rows[int(found.group(3), 16)] = (found.group(1).rsplit("/", 1)[-1], int(found.group(2)))
+    return sorted((address, number) for address, (file, number) in rows.items() if file == source)
 
 
 class _Types:
@@ -156,6 +157,23 @@ def _merge(ranges):
         else:
             merged.append([low, high])
     return merged
+
+
+def return_type(path, name):
+    """The declared return type of a function in an object with debug info, as ("u16", 2). None if the debug
+    info has no such function."""
+    units, by_offset = parse_dies(_readelf("--debug-dump=info", path))
+    types = _Types(by_offset)
+    for unit in units:
+        for die in unit["children"]:
+            base = die
+            ref = die["attrs"].get("DW_AT_abstract_origin") or die["attrs"].get("DW_AT_specification")
+            if ref:
+                base = by_offset.get(int(ref.strip("<>"), 16), die)
+            if die["tag"] == "DW_TAG_subprogram" and base["attrs"].get("DW_AT_name") == name \
+                    and {"DW_AT_low_pc", "DW_AT_ranges"} & set(die["attrs"]):
+                return types.of(base)
+    return None
 
 
 def extract(program, source, function_names, global_names):

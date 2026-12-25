@@ -100,6 +100,52 @@ def repo_state(root):
             "diff_sha256": sha256_bytes(diff.encode()) if changed else None, "changed": changed[:50]}
 
 
+def tracked(root, path):
+    """Is the file in Git's index? A file that is not can be changed without the change showing anywhere."""
+    if root is None or not path.resolve().is_relative_to(root):
+        return False
+    done = subprocess.run(["git", "-C", str(root), "ls-files", "--error-unmatch", "--", str(path.resolve())],
+                          capture_output=True)
+    return done.returncode == 0
+
+
+def differs_from_commit(root, also=()):
+    """Files of the judge, and the files named in also, whose content on disk is not what the commit holds. This
+    reads the files themselves: Git can be told to overlook a change, and it says nothing about ignored files,
+    where a planted compiled module could hide. The ledger and gate/out are not part of the judge."""
+    if root is None or not GATE_DIR.is_relative_to(root):
+        return ["the judge is not in a Git repository"]
+    on_disk = set()
+    for folder, folders, files in os.walk(GATE_DIR):
+        folder = pathlib.Path(folder)
+        if folder == GATE_DIR:
+            folders[:] = [f for f in folders if f not in ("out", "ledger")]
+        on_disk |= {folder / f for f in files}
+        on_disk |= {folder / f for f in folders if (folder / f).is_symlink()}
+    others = [pathlib.Path(p).resolve() for p in also]
+    wanted = [GATE_DIR, *[p for p in others if p.is_relative_to(root)]]
+    listing = git(root, "ls-tree", "-r", "-z", "--full-tree", "HEAD", "--", *[str(p.relative_to(root)) for p in wanted])
+    committed = {}
+    for entry in filter(None, listing.split("\0")):
+        about, name = entry.split("\t", 1)
+        mode, _, digest = about.split()
+        path = root / name
+        if not path.is_relative_to(GATE_DIR / "ledger"):
+            committed[path] = (mode, digest)
+    on_disk |= {p for p in others if p.is_file()}
+    wrong = sorted(on_disk ^ set(committed))
+    both = sorted(on_disk & set(committed))
+    plain = [p for p in both if not p.is_symlink() and committed[p][0] != "120000"]
+    wrong += [p for p in both if p not in plain]
+    if plain:
+        done = subprocess.run(["git", "-C", str(root), "hash-object", "--no-filters", "--stdin-paths"],
+                              input="".join(f"{p}\n" for p in plain), capture_output=True, text=True)
+        if done.returncode != 0:
+            raise JudgeError(f"git hash-object failed: {done.stderr.strip()}")
+        wrong += [p for p, digest in zip(plain, done.stdout.split()) if digest != committed[p][1]]
+    return [str(p.relative_to(root)) if p.is_relative_to(root) else str(p) for p in wrong]
+
+
 def code_identity(root):
     """One hash over every committed file except the ledger: committing a result does not make it new code."""
     if root is None:
@@ -181,6 +227,6 @@ def tool_versions(root, clang):
 
 def judge_hash():
     """One hash over the judge's own sources."""
-    files = sorted([*GATE_DIR.glob("judge/*.py"), *GATE_DIR.glob("runtime/*"), GATE_DIR / "run.py"])
+    files = sorted([*GATE_DIR.glob("judge/*.py"), *GATE_DIR.glob("runtime/**/*"), GATE_DIR / "run.py"])
     lines = "".join(f"{p.relative_to(GATE_DIR)} {sha256_file(p)}\n" for p in files if p.is_file())
     return sha256_bytes(lines.encode())

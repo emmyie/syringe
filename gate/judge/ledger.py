@@ -36,6 +36,23 @@ def decisions(path):
     return set(found)
 
 
+def new_gates(path):
+    """Lines of the form:  - new-gate: GATE BARS reason"""
+    if not path.exists():
+        return set()
+    return set(re.findall(r"^\s*(?:[-*]\s*)?new-gate:\s+(\S+)\s+([0-9a-f]{16})\s+\S.*$", path.read_text(), re.M))
+
+
+def declared(gate_id, current, new, changes):
+    """Is there a written decision for these bars: a new-gate line, or changes that lead from one to them?"""
+    reached = {bars for gate, bars in new if gate == gate_id}
+    while True:
+        more = {after for gate, before, after in changes if gate == gate_id and before in reached} - reached
+        if not more:
+            return current in reached
+        reached |= more
+
+
 def bar_change(gate_id, current, entries, allowed):
     """None if the bars may be used, else the bars that had results and were changed without a decision."""
     accepted = None
@@ -65,11 +82,15 @@ def failed_before(gate_id, entries, code, bars, judge):
     return None
 
 
-def interrupted(gate_id, entries, code):
-    """How many runs on this code judged an engine and then never wrote a result."""
-    mine = [e for e in entries if e["gate"] == gate_id and e.get("code") == code]
-    started = sum(e.get("stage") == "judged" for e in mine)
-    return max(0, started - sum(e.get("stage") == "result" for e in mine))
+def tally(gate_id, entries):
+    """(runs, failed, unfinished) on record for a gate id. A run writes a line before it makes any program; one
+    without a result line was stopped, or died."""
+    mine = [e for e in entries if e["gate"] == gate_id]
+    results = [e for e in mine if e.get("stage") == "result"]
+    finished = {e.get("run") for e in results}
+    unfinished = sum(e.get("stage") == "started" and e.get("run") not in finished for e in mine)
+    failed = sum(e.get("verdict") == "fail" for e in results)
+    return len(results) + unfinished, failed, unfinished
 
 
 def append(path, entry):

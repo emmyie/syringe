@@ -53,6 +53,16 @@ void ext_log(const char *format, ...)
     gate_field("text", text, length < 0 ? 0 : (size_t)length < sizeof text ? (size_t)length : sizeof text - 1);
 }
 
+/* Writes one byte through the pointer. A value that the caller kept from before the call is then wrong. */
+void ext_poke(void *p)
+{
+    begin(6);
+    gate_value("arg", gate_normal(p));
+    unsigned char *byte = p;
+    gate_value("pointee", *byte);
+    *byte = (unsigned char)answer(((uint64_t)*byte << 8) + gate_calls);
+}
+
 __attribute__((cold, noinline)) void ext_cold(uint32_t x)
 {
     begin(5);

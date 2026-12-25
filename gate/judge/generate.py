@@ -63,6 +63,7 @@ EXTERNS = {
     "ext_peek": ("u32", "uint32_t {}(const void *);"),
     "ext_log": ("void", "void {}(const char *, ...);"),
     "ext_cold": ("void", "void {}(uint32_t) __attribute__((cold));"),
+    "ext_poke": ("void", "void {}(void *);"),      # writes through the pointer it is given
 }
 LOG_FORMATS = (("v=%d\n", ("i32",)), ("%u %u\n", ("u32", "u32")), ("x %lld\n", ("i64",)), ("[%llu:%d]\n", ("u64", "i32")))
 
@@ -186,9 +187,9 @@ class _FunctionMaker:
         read = ("glob", g.type, g.key)
         return read if g.type == t else ("cast", t, read)
 
-    def element(self):
+    def element(self, sources=None):
         """A readable and writable element: (node, its type)."""
-        base, t, mask = self.rng.choice(self.sources)
+        base, t, mask = self.rng.choice(sources or self.sources)
         index = self.index()
         return ("elem", t, base, index, mask), t
 
@@ -204,11 +205,23 @@ class _FunctionMaker:
             return ("var", t, key)
         return ("const", "u32", r.below(16))
 
-    def input(self, t):
+    def selector(self):
+        """What a switch decides by. It always has something of the test input in it: with constants alone, all
+        cases but one would be dead code, where no mistake can show."""
+        r = self.rng
+        value = self.input("u32", local_arrays=False)
+        if r.chance(60):
+            return value
+        return ("bin", "u32", r.choice(["+", "^"]), value, self.constant("u32"))
+
+    def input(self, t, local_arrays=True):
         """A value that is different from one test input to the next: a parameter, a global or an element."""
         r = self.rng
         values = [p for p in self.f.params if p.kind == "val"]
-        kind = r.weighted([("param", 55 if values else 0), ("global", 20), ("element", 25 if self.sources else 0)])
+        # A local array holds constants: it does not count where the value has to vary.
+        elements = [s for s in self.sources if local_arrays or s[0][0] in ("garr", "gptr")
+                    or (s[0][0] == "name" and any(p.key == s[0][1] for p in self.f.params))]
+        kind = r.weighted([("param", 55 if values else 0), ("global", 20), ("element", 25 if elements else 0)])
         if kind == "param":
             p = r.choice(values)
             node, source = ("var", p.type, p.key), p.type
@@ -216,7 +229,7 @@ class _FunctionMaker:
             g = r.choice([g for g in self.module.globals if g.kind == "scalar"])
             node, source = ("glob", g.type, g.key), g.type
         else:
-            node, source = self.element()
+            node, source = self.element(elements)
         return node if source == t else ("cast", t, node)
 
     def condition(self, depth=0):
@@ -260,6 +273,17 @@ class _FunctionMaker:
         found += [("name", base[1]) for base, source, mask in self.sources if base[0] == "larr" and source == t]
         return found
 
+    def address(self):
+        """A pointer to something that an outside function may read and write: an element of an array, what a
+        pointer parameter points to, or a variable of this function."""
+        r = self.rng
+        arrays = [("addr", g.key, r.below(g.length)) for g in self.module.globals if g.kind == "array"]
+        pointers = [("name", p.key) for p in self.f.params if p.kind == "ptr"]
+        locals_ = [("name", base[1]) for base, _, _ in self.sources if base[0] == "larr"]
+        variables = [("addr_of", key) for key, _ in self.scalars]
+        groups = [(arrays, 30), (pointers, 30), (locals_, 15), (variables, 25)]
+        return r.choice(r.weighted([(group, weight if group else 0) for group, weight in groups]))
+
     def block(self, budget, depth, in_loop):
         return [s for _ in range(budget) for s in [self.statement(depth, in_loop)] if s is not None]
 
@@ -269,7 +293,7 @@ class _FunctionMaker:
         kind = r.weighted([
             ("assign", 30), ("compound", 12), ("if", 14), ("for", 8 if depth < 2 else 0),
             ("while", 4 if depth < 2 else 0), ("dowhile", 3 if depth < 2 else 0), ("switch", 7 if depth < 2 else 0),
-            ("call", 12 if callees and depth < 2 else 0), ("ext", 7), ("ptrloop", 4 if depth < 2 else 0),
+            ("call", 12 if callees and depth < 2 else 0), ("ext", 9), ("ptrloop", 4 if depth < 2 else 0),
             ("setptr", 5), ("jump", 6 if in_loop else 0), ("return", 3 if depth else 0),
             ("cold", 3 if depth < 2 else 0)])
         if kind == "assign":
@@ -291,7 +315,7 @@ class _FunctionMaker:
             self.counters.pop()
             return (kind, counter, limit, body)
         if kind == "switch":
-            selector = self.input("u32") if r.chance(60) else self.expr("u32", 1)
+            selector = self.selector()
             dense = r.chance(70)
             # Sparse case values are reached through a selector that only takes those eight values.
             values = list(range(8)) if dense else [(i * i * 1009 + 3) for i in range(8)]
@@ -327,15 +351,15 @@ class _FunctionMaker:
                 return ("callptr", callee.key, args, node, target, self.index())
             return ("call", callee.key, args, result)
         if kind == "ext":
-            which = r.choice(["ext_note", "ext_get", "ext_peek", "ext_log"])
+            which = r.choice(["ext_note", "ext_get", "ext_peek", "ext_log", "ext_poke", "ext_poke"])
+            if which == "ext_poke":
+                return ("ext", which, [self.address()], None)
             if which == "ext_note":
                 return ("ext", which, [self.expr("i32", 1), self.expr("u64", 1)], None)
             if which == "ext_get":
                 return ("ext", which, [self.expr("u32", 1)], self.target())
             if which == "ext_peek":
-                arrays = [("addr", g.key, r.below(g.length)) for g in self.module.globals if g.kind == "array"]
-                pointers = [("name", p.key) for p in self.f.params if p.kind == "ptr"]
-                return ("ext", which, [r.choice(arrays + pointers)], self.target())
+                return ("ext", which, [self.address()], self.target())
             text, types = r.choice(LOG_FORMATS)
             return ("ext", which, [("string", text)] + [self.expr(t, 1) for t in types], None)
         if kind == "ptrloop":
@@ -362,7 +386,7 @@ class _FunctionMaker:
         # cold: a branch that the compiler is told is rare, with a call to a cold function.
         value = r.below(16)
         self.f.constants.add(value)
-        selector = ("masked", "u32", self.expr("u32", 1), 15)
+        selector = ("masked", "u32", self.selector(), 15)
         body = [("ext", "ext_cold", [self.expr("u32", 1)], None)] + self.block(r.between(1, 3), depth + 2, in_loop)
         return ("cold", selector, value, body)
 
@@ -506,6 +530,8 @@ class _Printer:
             return self.n(e[1])
         if kind == "addr":
             return f"&{self.n(e[1])}[{e[2]}]"
+        if kind == "addr_of":
+            return f"&{self.n(e[1])}"
         if kind == "addr_index":
             return f"&{self.n(e[1])}[(uint32_t){self.expr(e[2])} & {e[3]}u]"
         if kind == "addr_next":
@@ -668,6 +694,26 @@ def _walk(value):
             yield from _walk(item)
 
 
+def constants_in(f):
+    """Every number that is written in a function: literals, switch cases, divisors, masks."""
+    found = set()
+    for node in _walk(f.body):
+        kind = node[0]
+        if kind == "const":
+            found.add(node[2])
+        elif kind == "masked":
+            found.add(node[3])
+        elif kind == "div" and node[4] == "const":
+            found.add(node[5] & ((1 << bits(node[1])) - 1))
+        elif kind == "switch":
+            found.update(value for value, _, _ in node[3])
+        elif kind == "cold":
+            found.add(node[2])
+        elif kind in ("for", "while", "dowhile") and node[2][0] == "const":
+            found.add(node[2][2])
+    return found
+
+
 def used_keys(module, f):
     """The globals, functions and externs that a function refers to."""
     text_keys = set()
@@ -762,7 +808,8 @@ def certain_fault(module, f, kind):
             arrays = [g.key for g in module.globals if g.kind == "array" and g.type == p.type and g.length >= BUFFER]
             keys += tuple(arrays)
             if arrays:
-                text = "if (" + " && ".join(f"$0 != &${i + 1}[0]" for i in range(len(arrays))) + f") {text}"
+                outside = " && ".join(f"(uintptr_t)$0 - (uintptr_t)${i + 1} >= sizeof ${i + 1}" for i in range(len(arrays)))
+                text = f"if ({outside}) {text}"
         extra = [("raw", text, keys)]
     elif kind == "extra_call":
         extra = [("ext", "ext_note", [("const", "i32", 12345), ("const", "u64", 67890)], None)]

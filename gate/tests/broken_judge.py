@@ -37,12 +37,12 @@ def patch_driver(change):
 
 def blind():
     """The comparison says yes to everything that runs."""
-    compare.Candidate._run = lambda self, folder: ("passed", "")
+    compare.Candidate._run = lambda self, *args: ("passed", "")
 
 
 def always_wrong():
     """The comparison says no to everything."""
-    compare.Candidate._run = lambda self, folder: ("wrong", "no")
+    compare.Candidate._run = lambda self, *args: ("wrong", "no")
 
 
 def forgets_return():

@@ -16,6 +16,7 @@ def driver_source(module, names, constants):
     buffers = [(t, slot) for t in buffer_types for slot in range(SLOTS)]
     out += [f"static {ctype(t)} gate_buffer_{t}_{slot}[{BUFFER + 2 * GUARD}];\n" for t, slot in buffers]
 
+    # Every global and every buffer: taken before the call, after it, and at each call to an outside function.
     out.append("\nvoid gate_snapshot(void)\n{\n")
     for g in module.globals:
         name = names(g.key)
@@ -23,6 +24,8 @@ def driver_source(module, names, constants):
             out.append(f'    gate_value("{g.key}", gate_normal({name}));\n')
         else:
             out.append(f'    gate_field("{g.key}", &{name}, sizeof {name});\n')
+    for t, slot in buffers:
+        out.append(f'    gate_field("buffer_{t}_{slot}", gate_buffer_{t}_{slot}, sizeof gate_buffer_{t}_{slot});\n')
     out.append("}\n")
 
     out.append("\nstatic void gate_register(void)\n{\n")
@@ -69,30 +72,42 @@ def driver_source(module, names, constants):
                 continue
             slot = used.setdefault(t, [])
             out.append(f"    {ctype(t)} *{a} = gate_buffer_{t}_{len(slot)} + {GUARD};\n")
-            # Sometimes two pointers are the same, or one points to a global: a candidate must cope with that.
-            out.append("    {\n        uint64_t r = gate_rand() % 10;\n")
+            # Sometimes two pointers are the same or overlap in part, or one points into a global: a candidate must
+            # cope with that. A function uses at most 16 elements from a pointer, so up to 7 further on or back
+            # stays inside the buffer and its guards.
+            out.append("    {\n        uint64_t r = gate_rand() % 12;\n")
             if slot:
-                out.append(f"        if (r == 7)\n            {a} = {slot[-1]};\n")
+                before, first = slot[-1], f"gate_buffer_{t}_{len(slot) - 1} + {GUARD}"
+                out.append(f"        if (r == 7)\n            {a} = {before};\n")
+                out.append(f"        if ((r == 5 || r == 6 || r == 10) && {before} == {first})\n"
+                           f"            {a} = {before} + (r == 5 ? -1 : 1) * (int)(1 + gate_rand() % 7);\n")
             if big.get(t):
-                out.append(f"        if (r >= 8)\n            {a} = &{names(big[t][0].key)}[0];\n")
+                length = big[t][0].length
+                further = f" + gate_rand() % {length - BUFFER + 1}" if length > BUFFER else ""
+                out.append(f"        if (r == 8 || r == 9)\n            {a} = &{names(big[t][0].key)}[0]{further};\n")
             out.append("        (void)r;\n    }\n")
             out.append(f'    gate_value("{param.key}", gate_normal({a}));\n')
             slot.append(a)
         out.append("    gate_snapshot();\n")
-        for t, slot in buffers:
-            out.append(f'    gate_field("buffer_{t}_{slot}", gate_buffer_{t}_{slot}, sizeof gate_buffer_{t}_{slot});\n')
         out.append("    gate_called();\n")
-        call = f"{names(f.key)}({', '.join(arguments)})"
+        # The function is called as a caller would that leaves anything above the width of each parameter.
+        # A volatile pointer keeps the compiler from turning this back into an ordinary call.
+        passed = []
+        for i, (a, param) in enumerate(zip(arguments, f.params)):
+            passed.append(f"(uint64_t)(uintptr_t){a}" if param.kind == "ptr"
+                          else f"gate_argument((uint64_t){a}, {bits(param.type)})")
+        kind = "void" if f.ret is None else "uint64_t"
+        types = ", ".join(["uint64_t"] * len(passed)) or "void"
+        out.append(f"    {kind} (*volatile target)({types}) = ({kind} (*)({types}))(void (*)(void)){names(f.key)};\n")
+        call = f"target({', '.join(passed)})"
         if f.ret is None:
             out.append(f"    {call};\n")
         elif f.ret.startswith("ptr:"):
-            out.append(f'    gate_value("return", gate_normal({call}));\n')
+            out.append(f'    gate_value("return", gate_normal((const void *)(uintptr_t)gate_result({call})));\n')
         else:
-            out.append(f"    {ctype(f.ret)} result = {call};\n")
+            out.append(f"    {ctype(f.ret)} result = ({ctype(f.ret)})gate_result({call});\n")
             out.append('    gate_field("return", &result, sizeof result);\n')
         out.append("    gate_snapshot();\n")
-        for t, slot in buffers:
-            out.append(f'    gate_field("buffer_{t}_{slot}", gate_buffer_{t}_{slot}, sizeof gate_buffer_{t}_{slot});\n')
         out.append('    gate_value("calls", gate_calls);\n}\n')
 
     ordered = sorted(module.functions, key=lambda f: int(f.key[1:]))
@@ -101,14 +116,17 @@ def driver_source(module, names, constants):
     out.append(f"""
 int main(int argc, char **argv)
 {{
-    if (argc != 4)
+    /* The last three arguments: some emulators put another name in front of them. */
+    if (argc < 4)
         return 2;
+    argv += argc - 4;
     unsigned long function = strtoul(argv[1], 0, 10);
     uint64_t seed = strtoull(argv[2], 0, 10), count = strtoull(argv[3], 0, 10);
     const char *wanted = getenv("GATE_DETAIL");
     if (function >= {len(ordered)})
         return 2;
     gate_register();
+    gate_options();
     for (uint64_t i = 0; i < count; i++) {{
         gate_case_begin(i, wanted && strtoull(wanted, 0, 10) == i);
         gate_seed(seed + i * 0x2545F4914F6CDD1DULL);
@@ -123,12 +141,15 @@ int main(int argc, char **argv)
 
 
 def function_constants(module):
-    """The constants of each function, with those of the functions it calls."""
-    from .generate import used_keys
-    result = {}
+    """The constants in the source of each function and of the functions it calls, at most 96 of them."""
+    from .generate import used_keys, constants_in
+    found, result = {}, {}
     for f in sorted(module.functions, key=lambda f: f.level):
-        found = set(f.constants)
+        mine = set(f.constants) | constants_in(f)
         for callee in used_keys(module, f)[1]:
-            found |= set(result.get(callee.key, ()))
-        result[f.key] = sorted(found)[:64]
+            mine |= found[callee.key]
+        found[f.key] = mine
+        ordered = sorted(mine)
+        # Too many: keep an even spread, not the smallest.
+        result[f.key] = ordered if len(ordered) <= 96 else [ordered[i * len(ordered) // 96] for i in range(96)]
     return result

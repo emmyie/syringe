@@ -85,6 +85,14 @@ def observer_defines(names):
     return [f"-D{key}={names(key)}" for key in EXTERNS if names(key) != key]
 
 
+def compiler_faults(compiler, opt):
+    """Flags that keep a compiler away from a fault of its own. An original that does not do what its source says
+    cannot be a reference."""
+    # GCC 14.2 splits a do-while loop on a comparison in its body and then loses the loop's own end: it runs ten
+    # times where the source says once. tests/data/gcc_split_loops.c shows it.
+    return ["-fno-split-loops"] if compiler == "gcc" and opt == "O3" else []
+
+
 def build(toolchain, directory, module, compiler, opt, variant, seed):
     directory.mkdir(parents=True)
     names = renamed_names(module, seed) if variant == "renamed" else Names()
@@ -94,7 +102,8 @@ def build(toolchain, directory, module, compiler, opt, variant, seed):
     link = link_flags(variant)
     strip = "--strip-all" if variant == "stripped" else "--strip-debug"
     script = "\n".join([
-        command(cc, "-std=gnu17", "-g", f"-{opt}", "-fno-common", "-w", pic, "-c", "module.c", "-o", "module.o"),
+        command(cc, "-std=gnu17", "-g", f"-{opt}", *compiler_faults(compiler, opt), "-fno-common", "-w", pic, "-c",
+                "module.c", "-o", "module.o"),
         # The driver is always built by Clang: callers must widen narrow arguments the way Clang's callees expect.
         command(helper, "-std=gnu17", "-O1", "-fpie", "-c", "driver.c", "-o", "driver.o"),
         command(helper, "-std=gnu17", "-O1", "-fpie", "-c", "gate_rt.c", "-o", "gate_rt.o"),
@@ -178,7 +187,8 @@ def sanitizer_traces(toolchain, build_, seeds, count, limits):
     clang = toolchain.cc["clang"]
     toolchain.must(build_.directory,
                    command(clang, "-std=gnu17", "-O1", "-g", "-w", "-fsanitize=address,undefined",
-                           "-fno-sanitize-recover=all", "-ftrivial-auto-var-init=pattern",
+                           # The driver calls functions through a wider prototype, on purpose.
+                           "-fno-sanitize=function", "-fno-sanitize-recover=all", "-ftrivial-auto-var-init=pattern",
                            *observer_defines(build_.names), "module.c", "driver.c", "gate_rt.c", "observers.c",
                            "-o", "sanitized"), "building with sanitizers")
     unlimited = sandbox.Limits(cpu_s=limits.cpu_s * len(seeds) * 4, wall_s=600, memory_mb=None, processes=256,

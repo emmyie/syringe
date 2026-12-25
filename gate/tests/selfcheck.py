@@ -144,7 +144,10 @@ BROKEN = {"blind": not_caught("flip_return", "change_global", "change_memory", "
           "forgets_return": not_caught("flip_return"), "forgets_globals": not_caught("change_global"),
           "forgets_memory": not_caught("change_memory"), "deaf_to_calls": not_caught("extra_call"),
           "dull_inputs": check_dull_inputs}
-QUICK_BROKEN = ("blind", "forgets_globals", "forgets_memory", "deaf_to_calls")
+# The quick run leaves these to the full one, to stay within two minutes: the other fakes and broken judges, and the
+# whole runs about moved bars (the unit tests check those rules too).
+ONLY_FULL = ("wrong_warned", "byname_old", "warn", "crash", "omit")
+QUICK_BROKEN = ("blind", "forgets_memory")
 
 
 class Harness:
@@ -182,6 +185,16 @@ def judged(harness, label, engine, check, expect_exit=None, **options):
         return False, f"WRONG {label:18} {seconds:5.1f}s  {error}\n{done.stdout[-3000:]}"
 
 
+def bar_hash(path):
+    return subprocess.run([sys.executable, "-I", "-B", str(GATE / "run.py"), "bars", str(path)], capture_output=True,
+                          text=True, check=True).stdout.strip()
+
+
+def decisions_file(path, *lines):
+    path.write_text("".join(f"- {line}\n" for line in lines))
+    return path
+
+
 def bars_and_gates(harness, scratch, quick):
     """Rules about the gate file itself: moved bars, a gate that checks nothing, bad input."""
     original = json.loads(pathlib.Path(harness.gate).read_text())
@@ -198,41 +211,38 @@ def bars_and_gates(harness, scratch, quick):
     ledger = scratch / "ledgers" / "bars"
     nothing = scratch / "no-decisions.md"
     nothing.write_text("# none\n")
+    known = f"new-gate: {original['id']} {bar_hash(harness.gate)} self-check"
+    first = decisions_file(scratch / "first.md", known)
 
     def step(label, check, **options):
         return judged(harness, label, "refuse", check, ledger=ledger, **options)
 
-    def changed(expected):
+    def says(yes=(), no=()):
         def check(report, _):
-            assert ("bar_changed" in reasons(report)) == expected, f"reasons {sorted(reasons(report))}"
+            found = reasons(report)
+            assert set(yes) <= found and not set(no) & found, f"reasons {sorted(found)}"
         return check
 
-    results = [step("bars-first", changed(False), decisions=nothing),
-               step("bars-lowered", changed(True), gate=lowered_path, decisions=nothing),
-               ]
+    results = []
     if not quick:
-        # The unit tests cover this too: a change that was turned down once stays turned down.
-        results.append(step("bars-still-low", changed(True), gate=lowered_path, decisions=nothing))
-    hashes = [subprocess.run([sys.executable, "-I", str(GATE / "run.py"), "bars", str(p)], capture_output=True,
-                             text=True, check=True).stdout.strip() for p in (harness.gate, lowered_path)]
-    decided = scratch / "decided.md"
-    decided.write_text(f"- bar-change: {original['id']} {hashes[0]} {hashes[1]} self-check\n")
-    if not quick:
-        results.append(step("bars-decided", changed(False), gate=lowered_path, decisions=decided))
+        results.append(step("bars-first", says(no=["bar_changed", "undeclared_gate"]), decisions=first))
+        results.append(step("bars-lowered", says(yes=["bar_changed"]), gate=lowered_path, decisions=first))
+        # A change that was turned down once stays turned down.
+        results.append(step("bars-still-low", says(yes=["bar_changed"]), gate=lowered_path, decisions=first))
+        results.append(judged(harness, "bars-undeclared", "refuse", says(yes=["undeclared_gate"]), decisions=nothing))
+        decided = decisions_file(scratch / "decided.md", known, f"bar-change: {original['id']} {bar_hash(harness.gate)} "
+                                                                f"{bar_hash(lowered_path)} self-check")
+        results.append(step("bars-decided", says(no=["bar_changed", "undeclared_gate"]), gate=lowered_path,
+                            decisions=decided))
 
+    # A gate that asks for nothing is not a gate.
     vacuous = json.loads(json.dumps(original))
     for group in vacuous["groups"]:
         group.update(min_handled=0.0, min_passed=0.0, max_wrong_silent=1.0, max_wrong=1.0, max_warned=1.0,
                      max_did_not_build=1.0)
 
-    def checks_nothing(report, _):
-        assert "planted_not_caught" in reasons(report), reasons(report)
-        for kind in ("refuse_all", "all_silent", "warn_all"):
-            assert not planted(report, kind)["caught"]
-
-    results.append(judged(harness, "checks-nothing", "refuse", checks_nothing, gate=write("vacuous", vacuous)))
-
-    for label, spoil in (("no-cases", lambda g: g["input"]["parts"][0].update(modules=0)),
+    for label, spoil in (("checks-nothing", lambda g: g.update(groups=vacuous["groups"])),
+                         ("no-cases", lambda g: g["input"]["parts"][0].update(modules=0)),
                          ("no-planted", lambda g: g.update(planted=[])),
                          ("unknown-key", lambda g: g.update(min_handeld=1)),
                          ("no-inputs", lambda g: g["input"].update(inputs_per_function=0))):
@@ -271,9 +281,11 @@ def main():
             # First in the queue: its steps follow one another, so it is the longest chain.
             rules = pool.submit(bars_and_gates, Harness(scratch, GATE / "gates" / "selftest-tiny.json"), scratch, quick)
             waiting = [pool.submit(judged, harness, name, name, check, jobs=jobs)
-                       for name, check in FAKES.items() if name != "hang"]
+                       for name, check in FAKES.items() if name != "hang" and not (quick and name in ONLY_FULL)]
             # The hanging engine costs the gate's time limit for every program, so it always gets the small gate.
-            waiting.append(pool.submit(judged, Harness(scratch, small), "hang", "hang", check_hang, jobs=4))
+            allowed = decisions_file(scratch / "impatient.md", f"new-gate: {impatient['id']} {bar_hash(small)} self-check")
+            waiting.append(pool.submit(judged, Harness(scratch, small), "hang", "hang", check_hang, jobs=4,
+                                       decisions=allowed))
             # A broken judge needs no engine: the planted faults have to notice it by themselves.
             waiting += [pool.submit(judged, harness, f"broken:{name}", "refuse", check, script=name, jobs=jobs,
                                     gate=GATE / "gates" / "selftest-tiny.json") for name, check in BROKEN.items()

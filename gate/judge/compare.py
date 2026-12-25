@@ -3,12 +3,20 @@
 The text is compiled and linked into the otherwise original program, in place of the original function, whose
 machine code is overwritten. Both programs are run on the same inputs and what they record must be identical:
 the return value, every global, the memory that pointer arguments reach (with guard zones around it), and every
-call to a function outside the module, with its arguments and the globals at that moment.
+call to a function outside the module, with its arguments, the globals and the buffers at that moment.
 
-The text is untrusted. It gets no system header and no inline assembly, may define only the one function, may
-refer only to names that could be read from the program or that it gives an address for, and is compiled, linked
-and run in the sandbox.
+The candidate is not called as politely as the original. Every bit of an argument register above the
+parameter's width is filled with anything, so a parameter declared too wide is noticed. A return type declared
+narrower than the original's is cut to that width, whatever the compiler happened to leave above it.
+
+All of it is done twice: on x86-64, and on ARM64 under an emulator. Machine code copied from the program into
+the text cannot run there.
+
+The text is untrusted. It gets no system header, no inline assembly and only the attributes listed below, may
+define only the one function, may refer only to names that could be read from the program or that it gives an
+address for, and is compiled, linked and run in the sandbox.
 """
+import dataclasses
 import pathlib
 import re
 import shutil
@@ -16,22 +24,31 @@ import struct
 import subprocess
 import tempfile
 
-from . import sandbox, truth
+from . import arm64, sandbox, truth
 from .build import command, function_index
 from .common import GATE_DIR, JudgeError, sha256_bytes
 
 PRELUDE = GATE_DIR / "runtime" / "gate_prelude.h"
-ALLOWED_INCLUDES = ("stdint.h", "stddef.h", "stdbool.h", "limits.h", "string.h")
+ALLOWED_INCLUDES = ("stdint.h", "stddef.h", "stdbool.h", "limits.h", "string.h", "inttypes.h")
 ALLOWED_UNDEFINED = {"memcpy", "memset", "memmove", "memcmp", "_GLOBAL_OFFSET_TABLE_", "__popcountdi2",
                      "__popcountsi2", "__udivti3", "__divti3", "__umodti3", "__modti3", "__multi3", "__stack_chk_fail"}
 ALLOWED_BUILTINS = {"__builtin_" + name for name in (
-    "expect", "unreachable", "memcpy", "memset", "memmove", "popcount", "popcountl", "popcountll", "clz", "clzl",
-    "clzll", "ctz", "ctzl", "ctzll", "bswap16", "bswap32", "bswap64", "add_overflow", "sub_overflow",
-    "mul_overflow", "va_list", "va_start", "va_arg", "va_end", "va_copy")}
+    "expect", "unreachable", "trap", "memcpy", "memset", "memmove", "offsetof", "popcount", "popcountl", "popcountll",
+    "parity", "parityl", "parityll", "clz", "clzl", "clzll", "ctz", "ctzl", "ctzll", "bswap16", "bswap32", "bswap64",
+    "add_overflow", "sub_overflow", "mul_overflow", "va_list", "va_start", "va_arg", "va_end", "va_copy")}
+# Everything else is refused. Several attributes put text of the candidate into the assembler's input, choose
+# where bytes end up, or run code at other times.
+ALLOWED_ATTRIBUTES = {
+    "aligned", "always_inline", "artificial", "cold", "const", "deprecated", "fallthrough", "flatten", "format",
+    "gnu_inline", "hot", "leaf", "malloc", "may_alias", "mode", "noclone", "noinline", "noipa", "nonnull",
+    "noreturn", "nothrow", "packed", "pure", "returns_nonnull", "unused", "vector_size", "warn_unused_result"}
 # Matched as a whole name. Anything else, such as .init_array for constructors, is refused.
 ALLOWED_SECTIONS = re.compile(r"(\.text|\.rodata|\.data|\.bss|\.lrodata|\.ldata|\.lbss|\.tbss|\.tdata)(\..*)?|"
-                              r"\.rela?\..*|\.note\..*|\.comment|\.eh_frame|\.symtab|\.strtab|\.shstrtab|"
+                              r"\.rela?\..*|\.note\..*|\.comment|\.eh_frame|\.symtab|\.strtab|\.shstrtab|\.debug_.*|"
                               r"\.symtab_shndx|\.group|\.llvm_addrsig|")
+
+_TOKEN = re.compile(r'(/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\')|(?<![\w$])(?:u8|u|U|L)?R"',
+                    re.S)
 
 
 def _strip_literals(text):
@@ -40,13 +57,18 @@ def _strip_literals(text):
 
 def check_source(code):
     """Return (code without the allowed includes, None) or (None, why it is not accepted)."""
-    joined = code.replace("\r", "").replace("\\\n", "")
+    # Lines are joined as GCC joins them: blanks may stand between the backslash and the end of the line.
+    joined = re.sub(r"\\[ \t\f\v]*\n", "", code.replace("\r", ""))
+    # GNU raw strings are read differently by the patterns below than by the compiler.
+    if any(token.group(1) is None for token in _TOKEN.finditer(joined)):
+        return None, "raw string literals are not accepted"
     without_comments = re.sub(r'("(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\')|/\*.*?\*/|//[^\n]*',
                               lambda m: m.group(1) or " ", joined, flags=re.S)
     kept = []
     for line in without_comments.split("\n"):
         found = re.match(r"\s*(?:#|%:)\s*(\w+)\s*(.*)", line)
-        if found and found.group(1) in ("include", "include_next", "embed", "import", "pragma", "line"):
+        if found and (found.group(1) in ("include", "include_next", "embed", "import", "pragma", "line")
+                      or found.group(1).isdigit()):
             target = re.fullmatch(r"<([\w.]+)>\s*", found.group(2))
             if found.group(1) == "include" and target and target.group(1) in ALLOWED_INCLUDES:
                 continue
@@ -55,22 +77,89 @@ def check_source(code):
     return "\n".join(kept), None
 
 
+def _bracketed(text, at, opening, closing):
+    """The content of the bracket that opens at text[at], and where it ends; (None, at) if it does not."""
+    depth = 0
+    for end in range(at, len(text)):
+        if text[end] == opening:
+            depth += 1
+        elif text[end] == closing:
+            depth -= 1
+            if not depth:
+                return text[at + 1:end], end + 1
+    return None, at
+
+
+def _items(text):
+    depth, start = 0, 0
+    for at, c in enumerate(text):
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == "," and not depth:
+            yield text[start:at]
+            start = at + 1
+    yield text[start:]
+
+
+def check_attributes(bare):
+    """Every attribute, in either spelling, must be on the list."""
+    lists = []
+    for found in re.finditer(r"\b__attribute(?:__)?\b\s*", bare):
+        outer, _ = _bracketed(bare, found.end(), "(", ")") if bare[found.end():found.end() + 1] == "(" else (None, 0)
+        outer = outer.strip() if outer else ""
+        if not (outer.startswith("(") and outer.endswith(")")):
+            return "an attribute that cannot be read"
+        lists.append(outer[1:-1])
+    for found in re.finditer(r"\[\s*\[", bare):
+        outer, _ = _bracketed(bare, found.start(), "[", "]")
+        inner = outer.strip() if outer else ""
+        if not (inner.startswith("[") and inner.endswith("]")):
+            return "an attribute that cannot be read"
+        lists.append(inner[1:-1])
+    for items in lists:
+        for item in _items(items):
+            if not item.strip():
+                continue
+            name = re.match(r"\s*(?:(?:__)?gnu(?:__)?\s*::\s*)?([A-Za-z_]\w*)\s*(?:\(|\Z)", item)
+            if not name:
+                return f"an attribute that cannot be read: {item.strip()[:40]}"
+            plain = name.group(1)
+            if plain.startswith("__") and plain.endswith("__"):
+                plain = plain[2:-2]
+            if plain not in ALLOWED_ATTRIBUTES:
+                return f"the attribute {plain} is not accepted"
+    return None
+
+
 def check_preprocessed(text):
-    if any(line.lstrip().startswith("#") for line in text.split("\n")):
-        return "a pragma is not accepted"
-    bare = _strip_literals(text)
+    """text is the preprocessor's output, with its line markers."""
+    kept = []
+    for line in text.split("\n"):
+        marker = re.match(r'# \d+ "((?:\\.|[^"\\])*)"((?: \d)*)$', line)
+        if marker:
+            # Flag 1: a file is entered. Whatever the text of the candidate says, only the prelude may be.
+            own = ("gate_prelude.h", "./gate_prelude.h", "<built-in>", "<command line>", "<command-line>")
+            if " 1" in marker.group(2) and marker.group(1) not in own:
+                return f"includes the file {marker.group(1)}"
+            continue
+        if line.lstrip().startswith("#"):
+            return "a pragma is not accepted"
+        kept.append(line)
+    bare = _strip_literals("\n".join(kept))
     found = re.search(r"\b(asm|__asm|__asm__|_Pragma|__pragma)\b", bare)
     if found:
         return f"inline assembly or pragma ({found.group(1)}) is not accepted"
     for name in re.findall(r"\b__builtin_\w+", bare):
         if name not in ALLOWED_BUILTINS:
             return f"{name} is not accepted"
-    return None
+    return check_attributes(bare)
 
 
 def _sections(path):
     """{index: (name, flags)} of an object file."""
-    done = subprocess.run(["readelf", "-SW", str(path)], capture_output=True, text=True)
+    done = subprocess.run(["readelf", "-SW", str(path)], capture_output=True, text=True, errors="replace")
     if done.returncode != 0:
         raise JudgeError(f"readelf failed on a candidate object: {done.stderr[:300]}")
     found = {}
@@ -83,8 +172,9 @@ def _sections(path):
     return found
 
 
-def poison(object_file, names):
-    """Overwrite the machine code of the named functions, so that nothing can reach the original."""
+def poison(object_file, names, fill=b"\xcc"):
+    """Overwrite the machine code of the named functions, so that nothing can reach the original. On ARM64
+    zeros are used, which are not an instruction."""
     data = bytearray(pathlib.Path(object_file).read_bytes())
     if data[:6] != b"\x7fELF\x02\x01":
         raise JudgeError("the original object is not a 64-bit little-endian ELF file")
@@ -108,7 +198,7 @@ def poison(object_file, names):
                      for s in symbols)
         if not shared:
             start = sections[shndx][4] + value
-            data[start:start + size] = b"\xcc" * size
+            data[start:start + size] = (fill * size)[:size]
     pathlib.Path(object_file).write_bytes(data)
 
 
@@ -125,80 +215,138 @@ def resolve(build, address):
     return None
 
 
-class Candidate:
-    """One answer for one function of one build, under one compiler and level of the judge."""
+@dataclasses.dataclass
+class Target:
+    """How one compiler builds and runs a candidate for one processor."""
+    compile: list               # the compiler with the flags that every step needs
+    link: list                  # and the command that links
+    objects: list               # object files of the test program besides the module
+    directory: pathlib.Path     # where they and module.o are
+    original: pathlib.Path      # the original program
+    objcopy: str
+    fill: bytes
+    upper: str                  # GATE_UPPER, see runtime/gate_rt.c
+    binds: list = dataclasses.field(default_factory=list)   # shown to the compiler
+    emulator: object = None
 
-    def __init__(self, toolchain, build, key, seed, count, expected, limits, work):
+
+class Candidate:
+    """One answer for one function of one build."""
+
+    def __init__(self, toolchain, build, key, seed, count, expected, limits, work, reference=None):
         self.toolchain, self.build, self.key = toolchain, build, key
         self.seed, self.count, self.expected = seed, count, expected
         self.run_limits, self.compile_limits = limits
         self.work = work
+        self.reference = reference      # the same module built for ARM64, or None
         self.target = build.names(key)
 
+    def x86(self, compiler, opt):
+        cc = self.toolchain.cc[compiler]
+        return Target([cc, "-std=gnu17", f"-{opt}"], [cc, *self.build.link, "-Wl,--build-id=none"],
+                      ["driver.o", "gate_rt.o", "observers.o"], self.build.directory, self.build.program, "objcopy",
+                      b"\xcc", "2" if compiler == "clang" else "1", self.toolchain.binds)
+
+    def arm(self, opt):
+        clang = self.toolchain.cc["clang"]
+        return Target([clang, "-std=gnu17", f"-{opt}", *arm64.COMPILE], [clang, *arm64.LINK], list(arm64.OBJECTS),
+                      self.reference.directory, self.reference.program, str(self.toolchain.llvm_bin / "llvm-objcopy"),
+                      b"\0", "1", self.toolchain.binds, self.reference.emulator)
+
     def judge(self, answer, compiler, opt, flags):
-        """("passed" | "wrong" | "did_not_build", why)"""
+        """("passed" | "wrong" | "did_not_build", why) on x86-64 with one compiler and level."""
+        return self._judge(answer, self.x86(compiler, opt), flags)
+
+    def judge_arm(self, answer, flags):
+        """The same on ARM64."""
+        return self._judge(answer, self.arm("O1"), flags)
+
+    def _judge(self, answer, target, flags):
         with tempfile.TemporaryDirectory(dir=self.work) as temporary:
             folder = pathlib.Path(temporary)
-            problem = self._link(answer, compiler, opt, flags, folder)
+            problem = self._compile(answer, target, flags, folder)
             if problem:
                 return "did_not_build", problem
-            return self._run(folder)
+            returned = self._returned(answer["name"], folder / "candidate.o")
+            if returned is None:
+                return "wrong", "returns nothing, the original returns a value"
+            problem = self._link(answer, target, folder)
+            if problem:
+                return "did_not_build", problem
+            return self._run(folder, target, {"GATE_UPPER": target.upper, "GATE_RETURN": returned})
 
-    def _step(self, folder, script, binds=()):
+    def _returned(self, name, object_file):
+        """What the driver must do to a result so that it is what the candidate's declared type says: "" for
+        nothing, "u16" and the like to cut it, None if there is no result at all."""
+        original = self.build.truth["functions"][self.target]["return"]
+        if original == "void":
+            return ""
+        declared = truth.return_type(object_file, name)
+        if declared is None:
+            raise JudgeError(f"the debug info of a candidate has no function {name}")
+        kind, size = declared
+        if not size:
+            return None
+        wanted = 8 if original.startswith("ptr(") else int(original.lstrip("iubf")) // 8
+        return f"{'s' if kind.startswith('i') else 'u'}{size * 8}" if size < wanted else ""
+
+    def _step(self, folder, script, binds):
         result = sandbox.run(["/usr/bin/sh", "-c", "set -e\n" + script], limits=self.compile_limits,
-                             read_only=[*self.toolchain.binds, *binds], writable=[(folder, "/build")], cwd="/build")
+                             read_only=binds, writable=[(folder, "/build")], cwd="/build")
         if result.code == 0 and not result.timed_out:
             return None
         return "ran past the limit for compiling" if result.timed_out else \
             next((line for line in result.stderr.decode(errors="replace").split("\n") if "error" in line),
                  result.stderr.decode(errors="replace").strip()[:300])[:300]
 
-    def _link(self, answer, compiler, opt, flags, folder):
-        """Leave the program in folder/candidate, or return why that cannot be done."""
+    def _compile(self, answer, target, flags, folder):
+        """Leave folder/candidate.o with debug info, or return why the text is not accepted."""
         code, problem = check_source(answer["code"])
         if problem:
             return problem
-        cc = self.toolchain.cc[compiler]
         (folder / "candidate.c").write_text(code)
         shutil.copyfile(PRELUDE, folder / "gate_prelude.h")
-        problem = self._step(folder, command(cc, "-std=gnu17", f"-{opt}", "-E", "-P", "-nostdinc", *flags,
-                                             "-include", "gate_prelude.h", "candidate.c", "-o", "candidate.i"))
+        problem = self._step(folder, command(*target.compile, "-E", "-nostdinc", *flags, "-include", "gate_prelude.h",
+                                             "candidate.c", "-o", "candidate.i"), target.binds)
         if problem:
             return problem
-        preprocessed = (folder / "candidate.i").read_text(errors="replace")
-        problem = check_preprocessed(preprocessed)
+        problem = check_preprocessed((folder / "candidate.i").read_text(errors="replace"))
         if problem:
             return problem
-        problem = self._step(folder, command(cc, "-std=gnu17", f"-{opt}", "-fpie", "-fno-common", "-w", *flags,
-                                             "-c", "candidate.i", "-o", "candidate.o"))
+        problem = self._step(folder, command(*target.compile, "-g", "-fpie", "-fno-common", "-w", *flags,
+                                             "-c", "candidate.i", "-o", "candidate.o"), target.binds)
         if problem:
             return problem
 
         sections = _sections(folder / "candidate.o")
-        bad = [name for name, _ in sections.values() if not ALLOWED_SECTIONS.fullmatch(name)]
+        # Executable data, and the executable stack that GCC's nested functions ask for, would let a candidate
+        # run bytes that it carries.
+        bad = [name for name, attributes in sections.values() if not ALLOWED_SECTIONS.fullmatch(name)
+               or ("X" in attributes and name != ".text" and not name.startswith(".text."))]
         if bad:
             return f"defines something beyond code and data (section {bad[0]})"
-        defined, undefined = set(), set()
+        defined = set()
         for row in truth.symbols(folder / "candidate.o"):
-            # Data placed where it can be executed would let a candidate carry the original machine code.
-            if row["type"] in ("OBJECT", "NOTYPE") and row["section"].isdigit() \
+            mapping = row["bind"] == "LOCAL" and row["name"].startswith("$") and not row["size"]    # ARM's $x, $d
+            if not mapping and row["type"] in ("OBJECT", "NOTYPE") and row["section"].isdigit() \
                     and "X" in sections[int(row["section"])][1]:
                 return f"puts data ({row['name']}) into executable memory"
-            if row["bind"] == "LOCAL":
-                if row["type"] == "IFUNC":
-                    return "defines an indirect function"
-                continue
-            if row["section"] == "UND":
-                undefined.add(row["name"])
-            else:
+            if row["type"] == "IFUNC":
+                return "defines an indirect function"
+            if row["bind"] != "LOCAL" and row["section"] != "UND":
                 defined.add((row["name"], row["type"], row["bind"]))
         name = answer["name"]
         if defined != {(name, "FUNC", "GLOBAL")}:
             return f"must define exactly the function {name}, but defines {sorted(d[0] for d in defined) or 'nothing'}"
         if name in ALLOWED_UNDEFINED:
             return f"{name} is a reserved name"
+        return None
 
-        renames, defsyms = {name: self.target}, []
+    def _link(self, answer, target, folder):
+        """Leave the program in folder/candidate, or return why that cannot be done."""
+        undefined = {row["name"] for row in truth.symbols(folder / "candidate.o")
+                     if row["bind"] != "LOCAL" and row["section"] == "UND"}
+        renames, defsyms = {answer["name"]: self.target}, []
         for i, symbol in enumerate(sorted(undefined)):
             if symbol in answer["refs"]:
                 where = resolve(self.build, answer["refs"][symbol])
@@ -210,35 +358,34 @@ class Candidate:
                 return f"uses {symbol}, which cannot be read from the program and has no address in refs"
         (folder / "renames").write_text("".join(f"{a} {b}\n" for a, b in renames.items()))
 
-        shutil.copyfile(self.build.directory / "module.o", folder / "module.o")
-        table = truth.symbols(folder / "module.o")
-        parts = [self.target, f"{self.target}.cold"]
-        if not any(row["name"] == self.target for row in table):
+        shutil.copyfile(target.directory / "module.o", folder / "module.o")
+        if not any(row["name"] == self.target for row in truth.symbols(folder / "module.o")):
             raise JudgeError(f"module.o has no {self.target}")
-        poison(folder / "module.o", parts)
-        others = [(self.build.directory / o, f"/original/{o}") for o in ("driver.o", "gate_rt.o", "observers.o")]
+        poison(folder / "module.o", [self.target, f"{self.target}.cold"], target.fill)
+        others = [(target.directory / o, f"/original/{o}") for o in target.objects]
         return self._step(folder, "\n".join([
-            command("objcopy", f"--weaken-symbol={self.target}", "module.o"),
-            command("objcopy", "--redefine-syms=renames", "candidate.o", "renamed.o"),
-            command(cc, *[inside for _, inside in others], "module.o", "renamed.o", *self.build.link, *defsyms,
-                    "-Wl,--build-id=none", "-o", "candidate"),
-        ]), binds=others)
+            command(target.objcopy, f"--weaken-symbol={self.target}", "module.o"),
+            command(target.objcopy, "--redefine-syms=renames", "candidate.o", "renamed.o"),
+            command(*target.link, *[inside for _, inside in others], "module.o", "renamed.o", *defsyms,
+                    "-o", "candidate"),
+        ]), [*target.binds, *others])
 
-    def _execute(self, folder, env=None):
-        return sandbox.run(["/build/candidate", str(function_index(self.key)), str(self.seed), str(self.count)],
-                           limits=self.run_limits, read_only=[(folder / "candidate", "/build/candidate")], env=env)
+    def _execute(self, target, program, inside, env):
+        if target.emulator:
+            limits = target.emulator.limits(self.run_limits)
+            return self.reference.execute(inside, program, self.key, self.seed, self.count, limits, env)
+        return sandbox.run([inside, str(function_index(self.key)), str(self.seed), str(self.count)],
+                           limits=self.run_limits, read_only=[(program, inside)], env=env)
 
-    def _original(self, env=None):
-        return sandbox.run(["/build/program", str(function_index(self.key)), str(self.seed), str(self.count)],
-                           limits=self.run_limits, read_only=[(self.build.program, "/build/program")],
-                           env=env).stdout.rstrip(b"\n")
+    def _original(self, target, env):
+        return self._execute(target, target.original, "/build/program", env).stdout.rstrip(b"\n")
 
-    def _run(self, folder):
-        result = self._execute(folder)
+    def _run(self, folder, target, how):
+        result = self._execute(target, folder / "candidate", "/build/candidate", how)
         got = result.stdout.rstrip(b"\n")
         if result.code == 0 and not result.timed_out and sha256_bytes(got) == self.expected:
             return "passed", ""
-        original = self._original()
+        original = self._original(target, {})
         if sha256_bytes(original) != self.expected:
             raise JudgeError(f"{self.build.directory.name}: the original program of {self.key} did not repeat itself")
         want, have = original.split(b"\n"), got.split(b"\n")
@@ -247,15 +394,15 @@ class Candidate:
             return "wrong", f"ran past its time limit (input {index})"
         if result.code != 0:
             return "wrong", f"ended with exit status {result.code} at input {index}"
-        return "wrong", f"input {index} of {self.count}: {self._explain(folder, index)}"
+        return "wrong", f"input {index} of {self.count}: {self._explain(folder, target, how, index)}"
 
-    def _explain(self, folder, index):
+    def _explain(self, folder, target, how, index):
         """Which of the recorded things differ for one input."""
         if index >= self.count:
             return "the record is longer than it should be"
         env = {"GATE_DETAIL": str(index)}
-        mine = self._execute(folder, env)
-        a = [line for line in self._original(env).split(b"\n") if line.startswith(b"D ")]
+        mine = self._execute(target, folder / "candidate", "/build/candidate", {**how, **env})
+        a = [line for line in self._original(target, env).split(b"\n") if line.startswith(b"D ")]
         b = [line for line in mine.stdout.split(b"\n") if line.startswith(b"D ")]
         differing = [x.split()[2].decode() for x, y in zip(a, b) if x != y]
         if differing:

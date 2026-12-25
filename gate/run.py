@@ -8,14 +8,24 @@
   run.py bars GATE.json
       print the hash of the gate's bars, for the decisions file
 """
+import sys
+
+# Start again in Python's isolated mode. Without it, this folder stands in front of the standard library, where a
+# compiled file that Git ignores could replace a module of the judge, and the environment can do the same.
+if __name__ == "__main__" and not sys.flags.isolated:
+    import os
+    if sys.path:
+        sys.path.pop(0)
+    os.execv(sys.executable, [sys.executable, "-I", "-B", os.path.abspath(__file__), *sys.argv[1:]])
+
 import argparse
 import pathlib
-import sys
 import traceback
 
 if sys.version_info < (3, 12):
     sys.exit("gate: Python 3.12 or newer is needed")
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+# At the end of the search path: nothing here may take the place of a standard module.
+sys.path.append(str(pathlib.Path(__file__).resolve().parent))
 # Compile the judge from its source every time: a cached .pyc in an ignored folder could differ from it.
 sys.dont_write_bytecode = True
 sys.pycache_prefix = "/dev/null/none"

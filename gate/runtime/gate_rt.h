@@ -14,4 +14,7 @@ void gate_called(void);                               /* the inputs are done, th
 void gate_case_end(uint64_t index);
 void gate_done(uint64_t count);
 void gate_snapshot(void);                             /* in the driver: record every global */
+void gate_options(void);                              /* read how a candidate is to be called */
+uint64_t gate_argument(uint64_t value, unsigned bits);/* an argument register as this caller leaves it */
+uint64_t gate_result(uint64_t raw);                   /* what the caller of a narrower function would read */
 extern uint64_t gate_calls;                           /* calls to outside functions in this case */
