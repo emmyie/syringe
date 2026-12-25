@@ -259,3 +259,38 @@ test "a locked step on memory of another segment says so" {
         assert s.peek(spaced(core.FS, 0x100), 32) == 1
     }
 }
+
+/// The processor changes no register and no flag of an instruction whose access to memory faults. Here the memory
+/// can be read and not written, so that the load of a read-modify-write goes through and its store does not.
+test "a store that faults leaves every register and flag as they were" {
+    provide { std.Unsafe, Zx } {
+        let stores = [
+            "89 18", "01 18", "11 18", "29 18", "19 18", "21 18", "09 18", "31 18", "ff 00", "ff 08", "f7 18", "f7 10",
+            "d1 20", "d1 28", "d1 38", "d3 20", "c1 20 00", "d1 00", "d1 08", "d1 10", "d1 18", "0f a5 18", "0f ad 18",
+            "0f ab 18", "0f b3 18", "0f bb 18", "0f c1 18", "66 0f c1 18", "48 0f c1 18", "0f b1 18", "66 0f b1 18",
+            "48 0f b1 18", "0f b0 18", "87 18", "f0 01 18", "f0 29 18", "f0 ff 00", "f0 0f c1 18", "f0 0f b1 18",
+            "0f 94 00", "66 0f 38 f1 18", "53", "66 53", "6a 01", "8f 00", "66 8f 00", "8f 04 24", "8f 44 24 08",
+            "0f 11 00", "0f 17 00", "66 0f d6 00", "aa", "a4", "f3 aa", "f3 a4",
+        ]
+        for hex in stores {
+            let l = lifting(hex.clone())
+            if l.answer is .Unsupported { .. } { std.test.fail_msg("refused: $hex") }
+            let s = Sim.new()
+            s.read_only = true
+            // Every register points into memory, at places that differ, and no accumulator matches what is there.
+            for i in 0..16u32 { s.put_bits(gpr(i, 64), core.Bits.from_u64(0x3000 + 0x40 * i.to_u64(), 64)) }
+            s.set("rsi", 0x3000)
+            s.set("rcx", 3)
+            s.set_flags("cpazso")
+            let m = s.machine(l.f)
+            if !ran(mut m, l.f).faulted { std.test.fail_msg("$hex: no fault") }
+            for r in whole_registers() {
+                let now = m.register(r)
+                let was = s.bits(r)
+                for i in 0..8u64 {
+                    if now.words[i] != was.words[i] { std.test.fail_msg("$hex: register at ${r.offset} has changed") }
+                }
+            }
+        }
+    }
+}
