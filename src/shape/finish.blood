@@ -16,19 +16,44 @@ priv struct Facts {
 
 /// A list is what its statements are. Only the last one decides whether the end is reached: an earlier one that is
 /// not completed leaves the rest to gotos, which go on to the end all the same.
-priv fn sum_list(o: Out, mut x: Facts, list: u64) {
+priv fn sum_list(p: Plan, o: Out, mut x: Facts, list: u64) {
     let falls = true
     let breaks = false
     let size = 0u64
     for q in o.lists[list] {
         if x.hidden[q] { continue }
-        falls = x.falls[q]
+        if dead(p, o, q, falls) {
+            x.hidden[q] = true
+            continue
+        }
+        if !prints_nothing(p, o, q) { falls = x.falls[q] }
         breaks = breaks || x.breaks[q]
         size += x.size[q]
     }
     x.list_falls[list] = falls
     x.list_breaks[list] = breaks
     x.list_size[list] = size
+}
+
+/// Is the statement the Block of a silent block that no goto names? Control passes it, so it says nothing about where
+/// control goes.
+priv fn prints_nothing(p: Plan, o: Out, q: u64) -> bool {
+    match o.parts[q] {
+        .Block { block } => p.f.silent[block] && !o.named[block],
+        _ => false,
+    }
+}
+
+/// Is the statement one that nothing comes to and nothing needs? It has no label, so only the statement before it
+/// leads here. A dead goto stays: its label is already counted on.
+priv fn dead(p: Plan, o: Out, q: u64, reached: bool) -> bool {
+    if reached { return false }
+    match o.parts[q] {
+        .Break => true,
+        .Continue => true,
+        .End { block } => repeats(p.f, block),
+        _ => false,
+    }
 }
 
 /// A silent block prints nothing: it needs no statement of its own where its condition, switch or return stands, unless
@@ -44,22 +69,22 @@ priv fn study(p: Plan, o: Out, mut x: Facts, q: u64) {
             x.hidden[q] = silent_and_shown_elsewhere(p, o, block)
         }
         .If { then, other, .. } => {
-            sum_list(o, mut x, then)
-            if other != UNSET { sum_list(o, mut x, other) }
+            sum_list(p, o, mut x, then)
+            if other != UNSET { sum_list(p, o, mut x, other) }
             x.falls[q] = x.list_falls[then] || other == UNSET || x.list_falls[other]
             x.breaks[q] = x.list_breaks[then] || (other != UNSET && x.list_breaks[other])
             x.size[q] += x.list_size[then] + if other == UNSET { 0 } else { x.list_size[other] }
         }
         .While { body, .. } => {
-            sum_list(o, mut x, body)
+            sum_list(p, o, mut x, body)
             x.size[q] += x.list_size[body]
         }
         .DoWhile { body, .. } => {
-            sum_list(o, mut x, body)
+            sum_list(p, o, mut x, body)
             x.size[q] += x.list_size[body]
         }
         .Forever { body } => {
-            sum_list(o, mut x, body)
+            sum_list(p, o, mut x, body)
             x.falls[q] = x.list_breaks[body]
             x.size[q] += x.list_size[body]
         }
@@ -67,7 +92,7 @@ priv fn study(p: Plan, o: Out, mut x: Facts, q: u64) {
             let named = 0u64
             for a in arms { named += a.len() }
             for body in bodies {
-                sum_list(o, mut x, body)
+                sum_list(p, o, mut x, body)
                 x.size[q] += x.list_size[body]
             }
             let falls = named < p.f.succs[block].len() || bodies.len() == 0
@@ -95,5 +120,7 @@ priv fn facts(p: Plan, o: Out) -> Facts {
         list_size: Vec.filled(m, 0u64),
     }
     for i in 0..n { study(p, o, mut x, n - 1 - i) }
+    // The list of the whole function is in no statement.
+    sum_list(p, o, mut x, 0)
     x
 }

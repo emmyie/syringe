@@ -174,6 +174,33 @@ fn reachable(g: core.Graph) -> Vec<bool> {
     seen
 }
 
+/// How many edges lead to each block, edges through silent blocks that only jump counted as leading to where they end.
+/// The start counts as one.
+fn ways_to(g: core.Graph, live: Vec<bool>) -> Vec<u32> {
+    let passes: Vec<bool> = [g.blocks[b].silent && g.blocks[b].ending == core.Ending.Jump for b in 0..g.blocks.len()]
+    let ways: Vec<u32> = Vec.filled(g.blocks.len(), 0u32)
+    // Where each jumping block leads, found once: a chain is followed until a known block or a circle.
+    let end: Vec<u64> = Vec.filled(g.blocks.len(), g.blocks.len())
+    for start in 0..g.blocks.len() {
+        let chain: Vec<u64> = []
+        let at = start
+        while passes[at] && end[at] == g.blocks.len() && chain.len() <= g.blocks.len() {
+            chain.push(at)
+            end[at] = at
+            at = g.blocks[at].succs[0].index()
+        }
+        let last = if passes[at] { end[at] } else { at }
+        for b in chain { end[b] = last }
+        if !passes[start] { end[start] = start }
+    }
+    ways[end[0]] = 1
+    for b in 0..g.blocks.len() {
+        if !live[b] || passes[b] { continue }
+        for t in g.blocks[b].succs { ways[end[t.index()]] = ways[end[t.index()]] + 1 }
+    }
+    ways
+}
+
 fn index_new(nodes: u64, blocks: u64) -> Index {
     Index {
         parent: Vec.filled(nodes, NONE), slot: Vec.filled(nodes, 0u32), brk: Vec.filled(nodes, NONE),
@@ -287,6 +314,7 @@ fn take_node(g: core.Graph, s: core.Shape, v: Visit, mut ix: Index, mut tally: T
 /// The rules about how often each block is mentioned, and about the labels.
 fn check_tally(g: core.Graph, s: core.Shape, tally: Tally) -> Option<str> {
     let live = reachable(g)
+    let ways = ways_to(g, live)
     let labelled: Vec<bool> = Vec.filled(g.blocks.len(), false)
     for l in s.labels {
         if l.index() >= g.blocks.len() { return .Some("label for a block that does not exist") }
@@ -311,7 +339,14 @@ fn check_tally(g: core.Graph, s: core.Shape, tally: Tally) -> Option<str> {
         if leaves != (if ending == core.Ending.Branch { 1u32 } else { 0u32 }) { return .Some("block $b has $leaves test leaves") }
         if switches != (if ending == core.Ending.Switch { 1u32 } else { 0u32 }) { return .Some("block $b has $switches switches") }
         let returns = ending == core.Ending.Return || ending == core.Ending.Stop
-        if ends != (if returns { 1u32 } else { 0u32 }) { return .Some("block $b has $ends End nodes") }
+        // A silent block that only returns is written wherever a goto to it would stand, at most once for each way
+        // that leads to it. Every other block ends in one place.
+        if g.blocks[b].silent && ending == core.Ending.Return {
+            if gotos > 0 { return .Some("goto to block $b, which only returns") }
+            if ends < 1u32 || ends > ways[b] { return .Some("block $b has $ends End nodes for ${ways[b]} ways to it") }
+        } else if ends != (if returns { 1u32 } else { 0u32 }) {
+            return .Some("block $b has $ends End nodes")
+        }
         if blocks + leaves + switches + ends + gotos == 0 { return .Some("silent block $b is mentioned nowhere") }
     }
     .None

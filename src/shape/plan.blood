@@ -70,7 +70,7 @@ priv fn switched(p: Plan) -> Vec<bool> {
 priv fn stays_of(p: Plan) -> Vec<bool> {
     let found = Vec.filled(p.f.kind.len(), false)
     for y in p.forward {
-        if y == p.f.root || !p.dom.merge[y] || p.f.kind[p.dom.tree.up[y]] != .Switch { continue }
+        if y == p.f.root || !p.dom.merge[y] || p.f.kind[p.dom.tree.up[y]] != .Switch || repeats(p.f, y) { continue }
         let h = exit_of(p, y)
         if h == UNSET || way_out(p, h, h) == y { continue }
         let tail = tail_test(p, h)
@@ -92,7 +92,7 @@ priv fn exits(p: Plan, taken: Vec<bool>, stays: Vec<bool>) -> Exits {
         if stays[y] { continue }
         if h != UNSET {
             if p.dom.merge[y] {
-                if x.merge[h] == UNSET { x.merge[h] = y }
+                if x.merge[h] == UNSET || (repeats(p.f, x.merge[h]) && !repeats(p.f, y)) { x.merge[h] = y }
             } else {
                 // Moved after the loop, a block that break cannot reach would cost a goto.
                 let d = p.dom.tree.up[y]
@@ -105,7 +105,7 @@ priv fn exits(p: Plan, taken: Vec<bool>, stays: Vec<bool>) -> Exits {
             let q = p.e.preds[y][k]
             if p.e.cut[y][k] { continue }
             let left = loop_left(p.loops, q, y)
-            if left == UNSET || x.other[left] != UNSET { continue }
+            if left == UNSET || x.other[left] != UNSET || repeats(p.f, y) { continue }
             // A block with one predecessor is written there and not after the loop, unless the edge leads back to it.
             if (p.dom.merge[y] && !stays[y]) || dom_holds(p.dom, y, q) { x.other[left] = y }
         }
@@ -139,7 +139,8 @@ priv fn tail_test(p: Plan, h: u64) -> u64 {
 /// Is out a poor condition for loop h? So it is if the way out only ends here while the loop has another way out that
 /// needs the place after the loop: a large piece of the function, or a jump that only break can say.
 priv fn poor(p: Plan, x: Exits, h: u64, out: u64) -> bool {
-    terminal(p.f, out) && !p.dom.merge[out] && (x.heavy[h] || (x.other[h] != UNSET && x.other[h] != out))
+    let ends_only = terminal(p.f, out) && (!p.dom.merge[out] || repeats(p.f, out))
+    ends_only && (x.heavy[h] || (x.other[h] != UNSET && x.other[h] != out))
 }
 
 /// Is the block in a case of a switch from which another way leads out of loop h?
@@ -147,7 +148,7 @@ priv fn inside_case(p: Plan, taken: Vec<bool>, h: u64, v: u64) -> bool {
     let d = p.dom.tree.up[v]
     if p.f.kind[d] != .Switch { return taken[d] }
     for s in p.f.succs[d] {
-        if !in_loop(p.loops, h, s) && (p.dom.merge[s] || !p.dom.closed[s]) { return true }
+        if !in_loop(p.loops, h, s) && !repeats(p.f, s) && (p.dom.merge[s] || !p.dom.closed[s]) { return true }
     }
     false
 }

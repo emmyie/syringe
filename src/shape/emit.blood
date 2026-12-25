@@ -65,7 +65,8 @@ priv fn put_block(p: Plan, mut o: Out, v: u64, list: u64) {
 /// Say "go from block `from` to block `to`" at the end of a list. UNSET as from: never write the target here.
 priv fn edge(p: Plan, mut o: Out, from: u64, to: u64, ctx: Ctx, list: u64, depth: u64) {
     if from != UNSET && inside(p, to) && p.dom.tree.up[to] == from {
-        if depth <= MAX_DEPTH {
+        // A block that only ends opens no level, so it can stand at any depth.
+        if depth <= MAX_DEPTH || terminal(p.f, to) {
             o.stack.push(.Node { v: to, ctx, list, depth })
             return
         }
@@ -79,10 +80,15 @@ priv fn edge(p: Plan, mut o: Out, from: u64, to: u64, ctx: Ctx, list: u64, depth
         add_part(mut o, list, .Continue)
         return
     }
-    put_goto(mut o, to, list)
+    put_goto(p, mut o, to, list)
 }
 
-priv fn put_goto(mut o: Out, to: u64, list: u64) {
+/// Go to a block that stands somewhere else. A block that only returns is not gone to: its return is written here.
+priv fn put_goto(p: Plan, mut o: Out, to: u64, list: u64) {
+    if repeats(p.f, to) {
+        add_part(mut o, list, .End { block: to })
+        return
+    }
     o.named[to] = true
     add_part(mut o, list, .Goto { to })
 }
@@ -185,7 +191,7 @@ priv fn nests(p: Plan, v: u64) -> bool { p.loops.header[v] || p.f.kind[v] == .Br
 priv fn put_node(p: Plan, mut o: Out, v: u64, ctx: Ctx, list: u64, depth: u64) {
     // What follows a construct deep inside a loop is deep too, though nothing led into it.
     if depth > MAX_DEPTH && nests(p, v) {
-        put_goto(mut o, v, list)
+        put_goto(p, mut o, v, list)
         o.later.push(v)
     } else if p.loops.header[v] {
         put_loop(p, mut o, v, ctx, list, depth)
