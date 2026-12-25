@@ -1,0 +1,45 @@
+Horizontal scrolling reaches the app on Wayland.
+
+Problem: ptr_axis drops every axis but the vertical one. Horizontal movement now
+goes out as EV_SCROLL.a, the field the other hosts and HostEvent.input already
+use (ui.InputKind.Wheel.dx, positive scrolls right).
+
+Our own change; Blood's development code at e5fd6f14 does not have it.
+A diagonal touchpad movement arrives as two events, one per axis. Adds one
+assertion to Blood's Wayland wheel test.
+
+diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
+index a675bf7..17f0ed7 100644
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -593,9 +593,12 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t,
+ static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
+     (void)p; (void)t;
+     LinuxShell *s = d;
+-    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
+-    double dy = -wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4);
+-    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = xkb_mods(s->xkb_st), .b = clamp_fp16(dy), .t_ns = mono_ns() });
++    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL && axis != WL_POINTER_AXIS_HORIZONTAL_SCROLL) return;
++    double delta = -wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4);
++    HostEvent ev = { .kind = EV_SCROLL, .mods = xkb_mods(s->xkb_st), .t_ns = mono_ns() };
++    if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) ev.a = clamp_fp16(delta);
++    else ev.b = clamp_fp16(delta);
++    ui_linux_push(s, ev);
+ }
+ static void ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
+ static void ptr_source(void *d, struct wl_pointer *p, uint32_t source) {
+diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
+index ed068e1..4f3abc7 100644
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -2648,6 +2648,10 @@ static void check_wayland(void) {
+     assert(mv.kind == EV_MOVE && mv.mods == UI_MOD_SHIFT && mv.a == 200 * 16 && mv.b == 120 * 16);
+     assert(sc.kind == EV_SCROLL && sc.mods == UI_MOD_SHIFT && sc.a == 0 && sc.b == 24 * 16);
+ 
++    ptr_l.axis(&s, s.wl_ptr, 0, WL_POINTER_AXIS_HORIZONTAL_SCROLL, wl_fixed_from_int(10));
++    sc = pop_ev(&s);
++    assert(sc.kind == EV_SCROLL && sc.a == -24 * 16 && sc.b == 0 && s.head == s.tail);
++
+     teardown_wayland(&s);
+     xkb_context_unref(s.xkb_ctx);
+     pthread_mutex_destroy(&s.mu);

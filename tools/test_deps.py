@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 import deps
+import setup
 
 GOOD = b"new archive"
 OLD = "0" * 64
@@ -41,6 +42,13 @@ class Deps(unittest.TestCase):
     def fake_get(self, url):
         if self.offline:
             raise deps.CannotCheck("offline")
+        if "/commits/" in url:
+            tag = url.rsplit("/", 1)[1]
+            # Like GitHub's list, self.releases runs from new to old.
+            place = [r["tag_name"] for r in self.releases].index(tag)
+            return json.dumps({"sha": "commit of " + tag, "commit": {"committer": {"date": f"{2000 - place}-01-01T00:00:00Z"}}}).encode()
+        if "/tags" in url:
+            return json.dumps([{"name": r["tag_name"]} for r in self.releases]).encode()
         return json.dumps(self.releases).encode() if "api.github.com" in url else GOOD
 
     def write(self, **more):
@@ -63,7 +71,7 @@ class Deps(unittest.TestCase):
         return json.loads(self.pin.read_text())["tool"]
 
     def test_newer_version_is_found_by_number_not_by_text_or_order(self):
-        self.releases = [release("v1.9.0"), release("v1.10.0"), release("v1.8.7")]
+        self.releases = [release("v1.10.0"), release("v1.9.0"), release("v1.8.7")]
         code, out = self.run_it(deps.check, False)
         self.assertEqual(code, 1)
         self.assertIn("v1.10.0 is out", out)
@@ -102,16 +110,36 @@ class Deps(unittest.TestCase):
 
     def test_held_version_stays_in_its_line_and_says_so(self):
         self.write(hold={"prefix": "v1.", "why": "reasons"})
-        self.releases = [release("v1.9.0"), release("v2.0.0")]
+        self.releases = [release("v2.0.0"), release("v1.9.0")]
         code, out = self.run_it(deps.check, False)
         self.assertEqual(code, 0)
         self.assertIn("v2.0.0 exists", out)
+
+    def test_old_numbering_never_counts_as_newer(self):
+        self.releases = [release("v1.9.0"), release("v1.14"), release("r132"), release("r131")]
+        self.assertEqual(self.run_it(deps.check, False)[0], 0)
+        self.releases.insert(0, release("v1.10.0"))
+        code, out = self.run_it(deps.check, False)
+        self.assertEqual(code, 1)
+        self.assertIn("v1.10.0 is out", out)
 
     def test_good_update_is_pinned_with_its_real_hash(self):
         sha = hashlib.sha256(GOOD).hexdigest()
         self.releases = [release("v2.0.0", digest="sha256:" + sha), release("v1.9.0")]
         self.assertEqual(self.run_it(deps.update, [])[0], 0)
         self.assertEqual((self.pinned()["version"], self.pinned()["sha256"]), ("v2.0.0", sha))
+
+    def test_the_source_commit_moves_with_the_version(self):
+        self.write(commit="commit of v1.9.0")
+        self.releases = [release("v2.0.0"), release("v1.9.0")]
+        self.assertEqual(self.run_it(deps.update, [])[0], 0)
+        self.assertEqual(self.pinned()["commit"], "commit of v2.0.0")
+
+    def test_plain_tags_keep_their_kind_of_address(self):
+        self.write(track="github-tags:a/b", url="https://x.invalid/v1.9.0/src/one-file.xml")
+        self.releases = [release("v2.0.0"), release("v1.9.0")]
+        self.assertEqual(self.run_it(deps.update, [])[0], 0)
+        self.assertEqual(self.pinned()["url"], "https://x.invalid/v2.0.0/src/one-file.xml")
 
     def test_wrong_hash_is_refused(self):
         self.releases = [release("v2.0.0", digest="sha256:" + "2" * 64), release("v1.9.0")]
@@ -144,10 +172,14 @@ class Deps(unittest.TestCase):
         self.assertEqual(self.run_it(deps.update, [])[0], 1)
         self.assertEqual(self.pinned()["version"], "v1.9.0")
 
-    def test_refuses_while_the_tools_are_in_use(self):
+    def test_the_toolchain_stays_while_it_is_in_use(self):
+        saved, setup.PINS = setup.PINS, self.pin
+        self.addCleanup(setattr, setup, "PINS", saved)
         deps.tools_in_use = lambda: "123"
-        with self.assertRaises(SystemExit):
-            deps.update([])
+        self.releases = [release("v2.0.0"), release("v1.9.0")]
+        code, out = self.run_it(deps.update, [])
+        self.assertEqual((code, self.pinned()["version"]), (1, "v1.9.0"))
+        self.assertIn("process 123", out)
 
 
 if __name__ == "__main__":

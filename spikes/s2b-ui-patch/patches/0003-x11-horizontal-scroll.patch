@@ -1,0 +1,70 @@
+Horizontal scrolling reaches the app on X11.
+
+Problem: only wheel buttons 4 and 5 are handled. Buttons 6 (left) and 7 (right)
+now go out as EV_SCROLL.a, one 24 point step each, like the vertical wheel.
+
+Our own change; Blood's development code at e5fd6f14 does not have it.
+Blood's wheel test expects nothing from buttons 6 and 7, so it changes too.
+Builds on patch 0001, which edits the same lines.
+
+diff --git a/pkg/ui/linux/x11_linux.c b/pkg/ui/linux/x11_linux.c
+index 2ac47ef..81b928e 100644
+--- a/pkg/ui/linux/x11_linux.c
++++ b/pkg/ui/linux/x11_linux.c
+@@ -1362,7 +1362,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
+                 if (x11_button_code(bp->detail, &btn)) {
+                     push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state) | (btn << UI_BUTTON_SHIFT),
+                         bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
+-                } else if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
++                } else if (type == XCB_BUTTON_PRESS && bp->detail >= 4 && bp->detail <= 7) {
+                     // EV_SCROLL carries no point; emit EV_MOVE first with the same timestamp so
+                     // the wheel hits the event's logical position with no tick in between.
+                     uint32_t mods = x11_pointer_mods(s, bp->state);
+@@ -1371,8 +1371,11 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
+                     ui_linux_push(s, (HostEvent){ .kind = EV_MOVE, .mods = mods,
+                                                   .a = clamp_fp16(bp->event_x / es),
+                                                   .b = clamp_fp16(bp->event_y / es), .t_ns = ts });
++                    // Buttons 4 to 7 are wheel up, down, left and right.
++                    int32_t step = (bp->detail == 4 || bp->detail == 6 ? 24 : -24) * 16;
+                     ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = mods,
+-                                                  .b = (bp->detail == 4 ? 24 : -24) * 16, .t_ns = ts });
++                                                  .a = bp->detail >= 6 ? step : 0,
++                                                  .b = bp->detail >= 6 ? 0 : step, .t_ns = ts });
+                 }
+             }
+         } else if (type == XCB_SELECTION_CLEAR) {
+diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
+index 4f3abc7..3032bb3 100644
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -2531,11 +2531,18 @@ static void check_x11(void) {
+     assert(sc.kind == EV_SCROLL && sc.mods == UI_MOD_OPT && sc.b == 24 * 16);
+     assert(mv.t_ns == sc.t_ns);
+ 
+-    // Wheel release, unhandled horizontal buttons, and ignores_mouse emit nothing.
++    // Buttons 6 and 7 scroll left and right.
++    for (uint8_t button = 6; button <= 7; button++) {
++        send_x11(&s, XCB_BUTTON_PRESS, button, 0, 100, 100);
++        (void)pop_ev(&s);
++        sc = pop_ev(&s);
++        assert(sc.kind == EV_SCROLL && sc.a == (button == 6 ? 24 : -24) * 16 && sc.b == 0);
++    }
++
++    // Wheel release and ignores_mouse emit nothing.
+     send_x11(&s, XCB_BUTTON_RELEASE, 4, 0, 100, 100);
+     send_x11(&s, XCB_BUTTON_RELEASE, 5, 0, 100, 100);
+-    send_x11(&s, XCB_BUTTON_PRESS, 6, 0, 100, 100);
+-    send_x11(&s, XCB_BUTTON_PRESS, 7, 0, 100, 100);
++    send_x11(&s, XCB_BUTTON_RELEASE, 6, 0, 100, 100);
+     assert(s.head == s.tail);
+     s.ignores_mouse = true;
+     send_x11(&s, XCB_BUTTON_PRESS, 4, 0, 100, 100);
+@@ -7979,7 +7986,7 @@ test "Linux pointer button codes map Wayland/X11 buttons onto UI_BUTTON_* bits a
+             "static inline bool x11_button_code(uint8_t detail, uint32_t *out)",
+             "x11_button_code(bp->detail, &btn)",
+             "push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state) | (btn << UI_BUTTON_SHIFT),",
+-            "type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)",
++            "type == XCB_BUTTON_PRESS && bp->detail >= 4 && bp->detail <= 7",
+         ] { assert x11.contains(row) }
+ 
+         let w_ix = wl.find("static inline bool wayland_button_code(") ?? 0

@@ -1,0 +1,326 @@
+Right and middle clicks reach the app on Linux (Wayland and X11).
+
+Problem: 0.0.23's Linux host only sends button 1, although its Blood side
+already decodes the button from HostEvent.mods (ui.engine.button_from_mods).
+
+Source: the Linux and text-field parts of Blood's own commit
+5e1ab940b1607077914d928e74143f8160cd11f0, "fix(ui,bterm): carry mouse button
+identity on EV_DOWN/EV_UP across hosts (#299)". The macOS, Windows, terminal
+and app changes of that commit are left out; its Linux and text-field tests
+are in. The text-field change keeps a right click from moving the cursor
+like a left click.
+
+Drop this patch when we move to a release that contains that commit.
+
+diff --git a/pkg/ui/field/host.blood b/pkg/ui/field/host.blood
+index 153886f..cb60bf9 100644
+--- a/pkg/ui/field/host.blood
++++ b/pkg/ui/field/host.blood
+@@ -58,6 +58,7 @@ pub fn TextField.handle(mut f: TextField, host: u64, ev: ui.engine.HostEvent) ->
+ pub fn TextField.pointer_event(mut f: TextField, viewport: ui.Rect, ev: ui.engine.HostEvent) -> bool {
+     let x = ev.a.to_f32() / 16.0
+     if ev.kind == ui.engine.EV_DOWN {
++        if !(ui.engine.button_from_mods(ev.mods) is .Left) { return false }
+         let local = x - viewport.x
+         let at = f.hit(local)
+         let extend = ui.engine.mac_mods(ev.mods).shift
+@@ -72,7 +73,11 @@ pub fn TextField.pointer_event(mut f: TextField, viewport: ui.Rect, ev: ui.engin
+         return true
+     }
+     if !f.pointer.down { return false }
+-    if ev.kind == ui.engine.EV_UP { f.release(); return true }
++    if ev.kind == ui.engine.EV_UP {
++        if !(ui.engine.button_from_mods(ev.mods) is .Left) { return false }
++        f.release()
++        return true
++    }
+     if ev.kind != ui.engine.EV_MOVE { return false }
+     let at = f.hit(x - viewport.x)
+     f.drag(at)
+diff --git a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
+index 0af1ed5..5fd6b07 100644
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -43,6 +43,7 @@ _Static_assert(EV_SCROLL == UI_INBOX_EV_SCROLL, "EV_SCROLL must match UI_INBOX_E
+ _Static_assert(EV_KEY == UI_INBOX_EV_KEY, "EV_KEY must match UI_INBOX_EV_KEY");
+ _Static_assert(EV_TEXT == UI_INBOX_EV_TEXT, "EV_TEXT must match UI_INBOX_EV_TEXT");
+ _Static_assert(EV_QUIT == UI_INBOX_EV_QUIT, "EV_QUIT must match UI_INBOX_EV_QUIT");
++_Static_assert((UI_BUTTON_MASK & (MOD_PRIMARY | MOD_SHIFT | MOD_ALT | MOD_SUPER | MOD_REPEAT)) == 0u, "UI_BUTTON_MASK/MOD_* overlap");
+ 
+ static UiHostTable g_shells = UI_HOST_TABLE_INIT;
+ 
+diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
+index c3f93c3..7d1373e 100644
+--- a/pkg/ui/linux/shell_linux.h
++++ b/pkg/ui/linux/shell_linux.h
+@@ -149,7 +149,7 @@ typedef struct LinuxShell {
+     uint32_t              cur_kind;
+     uint32_t              ptr_serial;
+     bool                  ptr_inside;
+-    bool                  ptr_down;
++    uint8_t               ptr_buttons; // bit 0 left, bit 1 right, bit 2 middle
+     struct wl_output     *wl_out[MAX_OUTPUTS];
+     int32_t               out_x[MAX_OUTPUTS];
+     int32_t               out_y[MAX_OUTPUTS];
+diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
+index ded7a31..a675bf7 100644
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -549,9 +549,9 @@ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_sur
+ // Nothing is under a pointer that has left: the scene sees it move outside the window. As on macOS,
+ // not while the button is down, when the move would drag what it holds there.
+ static void pointer_left(LinuxShell *s) {
+-    bool dragging = s->ptr_down;
++    bool dragging = s->ptr_buttons != 0u;
+     s->ptr_inside = false;
+-    s->ptr_down = false;
++    s->ptr_buttons = 0u;
+     if (!dragging) push_point(s, EV_MOVE, xkb_mods(s->xkb_st), -1.0, -1.0);
+ }
+ static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) {
+@@ -568,14 +568,25 @@ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x,
+     s->ptr_y = wl_fixed_to_double(y) / us;
+     push_point(s, EV_MOVE, xkb_mods(s->xkb_st), s->ptr_x, s->ptr_y);
+ }
++static inline bool wayland_button_code(uint32_t button, uint32_t *out) {
++    switch (button) {
++        case 0x110u: *out = UI_BUTTON_LEFT; return true;
++        case 0x111u: *out = UI_BUTTON_RIGHT; return true;
++        case 0x112u: *out = UI_BUTTON_MIDDLE; return true;
++        default: return false;
++    }
++}
+ // A press and a release carry the point they happened at, so the host can tell a click from a drag.
+ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, uint32_t button, uint32_t state) {
+     (void)p; (void)t;
+     LinuxShell *s = d;
+     if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
+-    if (button == 0x110u) {
+-        s->ptr_down = state == WL_POINTER_BUTTON_STATE_PRESSED;
+-        push_point(s, s->ptr_down ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st), s->ptr_x, s->ptr_y);
++    uint32_t btn = 0u;
++    if (wayland_button_code(button, &btn)) {
++        bool pressed = state == WL_POINTER_BUTTON_STATE_PRESSED;
++        uint8_t bit = (uint8_t)(1u << btn);
++        if (pressed) s->ptr_buttons |= bit; else s->ptr_buttons &= (uint8_t)~bit;
++        push_point(s, pressed ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st) | (btn << UI_BUTTON_SHIFT), s->ptr_x, s->ptr_y);
+     }
+ }
+ // Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
+diff --git a/pkg/ui/linux/x11_linux.c b/pkg/ui/linux/x11_linux.c
+index 844bd7f..2ac47ef 100644
+--- a/pkg/ui/linux/x11_linux.c
++++ b/pkg/ui/linux/x11_linux.c
+@@ -1271,6 +1271,15 @@ static uint32_t x11_pointer_mods(const LinuxShell *s, uint16_t state) {
+          | ((mods & XCB_MOD_MASK_4) ? MOD_SUPER : 0u);
+ }
+ 
++static inline bool x11_button_code(uint8_t detail, uint32_t *out) {
++    switch (detail) {
++        case 1u: *out = UI_BUTTON_LEFT; return true;
++        case 3u: *out = UI_BUTTON_RIGHT; return true;
++        case 2u: *out = UI_BUTTON_MIDDLE; return true;
++        default: return false;
++    }
++}
++
+ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
+     X11ClipState *cs = x11_clip_find(s);
+     xcb_generic_event_t *ev;
+@@ -1349,9 +1358,10 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
+         } else if (type == XCB_BUTTON_PRESS || type == XCB_BUTTON_RELEASE) {
+             if (!s->ignores_mouse) {
+                 const xcb_button_press_event_t *bp = (const xcb_button_press_event_t *)ev;
+-                if (bp->detail == 1) {
+-                    push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state),
+-                               bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
++                uint32_t btn = 0u;
++                if (x11_button_code(bp->detail, &btn)) {
++                    push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state) | (btn << UI_BUTTON_SHIFT),
++                        bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
+                 } else if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
+                     // EV_SCROLL carries no point; emit EV_MOVE first with the same timestamp so
+                     // the wheel hits the event's logical position with no tick in between.
+diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
+index bd3e3e3..ed068e1 100644
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -5187,7 +5187,21 @@ int main(void) {
+     HostEvent down;
+     assert(drain_inbox(&s, &down, 1uLL) == 1uLL && down.kind == EV_DOWN);
+     ptr_l.leave(&s, s.wl_ptr, 6, s.wl_surf);
+-    assert(!s.ptr_inside && !s.ptr_down && s.head == s.tail);
++    assert(!s.ptr_inside && s.ptr_buttons == 0u && s.head == s.tail);
++
++    // Releasing one of two held buttons keeps the drag, until the last one goes.
++    hover(&s);
++    expect_move(&s, MOD_SHIFT, 7, 8);
++    ptr_l.button(&s, s.wl_ptr, 7, 0, 0x110u, WL_POINTER_BUTTON_STATE_PRESSED);
++    assert(drain_inbox(&s, &down, 1uLL) == 1uLL && down.kind == EV_DOWN);
++    ptr_l.button(&s, s.wl_ptr, 8, 0, 0x111u, WL_POINTER_BUTTON_STATE_PRESSED);
++    assert(drain_inbox(&s, &down, 1uLL) == 1uLL && down.kind == EV_DOWN);
++    ptr_l.button(&s, s.wl_ptr, 9, 0, 0x111u, WL_POINTER_BUTTON_STATE_RELEASED);
++    HostEvent up;
++    assert(drain_inbox(&s, &up, 1uLL) == 1uLL && up.kind == EV_UP);
++    assert(s.ptr_buttons == (1u << UI_BUTTON_LEFT));
++    pointer_left(&s);
++    assert(!s.ptr_inside && s.ptr_buttons == 0u && s.head == s.tail);
+ 
+     // Hiding the window need not wait for the compositor's leave.
+     hover(&s);
+@@ -7932,3 +7946,94 @@ int main(void) {
+         assert ran.status is .Code(0)
+     }
+ }
++
++test "Linux pointer button codes map Wayland/X11 buttons onto UI_BUTTON_* bits and push_point carries them with modifiers" {
++    assert ui.engine.BUTTON_SHIFT == 16u32 && ui.engine.BUTTON_MASK == 0x00030000u32
++    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
++        let abi: str = std.sys.Fs.read_text("pkg/ui/ui_host_abi.h")?
++        let sh_h: str = std.sys.Fs.read_text("pkg/ui/linux/shell_linux.h")?
++        let c: str = std.sys.Fs.read_text("pkg/ui/linux/shell_linux.c")?
++        let wl: str = std.sys.Fs.read_text("pkg/ui/linux/wayland_linux.c")?
++        let x11: str = std.sys.Fs.read_text("pkg/ui/linux/x11_linux.c")?
++        for row in [
++            "#define UI_BUTTON_LEFT    0u",
++            "#define UI_BUTTON_RIGHT   1u",
++            "#define UI_BUTTON_MIDDLE  2u",
++            "#define UI_BUTTON_SHIFT   16u",
++            "#define UI_BUTTON_MASK    0x00030000u",
++        ] { assert abi.contains(row) }
++        assert sh_h.contains("UI_LINUX_INTERNAL void     push_point(LinuxShell *s, uint32_t kind, uint32_t mods, double x_pt, double y_pt);")
++        for row in [
++            "UI_LINUX_INTERNAL void push_point(LinuxShell *s, uint32_t kind, uint32_t mods, double x_pt, double y_pt) {",
++            "_Static_assert((UI_BUTTON_MASK & (MOD_PRIMARY | MOD_SHIFT | MOD_ALT | MOD_SUPER | MOD_REPEAT)) == 0u",
++        ] { assert c.contains(row) }
++        for row in [
++            "static inline bool wayland_button_code(uint32_t button, uint32_t *out)",
++            "push_point(s, pressed ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st) | (btn << UI_BUTTON_SHIFT), s->ptr_x, s->ptr_y);",
++        ] { assert wl.contains(row) }
++        for row in [
++            "static inline bool x11_button_code(uint8_t detail, uint32_t *out)",
++            "x11_button_code(bp->detail, &btn)",
++            "push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state) | (btn << UI_BUTTON_SHIFT),",
++            "type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)",
++        ] { assert x11.contains(row) }
++
++        let w_ix = wl.find("static inline bool wayland_button_code(") ?? 0
++        let w_end = wl.find("static void ptr_button(") ?? 0
++        assert w_ix > 0 && w_end > w_ix
++        let wl_helper: str = wl[w_ix..w_end].clone()
++        let x_ix = x11.find("static inline bool x11_button_code(") ?? 0
++        let x_end = x11.find("UI_LINUX_INTERNAL void pump_x11(") ?? 0
++        assert x_ix > 0 && x_end > x_ix
++        let x11_helper: str = x11[x_ix..x_end].clone()
++
++        let td = std.r#test.TempDir.with_prefix("ui_linux_buttons")?
++        defer std.r#test.TempDir.close_quiet(move td)
++        let cpath: str = td.join("button_codes.c")?
++        let bpath: str = td.join(bin_name("button_codes"))?
++
++        let c_src: str = r##"#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include "pkg/ui/ui_host_abi.h"
++
++_Static_assert(UI_BUTTON_LEFT == 0u, "UI_BUTTON_LEFT");
++_Static_assert(UI_BUTTON_RIGHT == 1u, "UI_BUTTON_RIGHT");
++_Static_assert(UI_BUTTON_MIDDLE == 2u, "UI_BUTTON_MIDDLE");
++_Static_assert(UI_BUTTON_SHIFT == 16u, "UI_BUTTON_SHIFT");
++_Static_assert(UI_BUTTON_MASK == 0x00030000u, "UI_BUTTON_MASK");
++_Static_assert((UI_BUTTON_LEFT << UI_BUTTON_SHIFT) == 0u, "left bits");
++_Static_assert((UI_BUTTON_RIGHT << UI_BUTTON_SHIFT) == 0x00010000u, "right bits");
++_Static_assert((UI_BUTTON_MIDDLE << UI_BUTTON_SHIFT) == 0x00020000u, "middle bits");
++_Static_assert(((UI_BUTTON_MIDDLE << UI_BUTTON_SHIFT) & ~UI_BUTTON_MASK) == 0u, "range");
++
++"##
++        c_src.push(wl_helper)
++        c_src.push("\n")
++        c_src.push(x11_helper)
++        c_src.push(r##"
++int main(void) {
++    uint32_t out = 99u;
++    if (!wayland_button_code(0x110u, &out) || out != UI_BUTTON_LEFT) return 1;
++    if (!wayland_button_code(0x111u, &out) || out != UI_BUTTON_RIGHT) return 2;
++    if (!wayland_button_code(0x112u, &out) || out != UI_BUTTON_MIDDLE) return 3;
++    if (wayland_button_code(0x113u, &out)) return 4;
++    if (wayland_button_code(0x100u, &out)) return 5;
++    for (uint8_t d = 0u; d <= 5u; d++) {
++        bool ok = x11_button_code(d, &out);
++        if (d == 1u) { if (!ok || out != UI_BUTTON_LEFT) return 10 + (int)d; }
++        else if (d == 2u) { if (!ok || out != UI_BUTTON_MIDDLE) return 10 + (int)d; }
++        else if (d == 3u) { if (!ok || out != UI_BUTTON_RIGHT) return 10 + (int)d; }
++        else if (ok) return 10 + (int)d;
++    }
++    return 0;
++}
++"##)
++        std.sys.write_text(cpath, c_src)?
++        let argv: Vec<str> = [cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I.", "-Ipkg/ui", "-Ipkg/ui/mac", cpath, "-o", bpath.clone()]
++        let built = run(argv)?
++        assert built.status is std.sys.Exit.Code { code: 0 }
++        let ran = run([bpath])?
++        assert ran.status is std.sys.Exit.Code { code: 0 }
++    }
++}
+diff --git a/pkg/ui/text_field_tests.blood b/pkg/ui/text_field_tests.blood
+index 66cdd51..b627606 100644
+--- a/pkg/ui/text_field_tests.blood
++++ b/pkg/ui/text_field_tests.blood
+@@ -548,3 +548,35 @@ test "tracking changes grapheme stops, selection width and hit testing on a cach
+         assert f.hit(15.5) == 2
+     }
+ }
++
++test "pointer_event ignores right and middle button presses and releases" {
++    provide { ui.WindowHost } {
++        let f = ui.TextField {}
++        f.set("hello")
++        let r = ui.Rect.new(10.0, 12.0, 112.0, 17.0)
++        f.layout(0, ui.FieldFont {}, r.w)
++        f.select(2, 2)
++        let right_down = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, a: 358, b: 204, mods: 1u32 << ui.engine.BUTTON_SHIFT, t_ns: 10 }
++        assert !f.pointer_event(r, right_down)
++        assert f.selection.caret == 2 && f.selection.empty() && !f.pointer.down && f.pointer.clicks == 0u32
++        let middle_down = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, a: 358, b: 204, mods: 2u32 << ui.engine.BUTTON_SHIFT, t_ns: 20 }
++        assert !f.pointer_event(r, middle_down)
++        assert f.selection.caret == 2 && f.selection.empty() && !f.pointer.down && f.pointer.clicks == 0u32
++
++        let left_down = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, a: 358, b: 204, mods: 0u32, t_ns: 30 }
++        assert f.pointer_event(r, left_down)
++        assert f.pointer.down
++        f.drag(0)
++        assert f.selected() != ""
++
++        let right_up = ui.engine.HostEvent { kind: ui.engine.EV_UP, a: 358, b: 204, mods: 1u32 << ui.engine.BUTTON_SHIFT, t_ns: 40 }
++        assert !f.pointer_event(r, right_up)
++        assert f.pointer.down
++        let middle_up = ui.engine.HostEvent { kind: ui.engine.EV_UP, a: 358, b: 204, mods: 2u32 << ui.engine.BUTTON_SHIFT, t_ns: 50 }
++        assert !f.pointer_event(r, middle_up)
++        assert f.pointer.down
++        let left_up = ui.engine.HostEvent { kind: ui.engine.EV_UP, a: 358, b: 204, mods: 0u32, t_ns: 60 }
++        assert f.pointer_event(r, left_up)
++        assert !f.pointer.down
++    }
++}
+diff --git a/pkg/ui/ui_host_abi.h b/pkg/ui/ui_host_abi.h
+index 98b3d20..4318333 100644
+--- a/pkg/ui/ui_host_abi.h
++++ b/pkg/ui/ui_host_abi.h
+@@ -150,6 +150,16 @@
+ // (kind == 16) events generated by OS key auto-repeat (never on UI_EV_MODS, UI_EV_KEY_UP,
+ // EV_SCROLL (kind == 6), composed UI_EV_COMMIT, or blood_ui_register_hotkey).
+ #define UI_MOD_REPEAT 16u
++// EV_DOWN / EV_UP pointer button encoding in HostEvent.mods (bits 16..17; matches
++// ui.engine.BUTTON_SHIFT / BUTTON_MASK in pkg/ui/window/core.blood). Bits 16..17 are disjoint
++// from UI_MOD_* bits 0..4; the host distinguishes them by HostEvent.kind from EV_SCROLL
++// (whose UI_WHEEL_PHASE_MASK reuses bits 16..18), EV_QUIT, EV_PREEDIT, EV_COMMIT, and
++// EV_A11Y_ACTION.
++#define UI_BUTTON_LEFT    0u
++#define UI_BUTTON_RIGHT   1u
++#define UI_BUTTON_MIDDLE  2u
++#define UI_BUTTON_SHIFT   16u
++#define UI_BUTTON_MASK    0x00030000u
+ // Non-zero return code from `blood_ui_close` (`0` = closed, deferred, or already closed/unknown).
+ // Enforced by macOS (windowed surfaces closed off the main thread) and Windows (windowed surfaces
+ // closed off their owning UI thread; Windows also sets ERROR_ACCESS_DENIED): both return
