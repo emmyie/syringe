@@ -294,3 +294,78 @@ test "a store that faults leaves every register and flag as they were" {
         }
     }
 }
+
+const PAIRS: u64 = 0x8000
+
+/// Two stretches of 16 bytes, at PAIRS and at PAIRS + 0x40, alike but for the sixth byte.
+fn alike_but_sixth() -> Sim needs { std.test.Asserts } {
+    let s = Sim.new()
+    for i in 0..16u64 {
+        s.poke(PAIRS + i, 8, i + 1)
+        s.poke(PAIRS + 0x40 + i, 8, if i == 5 { 0x99 } else { i + 1 })
+    }
+    s.set("rsi", PAIRS)
+    s.set("rdi", PAIRS + 0x40)
+    s
+}
+
+test "repe cmps stops after the pair that differs, with that pair's flags and the registers past it" {
+    provide { std.Unsafe, Zx } {
+        let l = lifting("f3 a6")                    // repe cmpsb
+        assert l.answer == .Next
+        let s = alike_but_sixth()
+        s.set("rcx", 16)
+        s.set_flags("c--z-o")
+        assert s.carry_out(l) == "next"
+        assert s.get("rcx") == 10 && s.get("rsi") == PAIRS + 6 && s.get("rdi") == PAIRS + 0x46
+        // 6 - 0x99 borrows and gives 0x6d: five ones, a borrow out of bit 3 too (6 - 9), and 6 - (-103) = 109 fits.
+        assert s.flags() == "c-a---"
+        // All equal to the end of the count: ZF, and rcx 0.
+        let s = alike_but_sixth()
+        s.set("rcx", 4)
+        s.set_flags("c-a-so")
+        assert s.carry_out(l) == "next"
+        assert s.get("rcx") == 0 && s.get("rsi") == PAIRS + 4 && s.flags() == "-p-z--"
+        // Nothing to count: nothing moves and the flags stay.
+        let s = alike_but_sixth()
+        s.set("rcx", 0)
+        s.set_flags("cp-zso")
+        assert s.carry_out(l) == "next"
+        assert s.get("rcx") == 0 && s.get("rsi") == PAIRS && s.get("rdi") == PAIRS + 0x40
+        assert s.flags() == "cp-zso"
+    }
+}
+
+test "repe cmps goes downwards with DF, and compares words, dwords and qwords" {
+    provide { std.Unsafe, Zx } {
+        let s = alike_but_sixth()
+        s.set("rsi", PAIRS + 8)
+        s.set("rdi", PAIRS + 0x48)
+        s.set("rcx", 9)
+        s.set("df", 1)
+        assert s.carry_out(lifting("f3 a6")) == "next"
+        assert s.get("rcx") == 5 && s.get("rsi") == PAIRS + 4 && s.get("rdi") == PAIRS + 0x44
+        for case in [("66 f3 a7", 2u64, 3u64), ("f3 a7", 4u64, 2u64), ("f3 48 a7", 8u64, 1u64)] {
+            let l = lifting(case.0)
+            assert l.answer == .Next
+            let s = alike_but_sixth()
+            s.set("rcx", 2 * case.2)
+            assert s.carry_out(l) == "next"
+            // The pair that holds the sixth byte is the last one taken.
+            assert s.get("rsi") == PAIRS + case.1 * case.2 && s.get("rcx") == case.2
+        }
+    }
+}
+
+test "cmps alone takes one pair, and repne cmps, scas and the 32-bit form are refused" {
+    provide { std.Unsafe, Zx } {
+        let s = alike_but_sixth()
+        s.set("rsi", PAIRS + 5)
+        s.set("rdi", PAIRS + 0x45)
+        s.set("rcx", 7)
+        assert s.carry_out(lifting("a6")) == "next"
+        assert s.get("rsi") == PAIRS + 6 && s.get("rdi") == PAIRS + 0x46 && s.get("rcx") == 7
+        assert s.flags() == "c-a---"
+        for hex in ["f2 a6", "67 f3 a6", "f3 ae", "64 f3 a6"] { assert lifting(hex.clone()).answer != .Next }
+    }
+}

@@ -1,0 +1,121 @@
+namespace flow
+
+// The addresses that a program refers to, from its instructions and its data.
+
+/// Whether a number is the address of a place in the program: in a section, or where the file has none, in memory.
+priv fn lies_in_a_section(sections: Vec<(u64, u64)>, im: core.Image, a: u64) -> bool {
+    if sections.is_empty() { return im.segment_of(core.Addr.at(a)) is .Some(_) }
+    let lo: u64 = 0
+    let hi = sections.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if sections[mid].0 <= a { lo = mid + 1 } else { hi = mid }
+    }
+    lo > 0 && a - sections[lo - 1].0 < sections[lo - 1].1
+}
+
+/// The sections of memory as (start, size), sorted.
+priv fn sections_of(im: core.Image) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = [(s.range.start.offset, s.range.size) for s in im.sections
+        if s.range.start.space == core.MEMORY && s.range.size > 0]
+    out.sort_unstable_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => a.0.cmp(b.0) }
+    out
+}
+
+priv fn number_at(a: u64) -> core.Referred {
+    core.Referred { at: core.Addr.at(a), read: 0, write: 0, taken: false, maybe: true }
+}
+
+priv fn taken_at(a: u64) -> core.Referred {
+    core.Referred { at: core.Addr.at(a), read: 0, write: 0, taken: true, maybe: false }
+}
+
+/// What one instruction says about addresses. Only what stands in it: what it reaches through a register says
+/// nothing.
+priv fn places_of(im: core.Image, sections: Vec<(u64, u64)>, insn: core.Insn, mut out: Vec<core.Referred>) {
+    for o in insn.operands {
+        match o.value {
+            .Memory { address } => {
+                if address.space != core.MEMORY { continue }
+                let a = address.displacement
+                // With a register added, or as a number in a program that may lie anywhere, it is not the address.
+                if address.base is .None && address.index is .None && (address.fixed || !im.movable) {
+                    if im.segment_of(core.Addr.at(a)) is .None { continue }
+                    if address.address_only {
+                        out.push(taken_at(a))
+                        continue
+                    }
+                    let bytes = (o.bits.to_u32() + 7) / 8
+                    let read: u32 = if o.use.read || o.use.maybe_read { bytes } else { 0 }
+                    let write: u32 = if o.use.write || o.use.maybe_write { bytes } else { 0 }
+                    if read == 0 && write == 0 { continue }
+                    out.push(core.Referred { at: core.Addr.at(a), read, write, taken: false, maybe: false })
+                } else if !im.movable && lies_in_a_section(sections, im, a) {
+                    out.push(number_at(a))
+                }
+            }
+            .Immediate { value } => {
+                if !im.movable && lies_in_a_section(sections, im, value) { out.push(number_at(value)) }
+            }
+            .Relative { to } => {
+                // Where it jumps or calls, the address is not made into a value.
+                if insn.target is .None && to.space == core.MEMORY && im.segment_of(to) is .Some(_) {
+                    out.push(taken_at(to.offset))
+                }
+            }
+            .Register { .. } | .Other { .. } => {}
+        }
+    }
+}
+
+/// The words of the data that have the value of an address, in a program that cannot move.
+priv fn numbers_in_data(im: core.Image, sections: Vec<(u64, u64)>, mut out: Vec<core.Referred>) {
+    let width = im.arch.pointer_bits.to_u64() / 8
+    if im.movable || width < 1 || width > 8 || im.arch.big_endian { return }
+    for g in 0..im.segments.len() {
+        if im.segments[g].access.execute || im.segments[g].start.space != core.MEMORY { continue }
+        let start = im.segments[g].start.offset
+        // The first aligned word.
+        let k = (width - start % width) % width
+        while k + width <= im.segments[g].bytes.len() {
+            let v: u64 = 0
+            for j in 0..width { v = v | (im.segments[g].bytes[k + j].to_u64() << (8 * j)) }
+            if v != 0 && lies_in_a_section(sections, im, v) { out.push(number_at(v)) }
+            k += width
+        }
+    }
+}
+
+/// The addresses that the program refers to. u is what `uses` found, for the same image.
+pub fn places(im: core.Image, u: Uses) -> core.Places {
+    let all: Vec<core.Referred> = u.direct.clone()
+    for r in im.relocations {
+        if r.value is .Inside { to } && to.space == core.MEMORY && im.segment_of(to) is .Some(_) {
+            all.push(taken_at(to.offset))
+        }
+    }
+    numbers_in_data(im, sections_of(im), mut all)
+    core.Places { list: by_place(move all) }
+}
+
+/// One entry for each address, sorted: the widest of the accesses, and all that was said of taking it. What several
+/// say is put together so that their order does not matter.
+priv fn by_place(move all: Vec<core.Referred>) -> Vec<core.Referred> {
+    let all = all
+    all.sort_unstable_by { (a: core.Referred, b: core.Referred) -> std.Ordering => a.at.offset.cmp(b.at.offset) }
+    let out: Vec<core.Referred> = []
+    for p in all {
+        let n = out.len()
+        if n > 0 && out[n - 1].at == p.at {
+            let q = out[n - 1]
+            let taken = q.taken || p.taken
+            out[n - 1] = core.Referred {
+                at: p.at, read: std.num.max(q.read, p.read), write: std.num.max(q.write, p.write), taken,
+                maybe: !taken && (q.maybe || p.maybe)
+            }
+        } else {
+            out.push(p)
+        }
+    }
+    out
+}

@@ -22,6 +22,8 @@ pub struct Uses {
     all: Vec<Use>
     /// The call graph, one edge for each pair, sorted by caller. Jumps to other functions are calls.
     calls: Vec<CallEdge>
+    /// What the instructions say about addresses, one entry for each address, for `places`.
+    direct: Vec<core.Referred>
 }
 
 /// Where the use of to starts in all, or would.
@@ -88,14 +90,19 @@ priv fn uses_of(p: Program, im: core.Image, start: u64, insn: core.Insn, mut all
 /// Every use in the program. found are its functions, as `functions` gives them.
 pub fn uses(im: core.Image, found: Vec<Found>) -> Uses needs { core.Cpu } {
     let p = prepare(im, core.Known.none())
-    for f in found { p.add_start(f.at.offset) }
+    p.set_starts(found)
     let all: Vec<Use> = []
     let calls: Vec<CallEdge> = []
+    let direct: Vec<core.Referred> = []
+    let sections = sections_of(im)
     for f in found {
         let start = f.at.offset
         let first = all.len()
         let walked = walk(mut p, im, start)
-        for insn in move walked.insns { uses_of(p, im, start, insn, mut all) }
+        for insn in move walked.insns {
+            places_of(im, sections, insn, mut direct)
+            uses_of(p, im, start, insn, mut all)
+        }
         for i in first..all.len() {
             if !(all[i].how == .Call || all[i].how == .Jump) { continue }
             let to = callee_address(p, im, all[i].to.offset)
@@ -111,7 +118,8 @@ pub fn uses(im: core.Image, found: Vec<Found>) -> Uses needs { core.Cpu } {
         if a.from != b.from { a.from.offset.cmp(b.from.offset) } else { a.to.offset.cmp(b.to.offset) }
     }
     calls.dedup_by { a, b => a == b }
-    Uses { all, calls }
+    // Put together at once: most addresses are named many times.
+    Uses { all, calls, direct: by_place(move direct) }
 }
 
 priv fn use_order(a: Use, b: Use) -> std.Ordering {

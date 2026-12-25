@@ -83,6 +83,22 @@ priv fn lookup(v: Vec<(u64, u32)>, address: u64) -> Option<u32> {
     if lo < v.len() && v[lo].0 == address { .Some(v[lo].1) } else { .None }
 }
 
+/// The stretches of the image's pieces: code that the unwind tables begin with the stack not as at a function's
+/// start. They are no functions, whatever a symbol says of them. Each reaches to what the file has next, or to the
+/// end of its segment. bounds are the places where something begins, sorted.
+priv fn pieces_of(im: core.Image, bounds: Vec<u64>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for a in im.pieces {
+        if a.space != core.MEMORY { continue }
+        let Some(g) = im.segment_of(a) else { continue }
+        let end = im.segments[g].start.offset.saturating_add(im.segments[g].size)
+        let next = first_from(bounds, a.offset + 1)
+        let to = if next < bounds.len() && bounds[next] < end { bounds[next] } else { end }
+        out.push((a.offset, to - a.offset))
+    }
+    out
+}
+
 /// Put in order what the image and known say. Functions of known with a signature are taken at their word on
 /// whether they return.
 pub fn prepare(im: core.Image, known: core.Known) -> Program {
@@ -100,7 +116,6 @@ pub fn prepare(im: core.Image, known: core.Known) -> Program {
             if s.size > 0 { sizes.insert(s.at.offset, s.size) }
         }
     }
-    fragments.sort_unstable_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => a.0.cmp(b.0) }
     for a in im.listed_starts { if a.space == core.MEMORY { starts.push(a.offset) } }
     if im.entry is .Some(a) && a.space == core.MEMORY { starts.push(a.offset) }
     let stopping: Vec<bool> = []
@@ -129,14 +144,22 @@ pub fn prepare(im: core.Image, known: core.Known) -> Program {
     }
     by_address(mut stubs)
     by_address(mut slots)
+    let bounds: Vec<u64> = starts.clone()
+    for f in fragments { bounds.push(f.0) }
+    for a in im.pieces { bounds.push(a.offset) }
+    let bounds = sorted(move bounds)
+    for f in pieces_of(im, bounds) { fragments.push(f) }
+    fragments.sort_unstable_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => a.0.cmp(b.0) }
+    fragments.dedup_by { a, b => a.0 == b.0 }
     let listed = starts.clone()
     for f in fragments { listed.push(f.0) }
     // A fragment is no start of a function, whatever else lists it.
     let all = sorted(move starts)
     let starts: Vec<u64> = [a for a in all if !inside_fragment(fragments, a, true)]
+    let named: Vec<u64> = [a for a in sorted(move named) if !inside_fragment(fragments, a, true)]
     let p = Program {
-        starts, named: sorted(move named), listed: sorted(move listed), fragments, stubs, slots, returns: Map.new(), said: Map.new(), stopping,
-        sizes, kept: Map.new(), targets: data_targets(im),
+        starts, named, listed: sorted(move listed), fragments, stubs, slots, returns: Map.new(), said: Map.new(),
+        stopping, sizes, kept: Map.new(), targets: data_targets(im),
     }
     p.tell(known)
     p
@@ -166,7 +189,8 @@ pub fn Program.tell(mut p: Program, known: core.Known) {
 pub fn Program.duplicate(p: Program) -> Program {
     Program {
         starts: p.starts.clone(), named: p.named.clone(), listed: p.listed.clone(), fragments: p.fragments.clone(),
-        stubs: p.stubs.clone(), slots: p.slots.clone(), returns: p.returns.clone(), said: p.said.clone(), stopping: p.stopping.clone(),
+        stubs: p.stubs.clone(), slots: p.slots.clone(), returns: p.returns.clone(), said: p.said.clone(),
+        stopping: p.stopping.clone(),
         sizes: p.sizes.clone(), kept: p.kept.clone(), targets: p.targets.clone(),
     }
 }
@@ -239,12 +263,13 @@ priv fn inside_fragment(v: Vec<(u64, u64)>, a: u64, at_start: bool) -> bool {
 
 fn Program.is_start(p: Program, a: u64) -> bool { holds(p.starts, a) }
 
-/// Say that a function starts at a, as found by following the program.
-fn Program.add_start(mut p: Program, a: u64) {
-    let i = first_from(p.starts, a)
-    if (i < p.starts.len() && p.starts[i] == a) || inside_fragment(p.fragments, a, true) { return }
-    let _ = try p.starts.insert(i, a)
+/// The starts are those of the functions that were found, in address order, and no others: what was listed but
+/// turned out to be a piece of another function is followed like the rest of it.
+fn Program.set_starts(mut p: Program, found: Vec<Found>) {
+    let all: Vec<u64> = [f.at.offset for f in found]
+    p.starts = sorted(move all)
 }
+
 fn Program.is_named(p: Program, a: u64) -> bool { holds(p.named, a) }
 fn Program.is_fragment(p: Program, a: u64) -> bool { inside_fragment(p.fragments, a, true) }
 /// Whether a is anywhere in a piece that was split off a function.

@@ -1,0 +1,123 @@
+namespace x86
+
+// What asks something of the machine or the kernel: an intrinsic with the name a C programmer knows it by, and with
+// exactly the registers it reads and writes. What the processor does besides, such as clearing an upper half, is
+// written out in ordinary operations.
+
+@derive(Copy)
+enum SystemAct {
+    Syscall
+    Cpuid
+    Rdtsc
+    /// mfence, sfence and lfence.
+    Fence { which: u8 }
+    /// rdrand and rdseed.
+    Random { seed: bool }
+    Xtest
+    /// rdsspq: without a shadow stack the register stays as it is.
+    ShadowStack
+}
+
+fn system_action(op: u16) -> Option<SystemAct> {
+    let act: SystemAct = match op {
+        x86.op.SYSCALL => .Syscall,
+        x86.op.CPUID => .Cpuid,
+        x86.op.RDTSC => .Rdtsc,
+        x86.op.MFENCE => .Fence { which: 0 },
+        x86.op.SFENCE => .Fence { which: 1 },
+        x86.op.LFENCE => .Fence { which: 2 },
+        x86.op.RDRAND => .Random { seed: false },
+        x86.op.RDSEED => .Random { seed: true },
+        x86.op.XTEST => .Xtest,
+        x86.op.RDSSPQ => .ShadowStack,
+        _ => return .None,
+    }
+    .Some(act)
+}
+
+fn system(mut b: Build, im: core.Image, insn: core.Insn, act: SystemAct) fails { Unlifted } {
+    match act {
+        .Syscall => { takes(insn, 0)?; system_call(mut b) }
+        .Cpuid => { takes(insn, 0)?; processor_identification(mut b) }
+        .Rdtsc => { takes(insn, 0)?; time_stamp(mut b) }
+        .Fence { which } => { takes(insn, 0)?; fence(mut b, which) }
+        .Random { seed } => random(mut b, im, insn, seed)?,
+        .Xtest => { takes(insn, 0)?; in_transaction(mut b) }
+        .ShadowStack => shadow_stack(mut b, im, insn)?,
+    }
+}
+
+/// Make the intrinsic and its operation. One that touches memory may touch any of it, both ways.
+fn intrinsic(mut b: Build, move name: str, memory: bool, may_not_return: bool, move reads: Vec<core.Loc>,
+    move writes: Vec<core.Loc>) {
+    let index = b.intrinsics_before.to_u32()
+    b.intrinsic = .Some(core.Intrinsic {
+        name, reads_memory: memory, writes_memory: memory, may_not_return, reads: move reads, writes: move writes,
+    })
+    let _ = b.op(.Intrinsic { index }, 0, [])
+}
+
+/// The low 32 bits of a register were written by an intrinsic; the processor clears the upper half with it.
+fn clear_upper(mut b: Build, n: u32) {
+    let low = get_gpr(mut b, n, 32)
+    set_gpr(mut b, n, low)
+}
+
+/// Linux's convention: the number in rax, up to six arguments, the result in rax. The processor itself leaves the
+/// return address in rcx and the flags in r11, and the kernel gives the flags back. How many arguments count is not
+/// known here.
+fn system_call(mut b: Build) {
+    let reads = [gpr(AX, 64), gpr(DI, 64), gpr(SI, 64), gpr(DX, 64), gpr(10, 64), gpr(8, 64), gpr(9, 64)]
+    intrinsic(mut b, "syscall", true, true, reads.to_vec(), [gpr(AX, 64), gpr(CX, 64), gpr(11, 64)].to_vec())
+}
+
+fn processor_identification(mut b: Build) {
+    let registers: [u32; 4] = [AX, 3, CX, DX]      // eax, ebx, ecx, edx
+    let writes: Vec<core.Loc> = []
+    for n in registers { writes.push(gpr(n, 32)) }
+    intrinsic(mut b, "__cpuid", false, false, [gpr(AX, 32), gpr(CX, 32)].to_vec(), writes)
+    for n in registers { clear_upper(mut b, n) }
+}
+
+/// The counter in edx:eax.
+fn time_stamp(mut b: Build) {
+    intrinsic(mut b, "__rdtsc", false, false, [], [gpr(AX, 32), gpr(DX, 32)].to_vec())
+    clear_upper(mut b, AX)
+    clear_upper(mut b, DX)
+}
+
+/// A barrier: no memory operation moves across it.
+fn fence(mut b: Build, which: u8) {
+    let name = if which == 0 { "_mm_mfence" } else if which == 1 { "_mm_sfence" } else { "_mm_lfence" }
+    intrinsic(mut b, name, true, false, [], [])
+}
+
+/// The register gets a number and CF says whether it is one; if not, the register is 0. The other flags are cleared.
+fn random(mut b: Build, im: core.Image, insn: core.Insn, seed: bool) fails { Unlifted } {
+    takes(insn, 1)?
+    let d = general(mut b, im, insn, 0)?
+    let .Reg { loc } = d else { fail Unlifted {} }
+    let kind = if seed { "seed" } else { "rand" }
+    intrinsic(mut b, "_rd$kind${loc.bits}_step", false, false, [], [loc, CF].to_vec())
+    if loc.bits == 32 { clear_upper(mut b, loc.offset / 8) }
+    for flag in [OF, SF, ZF, AF, PF] { put_flag(mut b, flag, 0) }
+}
+
+/// ZF is clear inside a transaction and set outside; the others are cleared. _xtest says whether it is inside, so
+/// ZF is the opposite of what it gives.
+fn in_transaction(mut b: Build) {
+    intrinsic(mut b, "_xtest", false, false, [], [ZF].to_vec())
+    let inside = b.get(ZF)
+    let outside = b.not(inside)
+    b.put(ZF, outside)
+    for flag in [CF, OF, SF, AF, PF] { put_flag(mut b, flag, 0) }
+}
+
+/// Reads the register it writes: without a shadow stack nothing changes. rdsspd stays refused, since what it leaves
+/// in the upper half depends on whether there is one.
+fn shadow_stack(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 1)?
+    let d = general(mut b, im, insn, 0)?
+    let .Reg { loc } = d else { fail Unlifted {} }
+    intrinsic(mut b, "__builtin_ia32_rdsspq", false, false, [loc].to_vec(), [loc].to_vec())
+}

@@ -1,0 +1,93 @@
+namespace flow
+
+// What one instruction says about addresses, and how what several say is put together.
+
+priv const HERE: u64 = 0x40_1000
+priv const THERE: u64 = 0x40_4000
+
+priv fn program(movable: bool) -> core.Image {
+    let im = toy_image([0u8], [])
+    im.movable = movable
+    im.segments.push(core.Segment {
+        start: core.Addr.at(THERE), size: 0x100, bytes: [], access: core.Access { read: true, write: true }
+    })
+    im
+}
+
+priv fn in_memory(displacement: u64, fixed: bool, address_only: bool, indexed: bool) -> core.OperandValue {
+    core.OperandValue.Memory {
+        address: core.MemoryOperand {
+            space: core.MEMORY, base: .None, index: if indexed { .Some(reg(1)) } else { .None }, scale: 1,
+            displacement, fixed, address_only
+        }
+    }
+}
+
+priv fn said(im: core.Image, value: core.OperandValue, bits: u16, use_: core.Use) -> Vec<core.Referred> {
+    let insn = core.Insn {
+        at: core.Addr.at(HERE), length: 1, op: 0,
+        operands: [core.Operand { value, bits, use: use_, hidden: false }], flow: .Next, target: .None,
+        operand_bits: 64, address_bits: 64, prefixes: core.Prefixes {}
+    }
+    let out: Vec<core.Referred> = []
+    places_of(im, sections_of(im), insn, mut out)
+    out
+}
+
+/// The one entry in a line, or how many there are.
+priv fn one(v: Vec<core.Referred>) -> str {
+    if v.len() != 1 { return "${v.len()} entries" }
+    said_of(v[0].at.offset, v[0].read, v[0].write, v[0].taken, v[0].maybe)
+}
+
+priv fn said_of(at: u64, read: u32, write: u32, taken: bool, maybe: bool) -> str {
+    "$at $read $write $taken $maybe"
+}
+
+test "an instruction says of an address only what stands in it" {
+    let reads = core.Use { read: true }
+    let both = core.Use { read: true, write: true }
+    let moves = program(true)
+    let stays = program(false)
+    let near = THERE + 8
+    std.test.assert_eq("relative read", one(said(moves, in_memory(near, true, false, false), 32, reads)),
+        said_of(near, 4, 0, false, false))
+    std.test.assert_eq("changed in place", one(said(moves, in_memory(near, true, false, false), 64, both)),
+        said_of(near, 8, 8, false, false))
+    std.test.assert_eq("address made", one(said(moves, in_memory(near, true, true, false), 64, core.Use {})),
+        said_of(near, 0, 0, true, false))
+    // A bare number as an address says where only if the program cannot move.
+    std.test.assert_eq("absolute, fixed", one(said(stays, in_memory(near, false, false, false), 16, reads)),
+        said_of(near, 2, 0, false, false))
+    std.test.assert_eq("absolute, movable", said(moves, in_memory(near, false, false, false), 16, reads).len(), 0u64)
+    // With a register added, and as a number, it may be one.
+    std.test.assert_eq("indexed", one(said(stays, in_memory(near, false, false, true), 32, reads)),
+        said_of(near, 0, 0, false, true))
+    std.test.assert_eq("indexed, movable", said(moves, in_memory(near, false, false, true), 32, reads).len(), 0u64)
+    let number = core.OperandValue.Immediate { value: near }
+    std.test.assert_eq("number", one(said(stays, number, 64, reads)), said_of(near, 0, 0, false, true))
+    std.test.assert_eq("number, movable", said(moves, number, 64, reads).len(), 0u64)
+    std.test.assert_eq("number of nothing", said(stays, core.OperandValue.Immediate { value: 5 }, 64, reads).len(),
+        0u64)
+}
+
+test "what several say of one address does not depend on their order" {
+    let all: Vec<core.Referred> = [
+        core.Referred { at: core.Addr.at(16), read: 4, write: 0, taken: false, maybe: false }, number_at(16),
+        core.Referred { at: core.Addr.at(16), read: 1, write: 8, taken: false, maybe: false }, number_at(32),
+        taken_at(16), number_at(48)
+    ]
+    for turn in 0..all.len() {
+        let turned: Vec<core.Referred> = [all[(turn + i) % all.len()] for i in 0..all.len()]
+        let list = by_place(move turned)
+        std.test.assert_eq("three places", list.len(), 3u64)
+        std.test.assert_eq("the widest", (list[0].read, list[0].write) == (4u32, 8u32), true)
+        std.test.assert_eq("taken wins", list[0].taken && !list[0].maybe && list[1].maybe && !list[1].taken, true)
+    }
+    let p = core.Places { list: by_place(move all) }
+    std.test.assert_eq("found", p.find(core.Addr.at(32)) is .Some(_), true)
+    std.test.assert_eq("not there", p.find(core.Addr.at(33)) is .None, true)
+    std.test.assert_eq("behind", (p.after(core.Addr.at(16)) is .Some(q) && q.at.offset == 32), true)
+    std.test.assert_eq("behind a gap", (p.after(core.Addr.at(20)) is .Some(q) && q.at.offset == 32), true)
+    std.test.assert_eq("behind the last", p.after(core.Addr.at(48)) is .None, true)
+}

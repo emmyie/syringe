@@ -568,6 +568,54 @@ test "addresses wrap at the width of a pointer" {
     assert bytes_at(c, 14, 2) == [0u64, 0x99]
 }
 
+/// Compare count elements of bits bits from a on with those from b on: the three parts of the result, or a fault.
+/// The memory is that of counted, with a copy of its first 16 bytes at AREA + 0x20 whose sixth byte is different, and
+/// with a 1 at one, if that is not 0.
+fn compared(bits: u16, a: u64, b: u64, count: u64, backwards: u64, one: u64) -> (Stop, Vec<u64>) {
+    let all = 64 + 2 * bits
+    let lines = "  v5:$all = comparememory.$bits v0 v1 v2 v4\n"
+    lines.push("  v6:64 = extract v5 0\n  v7:$bits = extract v5 64\n  v8:$bits = extract v5 ${64 + bits}\n")
+    lines.push("  v9:64 = const 0x600080\n  store v9 v6\n  v11:64 = const 0x600088\n  store v11 v7\n")
+    lines.push("  v13:64 = const 0x600090\n  store v13 v8")
+    let f = moving(lines)
+    let m = counted(f)
+    for i in 0..16u64 { assert m.write(Addr.at(AREA + 0x20 + i), Bits.from_u64(if i == 5 { 0x99 } else { i + 1 }, 8)) }
+    if one != 0 { assert m.write(Addr.at(one), Bits.from_u64(1, 8)) }
+    let stop = move_by(mut m, f, a, b, count, backwards)
+    let size = bits.to_u64() / 8
+    let out: Vec<u64> = []
+    for part in [(0x600080u64, 8u64), (0x600088u64, size), (0x600090u64, size)] {
+        out.push(match m.read(Addr.at(part.0), part.1) { .Some(v) => v.low(), .None => 999 })
+    }
+    (stop, out)
+}
+
+test "a comparison of memory stops after the first pair that differs, or after count" {
+    let c = compared(8, AREA, AREA + 0x20, 16, 0, 0)
+    assert c.0 is .Returned { .. }
+    assert c.1 == [6u64, 6, 0x99]
+    assert compared(8, AREA, AREA + 0x20, 4, 0, 0).1 == [4u64, 4, 4]
+    assert compared(8, AREA, AREA + 0x20, 6, 0, 0).1 == [6u64, 6, 0x99]
+    // Downwards from the ninth byte.
+    assert compared(8, AREA + 8, AREA + 0x28, 9, 1, 0).1 == [4u64, 6, 0x99]
+    // Four bytes at a time: the second pair holds the difference.
+    assert compared(32, AREA, AREA + 0x20, 4, 0, 0).1 == [2u64, 0x0807_0605, 0x0807_9905]
+}
+
+test "a comparison of memory reads nothing for a count of 0 and faults at what it cannot read" {
+    let c = compared(8, 0x10, 0x20, 0, 0, 0)
+    assert c.0 is .Returned { .. }
+    assert c.1 == [0u64, 0, 0]
+    // Three equal pairs of zeros, then b runs out.
+    let c = compared(8, AREA + 0x40, AREA + 0xfd, 8, 0, 0)
+    assert c.0 is .Fault { .. }
+    if c.0 is .Fault { fault, .. } { assert fault == .Load { at: Addr.at(0x60_0100) } }
+    // A difference before that ends it without a fault.
+    let c = compared(8, AREA + 0x40, AREA + 0xfd, 8, 0, AREA + 0xfe)
+    assert c.0 is .Returned { .. }
+    assert c.1 == [2u64, 0, 1]
+}
+
 /// What an indivisible operation on the value at AREA gives, and what is there afterwards.
 fn atomically(line: view str, held: u64, value: u64) -> (u64, u64) {
     let f = made("func 0x10 ssa\n  signature (rdi:64, rsi:32, rdx:32) -> eax:32\nb0:\n  v0:64 = param 0\n  v1:32 = param 1\n  v2:32 = param 2\n${line}\n  return v3\n")

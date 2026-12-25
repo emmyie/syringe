@@ -1,0 +1,92 @@
+namespace flow
+
+// Code that was split off a function and lies apart from it.
+
+/// Two functions that jump to the same piece far behind them, and one that only happens to lie before it.
+struct Split {
+    im: core.Image
+    f: u64
+    g: u64
+    neighbour: u64
+    piece: u64
+}
+
+/// With falls the neighbour runs on into the piece by an ordinary instruction, and else it ends in a call of which
+/// nothing is known.
+priv fn split(falls: bool) -> Split {
+    let a = Asm.new()
+    for n in [1u64, 2] {
+        a.label(n)
+        a.op(SUBSP, [8u8])
+        a.jump(JZ, [1u8], .None, 9)
+        a.with_number(SET, [0u8], n)
+        a.op(ADDSP, [8u8])
+        a.byte(RET)
+    }
+    a.label(3)
+    a.op(SUBSP, [8u8])
+    if falls { a.with_number(SET, [2u8], 1) } else { a.with_number(CALLM, [], DATA) }
+    a.label(9)
+    a.with_number(SET, [0u8], 9)
+    a.byte(HALT)
+    let code = a.finish()
+    let im = toy_image(code, words([0u64]))
+    im.listed_starts = [core.Addr.at(a.address(n)) for n in [1u64, 2, 3]]
+    im.pieces = [core.Addr.at(a.address(9))]
+    // A symbol that calls it a function changes nothing.
+    im.symbols = [function_symbol("part", a.address(9), 0)]
+    Split { f: a.address(1), g: a.address(2), neighbour: a.address(3), piece: a.address(9), im }
+}
+
+priv fn takes_in(mut p: Program, im: core.Image, at: u64, piece: u64) -> bool
+    needs { core.Cpu, std.test.Asserts } fails { core.Refused } {
+    let f = build_in(mut p, im, core.Addr.at(at))?
+    std.test.assert_eq("verifies", core.verify(f, im.arch).len(), 0u64)
+    std.test.assert_eq("no warning", f.warnings.len(), 0u64)
+    f.ranges.any { r => r.holds(core.Addr.at(piece)) }
+}
+
+test "a piece belongs to every function that jumps to it, and to no neighbour" {
+    provide { Toy } {
+        let s = split(false)
+        let p = prepare(s.im, core.Known.none())
+        std.test.assert_eq("first", takes_in(mut p, s.im, s.f, s.piece)?, true)
+        std.test.assert_eq("second", takes_in(mut p, s.im, s.g, s.piece)?, true)
+        std.test.assert_eq("neighbour", takes_in(mut p, s.im, s.neighbour, s.piece)?, false)
+        std.test.assert_eq("no function", (try build_in(mut p, s.im, core.Addr.at(s.piece))) is .Err(_), true)
+        std.test.assert_eq("not listed", functions(s.im).any { f => f.at.offset == s.piece }, false)
+        // Code that runs on into a piece without a call goes on in it.
+        let s = split(true)
+        let p = prepare(s.im, core.Known.none())
+        std.test.assert_eq("running on", takes_in(mut p, s.im, s.neighbour, s.piece)?, true)
+    }
+}
+
+// The unwind tables list both places as starts, with nothing to tell them from functions. One takes a register that
+// no caller sets, and refers to the data; the other takes only an argument.
+test "a listed place that only jumps reach and that no caller could call is no function" {
+    provide { Toy } {
+        let a = Asm.new()
+        a.jump(JZ, [1u8], .None, 1)
+        a.jump(JMP, [], .None, 2)
+        a.label(1)
+        a.op(ADD, [4u8])
+        a.number(1)
+        a.with_number(CALLM, [], DATA)
+        a.byte(RET)
+        a.label(2)
+        a.op(ADD, [1u8])
+        a.number(1)
+        a.byte(RET)
+        let code = a.finish()
+        let im = toy_image(code, words([0u64]))
+        im.symbols = [function_symbol("f", CODE, 0)]
+        im.listed_starts = [core.Addr.at(a.address(1)), core.Addr.at(a.address(2))]
+        let found = functions(im)
+        std.test.assert_eq("functions", found.len(), 2u64)
+        std.test.assert_eq("the second stays", found[1].at.offset, a.address(2))
+        let used = uses(im, found).to(core.Addr.at(DATA))
+        std.test.assert_eq("its use is the function's", used.len() == 1 && used[0].function == .Some(core.Addr.at(CODE)),
+            true)
+    }
+}

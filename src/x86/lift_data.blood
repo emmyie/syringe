@@ -25,6 +25,8 @@ enum DataAct {
     MoveIf { cc: u8 }
     StringMove { bytes: u64 }
     StringStore { bytes: u64 }
+    /// cmps, alone or with repe.
+    StringCompare { bytes: u64 }
 }
 
 fn data_action(op: u16) -> Option<DataAct> {
@@ -61,6 +63,10 @@ fn data_action(op: u16) -> Option<DataAct> {
         x86.op.STOSW => .StringStore { bytes: 2 },
         x86.op.STOSD => .StringStore { bytes: 4 },
         x86.op.STOSQ => .StringStore { bytes: 8 },
+        x86.op.CMPSB => .StringCompare { bytes: 1 },
+        x86.op.CMPSW => .StringCompare { bytes: 2 },
+        x86.op.CMPSD => .StringCompare { bytes: 4 },
+        x86.op.CMPSQ => .StringCompare { bytes: 8 },
         // movsd is both the string step and the move of a double: the vector group tells them apart.
         _ => return .None,
     }
@@ -121,6 +127,7 @@ fn data(mut b: Build, im: core.Image, insn: core.Insn, act: DataAct) fails { Unl
         .MoveIf { cc } => move_if(mut b, im, insn, cc)?,
         .StringMove { bytes } => string_move(mut b, insn, bytes)?,
         .StringStore { bytes } => string_store(mut b, insn, bytes)?,
+        .StringCompare { bytes } => string_compare(mut b, insn, bytes)?,
     }
 }
 
@@ -366,6 +373,61 @@ fn string_store(mut b: Build, insn: core.Insn, bytes: u64) fails { Unlifted } {
     }
     advance(mut b, DI, to, moved)
     if insn.prefixes.rep { count_used_up(mut b) }
+}
+
+/// cmps compares what rsi points to with what rdi points to, as cmp does, and moves both on. repne is refused, and
+/// so is 32-bit addressing. (cmpsd with operands is the comparison of two doubles, which is not lifted.)
+fn string_compare(mut b: Build, insn: core.Insn, bytes: u64) fails { Unlifted } {
+    if insn.prefixes.repne || insn.address_bits != 64 || shown(insn) != 0 { fail Unlifted {} }
+    let space = source_space(insn)?
+    let first = get_gpr(mut b, SI, 64)
+    let second = get_gpr(mut b, DI, 64)
+    if insn.prefixes.rep || insn.prefixes.repe {
+        if space != core.MEMORY { fail Unlifted {} }
+        compare_repeated(mut b, first, second, bytes)
+    } else {
+        let w = bytes.to_u32().to_u16() * 8
+        let x = b.load(space, first, w)
+        let y = b.load(core.MEMORY, second, w)
+        flags_of_comparison(mut b, x, y)
+        let moved = b.konst(bytes, 64)
+        advance(mut b, SI, first, moved)
+        advance(mut b, DI, second, moved)
+    }
+}
+
+fn flags_of_comparison(mut b: Build, x: core.OpId, y: core.OpId) {
+    let difference = minus(mut b, x, y, .None)
+    b.put(CF, difference.unsigned)
+    sum_flags(mut b, x, y, difference.result, difference.signed)
+}
+
+/// repe cmps: one CompareMemory, and then the flags of the last pair and the registers. With nothing to count the
+/// flags stay as they were. As with rep movs, at a fault in the middle rcx, rsi and rdi still hold what they held at
+/// the start, where the processor has moved them; the flags are unchanged there on both.
+fn compare_repeated(mut b: Build, first: core.OpId, second: core.OpId, bytes: u64) {
+    let w = bytes.to_u32().to_u16() * 8
+    let count = get_gpr(mut b, CX, 64)
+    let down = b.get(DF)
+    let flags: [core.Loc; 6] = [CF, PF, AF, ZF, SF, OF]
+    let old: Vec<core.OpId> = []
+    for flag in flags { old.push(b.get(flag)) }
+    let found = b.op(.CompareMemory { bits: w }, 64 + 2 * w, [first, second, count, down])
+    let pairs = b.extract(found, 0, 64)
+    let x = b.extract(found, 64, w)
+    let y = b.extract(found, 64 + w, w)
+    flags_of_comparison(mut b, x, y)
+    let none = b.is_zero(count)
+    for k in 0..6u64 {
+        let new = b.get(flags[k])
+        let kept = b.select(none, old[k], new)
+        b.put(flags[k], kept)
+    }
+    let moved = bytes_of(mut b, pairs, bytes)
+    advance(mut b, SI, first, moved)
+    advance(mut b, DI, second, moved)
+    let left = b.sub(count, pairs)
+    set_gpr(mut b, CX, left)
 }
 
 fn bytes_of(mut b: Build, count: core.OpId, each: u64) -> core.OpId {

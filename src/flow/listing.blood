@@ -1,12 +1,16 @@
 namespace flow
 
 // All code and data of a program as lines in address order. The lines are not kept: an index says where every
-// sixty-fourth line starts, and the ones in between are made when they are asked for.
+// sixty-fourth stretch of bytes that makes a line starts, and the ones in between are made when they are asked for.
+// In front of the line of a function's first instruction, of a named piece of data and of a place that is jumped
+// to stands a line of its own with the name.
 
-/// Lines from one entry of the index to the next.
+/// Stretches of bytes from one entry of the index to the next.
 priv const CHUNK: u64 = 64
 /// Bytes of data on a line.
 priv const DATA_WIDTH: u64 = 16
+/// The most characters of a constant text that stand behind a line.
+priv const MOST_TEXT: u64 = 60
 /// The most lines that one request gives.
 priv const MOST_ASKED: u64 = 10_000
 
@@ -27,6 +31,9 @@ struct Chunk {
 }
 
 pub struct Listing {
+    priv names: Names
+    /// The lines that only give a name, sorted by address, one for each address.
+    priv heads: Vec<Head>
     priv stretches: Vec<Stretch>
     /// Where a line has to start: functions, symbols and pointers, sorted.
     priv breaks: Vec<u64>
@@ -34,6 +41,18 @@ pub struct Listing {
     priv pointers: Vec<(u64, u64)>
     priv chunks: Vec<Chunk>
     priv total: u64
+}
+
+/// A line of its own with a name, in front of what is at at.
+struct Head { at: u64, what: HeadKind }
+
+@derive(Copy, Eq)
+enum HeadKind {
+    /// The function or the piece of data at this position of the names.
+    Function { index: u32 }
+    Data { index: u32 }
+    /// A place that is jumped to, or a piece of a function that lies apart from it.
+    Label
 }
 
 /// What one line shows.
@@ -117,17 +136,111 @@ priv fn first_pointer(v: Vec<(u64, u64)>, x: u64) -> u64 {
     lo
 }
 
-/// The listing of a program. found are its functions, as `functions` gives them.
-pub fn listing(im: core.Image, found: Vec<Found>) -> Listing needs { core.Cpu } {
+/// The position of the first piece of data or function that starts after x.
+priv fn after(v: Vec<Named>, x: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if v[mid].at.offset <= x { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn Listing.head(l: Listing, at: u64) -> Option<u64> {
+    let i = first_head(l.heads, at)
+    if i < l.heads.len() && l.heads[i].at == at { .Some(i) } else { .None }
+}
+
+/// The number of headings in front of an address.
+priv fn first_head(v: Vec<Head>, x: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if v[mid].at < x { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Which stretches of bytes start a line, noted while they are gone through: one bit for each byte that the file
+/// stores. Behind those, a line starts wherever one has to.
+struct Begun { bits: Vec<Vec<u64>> }
+
+fn Begun.of(stretches: Vec<Stretch>) -> Begun {
+    let bits: Vec<Vec<u64>> = []
+    for s in stretches {
+        let stored = if s.stored > s.start { std.num.min(s.stored, s.end) - s.start } else { 0 }
+        bits.push([0u64 for _ in 0..(stored / 64 + 1)])
+    }
+    Begun { bits }
+}
+
+fn Begun.note(mut b: Begun, stretch: u64, offset: u64) {
+    if offset / 64 < b.bits[stretch].len() {
+        b.bits[stretch][offset / 64] = b.bits[stretch][offset / 64] | (1u64 << (offset % 64))
+    }
+}
+
+/// Whether some line of bytes starts at a.
+priv fn Listing.begins(l: Listing, b: Begun, a: u64) -> bool {
+    let lo: u64 = 0
+    let hi = l.stretches.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if l.stretches[mid].start <= a { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 || a >= l.stretches[lo - 1].end { return false }
+    let s = lo - 1
+    if a < l.stretches[s].stored {
+        let offset = a - l.stretches[s].start
+        return (b.bits[s][offset / 64] >> (offset % 64)) & 1 != 0
+    }
+    let k = first_from(l.breaks, a)
+    a == l.stretches[s].start || (k < l.breaks.len() && l.breaks[k] == a)
+}
+
+/// The headings: for the names that there are, and for the places in code that are jumped to and are no function.
+priv fn Listing.headings(l: Listing, im: core.Image, b: Begun, move targets: Vec<u64>) -> Vec<Head> {
+    let all: Vec<Head> = []
+    for i in 0..l.names.functions.len() {
+        all.push(Head { at: l.names.functions[i].at.offset, what: .Function { index: i.to_u32() } })
+    }
+    for i in 0..l.names.data.len() {
+        all.push(Head { at: l.names.data[i].at.offset, what: .Data { index: i.to_u32() } })
+    }
+    for a in targets { all.push(Head { at: a, what: .Label }) }
+    // Of several for one place a function's wins, then a name of data.
+    all.sort_by { (a: Head, b: Head) -> std.Ordering =>
+        match a.at.cmp(b.at) { .Equal => rank(a.what).cmp(rank(b.what)), x => x }
+    }
+    all.dedup_by { a, b => a.at == b.at }
+    all.retain { h => l.begins(b, h.at) }
+    all
+}
+
+priv fn rank(k: HeadKind) -> u8 { match k { .Function { .. } => 0, .Data { .. } => 1, .Label => 2 } }
+
+/// The listing of a program. found are its functions, as `functions` gives them, and names what is shown for them
+/// and for the data.
+pub fn listing(im: core.Image, found: Vec<Found>, move names: Names) -> Listing needs { core.Cpu } {
     let breaks: Vec<u64> = [f.at.offset for f in found]
     for s in im.symbols { if s.at.space == core.MEMORY { breaks.push(s.at.offset) } }
+    for a in im.pieces { if a.space == core.MEMORY { breaks.push(a.offset) } }
+    for n in names.functions { breaks.push(n.at.offset) }
+    for n in names.data { breaks.push(n.at.offset) }
     let pointers: Vec<(u64, u64)> = [(r.at.offset, r.bytes) for r in im.relocations if r.at.space == core.MEMORY]
     pointers.sort_unstable_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => a.0.cmp(b.0) }
     for r in pointers {
         breaks.push(r.0)
         breaks.push(r.0.wrapping_add(r.1))
     }
-    let l = Listing { stretches: stretches_of(im), breaks: sorted(move breaks), pointers, chunks: [], total: 0 }
+    // Pieces of functions get a line of their own too, also where nothing is seen to jump to them.
+    let targets: Vec<u64> = [f.0 for f in prepare(im, core.Known.none()).fragments]
+    let l = Listing {
+        names, heads: [], stretches: stretches_of(im), breaks: sorted(move breaks), pointers, chunks: [], total: 0
+    }
+    let begun = Begun.of(l.stretches)
     for s in 0..l.stretches.len() {
         let a = l.stretches[s].start
         let in_chunk = CHUNK
@@ -136,11 +249,19 @@ pub fn listing(im: core.Image, found: Vec<Found>) -> Listing needs { core.Cpu } 
                 l.chunks.push(Chunk { first: l.total, at: a, stretch: s.to_u32() })
                 in_chunk = 0
             }
-            a += l.item(im, s, a).length
+            begun.note(s, a - l.stretches[s].start)
+            let item = l.item(im, s, a)
+            if item.shape is .Instruction { insn } && (insn.flow == .Jump || insn.flow == .Branch) {
+                if insn.target is .Some(t) && t.space == core.MEMORY { targets.push(t.offset) }
+            }
+            a += item.length
             in_chunk += 1
             l.total += 1
         }
     }
+    l.heads = l.headings(im, begun, move targets)
+    for k in 0..l.chunks.len() { l.chunks[k].first += first_head(l.heads, l.chunks[k].at) }
+    l.total += l.heads.len()
     l
 }
 
@@ -164,6 +285,8 @@ struct Cursor {
     line: u64
     stretch: u64
     at: u64
+    /// The heading for this address has been passed.
+    headed: bool = false
 }
 
 priv fn Listing.cursor(l: Listing, chunk: u64) -> Cursor {
@@ -173,6 +296,7 @@ priv fn Listing.cursor(l: Listing, chunk: u64) -> Cursor {
 priv fn Listing.advance(l: Listing, mut c: Cursor, length: u64) {
     c.line += 1
     c.at += length
+    c.headed = false
     if c.at >= l.stretches[c.stretch].end {
         c.stretch += 1
         if c.stretch < l.stretches.len() { c.at = l.stretches[c.stretch].start }
@@ -186,20 +310,28 @@ pub fn Listing.lines(l: Listing, im: core.Image, from: u64, count: u64) -> Vec<p
     let c = l.cursor(l.chunk(true, from))
     let last = from + std.num.min(count, std.num.min(MOST_ASKED, l.total - from))
     while c.line < last {
+        if !c.headed && l.head(c.at) is .Some(h) {
+            if c.line >= from { out.push(l.heading(h)) }
+            c.line += 1
+            c.headed = true
+            continue
+        }
         let item = l.item(im, c.stretch, c.at)
-        if c.line >= from { out.push(line_of_item(im, c.at, item)) }
+        if c.line >= from { out.push(l.line_of_item(im, c.at, item)) }
         l.advance(mut c, item.length)
     }
     out
 }
 
-/// The number of the line that shows an address.
+/// The number of the line that shows an address: the first, which is the heading where there is one.
 pub fn Listing.line_of(l: Listing, im: core.Image, at: core.Addr) -> Option<u64> needs { core.Cpu } {
     if at.space != core.MEMORY || l.chunks.is_empty() || at.offset < l.chunks[0].at { return .None }
     let c = l.cursor(l.chunk(false, at.offset))
     while c.stretch < l.stretches.len() && c.at <= at.offset {
         let item = l.item(im, c.stretch, c.at)
-        if at.offset - c.at < item.length { return .Some(c.line) }
+        let head: u64 = if l.head(c.at) is .Some(_) { 1 } else { 0 }
+        if at.offset - c.at < item.length { return .Some(if at.offset == c.at { c.line } else { c.line + head }) }
+        c.line += head
         l.advance(mut c, item.length)
     }
     .None
@@ -217,7 +349,85 @@ priv fn hex_byte(b: u8) -> str {
     out
 }
 
-priv fn line_of_item(im: core.Image, a: u64, item: Item) -> proto.Line needs { core.Cpu } {
+priv fn Listing.heading(l: Listing, h: u64) -> proto.Line {
+    let at = core.Addr.at(l.heads[h].at)
+    let out: Vec<core.Token> = []
+    match l.heads[h].what {
+        .Function { index } => {
+            token(mut out, shown_name(l.names.functions[index.to_u64()].name), .Label, .Function { at })
+        }
+        .Data { index } => { token(mut out, shown_name(l.names.data[index.to_u64()].name), .Label, .Global { at }) }
+        .Label => { token(mut out, plain_name(at), .Label, .Place { at }) }
+    }
+    token(mut out, ":", .Punctuation, .None)
+    proto.Line { at, tokens: out }
+}
+
+/// What stands for an address in the text of a line: the name of the function there, the named data it lies in, or
+/// the label of a place that is jumped to. Where it is none of these and text that cannot change stands there, that
+/// text is noted in said and the address stays.
+priv fn Listing.put_address(l: Listing, im: core.Image, at: core.Addr, move as_written: core.Token,
+    mut out: Vec<core.Token>, mut said: str) {
+    if at.space != core.MEMORY { out.push(as_written); return }
+    let f = after(l.names.functions, at.offset)
+    if f > 0 && l.names.functions[f - 1].at == at {
+        token(mut out, shown_name(l.names.functions[f - 1].name), .Function, .Function { at })
+        return
+    }
+    let d = after(l.names.data, at.offset)
+    if d > 0 {
+        let start = l.names.data[d - 1].at
+        let past = at.offset - start.offset
+        if past == 0 || past < l.names.data[d - 1].size {
+            token(mut out, shown_name(l.names.data[d - 1].name), .Global, .Global { at: start })
+            if past != 0 { token(mut out, "+${hex(past)}", .Number, .None) }
+            return
+        }
+    }
+    if l.head(at.offset) is .Some(h) && l.heads[h].what == .Label {
+        token(mut out, plain_name(at), .Label, .Place { at })
+        return
+    }
+    if said.is_empty() && constant_text(im, at) is .Some(text) { said = text.clone() }
+    out.push(as_written)
+}
+
+/// The text at an address, in quotes and cut to a length that fits behind an instruction, if it lies in memory that
+/// cannot change, is not code of a section and ends in a zero byte.
+priv fn constant_text(im: core.Image, at: core.Addr) -> Option<str> {
+    let Some(g) = im.segment_of(at) else { return .None }
+    if im.segments[g].access.write || (im.sections.any { s => s.access.execute && s.range.holds(at) }) {
+        return .None
+    }
+    let bytes = im.read(at, MOST_TEXT + 1)
+    let out = "\""
+    let length: u64 = 0
+    for k in 0..bytes.len() {
+        let b = bytes[k]
+        if b == 0 {
+            if k < 2 { return .None }
+            out.push("\"")
+            return .Some(move out)
+        }
+        if !(b >= 32 && b < 127 || b == 9 || b == 10 || b == 13) { return .None }
+        let wide: u64 = if b < 32 || b == '"' || b == '\\' { 2 } else { 1 }
+        if length + wide > MOST_TEXT { break }
+        length += wide
+        if b == 9 { out.push("\\t") }
+        else if b == 10 { out.push("\\n") }
+        else if b == 13 { out.push("\\r") }
+        else {
+            if wide == 2 { out.push("\\") }
+            out.push_byte(b)
+        }
+    }
+    // Cut short: it has to be long, and not just unfinished.
+    if bytes.len() <= MOST_TEXT { return .None }
+    out.push("...\"")
+    .Some(move out)
+}
+
+priv fn Listing.line_of_item(l: Listing, im: core.Image, a: u64, item: Item) -> proto.Line needs { core.Cpu } {
     let out: Vec<core.Token> = []
     let at = core.Addr.at(a)
     token(mut out, hex(a), .Address, .None)
@@ -231,11 +441,16 @@ priv fn line_of_item(im: core.Image, a: u64, item: Item) -> proto.Line needs { c
     }
     token(mut out, move text, .Bytes, .None)
     token(mut out, " ", .Space, .None)
+    let said = ""
     match item.shape {
         .Instruction { insn } => {
-            for t in move core.Cpu.text(insn) { out.push(t) }
+            for t in move core.Cpu.text(insn) {
+                let place: Option<core.Addr> = match t.what { .Place { at: to } => .Some(to), _ => .None }
+                if t.kind == .Address && place is .Some(to) { l.put_address(im, to, move t, mut out, mut said) }
+                else { out.push(t) }
+            }
         }
-        .Pointer => { pointer_text(im, a, item.length, mut out) }
+        .Pointer => { l.pointer_text(im, a, item.length, mut out, mut said) }
         .Bytes => { data_text(bytes, mut out) }
         .Zeros => {
             token(mut out, "zero", .Keyword, .None)
@@ -243,10 +458,15 @@ priv fn line_of_item(im: core.Image, a: u64, item: Item) -> proto.Line needs { c
             token(mut out, "${item.length}", .Number, .None)
         }
     }
+    if !said.is_empty() {
+        token(mut out, " ", .Space, .None)
+        token(mut out, "; $said", .Comment, .None)
+    }
     proto.Line { at, tokens: out }
 }
 
-priv fn pointer_text(im: core.Image, a: u64, length: u64, mut out: Vec<core.Token>) {
+priv fn Listing.pointer_text(l: Listing, im: core.Image, a: u64, length: u64, mut out: Vec<core.Token>,
+    mut said: str) {
     token(mut out, if length == 8 { "dq" } else { "dd" }, .Keyword, .None)
     token(mut out, " ", .Space, .None)
     let at = core.Addr.at(a)
@@ -258,11 +478,14 @@ priv fn pointer_text(im: core.Image, a: u64, length: u64, mut out: Vec<core.Toke
     }
     if lo < im.relocations.len() && im.relocations[lo].at == at {
         match im.relocations[lo].value {
-            .Inside { to } => { token(mut out, hex(to.offset), .Number, .Place { at: to }) }
+            .Inside { to } => {
+                let number = core.Token { text: hex(to.offset), kind: .Number, what: .Place { at: to }, source: 0 }
+                l.put_address(im, to, move number, mut out, mut said)
+            }
             .Import { import, addend } => {
                 let n = import.to_u64()
                 if n < im.imports.len() {
-                    token(mut out, im.imports[n].name.clone(), .Global, .None)
+                    token(mut out, shown_name(im.imports[n].name), .Global, .None)
                     if addend != 0 { token(mut out, " + $addend", .Number, .None) }
                 }
             }
