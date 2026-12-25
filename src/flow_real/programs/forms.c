@@ -248,8 +248,33 @@ WAY void s19(long x) {
     }
 }
 
+// Read from memory in one of several places, checked once behind all of them, and used up by the dispatch.
+volatile int mode_a = 1, mode_b = 3, mode_c = 4;
+WAY void note(long x) { noise += x; }
+WAY void s20(long x) {
+    int k;
+    if (x > 40) { note(1); k = mode_a + (int)0; } else if (x > 0) { note(2); note(3); k = mode_b; }
+    else { note(4); k = mode_c; }
+    switch (k) {
+        SIX(2400)
+    default: h0(2499); break;
+    }
+}
+
+// Set by a 32-bit operation before a loop, checked there as 32 bits and used as 64 bits.
+volatile unsigned nine = 9;
+WAY void s21(long x) {
+    unsigned k = (unsigned)x % nine;
+    for (long i = 0; i < ((x >> 3) & 3); i++) { note(i); if (i & x) h0(2590); }
+    if (k > 5) { h0(2599); return; }
+    switch (k) {
+        SIX(2500)
+    default: __builtin_unreachable();
+    }
+}
+
 typedef void (*switching)(long);
-static const switching all[] = {s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19};
+static const switching all[] = {s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19, s20, s21};
 
 int main(void) {
     static const long values[] = {

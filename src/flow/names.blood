@@ -8,6 +8,8 @@ pub struct Named {
     /// How many bytes it covers. 0 if unknown.
     size: u64
     name: str
+    /// The name is made up here, and not one the file gives.
+    made: bool = false
 }
 
 /// Each list is sorted by address and has one name for each address.
@@ -18,20 +20,6 @@ pub struct Names {
 
 /// The most bytes of a name that are shown.
 priv const MOST_OF_NAME: u64 = 200
-
-/// The name of a place that has none, made of its address. The only place that says what such a name looks like.
-fn plain_name(at: core.Addr) -> str {
-    let digits: [u8] = "0123456789abcdef"
-    let out = "at_"
-    let shift: u64 = 60
-    while shift > 0 && (at.offset >> shift) == 0 { shift -= 4 }
-    loop (s: u64 = shift) {
-        out.push_byte(digits[(at.offset >> s) & 15])
-        if s == 0 { break }
-        continue(s - 4)
-    }
-    out
-}
 
 /// A name from a file as it can be shown: without control characters and those that turn the direction of writing,
 /// and not too long.
@@ -57,13 +45,14 @@ fn shown_name(name: view str) -> str {
     out
 }
 
-/// The names that the file itself gives: of the functions that were found, of the data symbols, and of the places
-/// the loader fills with the address of an import. A function without one is named by its address.
-pub fn names_of(im: core.Image, found: Vec<Found>) -> Names {
+/// The names of a program: the file's own, of the functions that were found, of the data symbols and of the places
+/// the loader fills with the address of an import; and for what has none, the made-up ones of table.
+pub fn names_of(im: core.Image, found: Vec<Found>, table: core.Names) -> Names {
     let functions: Vec<Named> = []
     for f in found {
-        let name: str = if f.name.is_empty() { plain_name(f.at) } else { f.name.clone() }
-        functions.push(Named { at: f.at, size: f.size, name })
+        let made = f.name.is_empty()
+        let name: str = if made { table.function(f.at) } else { f.name.clone() }
+        functions.push(Named { at: f.at, size: f.size, name, made })
     }
     // (address, rank, position): of several symbols at one place a global one wins, then the name that sorts first.
     let order: Vec<u64> = [i for i in 0..im.symbols.len() if im.symbols[i].kind == .Object
@@ -80,13 +69,14 @@ pub fn names_of(im: core.Image, found: Vec<Found>) -> Names {
         let s = im.symbols[i]
         data.push(Named { at: s.at, size: s.size, name: s.name.clone() })
     }
+    for d in table.data { data.push(Named { at: d.at, size: 0, name: d.name.clone(), made: true }) }
     let width = im.arch.pointer_bits.to_u64() / 8
     for i in 0..im.imports.len() {
         if im.imports[i].slot is .Some(at) && at.space == core.MEMORY {
             data.push(Named { at, size: width, name: im.imports[i].name.clone() })
         }
     }
-    // A stable sort leaves a symbol in front of an import at the same place.
+    // A stable sort leaves a symbol in front of a made-up name at the same place, and that in front of an import.
     data.sort_by { (a: Named, b: Named) -> std.Ordering => a.at.offset.cmp(b.at.offset) }
     data.dedup_by { a, b => a.at == b.at }
     Names { functions, data }
