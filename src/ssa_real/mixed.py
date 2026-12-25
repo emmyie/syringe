@@ -14,7 +14,8 @@ FLAGS = ['-fno-pie', '-w', '-fno-stack-protector']
 
 
 def run(*words, **more):
-    return subprocess.run([str(w) for w in words], capture_output=True, text=True, timeout=60, **more)
+    more.setdefault('timeout', 60)
+    return subprocess.run([str(w) for w in words], capture_output=True, text=True, errors='replace', **more)
 
 
 def pieces(path):
@@ -78,4 +79,5 @@ def main():
     sys.exit(1 if faults or not compilers else 0)
 
 
-main()
+if __name__ == '__main__':
+    main()
