@@ -1,0 +1,381 @@
+namespace core
+
+fn made(text: view str) -> Func {
+    try {
+        let f = parse(text, x86_64())?
+        let list = verify(f, x86_64())
+        let shown = ""
+        for p in list { shown.push("$p\n") }
+        assert shown == ""
+        f
+    } catch {
+        e => {
+            let message = "line ${e.line}: ${e.message}"
+            assert message == ""
+            Func.new(Addr.at(0))
+        }
+    }
+}
+
+fn register(name: view str) -> Loc { x86_64().register(name) ?? Loc { offset: 0, bits: 8 } }
+
+fn set(mut m: Machine, name: view str, value: u64) {
+    let loc = register(name)
+    m.set_register(loc, Bits.from_u64(value, loc.bits))
+}
+
+fn get(m: Machine, name: view str) -> u64 { m.register(register(name)).low() }
+
+fn returned(stop: Stop) -> u64 {
+    match stop {
+        .Returned { value } => match value { .Some(v) => v.low(), .None => 0xdead_dead },
+        _ => {
+            let why = "$stop"
+            assert why == "a return"
+            0
+        },
+    }
+}
+
+/// Sum of 1 to n, with two phis that must move together.
+const SUM: str = r#"func 0x10 ssa
+  signature (rdi:32) -> eax:32
+b0:
+  v0:32 = param 0
+  v1:32 = const 0
+  v2:32 = const 1
+  jump b1
+b1: preds b0 b2
+  v3:32 = phi v1 v6
+  v4:32 = phi v0 v7
+  v5:1 = eq v4 v1
+  branch v5 b3 b2
+b2:
+  v6:32 = add v3 v4
+  v7:32 = sub v4 v2
+  jump b1
+b3:
+  return v3
+"#
+
+test "a loop runs, and a machine runs again after reset" {
+    let f = made(SUM)
+    let m = Machine.new(f, x86_64())
+    set(mut m, "rdi", 100)
+    assert returned(m.step_until(f, 1000)) == 5050
+    let steps = m.steps()
+    assert steps > 500 && steps < 1000
+    assert m.step_until(f, 10) == .NotSupported { why: "the run is over" }
+    m.reset(0)
+    set(mut m, "rdi", 4)
+    assert returned(m.step_until(f, 1000)) == 10
+}
+
+test "running out of fuel stops between operations and goes on" {
+    let f = made(SUM)
+    let m = Machine.new(f, x86_64())
+    set(mut m, "rdi", 100)
+    let pieces: u64 = 0
+    let answer: u64 = 0
+    while true {
+        let stop = m.step_until(f, 7)
+        if stop == .OutOfFuel {
+            pieces += 1
+            assert pieces < 1000
+            continue
+        }
+        answer = returned(stop)
+        break
+    }
+    assert answer == 5050 && pieces > 50
+}
+
+test "phis take their values at once, also over a doubled edge" {
+    let f = made(r#"func 0x10 ssa
+  signature (rdi:1, rsi:8) -> eax:8
+b0:
+  v0:1 = param 0
+  v1:8 = param 1
+  v2:8 = const 1
+  v3:8 = const 2
+  v9:8 = const 0
+  jump b1
+b1: preds b0 b2
+  v4:8 = phi v2 v5
+  v5:8 = phi v3 v4
+  v6:8 = phi v9 v8
+  v8:8 = add v6 v2
+  v7:1 = lessu v6 v1
+  branch v7 b2 b3
+b2:
+  jump b1
+b3:
+  branch v0 b4 b4
+b4: preds b3 b3
+  v10:8 = phi v4 v5
+  return v10
+"#)
+    let m = Machine.new(f, x86_64())
+    // Three swaps: v4 is 2 after an odd number of them. The true edge is the first of the two.
+    set(mut m, "rdi", 1)
+    set(mut m, "rsi", 3)
+    assert returned(m.step_until(f, 1000)) == 2
+    m.reset(0)
+    set(mut m, "rsi", 3)
+    assert returned(m.step_until(f, 1000)) == 1
+}
+
+test "arguments come from registers and the stack, entry values from before anything" {
+    let f = made(r#"func 0x10 ssa
+  signature (rdi:8, stack+16:32) -> rax:64
+b0:
+  v0:8 = param 0
+  v1:32 = param 1
+  v2:64 = entry rbx
+  v3:64 = zext v0
+  v4:64 = zext v1
+  v5:64 = add v3 v4
+  v6:64 = add v5 v2
+  v7:64 = entry rsp
+  v8:64 = add v6 v7
+  return v8
+"#)
+    let m = Machine.new(f, x86_64())
+    set(mut m, "rdi", 0xffff_ff05)
+    set(mut m, "rbx", 1000)
+    assert m.write(Addr.at(FRAME + 16), Bits.from_u64(70000, 32))
+    assert returned(m.step_until(f, 100)) == 5 + 70000 + 1000 + FRAME
+}
+
+test "memory: slots, byte order, spaces, faults and what changed" {
+    let f = made(r#"func 0x10 ssa
+  signature (rdi:64) -> eax:32
+  slot -16 16
+b0:
+  v0:64 = param 0
+  v1:64 = frame -16
+  v2:32 = const 0x11223344
+  store v1 v2
+  v3:8 = load v1
+  v4:32 = zext v3
+  store v0 v4
+  v5:32 = load.fs v0
+  v6:32 = add v5 v4
+  return v6
+"#)
+    let m = Machine.new(f, x86_64())
+    set(mut m, "rdi", 0x600000)
+    // Nothing is there: the store through the argument faults.
+    let stop = m.step_until(f, 100)
+    assert stop == .Fault { op: f.blocks[0].ops[6], fault: .Store { at: Addr.at(0x600000) } }
+    assert m.step_until(f, 100) == .NotSupported { why: "the run is over" }
+
+    assert m.map(MEMORY, 0x600000, 0x100, true, .Zero)
+    assert m.map(FS, 0x600000, 0x80, false, .Zero)
+    assert !m.map(MEMORY, 0x6000ff, 4, true, .Zero)
+    assert !m.map(MEMORY, u64.MAX, 2, true, .Zero)
+    m.reset(0)
+    set(mut m, "rdi", 0x600000)
+    assert m.write(Addr { space: FS, offset: 0x600000 }, Bits.from_u64(5, 32))
+    assert returned(m.step_until(f, 100)) == 5 + 0x44
+    assert m.read(Addr.at(FRAME - 16), 4) == .Some(Bits.from_u64(0x11223344, 32))
+    assert m.read(Addr.at(FRAME - 15), 1) == .Some(Bits.from_u64(0x33, 8))
+    assert m.read(Addr.at(0x6000fe), 4) == .None
+    let changes = m.changes()
+    let shown = ""
+    for c in changes { shown.push("${c.0.space}:${c.0.offset}=${c.1} ") }
+    // The writes of the three zero bytes over zeros change nothing; the frame's bytes did hold something else.
+    assert std.text.starts_with(shown, "0:6291456=68 0:") && std.text.ends_with(shown, " 1:6291456=5 ")
+    assert changes.len() == 6
+
+    // A load that reaches into nothing.
+    m.reset(0)
+    set(mut m, "rdi", 0x60007e)
+    assert m.step_until(f, 100) == .Fault { op: f.blocks[0].ops[7], fault: .Load { at: Addr { space: FS, offset: 0x60007e } } }
+}
+
+test "undefined and unwritten memory depend on the seed alone" {
+    let f = made(r#"func 0x10 ssa
+  signature () -> rax:64
+b0:
+  v0:64 = undefined
+  v1:64 = frame -8
+  v2:64 = load v1
+  v3:64 = xor v0 v2
+  return v3
+"#)
+    let m = Machine.new(f, x86_64())
+    let a = returned(m.step_until(f, 100))
+    m.reset(0)
+    let b = returned(m.step_until(f, 100))
+    m.reset(1)
+    let c = returned(m.step_until(f, 100))
+    assert a == b && a != c && a != 0
+}
+
+test "divisions fault and say where" {
+    let f = made(r#"func 0x10 ssa
+  signature (rdi:32, rsi:32, rdx:32) -> eax:32
+b0:
+  v0:32 = param 0
+  v1:32 = param 1
+  v2:32 = param 2
+  v3:64 = concat v1 v0
+  v4:32 = divwides v3 v2
+  v5:32 = divs v4 v2
+  return v5
+"#)
+    let m = Machine.new(f, x86_64())
+    set(mut m, "rdi", 100)
+    set(mut m, "rdx", 7)
+    assert returned(m.step_until(f, 100)) == 2
+    m.reset(0)
+    set(mut m, "rdi", 100)
+    assert m.step_until(f, 100) == .Fault { op: OpId.of(4), fault: .DivideByZero }
+    m.reset(0)
+    set(mut m, "rsi", 1)
+    set(mut m, "rdx", 2)
+    // 2^32 / 2 does not fit a signed 32-bit number.
+    assert m.step_until(f, 100) == .Fault { op: OpId.of(4), fault: .DivideOverflow }
+    m.reset(0)
+    set(mut m, "rdi", 0x8000_0000)
+    set(mut m, "rsi", 0xffff_ffff)
+    set(mut m, "rdx", 0xffff_ffff)
+    assert m.step_until(f, 100) == .Fault { op: OpId.of(4), fault: .DivideOverflow }
+}
+
+test "calls and intrinsics stop, and the caller's writes are seen" {
+    let f = made(r#"func 0x10 ssa
+  signature (rdi:64) -> eax:32
+b0:
+  v0:64 = param 0
+  v1:32 = const 7
+  v2 = call 0x20 (rdi:64, ...) -> eax:32 [v0; v1] keeps(rbx)
+  v3:32 = after v2 eax
+  v4 = call v0 (rdi:32) -> eax:32 [v3]
+  v5:32 = after v4 eax
+  v6 = intrinsic "rdtsc" writes(rdx)
+  v7:64 = after v6 rdx
+  v8:32 = extract v7 0
+  v9:32 = add v5 v8
+  return v9
+"#)
+    let m = Machine.new(f, x86_64())
+    set(mut m, "rdi", 0x1234)
+    let first = m.step_until(f, 100)
+    assert first == .Call { op: OpId.of(2), index: 0, target: .None,
+        args: [Bits.from_u64(0x1234, 64), Bits.from_u64(7, 32)] }
+    set(mut m, "rax", 40)
+    let second = m.step_until(f, 100)
+    assert second == .Call { op: OpId.of(4), index: 1, target: .Some(0x1234), args: [Bits.from_u64(40, 32)] }
+    set(mut m, "rax", 41)
+    assert m.step_until(f, 100) == .Intrinsic { op: OpId.of(6), index: 0, args: [] }
+    set(mut m, "rdx", 0x1_0000_0001)
+    assert returned(m.step_until(f, 100)) == 42
+}
+
+test "stage machine reads and writes registers, and calls take nothing" {
+    let f = made(r#"func 0x10 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const 8
+  v2:64 = sub v0 v1
+  put rsp v2
+  v3:64 = get rbx
+  store v2 v3
+  v4:8 = const 0x7f
+  put ah v4
+  call 0x20 keeps(rbx)
+  v5:32 = get eax
+  v6:1 = eq v5 v5
+  put zf v6
+  v7:64 = load v2
+  put rbx v7
+  return
+"#)
+    let m = Machine.new(f, x86_64())
+    set(mut m, "rbx", 99)
+    set(mut m, "rax", 0x1111_2222_3333_4444)
+    assert m.step_until(f, 100) == .Call { op: f.blocks[0].ops[8], index: 0, target: .None, args: [] }
+    // The stack pointer is what the code made it, and the other bytes of rax are as they were.
+    assert get(m, "rsp") == FRAME - 8
+    assert get(m, "rax") == 0x1111_2222_3333_7f44
+    set(mut m, "rbx", 0)
+    assert m.step_until(f, 100) == .Returned { value: .None }
+    assert get(m, "rbx") == 99 && get(m, "zf") == 1
+}
+
+test "switch, stop, computed jumps and wide values" {
+    let f = made(r#"func 0x10 ssa
+  signature (rdi:8) -> rax:64
+b0:
+  v0:8 = param 0
+  switch v0 [1 b1, 200 b2, 3 b3] b4
+b1:
+  stop
+b2:
+  v1:64 = const 0x4000
+  jumpto v1
+b3:
+  v2:512 = const 0x8000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001
+  v3:512 = add v2 v2
+  v4:64 = extract v3 0
+  return v4
+b4:
+  v5:128 = const 0x10000000000000000
+  v6:128 = mul v5 v5
+  v7:1 = umulo v5 v5
+  v8:64 = zext v7
+  return v8
+"#)
+    let m = Machine.new(f, x86_64())
+    set(mut m, "rdi", 1)
+    assert m.step_until(f, 100) == .Stopped { op: f.blocks[1].ops[0] }
+    m.reset(0)
+    set(mut m, "rdi", 200)
+    assert m.step_until(f, 100) == .Jumped { op: f.blocks[2].ops[1], to: 0x4000 }
+    m.reset(0)
+    set(mut m, "rdi", 3)
+    assert returned(m.step_until(f, 100)) == 2
+    m.reset(0)
+    set(mut m, "rdi", 4)
+    assert returned(m.step_until(f, 100)) == 1
+    assert m.value(f, OpId.of(6)) == .Some(Bits.zero(128))
+}
+
+test "a function that breaks the rules is not run" {
+    let f = Func.new(Addr.at(0))
+    let m = Machine.new(f, x86_64())
+    assert m.step_until(f, 1) == .NotSupported { why: "the function does not pass verify: the function has no block" }
+    let good = made(SUM)
+    let other = Machine.new(good, x86_64())
+    let _ = good.add_block(.None)
+    assert other.step_until(good, 1) == .NotSupported { why: "the function has changed since the machine was made" }
+}
+
+test "a program's segments can be read, and not written where it says so" {
+    let code = Segment { start: Addr.at(0x400000), size: 16, bytes: [1u8, 2, 3, 4], access: Access { read: true } }
+    let data = Segment {
+        start: Addr.at(0x500000), size: 8, bytes: [9u8], access: Access { read: true, write: true },
+    }
+    let im = Image {
+        arch: x86_64(), abi: sysv_x86_64(), moved_by: 0, movable: false, entry: .None, segments: [code, data],
+        sections: [], symbols: [], imports: [], relocations: [], listed_starts: [], notes: [],
+    }
+    let f = made(r#"func 0x10 ssa
+  signature () -> eax:32
+b0:
+  v0:64 = global 0x400000
+  v1:32 = load v0
+  v2:64 = global 0x500000
+  store v2 v1
+  v3:32 = load v2
+  store v0 v3
+  return v3
+"#)
+    let m = Machine.new(f, x86_64())
+    m.load_image(im)
+    assert m.step_until(f, 100) == .Fault { op: f.blocks[0].ops[5], fault: .Store { at: Addr.at(0x400000) } }
+    assert m.read(Addr.at(0x500000), 8) == .Some(Bits.from_u64(0x04030201, 64))
+    assert m.read(Addr.at(0x400004), 4) == .Some(Bits.from_u64(0, 32))
+}

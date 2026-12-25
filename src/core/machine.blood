@@ -1,0 +1,605 @@
+namespace core
+
+// The interpreter. It is the definition of the IR in code: what ir.blood says in words happens here. It runs both
+// stages. It does not know what a call or an intrinsic does: it stops there, the caller reads and writes registers
+// and memory, and goes on.
+//
+//   let m = Machine.new(f, arch)
+//   m.reset(seed)                        for each run
+//   m.set_register(loc, value)           arguments, as a caller would pass them
+//   match m.step_until(f, 100000) { .Returned { value } => ..., .Call { args, .. } => ..., ... }
+//
+// A Machine is made for one function. If the function changes, make a new one.
+//
+// The stack. At the first instruction the stack pointer is FRAME. In a function being run, m.register(arch.stack) at
+// a Call is what its code made it (stage Machine) or still FRAME (stage Ssa, where the code does not move it); the
+// callee would see it arch.call_pushes lower.
+//
+// Memory is empty apart from what is mapped: a frame of its own around FRAME, and whatever map and load_image add.
+// Anything else faults. What was never written reads as the image says, as zero, or, in the frame, as something that
+// depends on the seed; so does Kind.Undefined. A result that changes with the seed depends on what nobody has said.
+
+/// The stack pointer at the function's first instruction. The bytes around it are mapped.
+pub const FRAME: u64 = 0x7ffd_0000_0000
+/// How far the frame's memory goes below FRAME, and above it (return address and arguments on the stack).
+pub const FRAME_BELOW: u64 = 0x10_0000
+pub const FRAME_ABOVE: u64 = 0x1_0000
+
+/// What a byte of mapped memory holds before anything is written to it.
+@derive(Copy, Eq, Show)
+pub enum Fill {
+    Zero
+    /// Something that depends on the seed and the address.
+    Seeded
+}
+
+/// Why the machine stopped.
+@derive(Eq, Show)
+pub enum Stop {
+    /// The function is over. value is the operand of the return (stage Ssa).
+    Returned { value: Option<Bits> }
+    /// At Func.calls[index]. target is the address if the callee is a value; args are the other operands, in order.
+    /// step_until goes on behind the call.
+    Call { op: OpId, index: u32, target: Option<u64>, args: Vec<Bits> }
+    /// At Func.intrinsics[index]. step_until goes on behind it.
+    Intrinsic { op: OpId, index: u32, args: Vec<Bits> }
+    /// A Stop operation: the function does not go on.
+    Stopped { op: OpId }
+    /// A JumpTo: the function goes to a computed address.
+    Jumped { op: OpId, to: u64 }
+    Fault { op: OpId, fault: Fault }
+    /// The given number of operations has run. step_until goes on.
+    OutOfFuel
+    /// There is no run: the function breaks the rules, or has changed, or the run is over.
+    NotSupported { why: str }
+}
+
+struct Region {
+    space: u16
+    start: u64
+    size: u64
+    writable: bool
+    fill: Fill
+    /// The first bytes of the region, from an image; fill covers the rest.
+    bytes: Vec<u8>
+}
+
+@derive(Copy, Eq, Hash)
+struct PageKey { space: u16, page: u64 }
+
+/// 64 bytes of memory of which some were written.
+@derive(Copy)
+struct Page { written: u64, data: [u8; 64] }
+
+struct Memory {
+    regions: Vec<Region>
+    index: Map<PageKey, u32>
+    pages: Vec<Page>
+    keys: Vec<PageKey>
+}
+
+fn Memory.region(m: Memory, space: u16, offset: u64) -> Option<u64> {
+    for i in 0..m.regions.len() {
+        if m.regions[i].space == space && offset >= m.regions[i].start
+            && offset - m.regions[i].start < m.regions[i].size {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Whether all of count bytes are there, and writable if that is asked.
+fn Memory.reaches(m: Memory, space: u16, offset: u64, count: u64, write: bool) -> bool {
+    let done: u64 = 0
+    while done < count {
+        let at = offset.wrapping_add(done)
+        let .Some(i) = m.region(space, at) else { return false }
+        if write && !m.regions[i].writable { return false }
+        done += std.num.min(m.regions[i].size - (at - m.regions[i].start), count)
+    }
+    true
+}
+
+/// A number that depends on all three and looks like chance.
+pub fn noise(a: u64, b: u64, c: u64) -> u64 {
+    let x = std.rand.splitmix_mix(a.wrapping_add(0x9e37_79b9_7f4a_7c15))
+    let y = std.rand.splitmix_mix(x ^ b.wrapping_add(0xbf58_476d_1ce4_e5b9))
+    std.rand.splitmix_mix(y ^ c.wrapping_add(0x94d0_49bb_1331_11eb))
+}
+
+/// A mapped byte as it was before anything was written.
+fn Memory.first(m: Memory, seed: u64, space: u16, offset: u64) -> u8 {
+    let .Some(i) = m.region(space, offset) else { return 0 }
+    let at = offset - m.regions[i].start
+    if at < m.regions[i].bytes.len() { return m.regions[i].bytes[at] }
+    match m.regions[i].fill {
+        .Zero => 0u8,
+        .Seeded => (noise(seed, space.to_u64(), offset >> 3) >> (8 * (offset & 7))).to_u8(),
+    }
+}
+
+fn Memory.byte(m: Memory, seed: u64, space: u16, offset: u64) -> u8 {
+    if m.index.lookup(PageKey { space, page: offset >> 6 }) is .Some(n) {
+        let k = n.to_u64()
+        if m.pages[k].written & (1u64 << (offset & 63)) != 0 { return m.pages[k].data[offset & 63] }
+    }
+    m.first(seed, space, offset)
+}
+
+fn Memory.set_byte(mut m: Memory, space: u16, offset: u64, value: u8) {
+    let key = PageKey { space, page: offset >> 6 }
+    let found: Option<u64> = .None
+    if m.index.lookup(key) is .Some(n) { found = .Some(n.to_u64()) }
+    if found == .None {
+        found = .Some(m.pages.len())
+        m.index.insert(key, m.pages.len().to_u32())
+        m.pages.push(Page { written: 0, data: [0u8; 64] })
+        m.keys.push(key)
+    }
+    let .Some(k) = found else { return }
+    m.pages[k].written = m.pages[k].written | (1u64 << (offset & 63))
+    m.pages[k].data[offset & 63] = value
+}
+
+fn Memory.forget(mut m: Memory) {
+    m.index.clear()
+    m.pages.clear()
+    m.keys.clear()
+}
+
+enum Running {
+    AtStart
+    Going
+    Over
+}
+
+pub struct Machine {
+    priv big_endian: bool
+    priv stack: Loc
+    priv registers: Vec<u8>
+    priv memory: Memory
+    priv seed: u64
+    priv steps: u64
+    /// Where the value of operation i lies in values.
+    priv place: Vec<u64>
+    priv values: Vec<u64>
+    priv block: u64
+    priv index: u64
+    priv running: Running
+    /// For block b and its n-th successor, which of that block's preds b is.
+    priv slots: Vec<Vec<u64>>
+    /// Empty if the function is fit to run.
+    priv problem: str
+    priv moving: Vec<u64>
+}
+
+/// A machine for this function, with the frame mapped, reset with seed 0.
+pub fn Machine.new(f: Func, arch: Arch) -> Machine {
+    let problems = verify(f, arch)
+    let problem = if problems.is_empty() { "" } else { "the function does not pass verify: ${problems[0]}" }
+    let place: Vec<u64> = []
+    let words: u64 = 0
+    for i in 0..f.ops.len() {
+        place.push(words)
+        words += words_for(std.num.min(f.ops[i].bits, WIDEST))
+    }
+    let slots: Vec<Vec<u64>> = if problem.len() == 0 { pred_slots(f) } else { [] }
+    let m = Machine {
+        big_endian: arch.big_endian, stack: arch.stack,
+        registers: Vec.filled(arch.register_bytes.to_u64(), 0u8),
+        memory: Memory { regions: [], index: Map.new(), pages: [], keys: [] },
+        seed: 0, steps: 0, place, values: Vec.filled(words, 0u64), block: 0, index: 0, running: .AtStart,
+        slots, problem, moving: [],
+    }
+    let _ = m.map(MEMORY, FRAME - FRAME_BELOW, FRAME_BELOW + FRAME_ABOVE, true, .Seeded)
+    m.reset(0)
+    m
+}
+
+/// The n-th time block s stands among the targets of b belongs to the n-th time b stands among the preds of s.
+fn pred_slots(f: Func) -> Vec<Vec<u64>> {
+    // For each block, its preds as (who, position), sorted: the n-th of one block stands n behind the first.
+    let sorted: Vec<Vec<(u64, u64)>> = []
+    for b in 0..f.blocks.len() {
+        let list = [(f.blocks[b].preds[k].raw.to_u64(), k) for k in 0..f.blocks[b].preds.len()]
+        list.sort_unstable_by { x, y =>
+            match x.0.cmp(y.0) { .Equal => x.1.cmp(y.1), o => o }
+        }
+        sorted.push(move list)
+    }
+    let taken: Vec<Vec<u64>> = [Vec.filled(sorted[b].len(), 0u64) for b in 0..f.blocks.len()]
+    let out: Vec<Vec<u64>> = []
+    for b in 0..f.blocks.len() {
+        let slots: Vec<u64> = []
+        for s in f.blocks[b].succs {
+            let to = s.raw.to_u64()
+            let (lo, hi) = (0u64, sorted[to].len())
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if sorted[to][mid].0 < b { lo = mid + 1 } else { hi = mid }
+            }
+            // taken counts, at the first pred of each block, how many of them have been given out.
+            let n = if lo < sorted[to].len() { taken[to][lo] } else { 0 }
+            if lo < sorted[to].len() { taken[to][lo] = n + 1 }
+            slots.push(if lo + n < sorted[to].len() { sorted[to][lo + n].1 } else { 0 })
+        }
+        out.push(move slots)
+    }
+    out
+}
+
+/// Start over: all registers 0 but the stack pointer at FRAME, nothing written, at the first block. Mappings stay.
+/// seed decides what undefined values and unwritten memory of the Seeded fill hold.
+pub fn Machine.reset(mut m: Machine, seed: u64) {
+    for i in 0..m.registers.len() { m.registers[i] = 0 }
+    let top = Bits.from_u64(FRAME, m.stack.bits)
+    m.set_register(m.stack, top)
+    m.memory.forget()
+    m.seed = seed
+    m.steps = 0
+    m.block = 0
+    m.index = 0
+    m.running = .AtStart
+}
+
+/// How many operations have run since the last reset.
+pub fn Machine.steps(m: Machine) -> u64 { m.steps }
+
+/// Map size bytes. False, and nothing is mapped, if that is empty, wraps or overlaps what is there.
+pub fn Machine.map(mut m: Machine, space: u16, start: u64, size: u64, writable: bool, fill: Fill) -> bool {
+    m.map_bytes(space, start, size, writable, fill, [])
+}
+
+fn Machine.map_bytes(mut m: Machine, space: u16, start: u64, size: u64, writable: bool, fill: Fill,
+    move bytes: Vec<u8>) -> bool {
+    if size == 0 || start.wrapping_add(size - 1) < start { return false }
+    for i in 0..m.memory.regions.len() {
+        if m.memory.regions[i].space != space { continue }
+        let (s, n) = (m.memory.regions[i].start, m.memory.regions[i].size)
+        if start <= s + (n - 1) && s <= start + (size - 1) { return false }
+    }
+    m.memory.regions.push(Region { space, start, size, writable, fill, bytes: move bytes })
+    true
+}
+
+/// Map the segments of a program with their contents. A segment that overlaps what is mapped is left out.
+pub fn Machine.load_image(mut m: Machine, im: Image) {
+    for i in 0..im.segments.len() {
+        let writable = im.segments[i].access.write && !im.segments[i].settled
+        let _ = m.map_bytes(im.segments[i].start.space, im.segments[i].start.offset, im.segments[i].size, writable,
+            .Zero, im.segments[i].bytes.clone())
+    }
+}
+
+/// The value of a register. A place outside the register file reads as 0.
+pub fn Machine.register(m: Machine, loc: Loc) -> Bits {
+    let out = Bits.zero(loc.bits)
+    let n = (out.width.to_u64() + 7) / 8
+    let from = loc.offset.to_u64()
+    for i in 0..n {
+        if from + i < m.registers.len() {
+            out.words[i / 8] = out.words[i / 8] | (m.registers[from + i].to_u64() << (8 * (i % 8)))
+        }
+    }
+    out.trim()
+}
+
+/// Set the bytes of a register; others keep theirs. A flag becomes 0 or 1. The value is cut or extended with zeros.
+pub fn Machine.set_register(mut m: Machine, loc: Loc, value: Bits) {
+    let v = value.resize(loc.bits)
+    let n = (v.width.to_u64() + 7) / 8
+    let from = loc.offset.to_u64()
+    for i in 0..n {
+        if from + i < m.registers.len() { m.registers[from + i] = (v.words[i / 8] >> (8 * (i % 8))).to_u8() }
+    }
+}
+
+/// count bytes of memory as a number in the processor's byte order, or .None if not all of them are mapped.
+/// count is 1 to 64.
+pub fn Machine.read(m: Machine, at: Addr, count: u64) -> Option<Bits> {
+    if count == 0 || count > 64 || !m.memory.reaches(at.space, at.offset, count, false) { return .None }
+    let out = Bits.zero((count * 8).to_u16())
+    for i in 0..count {
+        let byte = m.memory.byte(m.seed, at.space, at.offset.wrapping_add(i)).to_u64()
+        let place = if m.big_endian { count - 1 - i } else { i }
+        out.words[place / 8] = out.words[place / 8] | (byte << (8 * (place % 8)))
+    }
+    .Some(out)
+}
+
+/// Write a value of a whole number of bytes, as the outside world does: read-only memory too. False, and nothing is
+/// written, if not all of the bytes are mapped.
+pub fn Machine.write(mut m: Machine, at: Addr, value: Bits) -> bool {
+    m.put_bytes(at, value, false)
+}
+
+fn Machine.put_bytes(mut m: Machine, at: Addr, value: Bits, as_program: bool) -> bool {
+    let count = value.width.to_u64() / 8
+    if count == 0 || !m.memory.reaches(at.space, at.offset, count, as_program) { return false }
+    for i in 0..count {
+        let place = if m.big_endian { count - 1 - i } else { i }
+        let byte = (value.words[place / 8] >> (8 * (place % 8))).to_u8()
+        m.memory.set_byte(at.space, at.offset.wrapping_add(i), byte)
+    }
+    true
+}
+
+/// The bytes that no longer hold what they held at the start, with what they hold now, sorted by address.
+pub fn Machine.changes(m: Machine) -> Vec<(Addr, u8)> {
+    let order = [i for i in 0..m.memory.keys.len()]
+    order.sort_unstable_by { a, b =>
+        match m.memory.keys[a].space.cmp(m.memory.keys[b].space) {
+            .Equal => m.memory.keys[a].page.cmp(m.memory.keys[b].page),
+            o => o,
+        }
+    }
+    let out: Vec<(Addr, u8)> = []
+    for k in order {
+        let key = m.memory.keys[k]
+        for i in 0..64u64 {
+            if m.memory.pages[k].written & (1u64 << i) == 0 { continue }
+            let offset = (key.page << 6) | i
+            let now = m.memory.pages[k].data[i]
+            if now != m.memory.first(m.seed, key.space, offset) {
+                out.push((Addr { space: key.space, offset }, now))
+            }
+        }
+    }
+    out
+}
+
+/// The value that an operation had when it last ran. Meaningless if it has not.
+pub fn Machine.value(m: Machine, f: Func, op: OpId) -> Option<Bits> {
+    let i = op.raw.to_u64()
+    if i >= f.ops.len() || i >= m.place.len() || f.ops[i].bits == 0 || f.ops[i].bits > WIDEST { return .None }
+    let out = Bits.zero(f.ops[i].bits)
+    for k in 0..words_for(f.ops[i].bits) {
+        if m.place[i] + k >= m.values.len() { return .None }
+        out.words[k] = m.values[m.place[i] + k]
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Running. The function has passed verify, so its operands and indexes are in order.
+
+/// The low word of the value of an operation: all of it, up to 64 bits.
+fn Machine.word(m: Machine, a: OpId) -> u64 { m.values[m.place[a.index()]] }
+
+fn Machine.operand(m: Machine, f: Func, a: OpId) -> Bits {
+    let i = a.index()
+    let out = Bits.zero(f.ops[i].bits)
+    for k in 0..words_for(f.ops[i].bits) { out.words[k] = m.values[m.place[i] + k] }
+    out
+}
+
+fn Machine.keep(mut m: Machine, f: Func, i: u64, value: Bits) {
+    for k in 0..words_for(f.ops[i].bits) { m.values[m.place[i] + k] = value.words[k] }
+}
+
+fn Machine.keep_word(mut m: Machine, i: u64, value: u64) { m.values[m.place[i]] = value }
+
+/// Run until something needs the caller, or fuel operations have run.
+pub fn Machine.step_until(mut m: Machine, f: Func, fuel: u64) -> Stop {
+    if m.problem.len() != 0 { return .NotSupported { why: m.problem.clone() } }
+    if f.ops.len() != m.place.len() || f.blocks.len() != m.slots.len() {
+        return .NotSupported { why: "the function has changed since the machine was made" }
+    }
+    if m.running is .Over { return .NotSupported { why: "the run is over" } }
+    if m.running is .AtStart {
+        if m.read_entry_values(f) is .Some(stop) {
+            m.running = .Over
+            return stop
+        }
+        m.running = .Going
+    }
+    let left = fuel
+    while left > 0 {
+        left -= 1
+        let id = f.blocks[m.block].ops[m.index]
+        m.steps += 1
+        if m.step(f, id) is .Some(stop) {
+            if !(stop is .Call { .. } | .Intrinsic { .. }) { m.running = .Over }
+            return stop
+        }
+    }
+    .OutOfFuel
+}
+
+/// Param and Entry hold what was there at the first instruction, so they are read before anything runs.
+fn Machine.read_entry_values(mut m: Machine, f: Func) -> Option<Stop> {
+    for id in f.blocks[0].ops {
+        let i = id.index()
+        match f.ops[i].kind {
+            .Entry { loc } => m.keep(f, i, m.register(loc)),
+            .Param { index } => {
+                if m.read_param(f, i, index.to_u64()) is .Some(fault) { return .Some(.Fault { op: id, fault }) }
+            },
+            _ => {},
+        }
+    }
+    .None
+}
+
+fn Machine.read_param(mut m: Machine, f: Func, i: u64, k: u64) -> Option<Fault> {
+    let .Some(sig) = f.signature else { return .None }
+    let carrier = sig.params[k]
+    match carrier.place {
+        .Register { loc } => m.keep(f, i, m.register(loc).resize(f.ops[i].bits)),
+        .Stack { offset } => {
+            let at = Addr.at(FRAME + offset.to_u64())
+            match m.read(at, (f.ops[i].bits.to_u64() + 7) / 8) {
+                .Some(v) => m.keep(f, i, v.resize(f.ops[i].bits)),
+                .None => return .Some(.Load { at }),
+            }
+        },
+    }
+    .None
+}
+
+/// One operation. .None: go on.
+fn Machine.step(mut m: Machine, f: Func, id: OpId) -> Option<Stop> {
+    let i = id.index()
+    let bits = f.ops[i].bits
+    match f.ops[i].kind {
+        // Param and Entry were read at the start, phis on the way into their block.
+        .Dead | .Param { .. } | .Entry { .. } | .Phi => {},
+        .Undefined => {
+            let v = Bits.zero(bits)
+            for k in 0..words_for(bits) { v.words[k] = noise(m.seed, 0x756e_6465 + k, i) }
+            m.keep(f, i, v.trim())
+        },
+        .Const { value } => m.keep_word(i, value),
+        .Wide { index } => m.keep(f, i, Bits.from_words(f.wide[index.to_u64()], bits)),
+        .Global { at } => m.keep_word(i, at.offset & low_mask(bits)),
+        .Frame { offset } => m.keep_word(i, FRAME.wrapping_add(offset.to_u64()) & low_mask(bits)),
+        .Get { loc } | .After { loc } => m.keep(f, i, m.register(loc)),
+        .Put { loc } => {
+            let value = m.operand(f, f.ops[i].args[0])
+            m.set_register(loc, value)
+        },
+        .Unary { .. } | .Binary { .. } | .Compare { .. } | .DivideWide { .. } | .ZeroExtend | .SignExtend
+        | .Extract { .. } | .Concat | .Select => {
+            if m.compute(f, i) is .Some(fault) { return .Some(.Fault { op: id, fault }) }
+        },
+        .Load { space } => {
+            let at = Addr { space, offset: m.word(f.ops[i].args[0]) }
+            match m.read(at, bits.to_u64() / 8) {
+                .Some(v) => m.keep(f, i, v),
+                .None => return .Some(.Fault { op: id, fault: .Load { at } }),
+            }
+        },
+        .Store { space } => {
+            let at = Addr { space, offset: m.word(f.ops[i].args[0]) }
+            let value = m.operand(f, f.ops[i].args[1])
+            if !m.put_bytes(at, value, true) { return .Some(.Fault { op: id, fault: .Store { at } }) }
+        },
+        .Call { index } => {
+            let first: u64 = if f.calls[index.to_u64()].to is .Value { 1 } else { 0 }
+            let target: Option<u64> = if first == 1 { .Some(m.word(f.ops[i].args[0])) } else { .None }
+            let args = [m.operand(f, f.ops[i].args[k]) for k in first..f.ops[i].args.len()]
+            m.index += 1
+            return .Some(.Call { op: id, index, target, args })
+        },
+        .Intrinsic { index } => {
+            let args = [m.operand(f, f.ops[i].args[k]) for k in 0..f.ops[i].args.len()]
+            m.index += 1
+            return .Some(.Intrinsic { op: id, index, args })
+        },
+        .Jump => { m.go(f, 0); return .None },
+        .Branch => {
+            let n: u64 = if m.word(f.ops[i].args[0]) != 0 { 0 } else { 1 }
+            m.go(f, n)
+            return .None
+        },
+        .Switch { index } => {
+            let value = m.word(f.ops[i].args[0])
+            let k = index.to_u64()
+            let n: u64 = 0
+            while n < f.switches[k].len() && f.switches[k][n] != value { n += 1 }
+            m.go(f, n)
+            return .None
+        },
+        .JumpTo => return .Some(.Jumped { op: id, to: m.word(f.ops[i].args[0]) }),
+        .Return => {
+            let value: Option<Bits> = if f.ops[i].args.is_empty() {
+                .None
+            } else {
+                .Some(m.operand(f, f.ops[i].args[0]))
+            }
+            return .Some(.Returned { value })
+        },
+        .Stop => return .Some(.Stopped { op: id }),
+    }
+    m.index += 1
+    .None
+}
+
+/// An operation that only computes. Values of up to 64 bits, which are nearly all, are not put into Bits.
+fn Machine.compute(mut m: Machine, f: Func, i: u64) -> Option<Fault> {
+    let bits = f.ops[i].bits
+    let a = f.ops[i].args[0]
+    let width = f.ops[a.index()].bits
+    match f.ops[i].kind {
+        .Unary { op } => {
+            if bits <= 64 {
+                m.keep_word(i, small_unary(op, m.word(a), bits))
+            } else {
+                m.keep(f, i, eval_unary(op, m.operand(f, a)))
+            }
+        },
+        .Binary { op } => {
+            let b = f.ops[i].args[1]
+            if bits <= 64 {
+                match small_binary(op, m.word(a), m.word(b), bits) {
+                    .Ok(v) => m.keep_word(i, v),
+                    .Err(fault) => return .Some(fault),
+                }
+            } else {
+                match eval_binary(op, m.operand(f, a), m.operand(f, b)) {
+                    .Ok(v) => m.keep(f, i, v),
+                    .Err(fault) => return .Some(fault),
+                }
+            }
+        },
+        .Compare { op } => {
+            let b = f.ops[i].args[1]
+            let yes = if width <= 64 {
+                small_compare(op, m.word(a), m.word(b), width)
+            } else {
+                compare_wide(op, m.operand(f, a), m.operand(f, b))
+            }
+            m.keep_word(i, if yes { 1 } else { 0 })
+        },
+        .DivideWide { op } => {
+            match eval_divide_wide(op, m.operand(f, a), m.operand(f, f.ops[i].args[1])) {
+                .Ok(v) => m.keep(f, i, v),
+                .Err(fault) => return .Some(fault),
+            }
+        },
+        .ZeroExtend => {
+            if bits <= 64 { m.keep_word(i, m.word(a)) } else { m.keep(f, i, m.operand(f, a).resize(bits)) }
+        },
+        .SignExtend => m.keep(f, i, m.operand(f, a).resize_signed(bits)),
+        .Extract { from } => {
+            if width <= 64 {
+                m.keep_word(i, (m.word(a) >> from.to_u64()) & low_mask(bits))
+            } else {
+                m.keep(f, i, eval_extract(m.operand(f, a), from, bits))
+            }
+        },
+        .Concat => m.keep(f, i, eval_concat(m.operand(f, a), m.operand(f, f.ops[i].args[1]))),
+        .Select => {
+            let from = if m.word(a) != 0 { f.ops[i].args[1] } else { f.ops[i].args[2] }
+            if bits <= 64 { m.keep_word(i, m.word(from)) } else { m.keep(f, i, m.operand(f, from)) }
+        },
+        _ => {},
+    }
+    .None
+}
+
+/// Go to successor n of the current block. The phis there take their values at the same moment.
+fn Machine.go(mut m: Machine, f: Func, n: u64) {
+    let to = f.blocks[m.block].succs[n].index()
+    let slot = m.slots[m.block][n]
+    m.moving.clear()
+    let count: u64 = 0
+    while count < f.blocks[to].ops.len() {
+        let i = f.blocks[to].ops[count].index()
+        if !(f.ops[i].kind is .Phi) { break }
+        let a = f.ops[i].args[slot].index()
+        for k in 0..words_for(f.ops[i].bits) { m.moving.push(m.values[m.place[a] + k]) }
+        count += 1
+    }
+    let at: u64 = 0
+    for k in 0..count {
+        let i = f.blocks[to].ops[k].index()
+        for w in 0..words_for(f.ops[i].bits) {
+            m.values[m.place[i] + w] = m.moving[at]
+            at += 1
+        }
+    }
+    m.steps += count
+    m.block = to
+    m.index = count
+}
