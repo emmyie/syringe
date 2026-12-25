@@ -46,7 +46,11 @@ wayland-scanner client-header $xml out/fake-input.h
 wayland-scanner private-code $xml out/fake-input.c
 cc -std=c11 -Wall -Wextra -Werror -Iout inject.c out/fake-input.c -o out/inject -lwayland-client -lm
 
-run=$(mktemp -d "${TMPDIR:-/tmp}/s2b.XXXXXX")
+# The test compositor puts its socket under this folder, and Linux allows 107 bytes for the path:
+# 34 for our part and the rest for TMPDIR.
+tmp=${TMPDIR:-/tmp}
+[ "$(printf %s "$tmp" | wc -c)" -le 73 ] || { echo "check: TMPDIR is too long for a socket path (73 bytes at most): $tmp" >&2; exit 2; }
+run=$(mktemp -d "$tmp/s2b.XXXXXX")
 trap 'rm -rf "$run"' EXIT
 failed=0
 
@@ -135,7 +139,6 @@ if [ -z "$quick" ]; then
     printf '#!/bin/sh\nexec "%s" "$@"\n' "$BLOOD_CC" >out/shim/clang-23
     chmod +x out/shim/clang-23
     for name in patched stock; do
-        git -C out/blood-src archive "$(pin ../../tools/deps.json blood commit)" pkg/verify | tar -x -C "out/ui-$name"
         (cd "out/ui-$name" && PATH="$here/out/shim:$PATH" blood test pkg/ui/linux_shell_tests.blood) >"out/upstream-$name.log" 2>&1 || true
         sed -n 's/ (depth [0-9]*, .*) native$//p' "out/upstream-$name.log" | sort >"out/upstream-$name.failed"
         echo "      upstream Linux host tests, $name: $(grep -o 'picked=.*' "out/upstream-$name.log" | tail -1)"
@@ -152,8 +155,6 @@ if [ -z "$quick" ]; then
     else
         echo "FAIL  Blood's text field tests, see out/upstream-field.log"; failed=1
     fi
-    # The package numbers below are for the copy as make-ui leaves it.
-    rm -rf out/ui-patched/pkg/verify out/ui-stock/pkg/verify
 fi
 
 # A patch that does not apply stops the script and leaves nothing behind.
