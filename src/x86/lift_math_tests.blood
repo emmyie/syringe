@@ -1,0 +1,339 @@
+namespace x86
+
+// Arithmetic and logic on boundary values of every width. The expected flags are worked out here from their
+// definitions in words: carry out of the top, signs that do not agree, a carry out of the low four bits, an even
+// number of ones in the low byte.
+
+fn boundary(w: u16) -> Vec<u64> {
+    let all = core_mask(w)
+    let top = 1u64 << (w - 1).to_u64()
+    let out: Vec<u64> = [0u64, 1u64, 2u64, 0x0fu64, 0x10u64]
+    for v in [top - 1, top, top + 1, all - 1, all, 0x5a5a5a5a5a5a5a5au64 & all, 0xa5a5a5a5a5a5a5a5u64 & all] {
+        out.push(v)
+    }
+    out
+}
+
+/// The bytes of an operation on rax and rbx (or al and bl) at a width, from its opcode for bytes.
+fn form(opcode: u64, w: u16) -> str {
+    let wide = if w == 8 { opcode } else { opcode + 1 }
+    let prefix = if w == 16 { "66 " } else if w == 64 { "48 " } else { "" }
+    "$prefix${hex_byte(wide)} d8"
+}
+
+fn ones_even(v: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..8u64 { n = n + ((v >> i) & 1) }
+    if n % 2 == 0 { 1 } else { 0 }
+}
+
+struct Expected { r: u64, cf: u64, af: u64, of: u64 }
+
+@overflow(wrap)
+fn expected_add(x: u64, y: u64, c: u64, w: u16) -> Expected {
+    let r = (x + y + c) & core_mask(w)
+    let top = (w - 1).to_u64()
+    let cf: u64 = if r < x || (c == 1 && r == x) { 1 } else { 0 }
+    let sx = (x >> top) & 1
+    let sy = (y >> top) & 1
+    let of: u64 = if sx == sy && ((r >> top) & 1) != sx { 1 } else { 0 }
+    let af: u64 = if (x & 15) + (y & 15) + c > 15 { 1 } else { 0 }
+    Expected { r, cf, af, of }
+}
+
+@overflow(wrap)
+fn expected_sub(x: u64, y: u64, c: u64, w: u16) -> Expected {
+    let r = (x - y - c) & core_mask(w)
+    let top = (w - 1).to_u64()
+    let cf: u64 = if x < y || (c == 1 && x == y) { 1 } else { 0 }
+    let sx = (x >> top) & 1
+    let sy = (y >> top) & 1
+    let of: u64 = if sx != sy && ((r >> top) & 1) != sx { 1 } else { 0 }
+    let af: u64 = if (x & 15) < (y & 15) + c { 1 } else { 0 }
+    Expected { r, cf, af, of }
+}
+
+fn flag_text(e: Expected, w: u16) -> str {
+    let zf: u64 = if e.r == 0 { 1 } else { 0 }
+    let bits = [e.cf, ones_even(e.r), e.af, zf, (e.r >> (w - 1).to_u64()) & 1, e.of]
+    let letters = ["c", "p", "a", "z", "s", "o"]
+    let out = ""
+    for i in 0..6u64 { out.push(if bits[i] == 1 { letters[i].clone() } else { "-" }) }
+    out
+}
+
+/// What register a holds after an operation at width w: a 32-bit write clears the rest, others keep it.
+fn merged(old: u64, r: u64, w: u16) -> u64 {
+    if w >= 32 { r } else { (old & (u64.MAX ^ core_mask(w))) | r }
+}
+
+const DIRT: u64 = 0x7777777777777777
+
+fn check_pairs(opcode: u64, w: u16, carry: u64, subtract: bool, store: bool) needs { Zx, std.test.Asserts } {
+    let l = lifting(form(opcode, w))
+    for x in boundary(w) {
+        for y in boundary(w) {
+            let e = if subtract { expected_sub(x, y, carry, w) } else { expected_add(x, y, carry, w) }
+            let s = Sim.new()
+            let a = x | (DIRT & (u64.MAX ^ core_mask(w)))
+            s.set("rax", a)
+            s.set("rbx", y)
+            s.set("cf", carry)
+            assert s.carry_out(l) == "next"
+            let want = flag_text(e, w)
+            let got = s.flags()
+            if got != want { std.test.fail_msg("opcode $opcode width $w: $x, $y, carry $carry: $got, not $want") }
+            assert s.get("rax") == (if store { merged(a, e.r, w) } else { a })
+        }
+    }
+}
+
+test "add and adc set the flags on the boundaries of every width" {
+    provide { std.Unsafe, Zx } {
+        for w in [8u16, 16u16, 32u16, 64u16] {
+            check_pairs(0x00, w, 0, false, true)
+            check_pairs(0x10, w, 0, false, true)
+            check_pairs(0x10, w, 1, false, true)
+        }
+    }
+}
+
+test "sub, cmp and sbb set the flags on the boundaries of every width" {
+    provide { std.Unsafe, Zx } {
+        for w in [8u16, 16u16, 32u16, 64u16] {
+            check_pairs(0x28, w, 0, true, true)
+            check_pairs(0x38, w, 0, true, false)
+            check_pairs(0x18, w, 0, true, true)
+            check_pairs(0x18, w, 1, true, true)
+        }
+    }
+}
+
+test "and, or, xor and test clear CF and OF and leave AF open" {
+    provide { std.Unsafe, Zx } {
+        for w in [8u16, 16u16, 32u16, 64u16] {
+            for opcode in [0x20u64, 0x08u64, 0x30u64, 0x84u64] {
+                let l = lifting(form(opcode, w))
+                for x in boundary(w) {
+                    for y in boundary(w) {
+                        let r = if opcode == 0x08 { x | y } else if opcode == 0x30 { x ^ y } else { x & y }
+                        let s = Sim.new()
+                        s.set("rax", x)
+                        s.set("rbx", y)
+                        s.set_flags("cpazso")
+                        assert s.carry_out(l) == "next"
+                        let p = if ones_even(r) == 1 { "p" } else { "-" }
+                        let z = if r == 0 { "z" } else { "-" }
+                        let sign = if (r >> (w - 1).to_u64()) == 1 { "s" } else { "-" }
+                        assert s.flags() == "-$p?$z$sign-"
+                        assert s.get("rax") == (if opcode == 0x84 { x } else { r })
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "inc, dec and neg, the first two leaving CF alone, and not without flags" {
+    provide { std.Unsafe, Zx } {
+        for w in [8u16, 16u16, 32u16, 64u16] {
+            let prefix = if w == 16 { "66 " } else if w == 64 { "48 " } else { "" }
+            let byte = if w == 8 { 0u64 } else { 1u64 }
+            for x in boundary(w) {
+                for carry in [0u64, 1u64] {
+                    for down in [0u64, 1u64] {
+                        let e = if down == 1 { expected_sub(x, 1, 0, w) } else { expected_add(x, 1, 0, w) }
+                        e.cf = carry
+                        let s = Sim.new()
+                        s.set("rax", x)
+                        s.set("cf", carry)
+                        assert s.run("$prefix${hex_byte(0xfe + byte)} ${hex_byte(0xc0 + 8 * down)}") == "next"
+                        assert s.get("rax") == e.r && s.flags() == flag_text(e, w)
+                    }
+                    let e = expected_sub(0, x, 0, w)
+                    assert e.cf == (if x == 0 { 0u64 } else { 1u64 })
+                    let s = Sim.new()
+                    s.set("rax", x)
+                    s.set("cf", carry)
+                    assert s.run("$prefix${hex_byte(0xf6 + byte)} d8") == "next"
+                    assert s.get("rax") == e.r && s.flags() == flag_text(e, w)
+                    s.set("rax", x)
+                    s.set_flags("c-a-s-")
+                    assert s.run("$prefix${hex_byte(0xf6 + byte)} d0") == "next"
+                    assert s.get("rax") == (x ^ core_mask(w)) && s.flags() == "c-a-s-"
+                }
+            }
+        }
+    }
+}
+
+test "an operation on memory reads and writes it once, and a number is extended first" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        s.set("rax", 0x3000)
+        s.poke(0x3000, 32, 0xffffffffu64)
+        assert s.run("83 00 01") == "next"          // add dword [rax], 1
+        assert s.peek(0x3000, 32) == 0 && s.get("cf") == 1 && s.get("zf") == 1
+        assert s.run("48 83 28 ff") == "next"       // sub qword [rax], -1
+        assert s.peek(0x3000, 64) == 1
+        s.set("rax", 5)
+        assert s.run("66 83 c0 ff") == "next"       // add ax, -1
+        assert s.get("rax") == 4
+        let l = lifting("01 18")                    // add [rax], ebx
+        let loads = 0u64
+        let stores = 0u64
+        for o in l.f.ops {
+            if o.kind is .Load { .. } { loads = loads + 1 }
+            if o.kind is .Store { .. } { stores = stores + 1 }
+        }
+        assert loads == 1 && stores == 1
+    }
+}
+
+test "mul and imul give the whole product, or say what was lost" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        s.set("rax", 0xff)
+        s.set("rbx", 0xff)
+        assert s.run("f6 e3") == "next"             // mul bl
+        assert s.get("rax") == 0xfe01 && s.flags() == "c????o"
+        assert s.run("f6 eb") == "next"             // imul bl: 1 * -1
+        assert s.get("ax") == 0xffff && s.get("cf") == 0 && s.get("of") == 0
+        s.set("rax", 0x8000)
+        s.set("rbx", 2)
+        s.set("rdx", HI)
+        assert s.run("66 f7 e3") == "next"          // mul bx
+        assert s.get("rax") == 0 && s.get("rdx") == 0x1122334455660001u64 && s.get("cf") == 1
+        s.set("rax", 0x80000000u64)
+        s.set("rbx", 0xffffffffu64)
+        assert s.run("f7 eb") == "next"             // imul ebx: -2^31 * -1
+        assert s.get("rax") == 0x80000000u64 && s.get("rdx") == 0 && s.get("cf") == 1 && s.get("of") == 1
+        s.set("rax", u64.MAX)
+        s.set("rbx", u64.MAX)
+        assert s.run("48 f7 e3") == "next"          // mul rbx
+        assert s.get("rax") == 1 && s.get("rdx") == u64.MAX - 1 && s.get("cf") == 1
+        s.set("rax", u64.MAX)
+        assert s.run("48 f7 eb") == "next"          // imul rbx: -1 * -1
+        assert s.get("rax") == 1 && s.get("rdx") == 0 && s.get("cf") == 0
+        s.set("rax", 0x10000)
+        s.set("rbx", 0x10000)
+        assert s.run("0f af c3") == "next"          // imul eax, ebx
+        assert s.get("rax") == 0 && s.get("cf") == 1 && s.get("of") == 1
+        s.set("rbx", 7)
+        assert s.run("6b c3 fd") == "next"          // imul eax, ebx, -3
+        assert s.get("rax") == 0xffffffebu64 && s.get("cf") == 0
+        s.set("rbx", 0x4000000000000000u64)
+        assert s.run("48 6b c3 02") == "next"       // imul rax, rbx, 2: 2^63 does not fit
+        assert s.get("cf") == 1 && s.get("rax") == 0x8000000000000000u64
+        assert s.run("48 6b c3 fe") == "next"       // imul rax, rbx, -2: -2^63 does
+        assert s.get("cf") == 0 && s.get("rax") == 0x8000000000000000u64
+    }
+}
+
+test "div and idiv: both results, towards zero, and the fault when the quotient does not fit" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        s.set("rax", 1000)
+        s.set("rbx", 7)
+        assert s.run("f6 f3") == "next"             // div bl
+        assert s.get("al") == 142 && s.get("ah") == 6 && s.flags() == "??????"
+        s.set("rax", 0x0700)
+        assert s.run("f6 f3") == "fault"            // 1792 / 7 = 256
+        s.set("rax", 0xfff9)
+        s.set("rbx", 2)
+        assert s.run("f6 fb") == "next"             // idiv bl: -7 / 2 = -3 rest -1
+        assert s.get("al") == 0xfd && s.get("ah") == 0xff
+        s.set("rax", 0xff80)
+        s.set("rbx", 0xff)
+        assert s.run("f6 fb") == "fault"            // -128 / -1
+        s.set("rdx", 1)
+        s.set("rax", 0)
+        s.set("rbx", 2)
+        assert s.run("f7 f3") == "next"             // div ebx: 2^32 / 2
+        assert s.get("rax") == 0x80000000u64 && s.get("rdx") == 0
+        s.set("rdx", 2)
+        assert s.run("f7 f3") == "fault"            // 2^33 / 2
+        s.set("rbx", 0)
+        s.set("rdx", 0)
+        assert s.run("f7 f3") == "fault"
+        s.set("rdx", 3)
+        s.set("rax", 5)
+        s.set("rbx", 10)
+        assert s.run("48 f7 f3") == "next"          // div rbx: (3 * 2^64 + 5) / 10
+        assert s.get("rax") == 5534023222112865485u64 && s.get("rdx") == 3
+        s.set("rax", u64.MAX - 6)
+        s.set("rdx", u64.MAX)
+        s.set("rbx", 2)
+        assert s.run("48 f7 fb") == "next"          // idiv rbx: -7 / 2
+        assert s.get("rax") == u64.MAX - 2 && s.get("rdx") == u64.MAX
+        s.set("rax", 0x8000000000000000u64)
+        s.set("rdx", u64.MAX)
+        s.set("rbx", u64.MAX)
+        assert s.run("48 f7 fb") == "fault"
+        s.set("rax", 100)
+        s.set("rdx", 0)
+        s.set("rbx", 0x3000)
+        s.poke(0x3000, 32, 9)
+        assert s.run("f7 33") == "next"             // div dword [rbx]
+        assert s.get("rax") == 11 && s.get("rdx") == 1
+    }
+}
+
+test "div by memory addressed by rdx uses the address from before" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        s.set("rdx", 0)
+        s.set("rax", 100)
+        s.poke(0, 32, 7)
+        assert s.run("f7 32") == "next"             // div dword [rdx]
+        assert s.get("rax") == 14 && s.get("rdx") == 2
+    }
+}
+
+test "cmpxchg and xadd without lock" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        s.set("rax", 0xdead000000000005u64)
+        s.set("rbx", 9)
+        s.set("rcx", 0x3000)
+        s.poke(0x3000, 32, 5)
+        assert s.run("0f b1 19") == "next"          // cmpxchg [rcx], ebx: equal
+        assert s.peek(0x3000, 32) == 9 && s.get("rax") == 0xdead000000000005u64 && s.get("zf") == 1
+        assert s.run("0f b1 19") == "next"          // now they differ
+        assert s.peek(0x3000, 32) == 9 && s.get("rax") == 9 && s.get("zf") == 0 && s.get("cf") == 1
+        s.set("rax", 7)
+        s.set("rdx", 7)
+        assert s.run("48 0f b1 da") == "next"       // cmpxchg rdx, rbx
+        assert s.get("rdx") == 9 && s.get("rax") == 7
+        assert s.run("48 0f b1 d8") == "next"       // cmpxchg rax, rbx: always equal
+        assert s.get("rax") == 9 && s.get("zf") == 1
+        s.set("rax", 3)
+        s.set("rbx", 0x1105)
+        assert s.run("0f b0 df") == "next"          // cmpxchg bh, bl: al differs from bh
+        assert s.get("rax") == 0x11 && s.get("rbx") == 0x1105
+        s.set("rax", 10)
+        s.set("rbx", 3)
+        assert s.run("0f c1 d8") == "next"          // xadd eax, ebx
+        assert s.get("rax") == 13 && s.get("rbx") == 10
+        assert s.run("0f c1 c0") == "next"          // xadd eax, eax
+        assert s.get("rax") == 26
+        s.set("rax", 0x3000)
+        assert s.run("48 0f c1 00") == "next"       // xadd [rax], rax: the address is the old rax
+        assert s.peek(0x3000, 64) == 9 + 0x3000 && s.get("rax") == 9
+    }
+}
+
+test "adcx and adox carry through one flag each" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        s.set("rax", u64.MAX)
+        s.set("rbx", 0)
+        s.set_flags("cpazso")
+        assert s.run("66 48 0f 38 f6 c3") == "next"     // adcx rax, rbx
+        assert s.get("rax") == 0 && s.flags() == "cpazso"
+        s.set("of", 0)
+        assert s.run("f3 48 0f 38 f6 c3") == "next"     // adox rax, rbx: no carry in
+        assert s.get("rax") == 0
+        assert s.flags() == "cpazs-"
+    }
+}

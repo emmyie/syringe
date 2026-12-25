@@ -1,0 +1,342 @@
+namespace x86
+
+// Moves, the stack, widening, single flags and string steps. None of these computes anything.
+
+@derive(Copy)
+enum DataAct {
+    Move
+    Extend { signed: bool }
+    Lea
+    Push
+    Pop
+    Leave
+    Exchange
+    /// cbw, cwde, cdqe: the low from bits of rax, sign extended to twice as many.
+    Widen { from: u16 }
+    /// cwd, cdq, cqo: rdx filled with the sign of rax at this width.
+    SignFill { bits: u16 }
+    SetFlag { flag: core.Loc, value: u64 }
+    ComplementCarry
+    FlagsToAh
+    AhToFlags
+    SwapBytes
+    MoveSwapped
+    Set { cc: u8 }
+    MoveIf { cc: u8 }
+    StringMove { bytes: u64 }
+    StringStore { bytes: u64 }
+}
+
+fn data_action(op: u16) -> Option<DataAct> {
+    if set_code(op) is .Some(cc) { return .Some(.Set { cc }) }
+    if move_code(op) is .Some(cc) { return .Some(.MoveIf { cc }) }
+    let act: DataAct = match op {
+        x86.op.MOV => .Move,
+        x86.op.MOVZX => .Extend { signed: false },
+        x86.op.MOVSX | x86.op.MOVSXD => .Extend { signed: true },
+        x86.op.LEA => .Lea,
+        x86.op.PUSH => .Push,
+        x86.op.POP => .Pop,
+        x86.op.LEAVE => .Leave,
+        x86.op.XCHG => .Exchange,
+        x86.op.CBW => .Widen { from: 8 },
+        x86.op.CWDE => .Widen { from: 16 },
+        x86.op.CDQE => .Widen { from: 32 },
+        x86.op.CWD => .SignFill { bits: 16 },
+        x86.op.CDQ => .SignFill { bits: 32 },
+        x86.op.CQO => .SignFill { bits: 64 },
+        x86.op.CLC => .SetFlag { flag: CF, value: 0 },
+        x86.op.STC => .SetFlag { flag: CF, value: 1 },
+        x86.op.CLD => .SetFlag { flag: DF, value: 0 },
+        x86.op.STD => .SetFlag { flag: DF, value: 1 },
+        x86.op.CMC => .ComplementCarry,
+        x86.op.LAHF => .FlagsToAh,
+        x86.op.SAHF => .AhToFlags,
+        x86.op.BSWAP => .SwapBytes,
+        x86.op.MOVBE => .MoveSwapped,
+        x86.op.MOVSB => .StringMove { bytes: 1 },
+        x86.op.MOVSW => .StringMove { bytes: 2 },
+        x86.op.MOVSQ => .StringMove { bytes: 8 },
+        x86.op.STOSB => .StringStore { bytes: 1 },
+        x86.op.STOSW => .StringStore { bytes: 2 },
+        x86.op.STOSD => .StringStore { bytes: 4 },
+        x86.op.STOSQ => .StringStore { bytes: 8 },
+        // movsd is both the string step and the move of a double: the vector group tells them apart.
+        _ => return .None,
+    }
+    .Some(act)
+}
+
+fn set_code(op: u16) -> Option<u8> {
+    let cc: u8 = match op {
+        x86.op.SETO => 0, x86.op.SETNO => 1, x86.op.SETB => 2, x86.op.SETNB => 3,
+        x86.op.SETZ => 4, x86.op.SETNZ => 5, x86.op.SETBE => 6, x86.op.SETNBE => 7,
+        x86.op.SETS => 8, x86.op.SETNS => 9, x86.op.SETP => 10, x86.op.SETNP => 11,
+        x86.op.SETL => 12, x86.op.SETNL => 13, x86.op.SETLE => 14, x86.op.SETNLE => 15,
+        _ => return .None,
+    }
+    .Some(cc)
+}
+
+fn move_code(op: u16) -> Option<u8> {
+    let cc: u8 = match op {
+        x86.op.CMOVO => 0, x86.op.CMOVNO => 1, x86.op.CMOVB => 2, x86.op.CMOVNB => 3,
+        x86.op.CMOVZ => 4, x86.op.CMOVNZ => 5, x86.op.CMOVBE => 6, x86.op.CMOVNBE => 7,
+        x86.op.CMOVS => 8, x86.op.CMOVNS => 9, x86.op.CMOVP => 10, x86.op.CMOVNP => 11,
+        x86.op.CMOVL => 12, x86.op.CMOVNL => 13, x86.op.CMOVLE => 14, x86.op.CMOVNLE => 15,
+        _ => return .None,
+    }
+    .Some(cc)
+}
+
+fn data(mut b: Build, im: core.Image, insn: core.Insn, act: DataAct) fails { Unlifted } {
+    match act {
+        .Move => move_value(mut b, im, insn)?,
+        .Extend { signed } => extend(mut b, im, insn, signed)?,
+        .Lea => lea(mut b, im, insn)?,
+        .Push => push(mut b, im, insn)?,
+        .Pop => pop(mut b, im, insn)?,
+        .Leave => leave(mut b, insn)?,
+        .Exchange => exchange(mut b, im, insn)?,
+        .Widen { from } => { takes(insn, 0)?; widen(mut b, from) }
+        .SignFill { bits } => { takes(insn, 0)?; sign_fill(mut b, bits) }
+        .SetFlag { flag, value } => { takes(insn, 0)?; put_flag(mut b, flag, value) }
+        .ComplementCarry => {
+            takes(insn, 0)?
+            let c = b.get(CF)
+            let n = b.not(c)
+            b.put(CF, n)
+        }
+        .FlagsToAh => { takes(insn, 0)?; flags_to_ah(mut b) }
+        .AhToFlags => { takes(insn, 0)?; ah_to_flags(mut b) }
+        .SwapBytes => swap_bytes(mut b, im, insn)?,
+        .MoveSwapped => move_swapped(mut b, im, insn)?,
+        .Set { cc } => {
+            takes(insn, 1)?
+            let d = place(mut b, im, insn, 0)?
+            let c = flags_hold(mut b, cc)
+            let v = b.zext(c, 8)
+            write(mut b, d, v)?
+        }
+        .MoveIf { cc } => move_if(mut b, im, insn, cc)?,
+        .StringMove { bytes } => string_move(mut b, insn, bytes)?,
+        .StringStore { bytes } => string_store(mut b, insn, bytes)?,
+    }
+}
+
+fn move_value(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = place(mut b, im, insn, 0)?
+    let s = place(mut b, im, insn, 1)?
+    if is_vector(d) || is_vector(s) { fail Unlifted {} }
+    let v = read(mut b, s, d.width()?)?
+    write(mut b, d, v)?
+}
+
+/// movzx, movsx, movsxd. movsxd without REX.W is a move of 32 bits.
+fn extend(mut b: Build, im: core.Image, insn: core.Insn, signed: bool) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = place(mut b, im, insn, 0)?
+    let s = place(mut b, im, insn, 1)?
+    let from = s.width()?
+    let to = d.width()?
+    if from > to || is_vector(d) || is_vector(s) { fail Unlifted {} }
+    let v = read(mut b, s, from)?
+    let wide = if signed { b.sext(v, to) } else { b.zext(v, to) }
+    write(mut b, d, wide)?
+}
+
+/// The offset of a memory operand, cut to the destination. A segment prefix does nothing here.
+fn lea(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = place(mut b, im, insn, 0)?
+    let .Memory { address } = insn.operands[1].value else { fail Unlifted {} }
+    if !address.address_only || address.space != core.MEMORY { fail Unlifted {} }
+    let to = d.width()?
+    if !(d is .Reg { .. }) || is_vector(d) { fail Unlifted {} }
+    let at = effective(mut b, im, insn, address)?
+    let v = b.extract(at, 0, to)
+    write(mut b, d, v)?
+}
+
+/// The bytes that push and pop move: 8, or 2 with an operand-size prefix.
+fn stack_width(insn: core.Insn) -> u16 fails { Unlifted } {
+    if insn.operand_bits == 64 { 64 } else if insn.operand_bits == 16 { 16 } else { fail Unlifted {} }
+}
+
+/// The value is read with the old stack pointer: push rsp pushes what rsp held before.
+fn push(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 1)?
+    let w = stack_width(insn)?
+    let s = place(mut b, im, insn, 0)?
+    let v = read(mut b, s, w)?
+    let sp = get_gpr(mut b, SP, 64)
+    let n = b.konst((w / 8).to_u64(), 64)
+    let lower = b.sub(sp, n)
+    b.store(core.MEMORY, lower, v)
+    set_gpr(mut b, SP, lower)
+}
+
+/// The stack pointer goes up first: an address that uses it sees the new value, and pop rsp keeps what was read.
+fn pop(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 1)?
+    let w = stack_width(insn)?
+    let sp = get_gpr(mut b, SP, 64)
+    let v = b.load(core.MEMORY, sp, w)
+    let n = b.konst((w / 8).to_u64(), 64)
+    let higher = b.add(sp, n)
+    set_gpr(mut b, SP, higher)
+    let d = place(mut b, im, insn, 0)?
+    write(mut b, d, v)?
+}
+
+fn leave(mut b: Build, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 0)?
+    if stack_width(insn)? != 64 { fail Unlifted {} }
+    let frame = get_gpr(mut b, BP, 64)
+    let v = b.load(core.MEMORY, frame, 64)
+    let eight = b.konst(8, 64)
+    let above = b.add(frame, eight)
+    set_gpr(mut b, SP, above)
+    set_gpr(mut b, BP, v)
+}
+
+/// Registers only: with memory the processor locks the bus even without a prefix, and that cannot be said.
+fn exchange(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 2)?
+    let x = place(mut b, im, insn, 0)?
+    let y = place(mut b, im, insn, 1)?
+    if !(x is .Reg { .. }) || !(y is .Reg { .. }) || is_vector(x) || is_vector(y) { fail Unlifted {} }
+    let w = x.width()?
+    let a = read(mut b, x, w)?
+    let c = read(mut b, y, w)?
+    write(mut b, x, c)?
+    write(mut b, y, a)?
+}
+
+fn widen(mut b: Build, from: u16) {
+    let low_part = get_gpr(mut b, AX, from)
+    let wide = b.sext(low_part, from * 2)
+    set_gpr(mut b, AX, wide)
+}
+
+fn sign_fill(mut b: Build, bits: u16) {
+    let a = get_gpr(mut b, AX, bits)
+    let n = b.konst((bits - 1).to_u64(), bits)
+    let fill = b.sar(a, n)
+    set_gpr(mut b, DX, fill)
+}
+
+const AH: core.Loc = core.Loc { offset: 1, bits: 8 }
+
+/// AH becomes SF ZF 0 AF 0 PF 1 CF, from the top bit down.
+fn flags_to_ah(mut b: Build) {
+    let cf = b.get(CF)
+    let one = b.konst(1, 1)
+    let pf = b.get(PF)
+    let zero = b.konst(0, 1)
+    let af = b.get(AF)
+    let zero_too = b.konst(0, 1)
+    let zf = b.get(ZF)
+    let sf = b.get(SF)
+    let v = b.join([cf, one, pf, zero, af, zero_too, zf, sf])
+    b.put(AH, v)
+}
+
+fn ah_to_flags(mut b: Build) {
+    let ah = b.get(AH)
+    let cf = b.extract(ah, 0, 1)
+    b.put(CF, cf)
+    let pf = b.extract(ah, 2, 1)
+    b.put(PF, pf)
+    let af = b.extract(ah, 4, 1)
+    b.put(AF, af)
+    let zf = b.extract(ah, 6, 1)
+    b.put(ZF, zf)
+    let sf = b.extract(ah, 7, 1)
+    b.put(SF, sf)
+}
+
+/// bswap of 32 or 64 bits. The manual leaves the 16-bit form undefined, and compilers do not write it.
+fn swap_bytes(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 1)?
+    let d = place(mut b, im, insn, 0)?
+    let w = d.width()?
+    if !(d is .Reg { .. }) || (w != 32 && w != 64) { fail Unlifted {} }
+    let v = read(mut b, d, w)?
+    let r = b.unary(.ReverseBytes, v)
+    write(mut b, d, r)?
+}
+
+fn move_swapped(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = place(mut b, im, insn, 0)?
+    let s = place(mut b, im, insn, 1)?
+    let w = d.width()?
+    if (w != 16 && w != 32 && w != 64) || is_vector(d) || is_vector(s) { fail Unlifted {} }
+    let v = read(mut b, s, w)?
+    let r = b.unary(.ReverseBytes, v)
+    write(mut b, d, r)?
+}
+
+/// The source is read whether or not the condition holds, and a 32-bit destination loses its upper half either way.
+fn move_if(mut b: Build, im: core.Image, insn: core.Insn, cc: u8) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = place(mut b, im, insn, 0)?
+    let s = place(mut b, im, insn, 1)?
+    let w = d.width()?
+    if !(d is .Reg { .. }) || is_vector(d) || is_vector(s) { fail Unlifted {} }
+    let v = read(mut b, s, w)?
+    let old = read(mut b, d, w)?
+    let c = flags_hold(mut b, cc)
+    let r = b.select(c, v, old)
+    write(mut b, d, r)?
+}
+
+/// A string step without a repeat prefix. With one it is a loop, which one block cannot hold.
+fn plain_string(insn: core.Insn) fails { Unlifted } {
+    if insn.prefixes.rep || insn.prefixes.repe || insn.prefixes.repne || insn.address_bits != 64 {
+        fail Unlifted {}
+    }
+    if shown(insn) != 0 { fail Unlifted {} }
+}
+
+/// Move rsi or rdi on by one element: down if DF is set.
+@overflow(wrap)
+fn advance(mut b: Build, register: u32, at: core.OpId, bytes: u64) {
+    let down = b.get(DF)
+    let back = b.konst(0u64 - bytes, 64)
+    let on = b.konst(bytes, 64)
+    let step = b.select(down, back, on)
+    let next = b.add(at, step)
+    set_gpr(mut b, register, next)
+}
+
+/// The space of the source of a string step, which a prefix can change. The destination's is always ordinary.
+fn source_space(insn: core.Insn) -> u16 fails { Unlifted } {
+    for o in insn.operands {
+        if o.value is .Memory { address } && address.base == .Some(gpr(SI, 64)) { return address.space }
+    }
+    fail Unlifted {}
+}
+
+fn string_move(mut b: Build, insn: core.Insn, bytes: u64) fails { Unlifted } {
+    plain_string(insn)?
+    let space = source_space(insn)?
+    let w = bytes.to_u32().to_u16() * 8
+    let from = get_gpr(mut b, SI, 64)
+    let to = get_gpr(mut b, DI, 64)
+    let v = b.load(space, from, w)
+    b.store(core.MEMORY, to, v)
+    advance(mut b, SI, from, bytes)
+    advance(mut b, DI, to, bytes)
+}
+
+fn string_store(mut b: Build, insn: core.Insn, bytes: u64) fails { Unlifted } {
+    plain_string(insn)?
+    let w = bytes.to_u32().to_u16() * 8
+    let to = get_gpr(mut b, DI, 64)
+    let v = get_gpr(mut b, AX, w)
+    b.store(core.MEMORY, to, v)
+    advance(mut b, DI, to, bytes)
+}

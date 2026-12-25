@@ -1,0 +1,187 @@
+namespace x86
+
+// Registers, memory and numbers as operands. A memory operand's address is computed once, when the place is made:
+// an instruction that changes a register of the address afterwards still uses the address it started with, as the
+// processor does. pop is the exception and makes its place late.
+
+@derive(Copy)
+enum Place {
+    Reg { loc: core.Loc }
+    Mem { space: u16, address: core.OpId, bits: u16 }
+    Imm { value: u64 }
+}
+
+/// Byte offset of the first vector register in the file, and how far apart they are.
+const VECTORS: u32 = 256
+const VECTOR_STEP: u32 = 64
+
+fn gpr(n: u32, bits: u16) -> core.Loc { core.Loc { offset: 8 * n, bits } }
+
+const AX: u32 = 0
+const CX: u32 = 1
+const DX: u32 = 2
+const SP: u32 = 4
+const BP: u32 = 5
+const SI: u32 = 6
+const DI: u32 = 7
+
+fn is_general(l: core.Loc) -> bool {
+    if l.offset >= 128 { return false }
+    if l.bits == 8 && l.offset % 8 == 1 { return l.offset < 32 }
+    l.offset % 8 == 0 && (l.bits == 8 || l.bits == 16 || l.bits == 32 || l.bits == 64)
+}
+
+fn is_xmm(l: core.Loc) -> bool {
+    l.bits == 128 && l.offset >= VECTORS && l.offset < VECTORS + 32 * VECTOR_STEP
+        && (l.offset - VECTORS) % VECTOR_STEP == 0
+}
+
+/// The instruction must have exactly n operands that its text shows, and they must come first.
+fn takes(insn: core.Insn, n: u64) fails { Unlifted } {
+    if insn.operands.len() < n { fail Unlifted {} }
+    for k in 0..insn.operands.len() {
+        if insn.operands[k].hidden != (k >= n) { fail Unlifted {} }
+    }
+}
+
+/// How many operands the text shows.
+fn shown(insn: core.Insn) -> u64 {
+    let n: u64 = 0
+    for o in insn.operands { if !o.hidden { n = n + 1 } }
+    n
+}
+
+fn place(mut b: Build, im: core.Image, insn: core.Insn, k: u64) -> Place fails { Unlifted } {
+    if k >= insn.operands.len() { fail Unlifted {} }
+    let bits = insn.operands[k].bits
+    match insn.operands[k].value {
+        .Register { loc } => {
+            if !is_general(loc) && !is_xmm(loc) { fail Unlifted {} }
+            Place.Reg { loc }
+        }
+        .Memory { address } => {
+            if address.address_only { fail Unlifted {} }
+            if bits != 8 && bits != 16 && bits != 32 && bits != 64 && bits != 128 { fail Unlifted {} }
+            let at = effective(mut b, im, insn, address)?
+            Place.Mem { space: address.space, address: at, bits }
+        }
+        .Immediate { value } => Place.Imm { value },
+        .Relative { .. } => fail Unlifted {},
+        .Other { .. } => fail Unlifted {},
+    }
+}
+
+/// The 64-bit address that a memory operand stands for, without its space.
+fn effective(mut b: Build, im: core.Image, insn: core.Insn, m: core.MemoryOperand) -> core.OpId fails { Unlifted } {
+    let wide = insn.address_bits
+    if wide != 64 && wide != 32 { fail Unlifted {} }
+    if m.fixed {
+        // Relative to the instruction: it moves with the program. A cut address would not.
+        if wide != 64 || m.base is .Some(_) || m.index is .Some(_) || m.space != core.MEMORY { fail Unlifted {} }
+        return b.op(.Global { at: core.Addr.at(m.displacement) }, 64, [])
+    }
+    if m.base is .None && m.index is .None { return absolute(mut b, im, m) }
+    let sum: Option<core.OpId> = .None
+    if m.base is .Some(l) {
+        if !is_general(l) || l.bits != wide { fail Unlifted {} }
+        sum = .Some(b.get(l))
+    }
+    if m.index is .Some(l) {
+        if !is_general(l) || l.bits != wide { fail Unlifted {} }
+        let i = b.get(l)
+        if m.scale != 1 {
+            if m.scale != 2 && m.scale != 4 && m.scale != 8 { fail Unlifted {} }
+            let factor = b.konst(m.scale.to_u64(), wide)
+            i = b.bin(.Multiply, i, factor)
+        }
+        sum = .Some(match sum { .Some(s) => b.add(s, i), .None => i })
+    }
+    let Some(at) = sum else { fail Unlifted {} }
+    if m.displacement != 0 {
+        let d = b.konst(m.displacement, wide)
+        at = b.add(at, d)
+    }
+    b.zext(at, 64)
+}
+
+/// An address written out whole. In a program that cannot move, one inside it is an address of the program.
+fn absolute(mut b: Build, im: core.Image, m: core.MemoryOperand) -> core.OpId {
+    let at = core.Addr.at(m.displacement)
+    if m.space == core.MEMORY && !im.movable && im.segment_of(at) is .Some(_) {
+        return b.op(.Global { at }, 64, [])
+    }
+    b.konst(m.displacement, 64)
+}
+
+/// The width of a place that can be written.
+fn Place.width(p: Place) -> u16 fails { Unlifted } {
+    match p {
+        .Reg { loc } => loc.bits,
+        .Mem { bits, .. } => bits,
+        .Imm { .. } => fail Unlifted {},
+    }
+}
+
+/// The value at a place, which is w bits wide. A number is cut to w bits.
+fn read(mut b: Build, p: Place, w: u16) -> core.OpId fails { Unlifted } {
+    match p {
+        .Reg { loc } => {
+            if loc.bits != w { fail Unlifted {} }
+            b.get(loc)
+        }
+        .Mem { space, address, bits } => {
+            if bits != w { fail Unlifted {} }
+            b.load(space, address, w)
+        }
+        .Imm { value } => b.konst(value, w),
+    }
+}
+
+/// Write a value to a place of the same width. A 32-bit register write clears the upper half; 8 and 16-bit
+/// writes leave the other bytes.
+fn write(mut b: Build, p: Place, v: core.OpId) fails { Unlifted } {
+    let w = b.width(v)
+    match p {
+        .Reg { loc } => {
+            if loc.bits != w { fail Unlifted {} }
+            set_register(mut b, loc, v)
+        }
+        .Mem { space, address, bits } => {
+            if bits != w { fail Unlifted {} }
+            b.store(space, address, v)
+        }
+        .Imm { .. } => fail Unlifted {},
+    }
+}
+
+fn set_register(mut b: Build, loc: core.Loc, v: core.OpId) {
+    if loc.bits == 32 && is_general(loc) {
+        let whole = b.zext(v, 64)
+        b.put(core.Loc { offset: loc.offset, bits: 64 }, whole)
+    } else {
+        b.put(loc, v)
+    }
+}
+
+/// Write general register n at width w.
+fn set_gpr(mut b: Build, n: u32, v: core.OpId) {
+    let w = b.width(v)
+    set_register(mut b, gpr(n, w), v)
+}
+
+fn get_gpr(mut b: Build, n: u32, w: u16) -> core.OpId { b.get(gpr(n, w)) }
+
+/// The low w bits of a place: all of a general register or of memory, the lowest lane of a vector register.
+fn read_low(mut b: Build, p: Place, w: u16) -> core.OpId fails { Unlifted } {
+    match p {
+        .Reg { loc } if is_xmm(loc) => {
+            let whole = b.get(loc)
+            b.extract(whole, 0, w)
+        }
+        _ => read(mut b, p, w)?,
+    }
+}
+
+fn is_vector(p: Place) -> bool {
+    match p { .Reg { loc } => is_xmm(loc), _ => false }
+}

@@ -1,6 +1,88 @@
 namespace x86
 
-/// Stand-in: nothing is lifted yet.
+// What each instruction does, in the intermediate form. One table says which operations have a meaning and which
+// group of code gives it, so that what is listed as supported and what is lifted cannot differ. The meaning is that
+// of the processor in 64-bit mode on one thread: what cannot be said exactly is refused.
+
+/// The group of code that lifts an operation, with what tells it apart from its relatives.
+@derive(Copy)
+enum Act {
+    Data { d: DataAct }
+    Flow { f: FlowAct }
+    Math { m: MathAct }
+    Shift { s: ShiftAct }
+    Vector { v: VectorAct }
+}
+
+fn action_of(op: u16) -> Option<Act> {
+    if data_action(op) is .Some(d) { return .Some(.Data { d }) }
+    if flow_action(op) is .Some(f) { return .Some(.Flow { f }) }
+    if math_action(op) is .Some(m) { return .Some(.Math { m }) }
+    if shift_action(op) is .Some(s) { return .Some(.Shift { s }) }
+    if vector_action(op) is .Some(v) { return .Some(.Vector { v }) }
+    .None
+}
+
+/// Whether this operation is lifted at all. Some forms of a supported operation are still refused: a lock prefix,
+/// an operand with no place in the register file, a string operation with a repeat prefix.
+pub fn supported(op: u16) -> bool { action_of(op) is .Some(_) }
+
+/// Add what the instruction does to the end of a block, in stage Machine. The contract is that of core.Cpu.lift:
+/// no operation that ends a block is added, and nothing at all if the answer is Unsupported.
 pub fn lift(im: core.Image, insn: core.Insn, mut f: core.Func, block: core.BlockId) -> core.Lifted {
-    .Unsupported { why: x86.op.name(insn.op) }
+    let Some(act) = action_of(insn.op) else { return refusal(insn) }
+    if insn.prefixes.lock || has_evex(im, insn) { return refusal(insn) }
+    let b = Build.new(f.ops.len(), f.calls.len())
+    let answer = try {
+        match act {
+            .Data { d } => { data(mut b, im, insn, d)?; core.Lifted.Next }
+            .Flow { f: way } => flow(mut b, im, insn, way)?,
+            .Math { m } => { math(mut b, im, insn, m)?; core.Lifted.Next }
+            .Shift { s } => { shifting(mut b, im, insn, s)?; core.Lifted.Next }
+            .Vector { v } => { vector(mut b, im, insn, v)?; core.Lifted.Next }
+        }
+    } catch {
+        Unlifted { .. } => return refusal(insn)
+    }
+    commit(move b, mut f, block, insn.at)
+    answer
+}
+
+fn refusal(insn: core.Insn) -> core.Lifted {
+    let name = x86.op.name(insn.op)
+    .Unsupported { why: if insn.prefixes.lock { "lock $name" } else { name } }
+}
+
+/// An EVEX prefix on an operation of this table is one of the APX forms, which can leave the flags alone or take a
+/// third operand. Nothing in the operands says so, hence the look at the bytes.
+fn has_evex(im: core.Image, insn: core.Insn) -> bool {
+    for i in 0..insn.length.to_u64() {
+        let Some(at) = insn.at.plus(i) else { return false }
+        let Some(byte) = im.byte(at) else { return false }
+        // Segment, operand-size and address-size prefixes may stand before it.
+        if byte == 0x26 || byte == 0x2e || byte == 0x36 || byte == 0x3e || byte == 0x64 || byte == 0x65
+            || byte == 0x66 || byte == 0x67 { continue }
+        return byte == 0x62
+    }
+    false
+}
+
+/// Put the operations into the function, all with the address of the instruction as their source.
+fn commit(move b: Build, mut f: core.Func, block: core.BlockId, at: core.Addr) {
+    let Build { made, call, .. } = move b
+    if call is .Some(c) { f.calls.push(c.clone()) }
+    if made.len() == 0 { return }
+    let source = source_of(mut f, at)
+    for m in move made {
+        let Made { kind, bits, args } = move m
+        let _ = f.push(block, kind, bits, move args, source)
+    }
+}
+
+/// The set that holds this one address: the last one if it is that already.
+fn source_of(mut f: core.Func, at: core.Addr) -> core.SourceId {
+    let n = f.sources.len()
+    if n > 1 && f.sources[n - 1].len() == 1 && f.sources[n - 1][0] == at { return core.SourceId.of(n - 1) }
+    f.sources.push([at])
+    core.SourceId.of(n)
 }

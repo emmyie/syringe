@@ -1,0 +1,347 @@
+namespace x86
+
+// Addition, logic, multiplication, division and the two read-modify-write helpers of atomics, without lock.
+
+@derive(Copy)
+enum MathAct {
+    /// add and adc.
+    Add { carry: bool }
+    /// sub, sbb and cmp.
+    Subtract { carry: bool, store: bool }
+    /// inc and dec, which leave CF alone.
+    Step { down: bool }
+    Negate
+    Invert
+    /// and, or, xor and test.
+    Logic { op: core.Binary, store: bool }
+    /// mul, and imul with one operand.
+    Multiply { signed: bool }
+    /// imul, with one, two or three operands.
+    SignedMultiply
+    Divide { signed: bool }
+    CompareExchange
+    ExchangeAdd
+    /// adcx and adox: an addition that reads and writes one flag only.
+    CarryAdd { flag: core.Loc }
+}
+
+fn math_action(op: u16) -> Option<MathAct> {
+    let act: MathAct = match op {
+        x86.op.ADD => .Add { carry: false },
+        x86.op.ADC => .Add { carry: true },
+        x86.op.SUB => .Subtract { carry: false, store: true },
+        x86.op.SBB => .Subtract { carry: true, store: true },
+        x86.op.CMP => .Subtract { carry: false, store: false },
+        x86.op.INC => .Step { down: false },
+        x86.op.DEC => .Step { down: true },
+        x86.op.NEG => .Negate,
+        x86.op.NOT => .Invert,
+        x86.op.AND => .Logic { op: .And, store: true },
+        x86.op.OR => .Logic { op: .Or, store: true },
+        x86.op.XOR => .Logic { op: .Xor, store: true },
+        x86.op.TEST => .Logic { op: .And, store: false },
+        x86.op.MUL => .Multiply { signed: false },
+        x86.op.IMUL => .SignedMultiply,
+        x86.op.DIV => .Divide { signed: false },
+        x86.op.IDIV => .Divide { signed: true },
+        x86.op.CMPXCHG => .CompareExchange,
+        x86.op.XADD => .ExchangeAdd,
+        x86.op.ADCX => .CarryAdd { flag: CF },
+        x86.op.ADOX => .CarryAdd { flag: OF },
+        _ => return .None,
+    }
+    .Some(act)
+}
+
+fn math(mut b: Build, im: core.Image, insn: core.Insn, act: MathAct) fails { Unlifted } {
+    match act {
+        .Add { carry } => add_to(mut b, im, insn, carry)?,
+        .Subtract { carry, store } => subtract_from(mut b, im, insn, carry, store)?,
+        .Step { down } => step(mut b, im, insn, down)?,
+        .Negate => negate(mut b, im, insn)?,
+        .Invert => {
+            takes(insn, 1)?
+            let d = general(mut b, im, insn, 0)?
+            let x = read(mut b, d, d.width()?)?
+            let r = b.not(x)
+            write(mut b, d, r)?
+        }
+        .Logic { op, store } => logic(mut b, im, insn, op, store)?,
+        .Multiply { signed } => multiply(mut b, im, insn, signed)?,
+        .SignedMultiply => {
+            if shown(insn) == 1 { multiply(mut b, im, insn, true)? } else { multiply_short(mut b, im, insn)? }
+        }
+        .Divide { signed } => divide(mut b, im, insn, signed)?,
+        .CompareExchange => compare_exchange(mut b, im, insn)?,
+        .ExchangeAdd => exchange_add(mut b, im, insn)?,
+        .CarryAdd { flag } => carry_add(mut b, im, insn, flag)?,
+    }
+}
+
+/// A place that is a general register, memory or a number.
+fn general(mut b: Build, im: core.Image, insn: core.Insn, k: u64) -> Place fails { Unlifted } {
+    let p = place(mut b, im, insn, k)?
+    if is_vector(p) { fail Unlifted {} }
+    p
+}
+
+/// A sum or difference with the flags that say it did not fit.
+struct Sum { result: core.OpId, unsigned: core.OpId, signed: core.OpId }
+
+/// x + y, plus one bit if there is a carry in.
+fn plus(mut b: Build, x: core.OpId, y: core.OpId, carry: Option<core.OpId>) -> Sum {
+    let partial = b.add(x, y)
+    let first = b.compare(.AddOverflowsUnsigned, x, y)
+    let Some(c) = carry else {
+        let signed = b.compare(.AddOverflowsSigned, x, y)
+        return Sum { result: partial, unsigned: first, signed }
+    }
+    let w = b.width(x)
+    let wide = b.zext(c, w)
+    let result = b.add(partial, wide)
+    let second = b.compare(.AddOverflowsUnsigned, partial, wide)
+    let unsigned = b.or(first, second)
+    // The sum overflows if both operands have the sign that the result lacks.
+    let left = b.xor(x, result)
+    let right = b.xor(y, result)
+    let both = b.and(left, right)
+    let signed = b.top(both)
+    Sum { result, unsigned, signed }
+}
+
+/// x - y, minus one bit if there is a borrow in.
+fn minus(mut b: Build, x: core.OpId, y: core.OpId, borrow: Option<core.OpId>) -> Sum {
+    let partial = b.sub(x, y)
+    let first = b.compare(.LessUnsigned, x, y)
+    let Some(c) = borrow else {
+        let signed = b.compare(.SubtractOverflowsSigned, x, y)
+        return Sum { result: partial, unsigned: first, signed }
+    }
+    let w = b.width(x)
+    let wide = b.zext(c, w)
+    let result = b.sub(partial, wide)
+    let second = b.compare(.LessUnsigned, partial, wide)
+    let unsigned = b.or(first, second)
+    // The difference overflows if the operands differ in sign and the result has not the sign of the first.
+    let apart = b.xor(x, y)
+    let turned = b.xor(x, result)
+    let both = b.and(apart, turned)
+    let signed = b.top(both)
+    Sum { result, unsigned, signed }
+}
+
+/// OF, AF, ZF, SF and PF after an addition or subtraction. CF is the caller's.
+fn sum_flags(mut b: Build, x: core.OpId, y: core.OpId, s: core.OpId, signed: core.OpId) {
+    b.put(OF, signed)
+    let af = adjust(mut b, x, y, s)
+    b.put(AF, af)
+    result_flags(mut b, s)
+}
+
+fn add_to(mut b: Build, im: core.Image, insn: core.Insn, carry: bool) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = general(mut b, im, insn, 0)?
+    let s = general(mut b, im, insn, 1)?
+    let w = d.width()?
+    let x = read(mut b, d, w)?
+    let y = read(mut b, s, w)?
+    let c: Option<core.OpId> = if carry { .Some(b.get(CF)) } else { .None }
+    let sum = plus(mut b, x, y, c)
+    write(mut b, d, sum.result)?
+    b.put(CF, sum.unsigned)
+    sum_flags(mut b, x, y, sum.result, sum.signed)
+}
+
+fn subtract_from(mut b: Build, im: core.Image, insn: core.Insn, carry: bool, store: bool) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = general(mut b, im, insn, 0)?
+    let s = general(mut b, im, insn, 1)?
+    let w = d.width()?
+    let x = read(mut b, d, w)?
+    let y = read(mut b, s, w)?
+    let c: Option<core.OpId> = if carry { .Some(b.get(CF)) } else { .None }
+    let difference = minus(mut b, x, y, c)
+    if store { write(mut b, d, difference.result)? }
+    b.put(CF, difference.unsigned)
+    sum_flags(mut b, x, y, difference.result, difference.signed)
+}
+
+fn step(mut b: Build, im: core.Image, insn: core.Insn, down: bool) fails { Unlifted } {
+    takes(insn, 1)?
+    let d = general(mut b, im, insn, 0)?
+    let w = d.width()?
+    let x = read(mut b, d, w)?
+    let one = b.konst(1, w)
+    let s = if down { minus(mut b, x, one, .None) } else { plus(mut b, x, one, .None) }
+    write(mut b, d, s.result)?
+    sum_flags(mut b, x, one, s.result, s.signed)
+}
+
+/// neg is 0 - x, with the flags of that subtraction: CF is set unless x is 0.
+fn negate(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 1)?
+    let d = general(mut b, im, insn, 0)?
+    let w = d.width()?
+    let x = read(mut b, d, w)?
+    let zero = b.konst(0, w)
+    let r = b.unary(.Negate, x)
+    let borrow = b.compare(.LessUnsigned, zero, x)
+    let over = b.compare(.SubtractOverflowsSigned, zero, x)
+    write(mut b, d, r)?
+    b.put(CF, borrow)
+    sum_flags(mut b, zero, x, r, over)
+}
+
+fn logic(mut b: Build, im: core.Image, insn: core.Insn, op: core.Binary, store: bool) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = general(mut b, im, insn, 0)?
+    let s = general(mut b, im, insn, 1)?
+    let w = d.width()?
+    let x = read(mut b, d, w)?
+    let y = read(mut b, s, w)?
+    let r = b.bin(op, x, y)
+    if store { write(mut b, d, r)? }
+    put_flag(mut b, CF, 0)
+    put_flag(mut b, OF, 0)
+    put_undefined(mut b, AF)
+    result_flags(mut b, r)
+}
+
+/// CF and OF of a multiplication; the others are left open.
+fn product_flags(mut b: Build, too_big: core.OpId) {
+    b.put(CF, too_big)
+    b.put(OF, too_big)
+    put_undefined(mut b, SF)
+    put_undefined(mut b, ZF)
+    put_undefined(mut b, AF)
+    put_undefined(mut b, PF)
+}
+
+/// The full product of rax and the operand: into ax for bytes, else high half in rdx and low half in rax.
+fn multiply(mut b: Build, im: core.Image, insn: core.Insn, signed: bool) fails { Unlifted } {
+    takes(insn, 1)?
+    let s = general(mut b, im, insn, 0)?
+    let w = s.width()?
+    if w > 64 { fail Unlifted {} }
+    let y = read(mut b, s, w)?
+    let x = get_gpr(mut b, AX, w)
+    let fits: core.Compare = if signed { .MultiplyOverflowsSigned } else { .MultiplyOverflowsUnsigned }
+    let too_big = b.compare(fits, x, y)
+    let wx = if signed { b.sext(x, w * 2) } else { b.zext(x, w * 2) }
+    let wy = if signed { b.sext(y, w * 2) } else { b.zext(y, w * 2) }
+    let product = b.bin(.Multiply, wx, wy)
+    if w == 8 {
+        set_gpr(mut b, AX, product)
+    } else {
+        let low_half = b.extract(product, 0, w)
+        let high_half = b.extract(product, w, w)
+        set_gpr(mut b, AX, low_half)
+        set_gpr(mut b, DX, high_half)
+    }
+    product_flags(mut b, too_big)
+}
+
+/// imul with a destination: the product cut to its width, and CF and OF if that lost something.
+fn multiply_short(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    let n = shown(insn)
+    if n != 2 && n != 3 { fail Unlifted {} }
+    takes(insn, n)?
+    let d = general(mut b, im, insn, 0)?
+    let w = d.width()?
+    if !(d is .Reg { .. }) || w == 8 { fail Unlifted {} }
+    let s = general(mut b, im, insn, 1)?
+    let t = if n == 3 { general(mut b, im, insn, 2)? } else { d }
+    let x = read(mut b, s, w)?
+    let y = read(mut b, t, w)?
+    let too_big = b.compare(.MultiplyOverflowsSigned, x, y)
+    let r = b.bin(.Multiply, x, y)
+    write(mut b, d, r)?
+    product_flags(mut b, too_big)
+}
+
+/// The dividend is twice as wide as the divisor: ax, or rdx and rax. Both results are computed before either
+/// register is written, and the operation faults as the processor does.
+fn divide(mut b: Build, im: core.Image, insn: core.Insn, signed: bool) fails { Unlifted } {
+    takes(insn, 1)?
+    let s = general(mut b, im, insn, 0)?
+    let w = s.width()?
+    if w > 64 { fail Unlifted {} }
+    let divisor = read(mut b, s, w)?
+    let dividend = if w == 8 {
+        get_gpr(mut b, AX, 16)
+    } else {
+        let high_half = get_gpr(mut b, DX, w)
+        let low_half = get_gpr(mut b, AX, w)
+        b.concat(high_half, low_half)
+    }
+    let quotient: core.WideDivision = if signed { .QuotientSigned } else { .QuotientUnsigned }
+    let remainder: core.WideDivision = if signed { .RemainderSigned } else { .RemainderUnsigned }
+    let q = b.op(.DivideWide { op: quotient }, w, [dividend, divisor])
+    let r = b.op(.DivideWide { op: remainder }, w, [dividend, divisor])
+    if w == 8 {
+        set_gpr(mut b, AX, b.concat(r, q))
+    } else {
+        set_gpr(mut b, AX, q)
+        set_gpr(mut b, DX, r)
+    }
+    for flag in [CF, OF, SF, ZF, AF, PF] { put_undefined(mut b, flag) }
+}
+
+/// Without lock. The destination is written either way, with its old value if they differ, and rax only then.
+/// A 32-bit register destination is refused: the manual's account of the upper halves is not clear enough.
+fn compare_exchange(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = general(mut b, im, insn, 0)?
+    let s = general(mut b, im, insn, 1)?
+    let w = d.width()?
+    if w == 32 && d is .Reg { .. } { fail Unlifted {} }
+    if !(s is .Reg { .. }) { fail Unlifted {} }
+    let old = read(mut b, d, w)?
+    let new = read(mut b, s, w)?
+    let expected = get_gpr(mut b, AX, w)
+    let same = b.eq(expected, old)
+    let difference = minus(mut b, expected, old, .None)
+    if w == 32 {
+        // Kept as it is, all 64 bits of it, when they are equal; else loaded with the upper half cleared.
+        let whole = get_gpr(mut b, AX, 64)
+        let loaded = b.zext(old, 64)
+        set_gpr(mut b, AX, b.select(same, whole, loaded))
+    } else {
+        set_gpr(mut b, AX, b.select(same, expected, old))
+    }
+    // After rax: if the destination is rax itself, the new value is what stays.
+    let stored = b.select(same, new, old)
+    write(mut b, d, stored)?
+    b.put(CF, difference.unsigned)
+    sum_flags(mut b, expected, old, difference.result, difference.signed)
+}
+
+/// The source gets the old destination, then the destination the sum: the same register ends with the sum.
+fn exchange_add(mut b: Build, im: core.Image, insn: core.Insn) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = general(mut b, im, insn, 0)?
+    let s = general(mut b, im, insn, 1)?
+    let w = d.width()?
+    if !(s is .Reg { .. }) { fail Unlifted {} }
+    let x = read(mut b, d, w)?
+    let y = read(mut b, s, w)?
+    let sum = plus(mut b, x, y, .None)
+    write(mut b, s, x)?
+    write(mut b, d, sum.result)?
+    b.put(CF, sum.unsigned)
+    sum_flags(mut b, x, y, sum.result, sum.signed)
+}
+
+fn carry_add(mut b: Build, im: core.Image, insn: core.Insn, flag: core.Loc) fails { Unlifted } {
+    takes(insn, 2)?
+    let d = general(mut b, im, insn, 0)?
+    let s = general(mut b, im, insn, 1)?
+    let w = d.width()?
+    if w != 32 && w != 64 { fail Unlifted {} }
+    let x = read(mut b, d, w)?
+    let y = read(mut b, s, w)?
+    let c = b.get(flag)
+    let sum = plus(mut b, x, y, .Some(c))
+    write(mut b, d, sum.result)?
+    b.put(flag, sum.unsigned)
+}

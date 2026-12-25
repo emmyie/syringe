@@ -1,0 +1,180 @@
+namespace x86
+
+// Where the processor goes next. Nothing here ends a block: the answer says it.
+
+@derive(Copy)
+enum FlowAct {
+    /// nop, endbr, pause and prefetch hints: no effect on any value.
+    Nothing
+    Jump
+    Branch { cc: u8 }
+    /// jecxz and jrcxz.
+    BranchCountZero { bits: u16 }
+    /// loop, loope, loopne: count down rcx, then look at it and perhaps at ZF.
+    Loop { zf: Option<u64> }
+    Call
+    Return
+    Stop
+}
+
+fn flow_action(op: u16) -> Option<FlowAct> {
+    if jump_code(op) is .Some(cc) { return .Some(.Branch { cc }) }
+    let act: FlowAct = match op {
+        x86.op.NOP | x86.op.ENDBR64 | x86.op.ENDBR32 | x86.op.PAUSE => .Nothing,
+        x86.op.PREFETCH | x86.op.PREFETCHNTA | x86.op.PREFETCHT0 | x86.op.PREFETCHT1 => .Nothing,
+        x86.op.PREFETCHT2 | x86.op.PREFETCHW => .Nothing,
+        x86.op.JMP => .Jump,
+        x86.op.JECXZ => .BranchCountZero { bits: 32 },
+        x86.op.JRCXZ => .BranchCountZero { bits: 64 },
+        x86.op.LOOP => .Loop { zf: .None },
+        x86.op.LOOPE => .Loop { zf: .Some(1) },
+        x86.op.LOOPNE => .Loop { zf: .Some(0) },
+        x86.op.CALL => .Call,
+        x86.op.RET => .Return,
+        x86.op.UD0 | x86.op.UD1 | x86.op.UD2 | x86.op.HLT => .Stop,
+        _ => return .None,
+    }
+    .Some(act)
+}
+
+fn jump_code(op: u16) -> Option<u8> {
+    let cc: u8 = match op {
+        x86.op.JO => 0, x86.op.JNO => 1, x86.op.JB => 2, x86.op.JNB => 3,
+        x86.op.JZ => 4, x86.op.JNZ => 5, x86.op.JBE => 6, x86.op.JNBE => 7,
+        x86.op.JS => 8, x86.op.JNS => 9, x86.op.JP => 10, x86.op.JNP => 11,
+        x86.op.JL => 12, x86.op.JNL => 13, x86.op.JLE => 14, x86.op.JNLE => 15,
+        _ => return .None,
+    }
+    .Some(cc)
+}
+
+fn flow(mut b: Build, im: core.Image, insn: core.Insn, act: FlowAct) -> core.Lifted fails { Unlifted } {
+    match act {
+        .Nothing => core.Lifted.Next,
+        .Jump => jump(mut b, im, insn)?,
+        .Branch { cc } => {
+            let to = branch_target(insn)?
+            let when = flags_hold(mut b, cc)
+            core.Lifted.Branch { when, to }
+        }
+        .BranchCountZero { bits } => {
+            let to = branch_target(insn)?
+            let count = get_gpr(mut b, CX, bits)
+            let when = b.is_zero(count)
+            core.Lifted.Branch { when, to }
+        }
+        .Loop { zf } => count_down(mut b, insn, zf)?,
+        .Call => call(mut b, im, insn)?,
+        .Return => {
+            // ret with a number also drops arguments, which the caller's Call cannot say.
+            near_return(insn)?
+            core.Lifted.Return
+        }
+        .Stop => core.Lifted.Stop,
+    }
+}
+
+/// Refuse far transfers, which involve a segment register, and the 16-bit forms that Intel and AMD read
+/// differently.
+fn near(insn: core.Insn) fails { Unlifted } {
+    if insn.operand_bits == 16 { fail Unlifted {} }
+    for o in insn.operands { if o.value is .Other { .. } { fail Unlifted {} } }
+}
+
+/// A near return works in 64 bits and takes 8 bytes off the stack. A far one also takes a segment, which the
+/// decoder shows only in these sizes.
+fn near_return(insn: core.Insn) fails { Unlifted } {
+    near(insn)?
+    takes(insn, 0)?
+    if insn.operand_bits != 64 { fail Unlifted {} }
+    for o in insn.operands { if o.value is .Memory { .. } && o.bits != 64 { fail Unlifted {} } }
+}
+
+fn branch_target(insn: core.Insn) -> core.Addr fails { Unlifted } {
+    near(insn)?
+    takes(insn, 1)?
+    if !(insn.operands[0].value is .Relative { .. }) { fail Unlifted {} }
+    let Some(to) = insn.target else { fail Unlifted {} }
+    to
+}
+
+fn count_down(mut b: Build, insn: core.Insn, zf: Option<u64>) -> core.Lifted fails { Unlifted } {
+    let to = branch_target(insn)?
+    let w = insn.address_bits
+    if w != 32 && w != 64 { fail Unlifted {} }
+    let count = get_gpr(mut b, CX, w)
+    let one = b.konst(1, w)
+    let less = b.sub(count, one)
+    set_gpr(mut b, CX, less)
+    let zero = b.is_zero(less)
+    let when = b.not(zero)
+    if zf is .Some(wanted) {
+        let z = b.get(ZF)
+        let right = if wanted == 1 { z } else { b.not(z) }
+        when = b.and(when, right)
+    }
+    core.Lifted.Branch { when, to }
+}
+
+/// The 64-bit address that an indirect jump or call goes to, read from a register or memory.
+fn indirect(mut b: Build, im: core.Image, insn: core.Insn) -> core.OpId fails { Unlifted } {
+    takes(insn, 1)?
+    let p = place(mut b, im, insn, 0)?
+    if is_vector(p) { fail Unlifted {} }
+    read(mut b, p, 64)?
+}
+
+fn jump(mut b: Build, im: core.Image, insn: core.Insn) -> core.Lifted fails { Unlifted } {
+    near(insn)?
+    if insn.target is .Some(_) {
+        return core.Lifted.Jump { to: branch_target(insn)? }
+    }
+    let address = indirect(mut b, im, insn)?
+    core.Lifted.JumpTo { address }
+}
+
+/// The import that a stub at this address jumps to.
+fn import_of_stub(im: core.Image, at: core.Addr) -> Option<u32> {
+    for i in 0..im.imports.len() {
+        for s in im.imports[i].stubs { if s == at { return .Some(i.to_u32()) } }
+    }
+    .None
+}
+
+/// The import whose address the loader writes to the slot that this operand reads.
+fn import_of_slot(im: core.Image, insn: core.Insn) -> Option<u32> {
+    if insn.operands.len() == 0 || insn.operands[0].bits != 64 { return .None }
+    let .Memory { address } = insn.operands[0].value else { return .None }
+    if !address.fixed || address.space != core.MEMORY { return .None }
+    let slot = core.Addr.at(address.displacement)
+    for i in 0..im.imports.len() {
+        if im.imports[i].kind != .Object && im.imports[i].slot == .Some(slot) { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Pushing the return address and taking it off again are both part of the call: the stack pointer is not moved
+/// here.
+fn call(mut b: Build, im: core.Image, insn: core.Insn) -> core.Lifted fails { Unlifted } {
+    near(insn)?
+    let args: Vec<core.OpId> = []
+    let to: core.Callee = if insn.target is .Some(_) {
+        let target = branch_target(insn)?
+        // A call to the next instruction is how position-independent code reads its own address: no call at all.
+        if insn.at.plus(insn.length.to_u64()) == .Some(target) { fail Unlifted {} }
+        match import_of_stub(im, target) {
+            .Some(index) => .Import { index },
+            .None => .Function { at: target },
+        }
+    } else if import_of_slot(im, insn) is .Some(index) {
+        takes(insn, 1)?
+        core.Callee.Import { index }
+    } else {
+        args.push(indirect(mut b, im, insn)?)
+        core.Callee.Value
+    }
+    let index = b.calls_before.to_u32()
+    b.call = .Some(core.Call { to, signature: .None, preserved: im.abi.preserved.clone(), extra: 0 })
+    let _ = b.op(.Call { index }, 0, move args)
+    core.Lifted.Call { index }
+}

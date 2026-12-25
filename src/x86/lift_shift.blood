@@ -1,0 +1,268 @@
+namespace x86
+
+// Shifts and rotates. The amount is masked to 5 bits, or 6 for 64-bit operands, and an amount of 0 after masking
+// leaves every flag as it was. Where a flag depends on the amount in cl, a Select states that.
+
+@derive(Copy, Eq)
+enum Direction { Left, Right, Signed }
+
+@derive(Copy)
+enum ShiftAct {
+    Plain { to: Direction }
+    Rotate { left: bool }
+    /// rcl and rcr: the carry flag is one more bit of the value rotated.
+    RotateCarry { left: bool }
+    /// shld and shrd.
+    Double { left: bool }
+    Bit { b: BitAct }
+}
+
+fn shift_action(op: u16) -> Option<ShiftAct> {
+    if bit_action(op) is .Some(b) { return .Some(.Bit { b }) }
+    let act: ShiftAct = match op {
+        x86.op.SHL => .Plain { to: .Left },
+        x86.op.SHR => .Plain { to: .Right },
+        x86.op.SAR => .Plain { to: .Signed },
+        x86.op.ROL => .Rotate { left: true },
+        x86.op.ROR => .Rotate { left: false },
+        x86.op.RCL => .RotateCarry { left: true },
+        x86.op.RCR => .RotateCarry { left: false },
+        x86.op.SHLD => .Double { left: true },
+        x86.op.SHRD => .Double { left: false },
+        _ => return .None,
+    }
+    .Some(act)
+}
+
+fn shifting(mut b: Build, im: core.Image, insn: core.Insn, act: ShiftAct) fails { Unlifted } {
+    match act {
+        .Plain { to } => shift(mut b, im, insn, to)?,
+        .Rotate { left } => rotate(mut b, im, insn, left)?,
+        .RotateCarry { left } => rotate_carry(mut b, im, insn, left)?,
+        .Double { left } => double_shift(mut b, im, insn, left)?,
+        .Bit { b: which } => bit_group(mut b, im, insn, which)?,
+    }
+}
+
+/// An amount after masking: known from the instruction, or the value that cl holds, at the operand's width.
+@derive(Copy)
+enum Amount {
+    Known { n: u64 }
+    Held { n: core.OpId }
+}
+
+fn amount(mut b: Build, insn: core.Insn, k: u64, w: u16) -> Amount fails { Unlifted } {
+    let mask: u64 = if w == 64 { 63 } else { 31 }
+    if k >= insn.operands.len() { fail Unlifted {} }
+    match insn.operands[k].value {
+        .Immediate { value } => Amount.Known { n: value & mask },
+        .Register { loc } if loc == gpr(CX, 8) => {
+            let cl = b.get(loc)
+            let wide = b.zext(cl, w)
+            let m = b.konst(mask, w)
+            Amount.Held { n: b.and(wide, m) }
+        }
+        _ => fail Unlifted {},
+    }
+}
+
+/// The place that is shifted, and its width.
+fn shifted_place(mut b: Build, im: core.Image, insn: core.Insn, operands: u64) -> Place fails { Unlifted } {
+    takes(insn, operands)?
+    let d = general(mut b, im, insn, 0)?
+    if d.width()? > 64 || d is .Imm { .. } { fail Unlifted {} }
+    d
+}
+
+/// Nothing is shifted, but a 32-bit register is still written and so loses its upper half.
+fn shift_by_nothing(mut b: Build, d: Place) fails { Unlifted } {
+    if d is .Reg { loc } && loc.bits == 32 {
+        let x = read(mut b, d, 32)?
+        write(mut b, d, x)?
+    }
+}
+
+/// Write a flag that an amount of 0 leaves alone.
+fn put_unless_zero(mut b: Build, flag: core.Loc, v: core.OpId, n: Amount) {
+    match n {
+        .Known { .. } => b.put(flag, v),
+        .Held { n: held } => {
+            let none = b.is_zero(held)
+            let old = b.get(flag)
+            let chosen = b.select(none, old, v)
+            b.put(flag, chosen)
+        }
+    }
+}
+
+/// OF after a shift or rotate: only an amount of 1 defines it.
+fn overflow_after(mut b: Build, when_one: core.OpId, n: Amount) -> core.OpId {
+    match n {
+        .Known { n: k } => if k == 1 { when_one } else { b.undefined(1) },
+        .Held { n: held } => {
+            let w = b.width(held)
+            let one = b.konst(1, w)
+            let is_one = b.eq(held, one)
+            let open = b.undefined(1)
+            b.select(is_one, when_one, open)
+        }
+    }
+}
+
+fn amount_value(mut b: Build, n: Amount, w: u16) -> core.OpId {
+    match n {
+        .Known { n: k } => b.konst(k, w),
+        .Held { n: held } => held,
+    }
+}
+
+/// CF of a shift: the last bit that left the value. shl and shr leave it open once the amount reaches the width.
+fn shifted_out(mut b: Build, x: core.OpId, n: Amount, to: Direction) -> core.OpId {
+    let w = b.width(x)
+    let count = amount_value(mut b, n, w)
+    let distance = match to {
+        .Left => b.sub(b.konst(w.to_u64(), w), count),
+        _ => b.sub(count, b.konst(1, w)),
+    }
+    let moved = if to == .Signed { b.sar(x, distance) } else { b.shr(x, distance) }
+    let last = b.extract(moved, 0, 1)
+    if to == .Signed || w >= 32 { return last }
+    match n {
+        .Known { n: k } => if k < w.to_u64() { last } else { b.undefined(1) },
+        .Held { n: held } => {
+            let width = b.konst(w.to_u64(), w)
+            let inside = b.compare(.LessUnsigned, held, width)
+            let open = b.undefined(1)
+            b.select(inside, last, open)
+        }
+    }
+}
+
+fn shift(mut b: Build, im: core.Image, insn: core.Insn, to: Direction) fails { Unlifted } {
+    let d = shifted_place(mut b, im, insn, 2)?
+    let w = d.width()?
+    let n = amount(mut b, insn, 1, w)?
+    if n is .Known { n: k } && k == 0 { return shift_by_nothing(mut b, d)? }
+    let x = read(mut b, d, w)?
+    let count = amount_value(mut b, n, w)
+    let r = match to {
+        .Left => b.shl(x, count),
+        .Right => b.shr(x, count),
+        .Signed => b.sar(x, count),
+    }
+    let cf = shifted_out(mut b, x, n, to)
+    let of_one = match to {
+        .Left => b.xor(b.top(r), cf),
+        .Right => b.top(x),
+        .Signed => b.konst(0, 1),
+    }
+    let of = overflow_after(mut b, of_one, n)
+    write(mut b, d, r)?
+    put_unless_zero(mut b, CF, cf, n)
+    put_unless_zero(mut b, OF, of, n)
+    shift_result_flags(mut b, r, n)
+}
+
+/// ZF, SF and PF from the result, and AF open, unless the amount was 0.
+fn shift_result_flags(mut b: Build, r: core.OpId, n: Amount) {
+    let zero = b.is_zero(r)
+    put_unless_zero(mut b, ZF, zero, n)
+    let sign = b.top(r)
+    put_unless_zero(mut b, SF, sign, n)
+    let even = parity(mut b, r)
+    put_unless_zero(mut b, PF, even, n)
+    let open = b.undefined(1)
+    put_unless_zero(mut b, AF, open, n)
+}
+
+/// rol and ror change CF and OF alone. A rotation by a multiple of the width still sets CF.
+fn rotate(mut b: Build, im: core.Image, insn: core.Insn, left: bool) fails { Unlifted } {
+    let d = shifted_place(mut b, im, insn, 2)?
+    let w = d.width()?
+    let n = amount(mut b, insn, 1, w)?
+    if n is .Known { n: k } && k == 0 { return shift_by_nothing(mut b, d)? }
+    let x = read(mut b, d, w)?
+    let count = amount_value(mut b, n, w)
+    let r = b.bin(if left { core.Binary.RotateLeft } else { core.Binary.RotateRight }, x, count)
+    let cf = if left { b.extract(r, 0, 1) } else { b.top(r) }
+    let other = if left { cf } else { b.extract(r, w - 2, 1) }
+    let of_one = b.xor(b.top(r), other)
+    let of = overflow_after(mut b, of_one, n)
+    write(mut b, d, r)?
+    put_unless_zero(mut b, CF, cf, n)
+    put_unless_zero(mut b, OF, of, n)
+}
+
+/// Rotating CF:x, which is one bit wider than x. The rotation is modulo that width, which is what the manual's
+/// "mod 9" and "mod 17" say for bytes and words.
+fn rotate_carry(mut b: Build, im: core.Image, insn: core.Insn, left: bool) fails { Unlifted } {
+    let d = shifted_place(mut b, im, insn, 2)?
+    let w = d.width()?
+    let n = amount(mut b, insn, 1, w)?
+    if n is .Known { n: k } && k == 0 { return shift_by_nothing(mut b, d)? }
+    let x = read(mut b, d, w)?
+    let carry = b.get(CF)
+    let whole = b.concat(carry, x)
+    let count = amount_value(mut b, n, w)
+    let long = b.zext(count, w + 1)
+    let turned = b.bin(if left { core.Binary.RotateLeft } else { core.Binary.RotateRight }, whole, long)
+    let r = b.extract(turned, 0, w)
+    let cf = b.extract(turned, w, 1)
+    let of_one = if left { b.xor(b.top(r), cf) } else { b.xor(b.top(x), carry) }
+    let of = overflow_after(mut b, of_one, n)
+    write(mut b, d, r)?
+    put_unless_zero(mut b, CF, cf, n)
+    put_unless_zero(mut b, OF, of, n)
+}
+
+/// shld and shrd: the destination shifted, filled from the other register. A 16-bit operand with an amount above
+/// 16 leaves the result and all flags open.
+fn double_shift(mut b: Build, im: core.Image, insn: core.Insn, left: bool) fails { Unlifted } {
+    let d = shifted_place(mut b, im, insn, 3)?
+    let w = d.width()?
+    let s = general(mut b, im, insn, 1)?
+    if !(s is .Reg { .. }) || w == 8 { fail Unlifted {} }
+    let n = amount(mut b, insn, 2, w)?
+    if n is .Known { n: k } && k == 0 { return shift_by_nothing(mut b, d)? }
+    let x = read(mut b, d, w)?
+    let y = read(mut b, s, w)?
+    let count = amount_value(mut b, n, w)
+    let long = b.zext(count, w * 2)
+    let r = if left {
+        let both = b.concat(x, y)
+        b.extract(b.shl(both, long), w, w)
+    } else {
+        let both = b.concat(y, x)
+        b.extract(b.shr(both, long), 0, w)
+    }
+    let distance = if left { b.sub(b.konst(w.to_u64(), w), count) } else { b.sub(count, b.konst(1, w)) }
+    let cf = b.extract(b.shr(x, distance), 0, 1)
+    let changed = b.xor(b.top(r), b.top(x))
+    let of = overflow_after(mut b, changed, n)
+    let zf = b.is_zero(r)
+    let sf = b.top(r)
+    let pf = parity(mut b, r)
+    let af = b.undefined(1)
+    let values = [r, cf, of, zf, sf, pf, af]
+    if w == 16 { values = open_beyond(mut b, values, n) }
+    write(mut b, d, values[0])?
+    let flags = [CF, OF, ZF, SF, PF, AF]
+    for i in 0..6u64 { put_unless_zero(mut b, flags[i], values[i + 1], n) }
+}
+
+/// For 16-bit operands: the values as they are up to an amount of 16, and open beyond it.
+fn open_beyond(mut b: Build, move values: [core.OpId; 7], n: Amount) -> [core.OpId; 7] {
+    for i in 0..7u64 {
+        let w = b.width(values[i])
+        match n {
+            .Known { n: k } => if k > 16 { values[i] = b.undefined(w) },
+            .Held { n: held } => {
+                let most = b.konst(16, 16)
+                let fine = b.compare(.LessEqualUnsigned, held, most)
+                let open = b.undefined(w)
+                values[i] = b.select(fine, values[i], open)
+            }
+        }
+    }
+    values
+}

@@ -1,0 +1,419 @@
+namespace x86
+
+// Moves, the stack, control flow and what is refused. Instructions are given as their bytes; the text is what an
+// assembler says they are.
+
+const HI: u64 = 0x1122334455667788
+
+test "writes of 32 bits clear the upper half, writes of 8 and 16 bits do not" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        s.set("rax", HI)
+        s.set("rbx", 0xaabbccddeeff0099u64)
+        assert s.run("88 d8") == "next"          // mov al, bl
+        assert s.get("rax") == 0x1122334455667799u64
+        assert s.run("88 fc") == "next"          // mov ah, bh
+        assert s.get("rax") == 0x1122334455660099u64
+        assert s.run("66 89 d8") == "next"       // mov ax, bx
+        assert s.get("rax") == 0x1122334455660099u64
+        assert s.run("89 d8") == "next"          // mov eax, ebx
+        assert s.get("rax") == 0xeeff0099u64
+        s.set("rax", HI)
+        assert s.run("48 89 d8") == "next"       // mov rax, rbx
+        assert s.get("rax") == 0xaabbccddeeff0099u64
+    }
+}
+
+test "numbers and memory move at their width" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        s.set("rax", HI)
+        assert s.run("b0 80") == "next"                             // mov al, 0x80
+        assert s.get("rax") == 0x1122334455667780u64
+        assert s.run("48 c7 c0 ff ff ff ff") == "next"              // mov rax, -1
+        assert s.get("rax") == u64.MAX
+        assert s.run("b8 ff ff ff ff") == "next"                    // mov eax, -1
+        assert s.get("rax") == 0xffffffffu64
+        assert s.run("48 b8 88 77 66 55 44 33 22 11") == "next"     // movabs rax
+        assert s.get("rax") == HI
+        s.set("rbx", 0x2000)
+        s.set("rcx", 3)
+        assert s.run("48 89 44 8b 08") == "next"                    // mov [rbx+rcx*4+8], rax
+        assert s.peek(0x2014, 64) == HI
+        assert s.run("66 c7 44 4b fe 34 12") == "next"              // mov word [rbx+rcx*2-2], 0x1234
+        assert s.peek(0x2004, 16) == 0x1234
+        assert s.run("8a 6b 14") == "next"                          // mov ch, [rbx+0x14]
+        assert s.get("rcx") == 0x8803
+        assert s.run("67 89 03") == "next"                          // mov [ebx], eax
+        assert s.peek(0x2000, 32) == 0x55667788u64
+    }
+}
+
+test "segments keep their own space, and an address relative to the instruction is one of the program" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        s.poke(spaced(core.FS, 0x28), 64, 77)
+        assert s.run("64 48 8b 04 25 28 00 00 00") == "next"        // mov rax, fs:[0x28]
+        assert s.get("rax") == 77
+        let l = lifting("48 8b 05 10 00 00 00")                     // mov rax, [rip+0x10]
+        assert l.f.ops[0].kind == .Global { at: core.Addr.at(SIM_CODE + 7 + 16) }
+        assert l.f.sources.len() == 2
+    }
+}
+
+test "movzx, movsx and movsxd" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        s.set("rax", HI)
+        s.set("rbx", 0x80ff80)
+        assert s.run("0f b6 c3") == "next"       // movzx eax, bl
+        assert s.get("rax") == 0x80
+        assert s.run("0f be c3") == "next"       // movsx eax, bl
+        assert s.get("rax") == 0xffffff80u64
+        assert s.run("48 0f bf c3") == "next"    // movsx rax, bx
+        assert s.get("rax") == 0xffffffffffffff80u64
+        assert s.run("0f b6 c7") == "next"       // movzx eax, bh
+        assert s.get("rax") == 0xff
+        s.set("rbx", 0x80000000u64)
+        assert s.run("48 63 c3") == "next"       // movsxd rax, ebx
+        assert s.get("rax") == 0xffffffff80000000u64
+        s.set("rax", HI)
+        assert s.run("63 c3") == "next"          // movsxd eax, ebx: a move of 32 bits
+        assert s.get("rax") == 0x80000000u64
+        s.set("rax", HI)
+        assert s.run("66 0f be c3") == "next"    // movsx ax, bl
+        assert s.get("rax") == 0x1122334455660000u64
+    }
+}
+
+test "lea computes an offset and cuts it to the destination" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        s.set("rbx", 0xfffffffffffffff0u64)
+        s.set("rcx", 0x20)
+        assert s.run("48 8d 04 0b") == "next"             // lea rax, [rbx+rcx]
+        assert s.get("rax") == 0x10
+        assert s.run("8d 44 cb 01") == "next"             // lea eax, [rbx+rcx*8+1]
+        assert s.get("rax") == 0xf1
+        s.set("rax", HI)
+        assert s.run("66 8d 04 0b") == "next"             // lea ax, [rbx+rcx]
+        assert s.get("rax") == 0x1122334455660010u64
+        assert s.run("67 48 8d 04 0b") == "next"          // lea rax, [ebx+ecx]: 32-bit address
+        assert s.get("rax") == 0x10
+        assert s.run("64 48 8d 04 0b") == "next"          // lea with a segment prefix ignores it
+        assert s.get("rax") == 0x10
+    }
+}
+
+test "push and pop, with the stack pointer itself" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        s.set("rsp", 0x8000)
+        s.set("rbx", HI)
+        assert s.run("53") == "next"              // push rbx
+        assert s.get("rsp") == 0x7ff8 && s.peek(0x7ff8, 64) == HI
+        assert s.run("59") == "next"              // pop rcx
+        assert s.get("rsp") == 0x8000 && s.get("rcx") == HI
+        assert s.run("54") == "next"              // push rsp pushes the old value
+        assert s.peek(0x7ff8, 64) == 0x8000 && s.get("rsp") == 0x7ff8
+        s.poke(0x7ff8, 64, 0x1234)
+        assert s.run("5c") == "next"              // pop rsp keeps what was read
+        assert s.get("rsp") == 0x1234
+        assert s.run("6a ff") == "next"           // push -1
+        assert s.get("rsp") == 0x122c && s.peek(0x122c, 64) == u64.MAX
+        assert s.run("66 53") == "next"           // push bx
+        assert s.get("rsp") == 0x122a && s.peek(0x122a, 16) == 0x7788
+        s.set("rax", HI)
+        assert s.run("66 58") == "next"           // pop ax
+        assert s.get("rsp") == 0x122c && s.get("rax") == 0x1122334455667788u64
+    }
+}
+
+test "push and pop of memory addressed by rsp" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        s.set("rsp", 0x8000)
+        s.poke(0x8008, 64, 0xabcd)
+        assert s.run("ff 74 24 08") == "next"     // push qword [rsp+8]: the address is of before the push
+        assert s.peek(0x7ff8, 64) == 0xabcd
+        s.poke(0x7ff8, 64, 0x5555)
+        assert s.run("8f 04 24") == "next"        // pop qword [rsp]: the address is of after the pop
+        assert s.get("rsp") == 0x8000 && s.peek(0x8000, 64) == 0x5555
+    }
+}
+
+test "leave, exchange and the sign fills" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        s.set("rsp", 0x100)
+        s.set("rbp", 0x9000)
+        s.poke(0x9000, 64, 0x9100)
+        assert s.run("c9") == "next"              // leave
+        assert s.get("rsp") == 0x9008 && s.get("rbp") == 0x9100
+        s.set("rax", HI)
+        s.set("rbx", 0xaaaaaaaabbbbbbbbu64)
+        assert s.run("87 d8") == "next"           // xchg eax, ebx
+        assert s.get("rax") == 0xbbbbbbbbu64 && s.get("rbx") == 0x55667788u64
+        s.set("rax", HI)
+        assert s.run("86 c4") == "next"           // xchg ah, al
+        assert s.get("rax") == 0x1122334455668877u64
+        s.set("rax", 0x80)
+        assert s.run("66 98") == "next"           // cbw
+        assert s.get("rax") == 0xff80
+        assert s.run("98") == "next"              // cwde
+        assert s.get("rax") == 0xffffff80u64
+        assert s.run("48 98") == "next"           // cdqe
+        assert s.get("rax") == 0xffffffffffffff80u64
+        s.set("rdx", HI)
+        assert s.run("66 99") == "next"           // cwd
+        assert s.get("rdx") == 0x112233445566ffffu64
+        assert s.run("99") == "next"              // cdq
+        assert s.get("rdx") == 0xffffffffu64
+        s.set("rax", 1)
+        assert s.run("48 99") == "next"           // cqo
+        assert s.get("rdx") == 0
+    }
+}
+
+test "setcc, cmovcc and jcc read the same conditions" {
+    provide { std.Unsafe, Zx } {
+        // For every setting of the flags, by the definitions in the manual.
+        for bits in 0..64u64 {
+            let c = bits & 1
+            let p = (bits >> 1) & 1
+            let z = (bits >> 3) & 1
+            let sf = (bits >> 4) & 1
+            let o = (bits >> 5) & 1
+            let less = sf ^ o
+            let even = [o, c, z, c | z, sf, p, less, z | less]
+            for cc in 0..16u64 {
+                let want = even[cc / 2] ^ (cc % 2)
+                let s = Sim.new()
+                for i in 0..6u64 {
+                    let names = ["cf", "pf", "af", "zf", "sf", "of"]
+                    s.set(names[i], (bits >> i) & 1)
+                }
+                s.set("rax", HI)
+                let set = two_bytes(0x0f, 0x90 + cc, 0xc0)          // setcc al
+                assert s.run(set) == "next"
+                assert s.get("rax") == (0x1122334455667700u64 | want)
+                s.set("rax", HI)
+                s.set("rbx", 5)
+                assert s.run(two_bytes(0x0f, 0x40 + cc, 0xc3)) == "next"   // cmovcc eax, ebx
+                assert s.get("rax") == (if want == 1 { 5u64 } else { 0x55667788u64 })
+                let to = SIM_CODE + 2 + 16
+                assert s.run("${hex_byte(0x70 + cc)} 10") == "branch $want $to"
+            }
+        }
+    }
+}
+
+fn hex_byte(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let s = ""
+    s.push(digits[v / 16..v / 16 + 1])
+    s.push(digits[v % 16..v % 16 + 1])
+    s
+}
+
+fn two_bytes(a: u64, b: u64, c: u64) -> str { "${hex_byte(a)} ${hex_byte(b)} ${hex_byte(c)}" }
+
+test "carry flag operations, lahf and sahf, bswap and movbe" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        assert s.run("f9") == "next"              // stc
+        assert s.get("cf") == 1
+        assert s.run("f5") == "next"              // cmc
+        assert s.get("cf") == 0
+        assert s.run("f5") == "next"
+        assert s.run("f8") == "next"              // clc
+        assert s.get("cf") == 0
+        assert s.run("fd") == "next"              // std
+        assert s.get("df") == 1
+        assert s.run("fc") == "next"              // cld
+        assert s.get("df") == 0
+        s.set_flags("cpazso")
+        s.set("rax", 0)
+        assert s.run("9f") == "next"              // lahf
+        assert s.get("ah") == 0xd7
+        s.set("ah", 0x12)
+        s.set_flags("cpazso")
+        assert s.run("9e") == "next"              // sahf: AF alone of the five, OF stays
+        assert s.flags() == "--a--o"
+        s.set("rax", HI)
+        assert s.run("48 0f c8") == "next"        // bswap rax
+        assert s.get("rax") == 0x8877665544332211u64
+        assert s.run("0f c8") == "next"           // bswap eax
+        assert s.get("rax") == 0x11223344u64
+        s.set("rbx", 0x4000)
+        assert s.run("0f 38 f1 03") == "next"     // movbe [rbx], eax
+        assert s.peek(0x4000, 32) == 0x44332211u64
+    }
+}
+
+test "string steps go up or down with DF" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        s.set("rsi", 0x3000)
+        s.set("rdi", 0x5000)
+        s.poke(0x3000, 64, HI)
+        assert s.run("48 a5") == "next"           // movsq
+        assert s.peek(0x5000, 64) == HI && s.get("rsi") == 0x3008 && s.get("rdi") == 0x5008
+        s.set("df", 1)
+        s.set("rax", 0xee)
+        assert s.run("aa") == "next"              // stosb
+        assert s.peek(0x5008, 8) == 0xee && s.get("rdi") == 0x5007 && s.get("rsi") == 0x3008
+    }
+}
+
+test "jumps, calls and returns say where to go" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        let next = SIM_CODE + 5
+        assert s.run("e9 00 10 00 00") == "jump ${next + 0x1000}"
+        assert s.run("e8 00 10 00 00") == "call ${next + 0x1000}"
+        assert s.run("c3") == "return"
+        assert s.run("f3 c3") == "return"
+        assert s.run("0f 0b") == "stop"
+        assert s.run("f4") == "stop"
+        s.set("rax", 0x7000)
+        s.poke(0x7008, 64, 0x1234)
+        assert s.run("ff e0") == "jumpto 28672"              // jmp rax
+        assert s.run("3e ff e0") == "jumpto 28672"           // notrack jmp rax
+        assert s.run("ff 60 08") == "jumpto 4660"            // jmp [rax+8]
+        assert s.run("ff d0") == "call value 28672"          // call rax
+        assert s.run("ff 50 08") == "call value 4660"        // call [rax+8]
+        let l = lifting("e8 00 10 00 00")
+        assert l.f.calls.len() == 1 && l.f.calls[0].signature is .None
+        assert l.f.calls[0].preserved.len() == core.sysv_x86_64().preserved.len()
+        assert l.added() == 1 && l.f.ops[0].args.len() == 0
+    }
+}
+
+test "the count jumps" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        s.set("rcx", 0x100000000u64)
+        let to = SIM_CODE + 2 + 16
+        assert s.run("e3 10") == "branch 0 $to"           // jrcxz
+        let to32 = SIM_CODE + 3 + 16
+        assert s.run("67 e3 10") == "branch 1 $to32"      // jecxz
+        s.set("rcx", 2)
+        assert s.run("e2 10") == "branch 1 $to"           // loop
+        assert s.run("e2 10") == "branch 0 $to"
+        assert s.get("rcx") == 0
+        s.set("rcx", 5)
+        s.set("zf", 1)
+        assert s.run("e1 10") == "branch 1 $to"           // loope
+        assert s.run("e0 10") == "branch 0 $to"           // loopne
+    }
+}
+
+test "calls of imports, through a stub and through the slot" {
+    provide { std.Unsafe, Zx } {
+        let im = sim_image(sim_hex("e8 00 10 00 00"))
+        im.imports.push(core.Import {
+            name: "puts", version: "", kind: .Function, slot: .Some(core.Addr.at(SIM_CODE + 6 + 0x200)),
+            stubs: [core.Addr.at(SIM_CODE + 5 + 0x1000)],
+        })
+        let s = Sim.new()
+        assert s.carry_out(lifting_in(im)) == "call import 0"
+        let indirect_call = sim_image(sim_hex("ff 15 00 02 00 00"))      // call [rip+0x200]
+        indirect_call.imports = im.imports.clone()
+        let l = lifting_in(indirect_call)
+        assert s.carry_out(l) == "call import 0"
+        assert l.added() == 1 && l.f.ops[0].args.len() == 0
+    }
+}
+
+test "what has no exact meaning here is refused and adds nothing" {
+    provide { std.Unsafe, Zx } {
+        let refused = [
+            "f0 01 18",            // lock add [rax], ebx
+            "f0 0f b1 18",         // lock cmpxchg
+            "87 18",               // xchg [rax], ebx: locks without a prefix
+            "f3 a4",               // rep movsb
+            "f3 48 ab",            // rep stosq
+            "c2 08 00",            // ret 8
+            "cb",                  // far return
+        "48 cb",               // far return of 64 bits
+            "ff 28",               // far jump
+            "ff 18",               // far call
+            "e8 00 00 00 00",      // call to the next instruction
+            "66 0f c8",            // bswap ax
+            "0f b1 d8",            // cmpxchg eax, ebx
+            "8e d8",               // mov ds, ax
+            "0f 05",               // syscall
+            "cc",                  // int3
+            "0f a2",               // cpuid
+            "0f ae f0",            // mfence
+            "9c",                  // pushfq
+            "0f a0",               // push fs
+            "c5 f8 77",            // vzeroupper
+            "c5 f1 ef c2",         // vpxor
+            "0f 6f c1",            // movq mm0, mm1
+        ]
+        for hex in refused {
+            let l = lifting(hex.clone())
+            let is_refused = l.answer is .Unsupported { .. }
+            if !is_refused { std.test.fail_msg("not refused: $hex") }
+            assert l.added() == 0 && l.f.calls.len() == 0 && l.f.sources.len() == 1
+        }
+        assert lifting("f0 01 18").answer == .Unsupported { why: "lock add" }
+        assert lifting("0f 05").answer == .Unsupported { why: "syscall" }
+    }
+}
+
+test "nop, endbr and hints add nothing" {
+    provide { std.Unsafe, Zx } {
+        for hex in ["90", "66 90", "0f 1f 44 00 00", "f3 0f 1e fa", "f3 90", "0f 18 08"] {
+            let l = lifting(hex.clone())
+            assert l.answer == .Next && l.added() == 0
+        }
+    }
+}
+
+test "supported lists what is lifted" {
+    for op in [x86.op.MOV, x86.op.ADD, x86.op.DIV, x86.op.SHL, x86.op.BT, x86.op.CALL, x86.op.NOP] {
+        assert supported(op)
+    }
+    assert !supported(x86.op.SYSCALL)
+    assert !supported(x86.op.CPUID)
+    assert !supported(0)
+    assert !supported(u16.MAX)
+}
+
+test "operations carry the address of their instruction, one set for each" {
+    provide { std.Unsafe, Zx } {
+        let f = core.Func.new(core.Addr.at(SIM_CODE))
+        let block = f.add_block(.Some(core.Addr.at(SIM_CODE)))
+        let im = sim_image(sim_hex("48 01 d8"))
+        provide { std.Unsafe, Zx } {
+                let decoded = decode(im, core.Addr.at(SIM_CODE))
+                assert decoded is .Ok(_)
+                if decoded is .Ok(insn) {
+                    assert lift(im, insn, mut f, block) == .Next
+                    assert lift(im, insn, mut f, block) == .Next
+                }
+        }
+        assert f.sources.len() == 2 && f.sources[1].len() == 1
+        for o in f.ops { assert o.source == core.SourceId.of(1) && o.block == block }
+        assert f.blocks[0].ops.len() == f.ops.len()
+    }
+}
+
+test "an EVEX prefix on an integer operation is an APX form, which the operands do not show" {
+    provide { std.Unsafe, Zx } {
+        let im = sim_image(sim_hex("01 d8"))                        // add eax, ebx
+        let decoded = decode(im, core.Addr.at(SIM_CODE))
+        assert decoded is .Ok(_)
+        if decoded is .Ok(insn) {
+            let f = core.Func.new(core.Addr.at(SIM_CODE))
+            let block = f.add_block(.Some(core.Addr.at(SIM_CODE)))
+            // The same operation and operands over bytes that begin with the EVEX escape.
+            let evex = sim_image(sim_hex("62 f4"))
+            assert lift(evex, insn, mut f, block) == .Unsupported { why: "add" }
+            assert f.ops.len() == 0
+        }
+    }
+}

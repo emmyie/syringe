@@ -1,0 +1,291 @@
+namespace x86
+
+// Running lifted instructions in the tests: they are decoded from their bytes, lifted, and carried out by core's
+// interpreter. Registers and memory last from one instruction to the next. Which registers hold something that
+// comes from Undefined is worked out beside the run, so that a test can ask for a flag to be left open.
+
+const SIM_CODE: u64 = 4096
+/// How much ordinary memory there is, from address 0 on, and how much reached through fs and gs.
+const SIM_MEMORY: u64 = 0x20000
+const SIM_SEGMENT: u64 = 0x1000
+
+struct Sim {
+    reg: Vec<u8>
+    /// One for each register byte: what was written there was open.
+    open: Vec<bool>
+    /// Keys are made by spaced.
+    mem: Map<u64, u8>
+    /// What Undefined values are made from.
+    seed: u64
+}
+
+fn Sim.new() -> Sim {
+    let s = Sim { reg: [], open: [], mem: Map.new(), seed: 1 }
+    for i in 0..core.x86_64().register_bytes.to_u64() {
+        s.reg.push(0)
+        s.open.push(false)
+    }
+    s
+}
+
+/// An address of some space as one number.
+fn spaced(space: u16, address: u64) -> u64 { address | (space.to_u64() << 60) }
+
+fn unspaced(key: u64) -> core.Addr {
+    core.Addr { space: (key >> 60).to_u32().to_u16(), offset: key & 0x0fffffffffffffffu64 }
+}
+
+fn sim_hex(text: view str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let digits: Vec<u8> = []
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == ' ' { continue }
+        digits.push(if c >= 'a' { c - 'a' + 10 } else { c - '0' })
+    }
+    for i in 0..digits.len() / 2 { out.push(digits[2 * i] * 16 + digits[2 * i + 1]) }
+    out
+}
+
+fn sim_image(move code: Vec<u8>) -> core.Image {
+    let size = code.len()
+    core.Image {
+        arch: core.x86_64(), abi: core.sysv_x86_64(), moved_by: 0, movable: false, entry: .None,
+        segments: [core.Segment {
+            start: core.Addr.at(SIM_CODE), size, bytes: code, access: core.Access { read: true, execute: true },
+        }],
+        sections: [], symbols: [], imports: [], relocations: [], listed_starts: [], notes: [],
+    }
+}
+
+/// What lifting gave, with the function it was added to, whose one block is ended by a Stop.
+struct Lifting { f: core.Func, answer: core.Lifted }
+
+/// Lift the instruction at the start of the image. Every function made has to pass core.verify.
+fn lifting_in(im: core.Image) -> Lifting needs { Zx, std.test.Asserts } {
+    let f = core.Func.new(core.Addr.at(SIM_CODE))
+    let block = f.add_block(.Some(core.Addr.at(SIM_CODE)))
+    let answer: core.Lifted = .Stop
+    let decoded = decode(im, core.Addr.at(SIM_CODE))
+    if !(decoded is .Ok(_)) { std.test.fail_msg("does not decode: ${shown_bytes(im)}") }
+    if decoded is .Ok(insn) {
+        assert insn.length.to_u64() == im.segments[0].bytes.len()
+        answer = lift(im, insn, mut f, block)
+    }
+    let _ = f.push(block, .Stop, 0, [], core.NO_SOURCE)
+    let wrong = core.verify(f, core.x86_64())
+    if wrong.len() > 0 {
+        std.test.fail_msg("${shown_bytes(im)}: ${wrong[0]}\n${core.show(f, core.x86_64())}")
+    }
+    Lifting { f, answer }
+}
+
+fn shown_bytes(im: core.Image) -> str {
+    let s = ""
+    for b in im.segments[0].bytes { s.push("${hex_byte(b.to_u64())} ") }
+    s
+}
+
+fn lifting(hex: view str) -> Lifting needs { Zx, std.test.Asserts } { lifting_in(sim_image(sim_hex(hex))) }
+
+/// The operations that lifting added, without the Stop.
+fn Lifting.added(l: Lifting) -> u64 { l.f.ops.len() - 1 }
+
+/// Lift one instruction, given as its bytes in hex, and carry it out. The answer says where it goes.
+fn Sim.run(mut s: Sim, hex: view str) -> str needs { Zx, std.test.Asserts } {
+    let l = lifting(hex)
+    s.carry_out(l)
+}
+
+/// The places of the register file that are copied into the machine and back.
+fn whole_registers() -> Vec<core.Loc> {
+    let out: Vec<core.Loc> = []
+    for i in 0..16u32 { out.push(core.Loc { offset: 8 * i, bits: 64 }) }
+    for i in 0..7u32 { out.push(core.Loc { offset: 128 + i, bits: 1 }) }
+    for i in 0..32u32 { out.push(core.Loc { offset: 256 + 64 * i, bits: 512 }) }
+    out
+}
+
+fn Sim.bits(s: Sim, l: core.Loc) -> core.Bits {
+    let v = core.Bits.zero(l.bits)
+    for i in 0..l.bytes().to_u64() {
+        v.words[i / 8] = v.words[i / 8] | (s.reg[l.offset.to_u64() + i].to_u64() << (8 * (i % 8)))
+    }
+    v
+}
+
+fn Sim.put_bits(mut s: Sim, l: core.Loc, v: core.Bits) {
+    for i in 0..l.bytes().to_u64() {
+        s.reg[l.offset.to_u64() + i] = ((v.words[i / 8] >> (8 * (i % 8))) & 255).to_u8()
+    }
+}
+
+fn Sim.machine(s: Sim, f: core.Func) -> core.Machine needs { std.test.Asserts } {
+    let m = core.Machine.new(f, core.x86_64())
+    m.reset(s.seed)
+    assert m.map(core.MEMORY, 0, SIM_MEMORY, true, .Zero)
+    assert m.map(core.FS, 0, SIM_SEGMENT, true, .Zero)
+    assert m.map(core.GS, 0, SIM_SEGMENT, true, .Zero)
+    for l in whole_registers() { m.set_register(l, s.bits(l)) }
+    for entry in s.mem.entries() {
+        let (key, byte) = entry
+        assert m.write(unspaced(key), core.Bits.from_u64(byte.to_u64(), 8))
+    }
+    m
+}
+
+fn Sim.carry_out(mut s: Sim, l: Lifting) -> str needs { std.test.Asserts } {
+    let m = s.machine(l.f)
+    let called: u64 = 0
+    loop {
+        match m.step_until(l.f, 100000) {
+            .Stopped { .. } => break,
+            .Call { target, .. } => called = target ?? 0,
+            .Fault { .. } => return "fault",
+            _ => {
+                assert false
+                break
+            }
+        }
+    }
+    s.take_back(m, l.f)
+    match l.answer {
+        .Next => "next",
+        .Jump { to } => "jump ${to.offset}",
+        .Branch { when, to } => "branch ${word_of(m, l.f, when)} ${to.offset}",
+        .Call { index } => {
+            match l.f.calls[index.to_u64()].to {
+                .Function { at } => "call ${at.offset}",
+                .Import { index: n } => "call import $n",
+                .Value => "call value $called",
+            }
+        }
+        .JumpTo { address } => "jumpto ${word_of(m, l.f, address)}",
+        .Return => "return",
+        .Stop => "stop",
+        .Unsupported { why } => "unsupported $why",
+    }
+}
+
+fn word_of(m: core.Machine, f: core.Func, op: core.OpId) -> u64 needs { std.test.Asserts } {
+    let v = m.value(f, op)
+    assert v is .Some(_)
+    if v is .Some(bits) { bits.low() } else { 0 }
+}
+
+fn Sim.take_back(mut s: Sim, m: core.Machine, f: core.Func) needs { std.test.Asserts } {
+    s.follow_open(m, f)
+    for l in whole_registers() { s.put_bits(l, m.register(l)) }
+    let keys: Vec<u64> = []
+    for entry in s.mem.entries() {
+        let (key, _) = entry
+        keys.push(key)
+    }
+    for change in m.changes() {
+        let (at, _) = change
+        keys.push(spaced(at.space, at.offset))
+    }
+    for key in keys {
+        let v = m.read(unspaced(key), 1)
+        assert v is .Some(_)
+        if v is .Some(byte) { let _ = s.mem.insert(key, (byte.low() & 255).to_u32().to_u8()) }
+    }
+}
+
+/// Which values of this run are open: Undefined itself, and what is computed from it. A Select is as open as its
+/// condition and the side it took.
+fn Sim.follow_open(mut s: Sim, m: core.Machine, f: core.Func) needs { std.test.Asserts } {
+    let open: Vec<bool> = []
+    for id in 0..f.ops.len() {
+        let kind = f.ops[id].kind
+        let result = false
+        match kind {
+            .Undefined => result = true,
+            .Get { loc } => result = s.is_open(loc),
+            .Put { loc } => {
+                let from = open[f.ops[id].args[0].index()]
+                for i in 0..loc.bytes().to_u64() { s.open[loc.offset.to_u64() + i] = from }
+            }
+            .Select => {
+                let taken: u64 = if word_of(m, f, f.ops[id].args[0]) == 1 { 1 } else { 2 }
+                result = open[f.ops[id].args[0].index()] || open[f.ops[id].args[taken].index()]
+            }
+            _ => { for a in f.ops[id].args { if open[a.index()] { result = true } } }
+        }
+        open.push(result)
+    }
+}
+
+fn sim_loc(name: view str) -> core.Loc needs { std.test.Asserts } {
+    let arch = core.x86_64()
+    let found = arch.register(name)
+    assert found is .Some(_)
+    found ?? core.Loc { offset: 0, bits: 8 }
+}
+
+fn Sim.set(mut s: Sim, name: view str, value: u64) needs { std.test.Asserts } {
+    let l = sim_loc(name)
+    s.put_bits(l, core.Bits.from_u64(value, l.bits))
+    for i in 0..l.bytes().to_u64() { s.open[l.offset.to_u64() + i] = false }
+}
+
+fn Sim.is_open(s: Sim, l: core.Loc) -> bool {
+    for i in 0..l.bytes().to_u64() { if s.open[l.offset.to_u64() + i] { return true } }
+    false
+}
+
+fn Sim.get(s: Sim, name: view str) -> u64 needs { std.test.Asserts } {
+    let l = sim_loc(name)
+    assert !s.is_open(l)
+    s.bits(l).low()
+}
+
+fn Sim.set_wide(mut s: Sim, name: view str, low: u64, high: u64) needs { std.test.Asserts } {
+    let l = sim_loc(name)
+    let v = core.Bits.from_u64(low, l.bits)
+    v.words[1] = high
+    s.put_bits(l, v)
+}
+
+fn Sim.wide(s: Sim, name: view str) -> (u64, u64) needs { std.test.Asserts } {
+    let l = sim_loc(name)
+    assert !s.is_open(l)
+    let v = s.bits(l)
+    (v.words[0], v.words[1])
+}
+
+/// The flags that are set, in the order c p a z s o, with ? for one that is open: "c--z-?".
+fn Sim.flags(s: Sim) -> str needs { std.test.Asserts } {
+    let names = ["cf", "pf", "af", "zf", "sf", "of"]
+    let letters = ["c", "p", "a", "z", "s", "o"]
+    let out = ""
+    for i in 0..6u64 {
+        let l = sim_loc(names[i])
+        if s.is_open(l) { out.push("?") }
+        else if s.bits(l).low() == 1 { out.push(letters[i].clone()) }
+        else { out.push("-") }
+    }
+    out
+}
+
+/// Set the six flags from the same kind of text.
+fn Sim.set_flags(mut s: Sim, text: view str) needs { std.test.Asserts } {
+    let names = ["cf", "pf", "af", "zf", "sf", "of"]
+    assert text.len() == 6
+    for i in 0..6u64 { s.set(names[i], if text.byte(i) == '-' { 0 } else { 1 }) }
+}
+
+fn Sim.peek(s: Sim, address: u64, bits: u16) -> u64 {
+    let v: u64 = 0
+    for i in 0..(bits / 8).to_u64() {
+        let byte = s.mem.get(address + i) ?? 0u8
+        v = v | (byte.to_u64() << (8 * i))
+    }
+    v
+}
+
+fn Sim.poke(mut s: Sim, address: u64, bits: u16, value: u64) {
+    for i in 0..(bits / 8).to_u64() {
+        let _ = s.mem.insert(address + i, ((value >> (8 * i)) & 255).to_u32().to_u8())
+    }
+}
