@@ -19,7 +19,7 @@ set -eu
 FILES="LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt pkg/ui pkg/abi"
 # Nested packages of ui that we do not use. Left in, the workspace would want their
 # dependencies too.
-UNUSED="android app desktop examples inbox terminal web"
+UNUSED="android desktop examples inbox terminal web"
 
 fail() { echo "make-ui: $*" >&2; exit 1; }
 

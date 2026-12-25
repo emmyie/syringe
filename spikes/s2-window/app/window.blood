@@ -1,0 +1,426 @@
+// The window's loop: let the UI package run one turn, then move bytes over the socket
+// without ever waiting on it, and carry out what update asked for.
+namespace app
+
+pub struct Options {
+    pub socket: str
+    pub w: f32 = 1600.0
+    pub h: f32 = 950.0
+    pub headless: bool = false
+    pub fullscreen: bool = false
+    pub bench: str = "" // where to write the results; empty: normal use
+    pub quick: bool = false
+    pub only: str = ""
+    pub shot: str = "" // write one picture of the window and quit
+    pub jump: str = ""
+    pub mark: str = ""
+    pub filter: str = ""
+    pub fit: bool = false
+    pub right: Option<(f32, f32)> = .None // with --shot: right click there first
+    pub clip: str = "" // try copy and paste with other programs; report to this file
+    pub selftest: str = "" // check what input does; report to this file
+}
+
+pub fn parse_options(args: Vec<str>) -> Option<Options> {
+    if args.len() < 2u64 { return .None }
+    let o = Options { socket: args[1].clone() }
+    let i: u64 = 2u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--headless" {
+            o.headless = true
+        } else if a == "--fullscreen" {
+            o.fullscreen = true
+        } else if a == "--quick" {
+            o.quick = true
+        } else if a == "--fit" {
+            o.fit = true
+        } else {
+            if i + 1u64 >= args.len() { return .None }
+            let v = args[i + 1u64].clone()
+            i += 1u64
+            if a == "--size" {
+                let parts = v.split("x")
+                if parts.len() != 2u64 { return .None }
+                o.w = (std.num.parse_u64(parts[0]) catch { _ => return .None }).to_f32()
+                o.h = (std.num.parse_u64(parts[1]) catch { _ => return .None }).to_f32()
+            } else if a == "--bench" {
+                o.bench = v
+            } else if a == "--only" {
+                o.only = v
+            } else if a == "--shot" {
+                o.shot = v
+            } else if a == "--jump" {
+                o.jump = v
+            } else if a == "--mark" {
+                o.mark = v
+            } else if a == "--filter" {
+                o.filter = v
+            } else if a == "--selftest" {
+                o.selftest = v
+            } else if a == "--clip" {
+                o.clip = v
+            } else if a == "--right" {
+                let parts = v.split("x")
+                if parts.len() != 2u64 { return .None }
+                let x = (std.num.parse_u64(parts[0]) catch { _ => return .None }).to_f32()
+                let y = (std.num.parse_u64(parts[1]) catch { _ => return .None }).to_f32()
+                o.right = .Some((x, y))
+            } else {
+                return .None
+            }
+        }
+        i += 1u64
+    }
+    .Some(o)
+}
+
+fn connect(path: str) -> std.os.Fd needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    // The host may still be starting.
+    let tries: u64 = 0u64
+    loop {
+        match try std.os.unix_connect(path) {
+            .Ok(fd) => break fd
+            .Err(e) => {
+                tries += 1u64
+                if tries > 100u64 { fail e }
+                std.time.sleep(std.time.millis(20i64))
+                continue
+            }
+        }
+    }
+}
+
+// Read what has arrived. False once the host has hung up.
+fn drain(fd: std.os.Fd, mut chunk: Vec<u8>, mut inbox: Vec<u8>) -> bool needs { std.os.Libc } {
+    loop {
+        match try fd.read(mut chunk) {
+            .Ok(n) => {
+                if n == 0u64 { return false }
+                for i in 0u64..n { inbox.push(chunk[i]) }
+                if n < chunk.len() { return true }
+            }
+            .Err(e) => return e.code == std.os.EAGAIN
+        }
+    }
+    true
+}
+
+// ---- copy and paste with other programs -----------------------------------------------
+
+// A script outside drives the other side of the clipboard and says when to go on by
+// creating REPORT.go1 and REPORT.go2.
+struct Clip {
+    step: u64 = 0u64
+    since: u64 = 0u64
+    report: str = ""
+}
+
+fn control(mut r: ui.app.Runner<ui.app.Main, Msg>, code: i32) needs { ui.WindowHost } {
+    let _ = r.with_window(ui.app.MAIN) { w => let _ = w.post_event(ui.engine.EV_KEY, 1u32, code, code) }
+}
+
+fn clip_step(mut c: Clip, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, file: str, now: u64) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    let waited = now - c.since
+    if c.step == 0u64 {
+        s.marked = "check_header_a092"
+        control(mut r, 99i32) // Ctrl+C
+        c.step = 1u64
+        c.since = now
+    } else if c.step == 1u64 && waited > 500000000u64 {
+        c.report.push("copied\n")
+        std.sys.write_text(file, c.report) catch { _ => {} }
+        c.step = 2u64
+    } else if c.step == 2u64 && (std.sys.Fs.exists("${file}.go1") catch { _ => false }) {
+        control(mut r, 118i32) // Ctrl+V, no field focused: go there
+        c.step = 3u64
+        c.since = now
+    } else if c.step == 3u64 && waited > 500000000u64 {
+        c.report.push("went ${hex_str(addr_of_row(s.cursor), 8u64)}\n")
+        std.sys.write_text(file, c.report) catch { _ => {} }
+        c.step = 4u64
+    } else if c.step == 4u64 && (std.sys.Fs.exists("${file}.go2") catch { _ => false }) {
+        control(mut r, 102i32) // Ctrl+F
+        c.step = 5u64
+        c.since = now
+    } else if c.step == 5u64 && waited > 300000000u64 {
+        control(mut r, 118i32) // Ctrl+V into the field
+        c.step = 6u64
+        c.since = now
+    } else if c.step == 6u64 && waited > 500000000u64 {
+        c.report.push("filter ${s.filter} ${names_count(s)}\n")
+        std.sys.write_text(file, c.report) catch { _ => {} }
+        return true
+    }
+    false
+}
+
+// Fields of /proc/self/stat after the command name: utime and stime are the 12th and 13th.
+fn cpu_ticks() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/stat") catch { _ => return 0u64 }
+    let cut = text.split(") ")
+    if cut.len() < 2u64 { return 0u64 }
+    let f = cut[cut.len() - 1u64].split(" ")
+    if f.len() < 13u64 { return 0u64 }
+    (std.num.parse_u64(f[11]) catch { _ => 0u64 }) + (std.num.parse_u64(f[12]) catch { _ => 0u64 })
+}
+
+// This thread's time on a processor and its time ready but waiting for one, in ns. They
+// tell a slow turn of our own from a busy machine.
+fn sched_ns() -> (u64, u64) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/thread-self/schedstat") catch { _ => return (0u64, 0u64) }
+    let f = text.split(" ")
+    if f.len() < 2u64 { return (0u64, 0u64) }
+    ((std.num.parse_u64(f[0]) catch { _ => 0u64 }), (std.num.parse_u64(f[1]) catch { _ => 0u64 }))
+}
+
+fn rss_kib() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/statm") catch { _ => return 0u64 }
+    let f = text.split(" ")
+    if f.len() < 2u64 { return 0u64 }
+    (std.num.parse_u64(f[1]) catch { _ => 0u64 }) * 4u64
+}
+
+fn loaded(s: State) -> bool {
+    s.names.len() >= FUNC_COUNT && s.func is .Some(_) && waiting(s) == 0u64
+}
+
+pub fn window_main(o: Options) needs { std.os.Libc, std.sys.Host, ui.WindowHost } fails { std.sys.IoError } {
+    let broken = std.sys.Env.var("S2_BREAK") ?? ""
+    let fd = connect(o.socket) catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("window: cannot reach the host, error $code")
+            return
+        }
+    }
+    defer std.os.close_quiet(move fd)
+    let nonblocking = try std.os.set_nonblocking(fd)
+    if nonblocking.is_err() { return }
+    let raw = fd.borrow().raw_fd()
+
+    let s = State.new(Bench {
+        on: !o.bench.is_empty()
+        quick: o.quick
+        only: if o.only.is_empty() { PH_DONE } else { phase_of(o.only) }
+        records: std.bytes.Bytes.new()
+    })
+    s.vw = o.w
+    s.vh = o.h
+    // Another deliberately broken version: never let go of a page.
+    s.keep_all = broken == "leak"
+    let r = if o.headless {
+        ui.app.Runner.open_headless<ui.app.Main, Msg>(ui.BackingScale.Scale1x)
+    } else {
+        ui.app.Runner.open<ui.app.Main, Msg>()
+    }
+    defer r.close()
+    let inbox: Vec<u8> = []
+    let chunk: Vec<u8> = Vec.filled<u8>(65536u64, 0u8)
+    let started = std.perf.now_ns()
+    let sampled: u64 = 0u64
+    let turns: u64 = 0u64
+    let idle_cpu: u64 = 0u64
+    let idle_from: u64 = 0u64
+    let shot_at: u64 = 0u64
+    let woke = false
+    let clip = Clip {}
+    let selftest = Selftest {}
+    request_missing(mut s)
+    loop {
+        // A measured pass covers everything between two chances to react to input: sending
+        // requests, the turn itself, and putting away what the host sent.
+        let measure = s.bench.on && s.bench.phase > PH_LOAD && s.bench.phase < PH_IDLE && turns > 2u64
+        let start = std.perf.now_ns()
+        let (cpu0, queue0) = if measure { sched_ns() } else { (0u64, 0u64) }
+        if s.outbox.len() > 0u64 && !s.disconnected {
+            let sent = try std.os.write_all(fd, s.outbox.view_of())
+            if sent.is_err() { s.disconnected = true }
+            s.outbox.clear()
+        }
+        // A deliberately broken version for check.sh: wait for the host like a naive
+        // window would.
+        if broken == "block" {
+            while waiting(s) > 0u64 && !s.disconnected {
+                if !drain(fd, mut chunk, mut inbox) { s.disconnected = true }
+                if take_answers(mut s, mut inbox) == 0u64 { std.time.sleep(std.time.millis(1i64)) }
+            }
+        }
+
+        let posted = false
+        let woken = woke
+        if measure {
+            let events = script(mut s)
+            let _ = r.with_window(ui.app.MAIN) { w =>
+                for e in events { let _ = w.post_event(e.kind, e.mods, e.a, e.b) }
+            }
+            posted = !events.is_empty()
+        }
+        let pending = waiting(s)
+        let turn = r.next(mut s, { (st: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) -> () =>
+            sh.window(ui.app.MAIN, "Syringe spike S2", st.vw, st.vh)
+            if !st.disconnected { sh.fd(raw, .Tick) }
+        }, draw, update)
+        if !turn { break }
+        turns += 1u64
+        let now = std.perf.now_ns()
+        woke = false
+        if broken == "busy" { r.wake_now() }
+
+        if !s.disconnected {
+            if !drain(fd, mut chunk, mut inbox) { s.disconnected = true }
+            if take_answers(mut s, mut inbox) > 0u64 || s.disconnected {
+                r.invalidate(ui.app.MAIN)
+                r.wake_now()
+                woke = true
+            }
+        }
+        if r.window(ui.app.MAIN) is .Some(info) {
+            if info.w != s.vw || info.h != s.vh {
+                s.vw = info.w
+                s.vh = info.h
+                r.invalidate(ui.app.MAIN)
+                r.wake_now()
+            }
+        }
+        request_missing(mut s)
+        if measure && (posted || woken) {
+            let (cpu1, queue1) = sched_ns()
+            record_frame(mut s.bench, start, (std.perf.now_ns() - start) / 1000u64, posted, pending, (cpu1 - cpu0) / 1000u64, (queue1 - queue0) / 1000u64)
+        }
+
+        if move s.clip_out is .Some(text) {
+            let _ = ui.engine.host_clipboard_write(r.window_handle(ui.app.MAIN), text)
+        }
+        s.clip_out = .None
+        if s.want_paste {
+            s.want_paste = false
+            if ui.engine.host_clipboard_read(r.window_handle(ui.app.MAIN)) is .Some(text) {
+                let _ = r.send(mut s, ui.app.MAIN, .Pasted(text), update)
+                r.wake_now()
+            }
+        }
+
+        if !o.selftest.is_empty() {
+            if loaded(s) && turns > 30u64 || selftest.step > 0u64 || selftest.posted {
+                if selftest_step(mut s, mut selftest, mut r) {
+                    std.sys.write_text(o.selftest, selftest.report) catch { _ => {} }
+                    break
+                }
+            }
+            if now - started > 120000000000u64 { break }
+            std.time.sleep(std.time.millis(2i64))
+            r.invalidate(ui.app.MAIN)
+            r.wake_now()
+        }
+
+        if !o.clip.is_empty() {
+            if loaded(s) && turns > 30u64 {
+                if clip_step(mut clip, mut s, mut r, o.clip, now) { break }
+            }
+            if now - started > 60000000000u64 { break }
+            std.time.sleep(std.time.millis(10i64))
+            r.invalidate(ui.app.MAIN)
+            r.wake_now()
+        }
+
+        // ---- one picture --------------------------------------------------------------
+        if !o.shot.is_empty() && loaded(s) {
+            if shot_at == 0u64 {
+                if !o.jump.is_empty() {
+                    if find_target(s, o.jump) is .Some(row) { jump(mut s, row) }
+                }
+                if !o.filter.is_empty() { set_filter(mut s, o.filter) }
+                s.marked = o.mark.clone()
+                if o.fit { fit_graph(mut s) }
+                if o.right is .Some((x, y)) {
+                    let _ = r.with_window(ui.app.MAIN) { w =>
+                        let _ = w.post_event(ui.engine.EV_DOWN, 1u32 << ui.engine.BUTTON_SHIFT, (x * 16.0).to_i64().to_i32(), (y * 16.0).to_i64().to_i32())
+                        let _ = w.post_event(ui.engine.EV_UP, 1u32 << ui.engine.BUTTON_SHIFT, (x * 16.0).to_i64().to_i32(), (y * 16.0).to_i64().to_i32())
+                    }
+                }
+                shot_at = now + 600000000u64
+                r.invalidate(ui.app.MAIN)
+                r.wake_now()
+            } else if now >= shot_at {
+                let _ = r.with_window(ui.app.MAIN) { w =>
+                    if !w.screenshot(o.shot) { std.sys.Stdio.eprintln("window: no picture") }
+                }
+                break
+            } else {
+                r.invalidate(ui.app.MAIN)
+                r.wake_now()
+            }
+        }
+
+        // ---- self-driving -------------------------------------------------------------
+        if s.bench.on {
+            if now - sampled >= 250000000u64 {
+                sampled = now
+                record(mut s.bench, "mem", (now - started) / 1000000u64, rss_kib())
+            }
+            if s.bench.phase == PH_LOAD {
+                if o.fullscreen && turns == 1u64 {
+                    let _ = r.send(mut s, ui.app.MAIN, .Fullscreen, update)
+                }
+                // Frames keep coming while the names load.
+                r.wake_now()
+                if now - started > 60000000000u64 {
+                    std.sys.Stdio.eprintln("window: the data never arrived")
+                    break
+                }
+            }
+            let ready = loaded(s) && (!o.fullscreen || now - started > 2000000000u64)
+            let was = s.bench.phase
+            if advance(mut s.bench, now, ready) {
+                if was == PH_LOAD { record(mut s.bench, "size", s.vw.to_u64(), s.vh.to_u64()) }
+                if was >= PH_IDLE {
+                    let ticks = cpu_ticks() - idle_cpu
+                    let phase = s.bench.phase
+                    s.bench.phase = was
+                    record(mut s.bench, "cpu", ticks, (now - idle_from) / 1000000u64)
+                    s.bench.phase = phase
+                }
+                if s.bench.phase == PH_DONE { break }
+                if s.bench.phase >= PH_IDLE {
+                    // No events: the window sits still until a single timer fires.
+                    if s.bench.phase == PH_CARET {
+                        // With the filter field focused, so that its caret blinks.
+                        let _ = r.with_window(ui.app.MAIN) { w => let _ = w.post_event(ui.engine.EV_KEY, 1u32, 102i32, 102i32) }
+                    } else {
+                        let _ = r.with_window(ui.app.MAIN) { w =>
+                            let _ = w.post_event(ui.engine.EV_KEY, 0u32, 27i32, 27i32)
+                            let _ = w.post_event(ui.engine.EV_MOVE, 0u32, 0i32, 0i32)
+                        }
+                    }
+                    let _ = r.send(mut s, ui.app.MAIN, .IdleStart(idle_ms(s.bench) + 1000u64), update)
+                    // Let the last events and frames pass before the clock starts.
+                    let settle = now + 1000000000u64
+                    while std.perf.now_ns() < settle {
+                        r.wake_now()
+                        let more = r.next(mut s, { (st: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) -> () =>
+                            sh.window(ui.app.MAIN, "Syringe spike S2", st.vw, st.vh)
+                            if !st.disconnected { sh.fd(raw, .Tick) }
+                        }, draw, update)
+                        if !more { break }
+                        std.time.sleep(std.time.millis(16i64))
+                    }
+                    idle_cpu = cpu_ticks()
+                    idle_from = std.perf.now_ns()
+                } else if was >= PH_IDLE {
+                    r.wake_now()
+                } else {
+                    r.wake_now()
+                }
+            } else if s.bench.phase > PH_LOAD && s.bench.phase < PH_IDLE {
+                r.wake_now()
+            }
+        }
+    }
+    if s.bench.on {
+        record(mut s.bench, "rows", TOTAL_ROWS, s.names.len())
+        let done = s.bench.records.view_of()
+        let out: Vec<u8> = Vec.with_capacity<u8>(done.len)
+        for i in 0u64..done.len { out.push(done[i]) }
+        std.sys.Fs.write(o.bench, out)?
+    }
+}

@@ -1,0 +1,73 @@
+// The stand-in for the project host: a second process that owns the program and answers
+// the window's questions over a Unix socket.
+namespace app
+
+fn read_exact(fd: std.os.Fd, mut buf: Vec<u8>, len: u64) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    buf.clear()
+    let chunk: [u8; 64] = [0u8; 64]
+    while buf.len() < len {
+        let want = len - buf.len()
+        let n = if want >= 64u64 { fd.read(mut chunk)? } else { fd.read(mut chunk[0..want])? }
+        if n == 0u64 { return false }
+        for i in 0u64..n { buf.push(chunk[i]) }
+    }
+    true
+}
+
+fn answer(kind: u32, a: u64, b: u64) -> std.bytes.Bytes {
+    if kind == REQ_ROWS {
+        let l = LineOut.new()
+        let count = if b > 1024u64 { 1024u64 } else { b }
+        let first = if a > TOTAL_ROWS { TOTAL_ROWS } else { a }
+        let end = if first + count > TOTAL_ROWS { TOTAL_ROWS } else { first + count }
+        for r in first..end { asm_row(mut l, r) }
+        let done = std.bytes.Bytes.new()
+        done.push_bytes(l.out.view_of())
+        return done
+    }
+    let out = std.bytes.Bytes.new()
+    if kind == REQ_HEX {
+        let count = if b > 65536u64 { 65536u64 } else { b }
+        let first = if a > TOTAL_BYTES { TOTAL_BYTES } else { a }
+        let end = if first + count > TOTAL_BYTES { TOTAL_BYTES } else { first + count }
+        for off in first..end { out.push_byte(byte_at(off)) }
+    } else if kind == REQ_NAMES {
+        let count = if b > 10000u64 { 10000u64 } else { b }
+        let first = if a > FUNC_COUNT { FUNC_COUNT } else { a }
+        let end = if first + count > FUNC_COUNT { FUNC_COUNT } else { first + count }
+        for f in first..end {
+            let name = name_of(f)
+            out.push_u16_le(name.len().to_u16())
+            out.push_str(name)
+        }
+    } else if kind == REQ_FUNC {
+        if a < FUNC_COUNT { return func_payload(a) }
+    }
+    out
+}
+
+// Serves one window, then returns. `delay_ms` makes every answer late, to show that the
+// window does not wait for it.
+pub fn serve(path: str, delay_ms: u64) needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let listener = std.os.unix_listen(path, 1i32)?
+    defer std.os.close_quiet(move listener)
+    let conn = std.os.unix_accept(listener)?
+    defer std.os.close_quiet(move conn)
+    let req: Vec<u8> = []
+    loop {
+        let got = read_exact(conn, mut req, REQUEST_LEN) catch { std.os.Errno { .. } => false }
+        if !got { break }
+        let kind = std.bytes.load_u32_le(req.view_of(), 0u64)
+        let a = std.bytes.load_u64_le(req.view_of(), 8u64)
+        let b = std.bytes.load_u64_le(req.view_of(), 16u64)
+        if delay_ms > 0u64 { std.time.sleep(std.time.millis(delay_ms.to_i64())) }
+        let body = answer(kind, a, b)
+        let reply = std.bytes.Bytes.with_capacity(body.len() + HEADER_LEN)
+        reply.push_u32_le(body.len().to_u32())
+        reply.push_u32_le(kind)
+        reply.push_u64_le(a)
+        reply.push_bytes(body.view_of())
+        let sent = try std.os.write_all(conn, reply.view_of())
+        if sent.is_err() { break }
+    }
+}

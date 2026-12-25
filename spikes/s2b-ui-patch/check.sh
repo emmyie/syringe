@@ -110,12 +110,12 @@ want patched wayland "$all"
 want patched x11 "$all"
 
 # Every patch missing: the released package. Each line lost must be noticed.
-build stock 0001 0002 0003
+build stock 0001 0002 0003 0004
 want stock wayland "ready,$left$vertical"
 want stock x11 "ready,$left$vertical"
 
 if [ -z "$quick" ]; then
-    build only-0002 0001 0003
+    build only-0002 0001 0003 0004
     want only-0002 wayland "ready,$left$vertical$horizontal"
     want only-0002 x11 "ready,$left$vertical"
     build no-0002 0002

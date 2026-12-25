@@ -1,0 +1,272 @@
+// The window's side of the wire: which pages are needed, asking for them without
+// waiting, and putting the answers away.
+namespace app
+
+fn ask(mut s: State, kind: u32, a: u64, b: u64) {
+    s.outbox.push_u32_le(kind)
+    s.outbox.push_u32_le(0u32)
+    s.outbox.push_u64_le(a)
+    s.outbox.push_u64_le(b)
+}
+
+fn in_flight(s: State) -> u64 { s.want_rows.len() + s.want_hex.len() }
+
+pub fn page_at(s: State, index: u64) -> Option<u64> {
+    for i in 0u64..s.pages.len() {
+        if s.pages[i].index == index { return .Some(i) }
+    }
+    .None
+}
+
+pub fn hex_at(s: State, index: u64) -> Option<u64> {
+    for i in 0u64..s.hex.len() {
+        if s.hex[i].index == index { return .Some(i) }
+    }
+    .None
+}
+
+fn has_u64(list: Vec<u64>, v: u64) -> bool {
+    for x in list { if x == v { return true } }
+    false
+}
+
+fn need_rows(mut s: State, page: u64) {
+    if page * PAGE_ROWS >= TOTAL_ROWS { return }
+    if page_at(s, page) is .Some(i) {
+        s.clock += 1u64
+        s.pages[i].used = s.clock
+        return
+    }
+    if has_u64(s.want_rows, page) || in_flight(s) >= MAX_IN_FLIGHT { return }
+    s.want_rows.push(page)
+    ask(mut s, REQ_ROWS, page * PAGE_ROWS, PAGE_ROWS)
+}
+
+fn need_hex(mut s: State, page: u64) {
+    if page * HEX_PAGE >= TOTAL_BYTES { return }
+    if hex_at(s, page) is .Some(i) {
+        s.clock += 1u64
+        s.hex[i].used = s.clock
+        return
+    }
+    if has_u64(s.want_hex, page) || in_flight(s) >= MAX_IN_FLIGHT { return }
+    s.want_hex.push(page)
+    ask(mut s, REQ_HEX, page * HEX_PAGE, HEX_PAGE)
+}
+
+// Ask for whatever the view needs and does not have. Never waits.
+pub fn request_missing(mut s: State) {
+    if s.disconnected { return }
+    let g = geo(s, s.vw, s.vh)
+    let rows = rows_in(g.top_h) + 1u64
+    // The pages on screen first, then one page on each side.
+    let first = s.top / PAGE_ROWS
+    let last = (s.top + rows) / PAGE_ROWS
+    for p in first..=last { need_rows(mut s, p) }
+    need_rows(mut s, last + 1u64)
+    if first > 0u64 { need_rows(mut s, first - 1u64) }
+
+    let hex_first = s.hex_top * 16u64 / HEX_PAGE
+    let hex_last = (s.hex_top + rows_in(g.bottom_h) + 1u64) * 16u64 / HEX_PAGE
+    for p in hex_first..=hex_last { need_hex(mut s, p) }
+
+    let f = func_of_row(s.cursor)
+    let have = match s.func { .Some(ref) => ref.f == f, .None => false }
+    if !have && s.want_func is .None {
+        s.want_func = .Some(f)
+        ask(mut s, REQ_FUNC, f, 0u64)
+    }
+    if !s.want_names && s.names.len() < FUNC_COUNT {
+        s.want_names = true
+        ask(mut s, REQ_NAMES, s.names.len(), NAMES_CHUNK)
+    }
+}
+
+pub fn waiting(s: State) -> u64 {
+    in_flight(s) + (if s.want_func is .Some(_) { 1u64 } else { 0u64 })
+}
+
+// ---- answers -------------------------------------------------------------------------
+
+fn read_lines(mut r: std.bytes.Reader, count: u64, mut out: Lines) -> bool {
+    for k in 0u64..count {
+        let .Some(tlen) = r.u16_le() else { return false }
+        let .Some(raw) = r.take(tlen.to_u64()) else { return false }
+        let text = (try std.text.from_utf8_slice(raw)).ok() ?? "?"
+        let off = out.text.len()
+        out.text.push(text)
+        let wide = false
+        for c in text.chars() { if c >= 0x2E80u32 { wide = true } }
+        let .Some(ntok) = r.u8() else { return false }
+        let first = out.toks.len()
+        for t in 0u64..ntok.to_u64() {
+            let .Some(start) = r.u16_le() else { return false }
+            let .Some(len) = r.u8() else { return false }
+            let .Some(style) = r.u8() else { return false }
+            let end = start.to_u64() + len.to_u64()
+            // A word must lie inside its line and on character boundaries.
+            if end <= text.len() && text.is_char_boundary(start.to_u64()) && text.is_char_boundary(end) {
+                out.toks.push(Tok { start, len, style })
+            }
+        }
+        out.lines.push(Line { off, len: text.len(), first, count: out.toks.len() - first, wide })
+    }
+    true
+}
+
+fn u32_of(mut r: std.bytes.Reader) -> u64 {
+    let .Some(v) = r.u32_le() else { return 0u64 }
+    v.to_u64()
+}
+
+fn u64_of(mut r: std.bytes.Reader) -> u64 {
+    let .Some(v) = r.u64_le() else { return 0u64 }
+    v
+}
+
+fn read_func(mut r: std.bytes.Reader) -> Option<Func> {
+    let f = u64_of(mut r)
+    let first_row = u64_of(mut r)
+    let c = Lines {}
+    let nc = u32_of(mut r)
+    if !read_lines(mut r, nc, mut c) { return .None }
+    let blocks: Vec<Block> = []
+    let node_text = Lines {}
+    let nb = u32_of(mut r)
+    let width: f32 = 0.0
+    let height: f32 = 0.0
+    for i in 0u64..nb {
+        let x = u32_of(mut r).to_f32()
+        let y = u32_of(mut r).to_f32()
+        let w = u32_of(mut r).to_f32()
+        let h = u32_of(mut r).to_f32()
+        let row = u64_of(mut r)
+        let n = u32_of(mut r)
+        let line = node_text.lines.len()
+        if !read_lines(mut r, n, mut node_text) { return .None }
+        if x + w > width { width = x + w }
+        if y + h > height { height = y + h }
+        blocks.push(Block { x, y, w, h, first_row: row, line, lines: n })
+    }
+    let edges: Vec<Edge> = []
+    let points: Vec<Pt> = []
+    let ne = u32_of(mut r)
+    for i in 0u64..ne {
+        let .Some(kind) = r.u8() else { return .None }
+        let .Some(n) = r.u8() else { return .None }
+        let first = points.len()
+        let lo_x: f32 = 1.0e9
+        let lo_y: f32 = 1.0e9
+        let hi_x: f32 = 0.0
+        let hi_y: f32 = 0.0
+        for k in 0u64..n.to_u64() {
+            let p = Pt { x: u32_of(mut r).to_f32(), y: u32_of(mut r).to_f32() }
+            if p.x < lo_x { lo_x = p.x }
+            if p.y < lo_y { lo_y = p.y }
+            if p.x > hi_x { hi_x = p.x }
+            if p.y > hi_y { hi_y = p.y }
+            points.push(p)
+        }
+        if hi_x > width { width = hi_x }
+        edges.push(Edge { kind, first, count: n.to_u64(), min_x: lo_x, min_y: lo_y, max_x: hi_x, max_y: hi_y })
+    }
+    .Some(Func { f, first_row, c, blocks, node_text, edges, points, width, height })
+}
+
+fn evict_rows(mut s: State) {
+    if s.keep_all { return }
+    while s.pages.len() > PAGES_KEPT {
+        let oldest: u64 = 0u64
+        for i in 1u64..s.pages.len() {
+            if s.pages[i].used < s.pages[oldest].used { oldest = i }
+        }
+        s.pages.swap(oldest, s.pages.len() - 1u64)
+        let _ = s.pages.pop() catch { _ => Page { index: 0u64, data: Lines {}, used: 0u64 } }
+    }
+}
+
+fn evict_hex(mut s: State) {
+    while s.hex.len() > HEX_KEPT {
+        let oldest: u64 = 0u64
+        for i in 1u64..s.hex.len() {
+            if s.hex[i].used < s.hex[oldest].used { oldest = i }
+        }
+        s.hex.swap(oldest, s.hex.len() - 1u64)
+        let _ = s.hex.pop() catch { _ => HexPage { index: 0u64, bytes: [], used: 0u64 } }
+    }
+}
+
+fn forget(mut list: Vec<u64>, v: u64) {
+    for i in 0u64..list.len() {
+        if list[i] == v {
+            list.swap(i, list.len() - 1u64)
+            let _ = list.pop() catch { _ => 0u64 }
+            return
+        }
+    }
+}
+
+fn apply(mut s: State, kind: u32, a: u64, body: [u8]) {
+    let r = std.bytes.Reader.new(body)
+    s.clock += 1u64
+    if kind == REQ_ROWS {
+        let page = a / PAGE_ROWS
+        forget(mut s.want_rows, page)
+        let data = Lines {}
+        let count: u64 = if a + PAGE_ROWS > TOTAL_ROWS { TOTAL_ROWS - a } else { PAGE_ROWS }
+        if read_lines(mut r, count, mut data) {
+            s.pages.push(Page { index: page, data, used: s.clock })
+            evict_rows(mut s)
+        }
+    } else if kind == REQ_HEX {
+        let page = a / HEX_PAGE
+        forget(mut s.want_hex, page)
+        let bytes: Vec<u8> = Vec.with_capacity<u8>(body.len)
+        for i in 0u64..body.len { bytes.push(body[i]) }
+        s.hex.push(HexPage { index: page, bytes, used: s.clock })
+        evict_hex(mut s)
+    } else if kind == REQ_NAMES {
+        s.want_names = false
+        let from = s.names.len()
+        while !r.is_empty() {
+            let .Some(n) = r.u16_le() else { break }
+            let .Some(raw) = r.take(n.to_u64()) else { break }
+            let name = (try std.text.from_utf8_slice(raw)).ok() ?? "?"
+            s.names_lower.push(lower(name))
+            s.names.push(name)
+        }
+        extend_filter(mut s, from)
+    } else if kind == REQ_FUNC {
+        s.want_func = .None
+        if read_func(mut r) is .Some(f) {
+            s.func = .Some(f)
+            s.c_top = 0u64
+            show_block_of_cursor(mut s)
+        }
+    }
+}
+
+// Take every complete answer out of `inbox`. Returns how many there were.
+pub fn take_answers(mut s: State, mut inbox: Vec<u8>) -> u64 {
+    let at: u64 = 0u64
+    let done: u64 = 0u64
+    while inbox.len() - at >= HEADER_LEN {
+        let len = std.bytes.load_u32_le(inbox.view_of(), at).to_u64()
+        if len > MAX_PAYLOAD {
+            s.disconnected = true
+            break
+        }
+        if inbox.len() - at < HEADER_LEN + len { break }
+        let kind = std.bytes.load_u32_le(inbox.view_of(), at + 4u64)
+        let a = std.bytes.load_u64_le(inbox.view_of(), at + 8u64)
+        apply(mut s, kind, a, inbox.view_of()[at + HEADER_LEN..at + HEADER_LEN + len])
+        at += HEADER_LEN + len
+        done += 1u64
+    }
+    if at > 0u64 {
+        let rest = inbox.len() - at
+        for i in 0u64..rest { inbox[i] = inbox[at + i] }
+        while inbox.len() > rest { let _ = inbox.pop() catch { _ => 0u8 } }
+    }
+    done
+}

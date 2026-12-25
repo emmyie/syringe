@@ -1,0 +1,96 @@
+// The wire format between the window and the project host, over one Unix socket.
+//
+//   request   u32 kind, u32 0, u64 a, u64 b                   (24 bytes)
+//   response  u32 payload length, u32 kind, u64 a             (16 bytes), then the payload
+//
+// All integers are little-endian.
+namespace app
+
+pub const REQ_ROWS: u32 = 1u32 // a: first row, b: rows
+pub const REQ_HEX: u32 = 2u32 // a: first byte offset, b: bytes
+pub const REQ_NAMES: u32 = 3u32 // a: first name, b: names
+pub const REQ_FUNC: u32 = 4u32 // a: function number
+
+pub const REQUEST_LEN: u64 = 24u64
+pub const HEADER_LEN: u64 = 16u64
+pub const MAX_PAYLOAD: u64 = 4194304u64
+
+// The listing: 10,002,900 rows. Function 0 is "main" with 300 basic blocks; the others
+// have 10 blocks. A block is 10 rows. Row r shows the 4 bytes at offset 4r.
+pub const ROWS_PER_BLOCK: u64 = 10u64
+pub const MAIN_BLOCKS: u64 = 300u64
+pub const SMALL_BLOCKS: u64 = 10u64
+pub const FUNC_COUNT: u64 = 100000u64
+pub const MAIN_ROWS: u64 = 3000u64
+pub const SMALL_ROWS: u64 = 100u64
+pub const TOTAL_ROWS: u64 = 10002900u64
+pub const TOTAL_BYTES: u64 = 40011600u64
+pub const BASE_ADDR: u64 = 4198400u64 // 0x401000
+
+pub const ST_PLAIN: u8 = 0u8
+pub const ST_ADDR: u8 = 1u8
+pub const ST_BYTES: u8 = 2u8
+pub const ST_MNEM: u8 = 3u8
+pub const ST_REG: u8 = 4u8
+pub const ST_NUM: u8 = 5u8
+pub const ST_NAME: u8 = 6u8
+pub const ST_COMMENT: u8 = 7u8
+pub const ST_PUNCT: u8 = 8u8
+pub const ST_LOCAL: u8 = 9u8
+pub const ST_LABEL: u8 = 10u8
+pub const ST_KEYWORD: u8 = 11u8
+pub const ST_TYPE: u8 = 12u8
+pub const ST_STRING: u8 = 13u8
+
+pub fn func_of_row(row: u64) -> u64 {
+    if row < MAIN_ROWS { 0u64 } else { 1u64 + (row - MAIN_ROWS) / SMALL_ROWS }
+}
+
+pub fn func_start(f: u64) -> u64 {
+    if f == 0u64 { 0u64 } else { MAIN_ROWS + (f - 1u64) * SMALL_ROWS }
+}
+
+pub fn func_blocks(f: u64) -> u64 {
+    if f == 0u64 { MAIN_BLOCKS } else { SMALL_BLOCKS }
+}
+
+pub fn func_rows(f: u64) -> u64 { func_blocks(f) * ROWS_PER_BLOCK }
+
+pub fn addr_of_row(row: u64) -> u64 { BASE_ADDR + row * 4u64 }
+
+// Lowercase hex, at least `width` digits.
+pub fn push_hex(mut s: str, v: u64, width: u64) {
+    let digits: u64 = 1u64
+    let t = v >> 4u64
+    while t > 0u64 {
+        digits += 1u64
+        t = t >> 4u64
+    }
+    if digits < width { digits = width }
+    let i = digits
+    while i > 0u64 {
+        i -= 1u64
+        let d = ((v >> (i * 4u64)) & 15u64).to_u32()
+        let c: u32 = if d < 10u32 { 48u32 + d } else { 87u32 + d }
+        std.text.push_scalar(mut s, c)
+    }
+}
+
+pub fn hex_str(v: u64, width: u64) -> str {
+    let s = ""
+    push_hex(mut s, v, width)
+    s
+}
+
+pub fn mix(x: u64) -> u64 {
+    let z = x.wrapping_add(0x9E3779B97F4A7C15u64)
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94D049BB133111EBu64)
+    z ^ (z >> 31u64)
+}
+
+// The byte of the synthetic program at `off`. The listing's byte column and the hex pane
+// agree because both come from here.
+pub fn byte_at(off: u64) -> u8 {
+    ((mix(off >> 3u64) >> ((off & 7u64) * 8u64)) & 255u64).to_u8()
+}

@@ -1,0 +1,298 @@
+// The self-driving mode: it makes up pointer, wheel and keyboard events, hands them to
+// the window's own event queue (so they go through the UI package's routing like a
+// person's), and records how long each turn of the loop took.
+namespace app
+
+pub const PH_LOAD: u64 = 0u64
+pub const PH_SCROLL: u64 = 1u64
+pub const PH_JUMP: u64 = 2u64
+pub const PH_SWEEP: u64 = 3u64
+pub const PH_NAMES: u64 = 4u64
+pub const PH_MOUSE: u64 = 5u64
+pub const PH_GRAPH: u64 = 6u64
+pub const PH_SPLIT: u64 = 7u64
+pub const PH_IDLE: u64 = 8u64
+pub const PH_CARET: u64 = 9u64
+pub const PH_DONE: u64 = 10u64
+
+pub fn phase_name(p: u64) -> str {
+    let names: [str; 11] = ["load", "scroll", "jump", "sweep", "names", "mouse", "graph", "split", "idle", "caret", "done"]
+    names[if p > 10u64 { 10u64 } else { p }].clone()
+}
+
+pub fn phase_of(name: str) -> u64 {
+    for p in 0u64..PH_DONE { if phase_name(p) == name { return p } }
+    PH_DONE
+}
+
+fn phase_ms(p: u64, quick: bool) -> u64 {
+    let full: u64 = if p == PH_SWEEP { 20000u64 } else if p == PH_GRAPH { 8000u64 } else if p == PH_IDLE { 10000u64 } else if p == PH_CARET { 6000u64 } else { 6000u64 }
+    let short: u64 = if p == PH_SWEEP { 4000u64 } else if p == PH_GRAPH { 2000u64 } else if p == PH_IDLE { 2500u64 } else if p == PH_CARET { 1500u64 } else { 1200u64 }
+    if quick { short } else { full }
+}
+
+// An event for the window's queue.
+@derive(Copy)
+pub struct Host {
+    pub kind: u32
+    pub mods: u32
+    pub a: i32
+    pub b: i32
+}
+
+fn fx(v: f32) -> i32 { (v * 16.0).to_i64().to_i32() }
+
+pub fn move_to(x: f32, y: f32) -> Host { Host { kind: ui.engine.EV_MOVE, mods: 0u32, a: fx(x), b: fx(y) } }
+pub fn press(x: f32, y: f32) -> Host { Host { kind: ui.engine.EV_DOWN, mods: 0u32, a: fx(x), b: fx(y) } }
+pub fn release(x: f32, y: f32) -> Host { Host { kind: ui.engine.EV_UP, mods: 0u32, a: fx(x), b: fx(y) } }
+// dy > 0 scrolls down.
+pub fn wheel(dy: f32) -> Host { Host { kind: ui.engine.EV_SCROLL, mods: 0u32, a: 0i32, b: fx(0.0 - dy) } }
+pub fn typed(c: u32) -> Host { Host { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0i32, b: c.to_u64().to_i64().to_i32() } }
+// dx > 0 scrolls right.
+pub fn wheel_across(dx: f32) -> Host { Host { kind: ui.engine.EV_SCROLL, mods: 0u32, a: fx(0.0 - dx), b: 0i32 } }
+pub fn right_press(x: f32, y: f32) -> Host { Host { kind: ui.engine.EV_DOWN, mods: 1u32 << ui.engine.BUTTON_SHIFT, a: fx(x), b: fx(y) } }
+pub fn right_release(x: f32, y: f32) -> Host { Host { kind: ui.engine.EV_UP, mods: 1u32 << ui.engine.BUTTON_SHIFT, a: fx(x), b: fx(y) } }
+pub fn key_down(code: i32, mods: u32) -> Host { Host { kind: ui.engine.EV_KEY, mods, a: code, b: code } }
+
+// Screen places of the panes, from the same geometry the drawing uses.
+@derive(Copy)
+pub struct Places {
+    pub names_x: f32
+    pub names_y: f32
+    pub list_x: f32
+    pub list_y: f32
+    pub list_w: f32
+    pub list_h: f32
+    pub c_x: f32
+    pub cfg_x: f32
+    pub cfg_y: f32
+    pub cfg_w: f32
+    pub cfg_h: f32
+    pub split_c_x: f32
+    pub split_bottom_y: f32
+}
+
+pub fn places(s: State) -> Places {
+    let g = geo(s, s.vw, s.vh)
+    let list_x = g.names_w + SPLIT
+    let body_y = TOOLBAR_H
+    let bottom_y = body_y + g.top_h + SPLIT
+    Places {
+        names_x: 40.0
+        names_y: body_y + HEAD_H
+        list_x
+        list_y: body_y + HEAD_H
+        list_w: g.list_w
+        list_h: g.top_h - HEAD_H
+        c_x: list_x + g.list_w + SPLIT
+        cfg_x: list_x + g.hex_w + SPLIT
+        cfg_y: bottom_y + HEAD_H
+        cfg_w: g.cfg_w
+        cfg_h: g.bottom_h - HEAD_H
+        split_c_x: list_x + g.list_w + SPLIT / 2.0
+        split_bottom_y: body_y + g.top_h + SPLIT / 2.0
+    }
+}
+
+pub struct Bench {
+    pub on: bool = false
+    pub quick: bool = false
+    pub only: u64 = 10u64 // PH_DONE: run every phase
+    pub phase: u64 = 0u64
+    pub step: u64 = 0u64
+    pub until_ns: u64 = 0u64
+    pub rng: u64 = 1u64
+    pub idle_over: bool = false
+    pub records: std.bytes.Bytes
+}
+
+fn random(mut b: Bench, below: u64) -> u64 {
+    b.rng = mix(b.rng)
+    b.rng % below
+}
+
+fn name_text(c: u64) -> Vec<u32> {
+    let words: [str; 4] = ["parse_h", "解析文件", "init_bu", "main"]
+    let word = words[c % 4u64].clone()
+    let out: Vec<u32> = []
+    for ch in word.chars() { out.push(ch.to_u64().to_u32()) }
+    out
+}
+
+// The events of step `k` of the running phase.
+pub fn script(mut s: State) -> Vec<Host> {
+    let out: Vec<Host> = []
+    let p = places(s)
+    let k = s.bench.step
+    s.bench.step += 1u64
+    let phase = s.bench.phase
+    if phase == PH_SCROLL {
+        if k == 0u64 { out.push(move_to(p.list_x + 100.0, p.list_y + 100.0)) }
+        // Three rows at a time, now and then a long flick, turning back half way.
+        let down: f32 = if (k / 400u64) % 2u64 == 0u64 { 1.0 } else { -1.0 }
+        out.push(wheel(down * (if k % 97u64 == 96u64 { 4000.0 } else { 54.0 })))
+    } else if phase == PH_JUMP {
+        // A press on the scroll bar lands anywhere in ten million rows.
+        let x = p.list_x + p.list_w - 4.0
+        let y = p.list_y + random(mut s.bench, p.list_h.to_u64()).to_f32()
+        let part = k % 8u64
+        if part == 0u64 {
+            out.push(move_to(x, y))
+            out.push(press(x, y))
+        } else if part == 1u64 {
+            out.push(release(x, y))
+        } else {
+            out.push(move_to(p.list_x + 100.0, p.list_y + 100.0))
+            out.push(wheel(18.0))
+        }
+    } else if phase == PH_SWEEP {
+        // Fifty rows a step: a new page every few frames, for the memory curve.
+        if k == 0u64 { out.push(move_to(p.list_x + 100.0, p.list_y + 100.0)) }
+        out.push(wheel(900.0))
+    } else if phase == PH_NAMES {
+        let word = name_text(k / 24u64)
+        let part = k % 24u64
+        if k == 0u64 { out.push(key_down(102i32, 1u32)) } // Ctrl+F
+        if part >= 1u64 && part <= word.len() {
+            out.push(typed(word[part - 1u64]))
+        } else if part > 12u64 && part < 13u64 + word.len() {
+            out.push(key_down(127i32, 0u32)) // Backspace
+        } else {
+            out.push(move_to(p.names_x, p.names_y + 80.0))
+            out.push(wheel(if k % 48u64 < 24u64 { 36.0 } else { -36.0 }))
+        }
+    } else if phase == PH_MOUSE {
+        let x = (if (k / 30u64) % 2u64 == 0u64 { p.list_x } else { p.c_x }) + 40.0 + random(mut s.bench, 300u64).to_f32()
+        let y = p.list_y + random(mut s.bench, p.list_h.to_u64()).to_f32()
+        let part = k % 6u64
+        let round = k % 48u64
+        if round == 40u64 {
+            // Right click: the menu opens over the window.
+            out.push(move_to(x, y))
+            out.push(right_press(x, y))
+            out.push(right_release(x, y))
+        } else if round == 44u64 {
+            out.push(key_down(27i32, 0u32)) // and Escape closes it
+        } else if round > 40u64 {
+            out.push(move_to(x + 20.0, y + 20.0))
+        } else {
+            out.push(move_to(x, y))
+            if part == 2u64 { out.push(wheel_across(if (k / 90u64) % 2u64 == 0u64 { 24.0 } else { -24.0 })) }
+            if part == 4u64 {
+                out.push(press(x, y))
+                out.push(release(x, y))
+            }
+        }
+    } else if phase == PH_GRAPH {
+        let cx = p.cfg_x + p.cfg_w / 2.0
+        let cy = p.cfg_y + p.cfg_h / 2.0
+        let part = k % 120u64
+        if k == 0u64 {
+            // The 300-block graph is main's: go there first.
+            out.push(key_down(63273i32, 0u32)) // Home
+        } else if k == 2u64 {
+            out.push(key_down(102i32, 0u32)) // f: fit all of it
+        } else if part < 40u64 {
+            out.push(move_to(cx + (part.to_f32() - 20.0) * 4.0, cy))
+            out.push(wheel(if (k / 120u64) % 2u64 == 0u64 { -30.0 } else { 30.0 }))
+        } else if part == 40u64 {
+            out.push(move_to(cx, cy))
+            out.push(press(cx, cy))
+        } else if part < 100u64 {
+            let t = (part - 40u64).to_f32()
+            out.push(move_to(cx + t * 3.0, cy - t * 2.0 + (if part > 70u64 { (t - 30.0) * 5.0 } else { 0.0 })))
+        } else if part == 100u64 {
+            out.push(release(cx + 180.0, cy + 30.0))
+        } else if part % 4u64 == 0u64 {
+            // A click in place picks a block and moves the listing.
+            let x = p.cfg_x + 40.0 + random(mut s.bench, (p.cfg_w - 80.0).to_u64()).to_f32()
+            let y = p.cfg_y + 20.0 + random(mut s.bench, (p.cfg_h - 40.0).to_u64()).to_f32()
+            out.push(move_to(x, y))
+            out.push(press(x, y))
+            out.push(release(x, y))
+        } else {
+            out.push(move_to(cx, cy))
+            out.push(wheel(-12.0))
+        }
+    } else if phase == PH_SPLIT {
+        // Drag the splitter between listing and C text, then the one above the hex pane.
+        let across = (k / 60u64) % 2u64 == 1u64
+        let part = k % 60u64
+        let off: f32 = if part < 30u64 { part.to_f32() * 6.0 } else { (60u64 - part).to_f32() * 6.0 }
+        let x = if across { p.list_x + 200.0 } else { p.split_c_x }
+        let y = if across { p.split_bottom_y } else { p.list_y + 100.0 }
+        if part == 0u64 {
+            out.push(move_to(x, y))
+            out.push(press(x, y))
+        } else if part == 59u64 {
+            out.push(release(x, y))
+        } else {
+            // The splitter has moved: aim at where the pointer would be by now.
+            let base_x = p.split_c_x
+            let base_y = p.split_bottom_y
+            let prev: f32 = if part <= 30u64 { (part - 1u64).to_f32() * 6.0 } else { (61u64 - part).to_f32() * 6.0 }
+            if across {
+                out.push(move_to(x, base_y - prev + off))
+            } else {
+                out.push(move_to(base_x + prev - off, y))
+            }
+        }
+    }
+    out
+}
+
+// frame PHASE microseconds input|data pages-outstanding start-ns on-cpu-us waiting-for-cpu-us
+pub fn record_frame(mut b: Bench, start_ns: u64, us: u64, posted: bool, waiting: u64, cpu_us: u64, queue_us: u64) {
+    if !b.on || b.phase == PH_LOAD || b.phase >= PH_IDLE { return }
+    b.records.push_str("frame ")
+    b.records.push_str(phase_name(b.phase))
+    b.records.push_str(" ")
+    b.records.push_u64(us)
+    b.records.push_str(if posted { " input " } else { " data " })
+    b.records.push_u64(waiting)
+    b.records.push_str(" ")
+    b.records.push_u64(start_ns)
+    b.records.push_str(" ")
+    b.records.push_u64(cpu_us)
+    b.records.push_str(" ")
+    b.records.push_u64(queue_us)
+    b.records.push_str("\n")
+}
+
+pub fn record(mut b: Bench, key: str, a: u64, c: u64) {
+    b.records.push_str(key)
+    b.records.push_str(" ")
+    b.records.push_str(phase_name(b.phase))
+    b.records.push_str(" ")
+    b.records.push_u64(a)
+    b.records.push_str(" ")
+    b.records.push_u64(c)
+    b.records.push_str("\n")
+}
+
+fn next_phase(b: Bench) -> u64 {
+    if b.only != PH_DONE {
+        if b.phase == PH_LOAD { b.only } else { PH_DONE }
+    } else {
+        b.phase + 1u64
+    }
+}
+
+// Move on when the running phase has had its time. Returns true on a new phase.
+pub fn advance(mut b: Bench, now_ns: u64, loaded: bool) -> bool {
+    let over = if b.phase == PH_LOAD {
+        loaded
+    } else if b.phase >= PH_IDLE {
+        b.idle_over
+    } else {
+        now_ns >= b.until_ns
+    }
+    if !over || b.phase == PH_DONE { return false }
+    b.phase = next_phase(b)
+    b.step = 0u64
+    b.idle_over = false
+    b.until_ns = now_ns + phase_ms(b.phase, b.quick) * 1000000u64
+    true
+}
+
+pub fn idle_ms(b: Bench) -> u64 { phase_ms(b.phase, b.quick) }

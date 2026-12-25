@@ -1,7 +1,8 @@
 # Our patched copy of Blood's UI package
 
 The `pkg/ui` in Blood 0.0.23 does not pass right or middle clicks to an app on Linux, and drops
-horizontal scrolling. This folder makes a copy of the released package with three small patches.
+horizontal scrolling, and draws Chinese and Japanese as boxes. This folder makes a copy of the
+released package with four small patches.
 Blood is MIT licensed, Copyright (c) 2026 Anomaly; see `patches/BLOOD-LICENSE`. The copy keeps the
 licence files.
 
@@ -21,7 +22,7 @@ The copy must be inside the app's workspace. As a downloaded dependency it fails
 headers from outside the package (our wgpu-native), and
 [issue 229](https://github.com/anomalyco/blood/issues/229) breaks the Linux build of `ui` there.
 
-Not copied: the nested packages `ui.app`, `ui.desktop`, `ui.terminal`, `ui.web`, `ui.android`,
+Not copied: the nested packages `ui.desktop`, `ui.terminal`, `ui.web`, `ui.android`,
 `ui.inbox` and `ui.examples`. To use one, take it out of `UNUSED` in `make-ui.sh`.
 
 ## Patches
@@ -31,6 +32,7 @@ Not copied: the nested packages `ui.app`, `ui.desktop`, `ui.terminal`, `ui.web`,
 | 0001 | right and middle click, Wayland and X11 | Blood commit `5e1ab940` | 57 |
 | 0002 | horizontal scroll, Wayland | ours | 9 |
 | 0003 | horizontal scroll, X11 (needs 0001) | ours | 7 |
+| 0004 | Chinese, Japanese and Korean text, through a second fallback font | ours | see the patch |
 
 They also change Blood's tests where the old behaviour was pinned.
 

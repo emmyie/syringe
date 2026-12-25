@@ -1,0 +1,505 @@
+// The synthetic program behind the host: 100,000 functions made up on demand from their
+// numbers, so that the listing, the C text and the graph of a function all agree.
+namespace app
+
+const REGS: [str; 8] = ["rax", "rcx", "rdx", "rbx", "rsi", "rdi", "r8", "r9"]
+const LOCALS: [str; 6] = ["local_8", "local_10", "local_18", "local_20", "local_28", "local_30"]
+const VERBS: [str; 12] = ["parse", "read", "write", "init", "free", "hash", "copy", "find", "check", "decode", "emit", "walk"]
+const NOUNS: [str; 12] = ["header", "buffer", "section", "symbol", "table", "string", "block", "type", "entry", "reloc", "name", "tree"]
+const CJK: [str; 6] = ["解析ヘッダー", "初期化バッファ", "解析文件头", "读取配置", "暗号を復号", "校验签名"]
+
+pub fn name_of(f: u64) -> str {
+    if f == 0u64 { return "main" }
+    let h = mix(f)
+    let s = ""
+    if f % 37u64 == 5u64 {
+        s.push(CJK[(h % 6u64)])
+    } else {
+        s.push(VERBS[(h % 12u64)])
+        s.push("_")
+        s.push(NOUNS[((h >> 8u64) % 12u64)])
+    }
+    s.push("_")
+    push_hex(mut s, f, 1u64)
+    s
+}
+
+// ---- lines ---------------------------------------------------------------------------
+
+// Builds one line of coloured words, then appends it to a payload as
+//   u16 text length, text, u8 words, words × (u16 start, u8 length, u8 style)
+pub struct LineOut {
+    pub out: std.bytes.Bytes
+    text: str
+    toks: std.bytes.Bytes
+    ntok: u64
+    cells: u64
+}
+
+pub fn LineOut.new() -> LineOut {
+    LineOut { out: std.bytes.Bytes.new(), text: "", toks: std.bytes.Bytes.new(), ntok: 0u64, cells: 0u64 }
+}
+
+pub fn LineOut.word(mut l: LineOut, style: u8, w: str) {
+    if l.ntok >= 255u64 || w.len() > 255u64 { return }
+    l.toks.push_u16_le(l.text.len().to_u16())
+    l.toks.push_byte(w.len().to_u8())
+    l.toks.push_byte(style)
+    l.ntok += 1u64
+    l.text.push(w)
+    for c in w.chars() {
+        l.cells += if c >= 0x2E80u32 { 2u64 } else { 1u64 }
+    }
+}
+
+pub fn LineOut.space(mut l: LineOut) {
+    l.text.push(" ")
+    l.cells += 1u64
+}
+
+pub fn LineOut.pad_to(mut l: LineOut, col: u64) {
+    while l.cells < col { l.space() }
+}
+
+pub fn LineOut.end(mut l: LineOut) {
+    l.out.push_u16_le(l.text.len().to_u16())
+    l.out.push_str(l.text)
+    l.out.push_byte(l.ntok.to_u8())
+    l.out.push_bytes(l.toks.view_of())
+    l.text = ""
+    l.toks.clear()
+    l.ntok = 0u64
+    l.cells = 0u64
+}
+
+// ---- the instructions ----------------------------------------------------------------
+
+@derive(Copy)
+struct Op {
+    kind: u64 // 0..7, see asm_op and c_op
+    a: u64 // register
+    b: u64 // register
+    imm: u64
+    local: u64
+    callee: u64
+}
+
+fn op_at(f: u64, row: u64) -> Op {
+    let h = mix(f * 1000003u64 + row)
+    Op {
+        kind: h % 8u64
+        a: (h >> 8u64) % 8u64
+        b: (h >> 16u64) % 8u64
+        imm: (h >> 24u64) % 4096u64
+        local: (h >> 40u64) % 6u64
+        callee: (h >> 32u64) % FUNC_COUNT
+    }
+}
+
+// Every other block ends in a conditional jump. One in six of those jumps goes back.
+pub fn has_branch(f: u64, b: u64) -> bool {
+    b % 2u64 == 0u64 && b + 1u64 < func_blocks(f)
+}
+
+pub fn branch_target(f: u64, b: u64) -> u64 {
+    let n = func_blocks(f)
+    let h = mix(f * 7919u64 + b)
+    if b > 6u64 && h % 6u64 == 0u64 { return b - 2u64 - (h >> 8u64) % 5u64 }
+    let t = b + 2u64 + (h >> 8u64) % 8u64
+    if t > n - 1u64 { n - 1u64 } else { t }
+}
+
+fn loc_name(f: u64, block: u64) -> str {
+    let s = "loc_"
+    push_hex(mut s, addr_of_row(func_start(f) + block * ROWS_PER_BLOCK), 6u64)
+    s
+}
+
+fn imm_str(v: u64) -> str {
+    if v < 10u64 { return "$v" }
+    let s = "0x"
+    push_hex(mut s, v, 1u64)
+    s
+}
+
+enum RowKind {
+    Header
+    Label
+    Code
+}
+
+fn row_kind(local_row: u64) -> RowKind {
+    if local_row == 0u64 { return .Header }
+    if local_row == 1u64 || local_row % ROWS_PER_BLOCK == 0u64 { return .Label }
+    .Code
+}
+
+// Mnemonic and operands of one code row, padded so that operands start 8 cells after `col`.
+fn asm_code(mut l: LineOut, f: u64, local_row: u64, col: u64) {
+    let block = local_row / ROWS_PER_BLOCK
+    let i = local_row % ROWS_PER_BLOCK
+    let op = op_at(f, local_row)
+    let last = local_row + 1u64 == func_rows(f)
+    if last {
+        l.word(ST_MNEM, "retn")
+        return
+    }
+    if i == 9u64 && has_branch(f, block) {
+        l.word(ST_MNEM, if op.a % 2u64 == 0u64 { "jz" } else { "jnz" })
+        l.pad_to(col + 8u64)
+        l.word(ST_LABEL, loc_name(f, branch_target(f, block)))
+        return
+    }
+    if i == 8u64 && has_branch(f, block) {
+        l.word(ST_MNEM, "cmp")
+        l.pad_to(col + 8u64)
+        l.word(ST_REG, REGS[op.a])
+        l.word(ST_PUNCT, ",")
+        l.space()
+        l.word(ST_NUM, imm_str(op.imm))
+        return
+    }
+    let mnem: str = match op.kind {
+        0u64 => "mov"
+        1u64 => "mov"
+        2u64 => "mov"
+        3u64 => "add"
+        4u64 => "call"
+        5u64 => "xor"
+        6u64 => "lea"
+        _ => "shl"
+    }
+    l.word(ST_MNEM, mnem)
+    l.pad_to(col + 8u64)
+    if op.kind == 4u64 {
+        l.word(ST_NAME, name_of(op.callee))
+        return
+    }
+    if op.kind == 2u64 {
+        l.word(ST_PUNCT, "[")
+        l.word(ST_REG, "rbp")
+        l.word(ST_PUNCT, "+")
+        l.word(ST_LOCAL, LOCALS[op.local])
+        l.word(ST_PUNCT, "]")
+        l.word(ST_PUNCT, ",")
+        l.space()
+        l.word(ST_REG, REGS[op.a])
+        return
+    }
+    l.word(ST_REG, REGS[op.a])
+    l.word(ST_PUNCT, ",")
+    l.space()
+    if op.kind == 0u64 || op.kind == 7u64 {
+        l.word(ST_NUM, imm_str(if op.kind == 7u64 { op.imm % 16u64 } else { op.imm }))
+    } else if op.kind == 1u64 {
+        l.word(ST_PUNCT, "[")
+        l.word(ST_REG, "rbp")
+        l.word(ST_PUNCT, "+")
+        l.word(ST_LOCAL, LOCALS[op.local])
+        l.word(ST_PUNCT, "]")
+    } else if op.kind == 3u64 {
+        l.word(ST_REG, REGS[op.b])
+    } else if op.kind == 5u64 {
+        l.word(ST_REG, REGS[op.a])
+    } else {
+        let s = "aStr_"
+        push_hex(mut s, op.imm, 1u64)
+        l.word(ST_STRING, s)
+    }
+}
+
+// One row of the disassembly listing.
+pub fn asm_row(mut l: LineOut, row: u64) {
+    let f = func_of_row(row)
+    let local_row = row - func_start(f)
+    l.word(ST_ADDR, hex_str(addr_of_row(row), 8u64))
+    match row_kind(local_row) {
+        .Header => {
+            l.pad_to(24u64)
+            l.word(ST_COMMENT, "; =============== S U B R O U T I N E ===============")
+        }
+        .Label => {
+            l.pad_to(24u64)
+            if local_row == 1u64 {
+                l.word(ST_NAME, name_of(f))
+            } else {
+                l.word(ST_LABEL, loc_name(f, local_row / ROWS_PER_BLOCK))
+            }
+            l.word(ST_PUNCT, ":")
+        }
+        .Code => {
+            l.pad_to(10u64)
+            let bytes = ""
+            for k in 0u64..4u64 {
+                if k > 0u64 { bytes.push(" ") }
+                push_hex(mut bytes, byte_at(row * 4u64 + k).to_u64(), 2u64)
+            }
+            l.word(ST_BYTES, bytes)
+            l.pad_to(24u64)
+            asm_code(mut l, f, local_row, 24u64)
+            let h = mix(row)
+            if h % 9u64 == 0u64 {
+                l.pad_to(56u64)
+                l.word(ST_COMMENT, if h % 2u64 == 0u64 { "; 长度检查" } else { "; spill to the stack" })
+            }
+        }
+    }
+    l.end()
+}
+
+fn c_var(mut l: LineOut, reg: u64) {
+    let s = "v"
+    std.text.push_u64(mut s, reg + 1u64)
+    l.word(ST_REG, s)
+}
+
+// The C statement for one code row. Rows without one of their own (cmp) return false.
+fn c_stmt(mut l: LineOut, f: u64, local_row: u64) -> bool {
+    let block = local_row / ROWS_PER_BLOCK
+    let i = local_row % ROWS_PER_BLOCK
+    let op = op_at(f, local_row)
+    if i == 8u64 && has_branch(f, block) { return false }
+    l.pad_to(4u64)
+    if local_row + 1u64 == func_rows(f) {
+        l.word(ST_KEYWORD, "return")
+        l.space()
+        c_var(mut l, 0u64)
+        l.word(ST_PUNCT, ";")
+        return true
+    }
+    if i == 9u64 && has_branch(f, block) {
+        let cmp = op_at(f, local_row - 1u64)
+        l.word(ST_KEYWORD, "if")
+        l.space()
+        l.word(ST_PUNCT, "(")
+        c_var(mut l, cmp.a)
+        l.space()
+        l.word(ST_PUNCT, if op.a % 2u64 == 0u64 { "==" } else { "!=" })
+        l.space()
+        l.word(ST_NUM, imm_str(cmp.imm))
+        l.word(ST_PUNCT, ")")
+        l.space()
+        l.word(ST_KEYWORD, "goto")
+        l.space()
+        l.word(ST_LABEL, loc_name(f, branch_target(f, block)))
+        l.word(ST_PUNCT, ";")
+        return true
+    }
+    if op.kind == 2u64 {
+        l.word(ST_LOCAL, LOCALS[op.local])
+        l.space()
+        l.word(ST_PUNCT, "=")
+        l.space()
+        c_var(mut l, op.a)
+        l.word(ST_PUNCT, ";")
+        return true
+    }
+    c_var(mut l, op.a)
+    l.space()
+    l.word(ST_PUNCT, if op.kind == 3u64 { "+=" } else if op.kind == 7u64 { "<<=" } else { "=" })
+    l.space()
+    if op.kind == 0u64 {
+        l.word(ST_NUM, imm_str(op.imm))
+    } else if op.kind == 7u64 {
+        l.word(ST_NUM, imm_str(op.imm % 16u64))
+    } else if op.kind == 1u64 {
+        l.word(ST_LOCAL, LOCALS[op.local])
+    } else if op.kind == 3u64 {
+        c_var(mut l, op.b)
+    } else if op.kind == 5u64 {
+        l.word(ST_NUM, "0")
+    } else if op.kind == 4u64 {
+        l.word(ST_NAME, name_of(op.callee))
+        l.word(ST_PUNCT, "(")
+        c_var(mut l, op.a)
+        l.word(ST_PUNCT, ",")
+        l.space()
+        c_var(mut l, op.b)
+        l.word(ST_PUNCT, ")")
+    } else {
+        let s = "aStr_"
+        push_hex(mut s, op.imm, 1u64)
+        l.word(ST_STRING, s)
+    }
+    l.word(ST_PUNCT, ";")
+    true
+}
+
+// The C text of function `f`. Returns the number of lines.
+fn c_text(mut l: LineOut, f: u64) -> u64 {
+    l.word(ST_TYPE, "int64_t")
+    l.space()
+    l.word(ST_NAME, name_of(f))
+    l.word(ST_PUNCT, "(")
+    l.word(ST_TYPE, "void")
+    l.word(ST_PUNCT, ")")
+    l.end()
+    l.word(ST_PUNCT, "{")
+    l.end()
+    l.pad_to(4u64)
+    l.word(ST_TYPE, "int64_t")
+    for r in 0u64..8u64 {
+        l.space()
+        c_var(mut l, r)
+        l.word(ST_PUNCT, if r == 7u64 { ";" } else { "," })
+    }
+    l.end()
+    for k in 0u64..6u64 {
+        l.pad_to(4u64)
+        l.word(ST_TYPE, "int64_t")
+        l.space()
+        l.word(ST_LOCAL, LOCALS[k])
+        l.word(ST_PUNCT, ";")
+        l.end()
+    }
+    let lines: u64 = 9u64
+    for r in 2u64..func_rows(f) {
+        if r % ROWS_PER_BLOCK == 0u64 {
+            l.word(ST_LABEL, loc_name(f, r / ROWS_PER_BLOCK))
+            l.word(ST_PUNCT, ":")
+            l.end()
+            lines += 1u64
+        } else if c_stmt(mut l, f, r) {
+            l.end()
+            lines += 1u64
+        }
+    }
+    l.word(ST_PUNCT, "}")
+    l.end()
+    lines + 1u64
+}
+
+// ---- the graph -----------------------------------------------------------------------
+
+const NODE_W: u64 = 230u64
+const NODE_LINES: u64 = 6u64
+const LINE_H: u64 = 13u64
+const COL_W: u64 = 260u64
+const GAP_Y: u64 = 56u64
+
+struct Node {
+    x: u64
+    y: u64
+    h: u64
+    layer: u64
+}
+
+// Layers hold 1,2,3,4,5,4,3,2 blocks, repeating. Coordinates start at the left edge of a
+// five-wide layer; the side lanes for long edges lie to the right of it.
+fn layout(f: u64) -> (Vec<Node>, Vec<u64>) {
+    let widths: [u64; 8] = [1u64, 2u64, 3u64, 4u64, 5u64, 4u64, 3u64, 2u64]
+    let n = func_blocks(f)
+    let nodes: Vec<Node> = []
+    let layer_bottom: Vec<u64> = []
+    let b: u64 = 0u64
+    let layer: u64 = 0u64
+    let y: u64 = 20u64
+    while b < n {
+        let w = widths[layer % 8u64]
+        let h: u64 = 12u64 + NODE_LINES * LINE_H
+        for col in 0u64..w {
+            if b >= n { break }
+            let x = (5u64 - w) * COL_W / 2u64 + col * COL_W
+            nodes.push(Node { x, y, h, layer })
+            b += 1u64
+        }
+        layer_bottom.push(y + h)
+        y += h + GAP_Y
+        layer += 1u64
+    }
+    (nodes, layer_bottom)
+}
+
+fn push_point(mut out: std.bytes.Bytes, x: u64, y: u64) {
+    out.push_u32_le(x.to_u32())
+    out.push_u32_le(y.to_u32())
+}
+
+// kind: 0 falls through, 1 jump taken forward, 2 jump back
+fn push_edge(mut out: std.bytes.Bytes, nodes: Vec<Node>, layer_bottom: Vec<u64>, from: u64, to: u64, kind: u64, lane: u64) {
+    let a = nodes[from]
+    let b = nodes[to]
+    let ax = a.x + NODE_W / 2u64 + (if kind == 0u64 { 0u64 } else { 24u64 })
+    let ay = a.y + a.h
+    let bx = b.x + NODE_W / 2u64 + (if kind == 0u64 { 0u64 } else { 24u64 })
+    let by = b.y
+    let gap_a = layer_bottom[a.layer] + 10u64 + lane % 7u64 * 5u64
+    out.push_byte(kind.to_u8())
+    if b.layer == a.layer + 1u64 {
+        out.push_byte(4u8)
+        push_point(mut out, ax, ay)
+        push_point(mut out, ax, gap_a)
+        push_point(mut out, bx, gap_a)
+        push_point(mut out, bx, by)
+        return
+    }
+    let side = 5u64 * COL_W + 20u64 + lane % 16u64 * 9u64
+    let gap_b = by - 10u64 - lane % 7u64 * 5u64
+    out.push_byte(6u8)
+    push_point(mut out, ax, ay)
+    push_point(mut out, ax, gap_a)
+    push_point(mut out, side, gap_a)
+    push_point(mut out, side, gap_b)
+    push_point(mut out, bx, gap_b)
+    push_point(mut out, bx, by)
+}
+
+fn graph(mut l: LineOut, f: u64) {
+    let (nodes, layer_bottom) = layout(f)
+    let n = nodes.len()
+    l.out.push_u32_le(n.to_u32())
+    for b in 0u64..n {
+        let node = nodes[b]
+        let first = func_start(f) + b * ROWS_PER_BLOCK
+        l.out.push_u32_le(node.x.to_u32())
+        l.out.push_u32_le(node.y.to_u32())
+        l.out.push_u32_le(NODE_W.to_u32())
+        l.out.push_u32_le(node.h.to_u32())
+        l.out.push_u64_le(first)
+        l.out.push_u32_le(NODE_LINES.to_u32())
+        // The label, then the block's last instructions: the part that says where it goes.
+        if b == 0u64 {
+            l.word(ST_NAME, name_of(f))
+        } else {
+            l.word(ST_LABEL, loc_name(f, b))
+        }
+        l.end()
+        let lo = b * ROWS_PER_BLOCK
+        for k in 0u64..NODE_LINES - 1u64 {
+            let r = lo + 5u64 + k
+            asm_code(mut l, f, r, 0u64)
+            l.end()
+        }
+    }
+    let edges: u64 = 0u64
+    for b in 0u64..n {
+        if b + 1u64 < n { edges += 1u64 }
+        if has_branch(f, b) { edges += 1u64 }
+    }
+    l.out.push_u32_le(edges.to_u32())
+    let lane: u64 = 0u64
+    for b in 0u64..n {
+        if b + 1u64 < n { push_edge(mut l.out, nodes, layer_bottom, b, b + 1u64, 0u64, lane) }
+        if has_branch(f, b) {
+            let t = branch_target(f, b)
+            push_edge(mut l.out, nodes, layer_bottom, b, t, if t > b { 1u64 } else { 2u64 }, lane)
+            lane += 1u64
+        }
+    }
+}
+
+// u64 function, u64 first row, u32 C lines, the lines, u32 blocks, the blocks,
+// u32 edges, the edges.
+pub fn func_payload(f: u64) -> std.bytes.Bytes {
+    let l = LineOut.new()
+    l.out.push_u64_le(f)
+    l.out.push_u64_le(func_start(f))
+    let count_at = l.out.len()
+    l.out.push_u32_le(0u32)
+    let lines = c_text(mut l, f)
+    l.out.put_u32_le(count_at, lines.to_u32())
+    graph(mut l, f)
+    let done = std.bytes.Bytes.new()
+    done.push_bytes(l.out.view_of())
+    done
+}

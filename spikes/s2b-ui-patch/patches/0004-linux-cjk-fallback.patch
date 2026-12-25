@@ -1,0 +1,214 @@
+Linux text: a second fallback font for Chinese, Japanese and Korean, chosen by Fontconfig.
+Without it those characters draw as boxes.
+
+--- a/pkg/ui/linux/text_linux.c
++++ b/pkg/ui/linux/text_linux.c
+@@ -42,8 +42,10 @@
+ #define GLYPH_MAX_PX        (UI_ATLAS_DIM - 3u)
+ // Above 128 px, keep one raster per glyph instead of four subpixel bins (matches metal_mac.m).
+ #define GLYPH_SINGLE_BIN_PX 128u
+-// The fallback face takes the slot after the last registrable one.
+-#define FALLBACK_SLOT UI_FACE_SLOTS
++// The two fallback faces take the slots after the last registrable one: a Latin/symbol face
++// first, then a face that covers Chinese, Japanese and Korean.
++#define FALLBACK_SLOT     UI_FACE_SLOTS
++#define CJK_FALLBACK_SLOT (UI_FACE_SLOTS + 1u)
+ 
+ // Where a face slot's glyphs come from: a font file and the face inside it.
+ typedef struct {
+@@ -77,7 +79,7 @@
+     uint32_t gid;
+     uint32_t cluster;
+     float    adv, dx, dy;
+-    bool     fb;
++    uint8_t  fb; // 0 the run's face, 1 the fallback face, 2 the CJK fallback face
+ } Shaped;
+ 
+ // One cached shaped run: keyed by (font_key, fb_key, byte_len, bytes[0..byte_len]).
+@@ -107,6 +109,7 @@
+     float        scale;
+     FaceFile     faces[UI_FACE_SLOTS];
+     FaceFile     fallback;
++    FaceFile     cjk;
+     SizedFont    fonts[FONT_CACHE];
+     uint64_t     clock;
+     GlyphEntry   glyphs[GLYPH_CAP];
+@@ -169,6 +172,36 @@
+     return ok;
+ }
+ 
++// The face Fontconfig picks for a monospace font in language 'lang', only when it really has the
++// character 'probe': Fontconfig always answers something.
++static bool fc_find_lang(const char *lang, FcChar32 probe, FaceFile *out) {
++    FcPattern *pat = FcPatternCreate();
++    if (!pat) return false;
++    FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)"monospace");
++    FcPatternAddString(pat, FC_LANG, (const FcChar8 *)lang);
++    FcConfigSubstitute(NULL, pat, FcMatchPattern);
++    FcDefaultSubstitute(pat);
++    FcResult res = FcResultNoMatch;
++    FcPattern *m = FcFontMatch(NULL, pat, &res);
++    bool ok = false;
++    if (m) {
++        FcChar8 *file = NULL;
++        FcCharSet *set = NULL;
++        int index = 0;
++        if (FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && file &&
++            FcPatternGetCharSet(m, FC_CHARSET, 0, &set) == FcResultMatch && set && FcCharSetHasChar(set, probe)) {
++            if (FcPatternGetInteger(m, FC_INDEX, 0, &index) != FcResultMatch) index = 0;
++            snprintf(out->path, sizeof(out->path), "%s", (const char *)file);
++            out->index = index;
++            out->set = true;
++            ok = true;
++        }
++        FcPatternDestroy(m);
++    }
++    FcPatternDestroy(pat);
++    return ok;
++}
++
+ static void forget_glyphs(UiText *t) {
+     memset(t->glyphs, 0, sizeof(t->glyphs));
+     memset(t->atlas, 0, (size_t)UI_ATLAS_DIM * UI_ATLAS_DIM);
+@@ -208,6 +241,8 @@
+         !fc_find(FC_FAMILY, "Noto Sans", FC_WEIGHT_REGULAR, true, &t->fallback)) {
+         t->fallback = t->faces[0];
+     }
++    // Without a CJK font on the system, those characters stay boxes, as before.
++    if (!fc_find_lang("ja", 0x6F22u, &t->cjk)) fc_find_lang("zh-cn", 0x6F22u, &t->cjk);
+     if (!t->faces[0].set) {
+         fprintf(stderr, "ui text: Fontconfig found no sans-serif face\n");
+         ui_text_destroy(t);
+@@ -284,6 +319,9 @@
+     const FaceFile *ff;
+     if (slot == FALLBACK_SLOT) {
+         ff = &t->fallback;
++    } else if (slot == CJK_FALLBACK_SLOT) {
++        if (!t->cjk.set) return NULL;
++        ff = &t->cjk;
+     } else {
+         if (slot >= UI_FACE_SLOTS || !t->faces[slot].set) slot = 0;
+         ff = &t->faces[slot];
+@@ -448,7 +486,7 @@
+ 
+ // Shapes 'len' bytes; a glyph 'f' lacks comes from the fallback face. Answers the glyph count
+ // and, through width_px, their whole advance, and returns the glyphs in *out_glyphs.
+-static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, float *width_px, const Shaped **out_glyphs) {
++static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, SizedFont *cjk, const uint8_t *s, uint32_t len, float *width_px, const Shaped **out_glyphs) {
+     if (!s || len == 0u) {
+         *width_px = 0.0f;
+         *out_glyphs = t->shaped;
+@@ -493,12 +531,18 @@
+             .gid = info[i].codepoint, .cluster = info[i].cluster,
+             .adv = (float)pos[i].x_advance / 64.0f,
+             .dx = (float)pos[i].x_offset / 64.0f, .dy = (float)pos[i].y_offset / 64.0f,
+-            .fb = false,
++            .fb = 0,
+         };
+-        if (g.gid == 0 && fb) {
+-            FT_UInt fg = FT_Get_Char_Index(fb->ft, ui_utf8_scalar_at(s, len, g.cluster));
+-            if (fg && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
+-                g = (Shaped){ .gid = fg, .cluster = g.cluster, .adv = (float)fb->ft->glyph->advance.x / 64.0f, .fb = true };
++        if (g.gid == 0) {
++            SizedFont *chain[2] = { fb, cjk };
++            for (uint8_t k = 0; k < 2u; k++) {
++                SizedFont *c = chain[k];
++                if (!c) continue;
++                FT_UInt fg = FT_Get_Char_Index(c->ft, ui_utf8_scalar_at(s, len, g.cluster));
++                if (fg && FT_Load_Glyph(c->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
++                    g = (Shaped){ .gid = fg, .cluster = g.cluster, .adv = (float)c->ft->glyph->advance.x / 64.0f, .fb = (uint8_t)(k + 1u) };
++                    break;
++                }
+             }
+         }
+         t->shaped[i] = g;
+@@ -568,21 +612,22 @@
+ }
+ 
+ // Shaped glyphs [i0, i1) from pen x_px on the baseline base_px.
+-static void emit_range(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const Shaped *shaped, uint32_t i0, uint32_t i1, float x_px, float base_px) {
++static void emit_range(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, SizedFont *cjk, const Shaped *shaped, uint32_t i0, uint32_t i1, float x_px, float base_px) {
+     float pen = x_px;
+     for (uint32_t i = i0; i < i1; i++) {
+         const Shaped *g = &shaped[i];
+-        emit_glyph(t, em, g->fb ? fb : f, g->gid, pen + g->dx, base_px, g->dy);
++        SizedFont *face = g->fb == 2u ? cjk : (g->fb == 1u ? fb : f);
++        if (face) emit_glyph(t, em, face, g->gid, pen + g->dx, base_px, g->dy);
+         pen += g->adv;
+     }
+ }
+ 
+-static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, const TextRun *tr) {
++static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, SizedFont *cjk, const uint8_t *s, uint32_t len, const TextRun *tr) {
+     float sc = t->scale;
+     float box_x = tr->rect[0] * sc, box_w = tr->rect[2] * sc;
+     float tw = 0.0f;
+     const Shaped *shaped = NULL;
+-    uint32_t n = shape(t, f, fb, s, len, &tw, &shaped);
++    uint32_t n = shape(t, f, fb, cjk, s, len, &tw, &shaped);
+     uint32_t keep = n;
+     uint32_t ell = 0;
+     if (tw > (tr->rect[2] + 1.0f) * sc && tr->rect[2] > 20.0f) {
+@@ -602,7 +647,7 @@
+     float base = ((tr->align & UI_RUN_TRIM_CAP) != 0u && f->cap_px > 0.0f)
+         ? (tr->rect[1] * sc + (tr->rect[3] * sc + f->cap_px) * 0.5f)
+         : (tr->rect[1] * sc + (tr->rect[3] * sc + f->ascent_px - f->descent_px) * 0.5f);
+-    emit_range(t, em, f, fb, shaped, 0, keep, ox, base);
++    emit_range(t, em, f, fb, cjk, shaped, 0, keep, ox, base);
+     if (keep < n && ell) {
+         float pen = ox;
+         for (uint32_t i = 0; i < keep; i++) pen += shaped[i].adv;
+@@ -611,7 +656,7 @@
+ }
+ 
+ // A run taller than 2.2 lines: each paragraph wrapped greedily at its spaces.
+-static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, const TextRun *tr) {
++static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, SizedFont *cjk, const uint8_t *s, uint32_t len, const TextRun *tr) {
+     float sc = t->scale;
+     float box_x = tr->rect[0] * sc, box_w = tr->rect[2] * sc;
+     float bottom = (tr->rect[1] + tr->rect[3]) * sc;
+@@ -624,7 +669,7 @@
+         while (p1 < len && s[p1] != '\n') p1++;
+         float pw = 0.0f;
+         const Shaped *shaped = NULL;
+-        uint32_t n = p1 > p0 ? shape(t, f, fb, s + p0, p1 - p0, &pw, &shaped) : 0u;
++        uint32_t n = p1 > p0 ? shape(t, f, fb, cjk, s + p0, p1 - p0, &pw, &shaped) : 0u;
+         uint32_t start = 0;
+         do {
+             if (base + f->descent_px > bottom + 0.5f || lines >= MAX_LINES) return;
+@@ -644,7 +689,7 @@
+             }
+             uint32_t end = i, next = i;
+             if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1; }
+-            emit_range(t, em, f, fb, shaped, start, end, box_x, base);
++            emit_range(t, em, f, fb, cjk, shaped, start, end, box_x, base);
+             lines++;
+             base += pitch;
+             start = next;
+@@ -726,6 +771,7 @@
+         // Every text run requires a clip slot; fail closed (drop) when the clip table is full.
+         if (!clips || !clip_count || *clip_count >= clip_cap) continue;
+         SizedFont *fb = get_font(t, FALLBACK_SLOT, tr->size_milli);
++        SizedFont *cjk = get_font(t, CJK_FALLBACK_SLOT, tr->size_milli);
+         SizedFont *f = get_font(t, tr->face, tr->size_milli);
+         if (!f) continue;
+         uint32_t slot = (*clip_count)++;
+@@ -758,6 +804,7 @@
+         // Making f may have evicted fb; the fallback is optional, so look it up once more.
+         if (fb && !fb->used) fb = get_font(t, FALLBACK_SLOT, tr->size_milli);
+         if (fb == f) fb = NULL;
++        if (cjk && !cjk->used) cjk = get_font(t, CJK_FALLBACK_SLOT, tr->size_milli);
+         const uint8_t *s = text_bytes + tr->byte_off;
+         em.zoom = ui_run_scale(tr);
+         em.zoom_y = ui_run_scale_y(tr, em.zoom);
+@@ -770,8 +817,8 @@
+             em.shift_y /= em.zoom_y;
+         }
+         float size_pt = (float)tr->size_milli / 16.0f;
+-        if ((tr->align & UI_RUN_TRIM_CAP) == 0u && tr->rect[3] > size_pt * 2.2f) emit_wrapped(t, &em, f, fb, s, tr->byte_len, tr);
+-        else emit_line(t, &em, f, fb, s, tr->byte_len, tr);
++        if ((tr->align & UI_RUN_TRIM_CAP) == 0u && tr->rect[3] > size_pt * 2.2f) emit_wrapped(t, &em, f, fb, cjk, s, tr->byte_len, tr);
++        else emit_line(t, &em, f, fb, cjk, s, tr->byte_len, tr);
+     }
+     return em.n - start;
+ }

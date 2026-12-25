@@ -1,0 +1,252 @@
+// What the window knows. All of it is plain data: the socket stays in main, and the
+// clipboard and focus requests are left here for main to carry out.
+namespace app
+
+pub const TOOLBAR_H: f32 = 36.0
+pub const STATUS_H: f32 = 22.0
+pub const HEAD_H: f32 = 22.0
+pub const SPLIT: f32 = 5.0
+pub const ROW_H: f32 = 18.0
+pub const SB_W: f32 = 10.0
+pub const PAD: f32 = 8.0
+pub const FONT_PT: f32 = 13.0
+
+pub const PAGE_ROWS: u64 = 256u64
+pub const PAGES_KEPT: u64 = 48u64
+pub const HEX_PAGE: u64 = 4096u64
+pub const HEX_KEPT: u64 = 16u64
+pub const NAMES_CHUNK: u64 = 5000u64
+pub const MAX_IN_FLIGHT: u64 = 6u64
+
+@derive(Copy, Eq)
+pub struct Tok {
+    pub start: u16
+    pub len: u8
+    pub style: u8
+}
+
+@derive(Copy)
+pub struct Line {
+    pub off: u64 // into Lines.text
+    pub len: u64
+    pub first: u64 // into Lines.toks
+    pub count: u64
+    pub wide: bool // has characters that are not one column wide
+}
+
+pub struct Lines {
+    pub text: str = ""
+    pub lines: Vec<Line> = []
+    pub toks: Vec<Tok> = []
+}
+
+pub struct Page {
+    pub index: u64
+    pub data: Lines
+    pub used: u64
+}
+
+pub struct HexPage {
+    pub index: u64
+    pub bytes: Vec<u8>
+    pub used: u64
+}
+
+@derive(Copy)
+pub struct Block {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub first_row: u64
+    pub line: u64 // first of its lines in Func.node_text
+    pub lines: u64
+}
+
+@derive(Copy)
+pub struct Edge {
+    pub kind: u8
+    pub first: u64 // into Func.points
+    pub count: u64
+    pub min_x: f32
+    pub min_y: f32
+    pub max_x: f32
+    pub max_y: f32
+}
+
+@derive(Copy)
+pub struct Pt {
+    pub x: f32
+    pub y: f32
+}
+
+pub struct Func {
+    pub f: u64
+    pub first_row: u64
+    pub c: Lines
+    pub blocks: Vec<Block>
+    pub node_text: Lines
+    pub edges: Vec<Edge>
+    pub points: Vec<Pt>
+    pub width: f32
+    pub height: f32
+}
+
+@derive(Copy, Eq)
+pub enum Pane {
+    Names
+    Listing
+    CText
+    Hex
+    Cfg
+    SplitNames
+    SplitC
+    SplitBottom
+    SplitHex
+}
+
+@derive(Copy, Eq)
+pub enum PKind {
+    Down
+    Right
+    Move
+    Up
+    Leave
+    Wheel
+}
+
+// One pointer event of a pane, in the pane's own coordinates.
+@derive(Copy)
+pub struct Ptr {
+    pub pane: Pane
+    pub kind: PKind
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    pub clicks: u32 = 0u32
+    pub adv: f32 = 8.0 // width of one column of the fixed-width font
+    pub wx: f32 = 0.0 // the pointer in the window's coordinates
+    pub wy: f32 = 0.0
+    pub shift: bool = false
+}
+
+// The menu a right click opens, at (x, y) in the window.
+pub struct Menu {
+    pub x: f32
+    pub y: f32
+    pub word: str
+    pub line: str
+}
+
+@derive(Copy, Eq)
+pub enum Act {
+    Up
+    Down
+    PageUp
+    PageDown
+    Home
+    End
+    Follow
+    Back
+    FocusGoto
+    FocusFilter
+    Copy
+    Paste
+    Fit
+    ZoomIn
+    ZoomOut
+    ZoomReset
+    GotoEnter
+    FilterClear
+    MenuFollow
+    MenuCopyWord
+    MenuCopyLine
+    MenuClose
+}
+
+pub enum Msg {
+    Pointer(Ptr)
+    Key(Act)
+    Filter(str)
+    Goto(str)
+    Pasted(str)
+    Tick
+    IdleStart(u64)
+    IdleEnd
+    Fullscreen
+}
+
+@derive(Copy)
+pub enum Drag {
+    None
+    Split { grab: f32 }
+    Scroll { pane: Pane }
+    Graph { x: f32, y: f32, pan_x: f32, pan_y: f32, moved: bool }
+}
+
+pub struct State {
+    // from the host
+    pub pages: Vec<Page> = []
+    pub hex: Vec<HexPage> = []
+    pub names: Vec<str> = []
+    pub names_lower: Vec<str> = []
+    pub func: Option<Func> = .None
+    // what has been asked for and not yet answered
+    pub want_rows: Vec<u64> = []
+    pub want_hex: Vec<u64> = []
+    pub want_names: bool = false
+    pub want_func: Option<u64> = .None
+    pub outbox: std.bytes.Bytes
+    pub disconnected: bool = false
+    pub keep_all: bool = false // set only by check.sh, to show that it catches a leak
+    pub clock: u64 = 0u64
+    // view
+    pub vw: f32 = 1280.0
+    pub vh: f32 = 800.0
+    pub adv: f32 = 8.0
+    pub top: u64 = 0u64
+    pub frac: f32 = 0.0
+    pub cursor: u64 = 0u64
+    pub hex_top: u64 = 0u64
+    pub c_top: u64 = 0u64
+    pub names_top: u64 = 0u64
+    pub names_frac: f32 = 0.0
+    pub filter: str = ""
+    pub goto_text: str = ""
+    pub found: Vec<u32> = []
+    pub found_for: str = ""
+    pub history: Vec<u64> = []
+    pub marked: str = ""
+    pub hover_pane: Option<Pane> = .None
+    pub hover_row: u64 = 0u64
+    pub hover_start: u64 = 0u64
+    pub hover_len: u64 = 0u64
+    pub pan_x: f32 = 0.0
+    pub pan_y: f32 = 0.0
+    pub zoom: f32 = 0.8
+    pub drag: Drag = .None
+    pub names_w: f32 = 300.0
+    pub c_w: f32 = 620.0
+    pub bottom_h: f32 = 440.0
+    pub hex_w: f32 = 660.0
+    // how far each pane is scrolled sideways, in points
+    pub list_dx: f32 = 0.0
+    pub c_dx: f32 = 0.0
+    pub hex_dx: f32 = 0.0
+    pub menu: Option<Menu> = .None
+    pub note: str = ""
+    // for main to carry out
+    pub clip_out: Option<str> = .None
+    pub want_paste: bool = false
+    pub want_focus: Option<ui.Id> = .None
+    pub want_quit: bool = false
+    pub want_fullscreen: bool = false
+    pub bench: Bench
+}
+
+pub fn State.new(move bench: Bench) -> State {
+    State { outbox: std.bytes.Bytes.new(), bench }
+}

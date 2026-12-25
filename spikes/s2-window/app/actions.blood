@@ -1,0 +1,645 @@
+// What input does. Used by the real update function and by the self-driving mode, so
+// that the measurement runs the same code as a person at the keyboard.
+namespace app
+
+pub fn lower(t: str) -> str {
+    let out = ""
+    for c in t.chars() {
+        std.text.push_scalar(mut out, if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c })
+    }
+    out
+}
+
+// ---- the names filter ----------------------------------------------------------------
+
+pub fn set_filter(mut s: State, text: str) {
+    let want = lower(text)
+    s.filter = text.clone()
+    s.names_top = 0u64
+    s.names_frac = 0.0
+    if want.is_empty() {
+        s.found.clear()
+        s.found_for = ""
+        return
+    }
+    // A longer needle can only match among the earlier matches.
+    if !s.found_for.is_empty() && want.starts_with(s.found_for) {
+        let kept: Vec<u32> = []
+        for i in s.found {
+            if s.names_lower[i.to_u64()].contains(want) { kept.push(i) }
+        }
+        s.found = kept
+    } else {
+        s.found.clear()
+        for i in 0u64..s.names_lower.len() {
+            if s.names_lower[i].contains(want) { s.found.push(i.to_u32()) }
+        }
+    }
+    s.found_for = want
+}
+
+// Names that arrive while a filter is set.
+pub fn extend_filter(mut s: State, from: u64) {
+    if s.found_for.is_empty() { return }
+    for i in from..s.names_lower.len() {
+        if s.names_lower[i].contains(s.found_for) { s.found.push(i.to_u32()) }
+    }
+}
+
+pub fn names_count(s: State) -> u64 {
+    if s.filter.is_empty() { s.names.len() } else { s.found.len() }
+}
+
+pub fn name_index(s: State, row: u64) -> u64 {
+    if s.filter.is_empty() { row } else { s.found[row].to_u64() }
+}
+
+// ---- moving around -------------------------------------------------------------------
+
+fn list_rows(s: State) -> u64 { rows_in(geo(s, s.vw, s.vh).top_h) }
+
+fn last_top(s: State) -> u64 {
+    let rows = list_rows(s)
+    if TOTAL_ROWS > rows { TOTAL_ROWS - rows } else { 0u64 }
+}
+
+pub fn set_top(mut s: State, row: u64) {
+    let max = last_top(s)
+    s.top = if row > max { max } else { row }
+    s.frac = 0.0
+}
+
+// Keep the cursor row on screen.
+fn follow_cursor(mut s: State) {
+    let rows = list_rows(s)
+    if s.cursor < s.top {
+        set_top(mut s, s.cursor)
+    } else if s.cursor + 1u64 >= s.top + rows {
+        set_top(mut s, s.cursor + 2u64 - std.num.min(rows, s.cursor + 2u64))
+    }
+}
+
+pub fn set_cursor(mut s: State, row: u64) {
+    let before = func_of_row(s.cursor)
+    s.cursor = if row >= TOTAL_ROWS { TOTAL_ROWS - 1u64 } else { row }
+    let line = s.cursor * 4u64 / 16u64
+    let rows = rows_in(geo(s, s.vw, s.vh).bottom_h)
+    if line < s.hex_top || line + 1u64 >= s.hex_top + rows {
+        s.hex_top = if line > rows / 3u64 { line - rows / 3u64 } else { 0u64 }
+    }
+    if func_of_row(s.cursor) == before { show_block_of_cursor(mut s) }
+}
+
+pub fn block_of_cursor(s: State) -> Option<u64> {
+    let .Some(f) = s.func else { return .None }
+    if f.f != func_of_row(s.cursor) { return .None }
+    let b = (s.cursor - f.first_row) / ROWS_PER_BLOCK
+    if b < f.blocks.len() { .Some(b) } else { .None }
+}
+
+// Pan the graph so that the cursor's block is visible, without changing the zoom.
+pub fn show_block_of_cursor(mut s: State) {
+    let .Some(b) = block_of_cursor(s) else { return }
+    let g = geo(s, s.vw, s.vh)
+    let w = g.cfg_w / s.zoom
+    let h = (g.bottom_h - HEAD_H) / s.zoom
+    let blk = match s.func { .Some(f) => f.blocks[b], .None => return }
+    if blk.x < s.pan_x || blk.x + blk.w > s.pan_x + w {
+        s.pan_x = blk.x + blk.w / 2.0 - w / 2.0
+    }
+    if blk.y < s.pan_y || blk.y + blk.h > s.pan_y + h {
+        s.pan_y = blk.y - h / 4.0
+    }
+}
+
+// Go to a row, remembering where we were.
+pub fn jump(mut s: State, row: u64) {
+    if s.history.len() >= 256u64 { s.history.clear() }
+    s.history.push(s.cursor)
+    let target = if row >= TOTAL_ROWS { TOTAL_ROWS - 1u64 } else { row }
+    set_top(mut s, if target > 3u64 { target - 3u64 } else { 0u64 })
+    set_cursor(mut s, target)
+}
+
+fn back(mut s: State) {
+    let row = s.history.pop() catch { _ => return }
+    set_top(mut s, if row > 3u64 { row - 3u64 } else { 0u64 })
+    set_cursor(mut s, row)
+}
+
+fn hex_value(t: str) -> Option<u64> {
+    let v: u64 = 0u64
+    let n: u64 = 0u64
+    for c in t.chars() {
+        let d: u32 = if c >= 48u32 && c <= 57u32 {
+            c - 48u32
+        } else if c >= 97u32 && c <= 102u32 {
+            c - 87u32
+        } else if c >= 65u32 && c <= 70u32 {
+            c - 55u32
+        } else {
+            return .None
+        }
+        n += 1u64
+        if n > 15u64 { return .None }
+        v = v * 16u64 + d.to_u64()
+    }
+    if n == 0u64 { .None } else { .Some(v) }
+}
+
+fn row_of_addr(addr: u64) -> Option<u64> {
+    if addr < BASE_ADDR { return .None }
+    let row = (addr - BASE_ADDR) / 4u64
+    if row < TOTAL_ROWS { .Some(row) } else { .None }
+}
+
+// "0x401000", "401000", "loc_401040" or the exact name of a function.
+pub fn find_target(s: State, text: str) -> Option<u64> {
+    let t = text.trim()
+    if t.is_empty() { return .None }
+    for i in 0u64..s.names.len() {
+        if s.names[i] == t { return .Some(func_start(i)) }
+    }
+    let digits: str = if t.starts_with("0x") || t.starts_with("0X") {
+        t[2..t.len()].clone()
+    } else if t.starts_with("loc_") {
+        t[4..t.len()].clone()
+    } else {
+        t.clone()
+    }
+    let .Some(addr) = hex_value(digits) else { return .None }
+    row_of_addr(addr)
+}
+
+fn go_text(mut s: State, text: str) {
+    match find_target(s, text) {
+        .Some(row) => {
+            jump(mut s, row)
+            s.note = ""
+        }
+        .None => { s.note = "nothing called $text" }
+    }
+}
+
+// ---- words ---------------------------------------------------------------------------
+
+// The word at `x` points from the start of line `ix`, as (first byte, length).
+pub fn word_at(l: Lines, ix: u64, x: f32, adv: f32, em: f32) -> Option<(u64, u64)> {
+    if ix >= l.lines.len() || x < 0.0 { return .None }
+    let line = l.lines[ix]
+    let text = l.text[line.off..line.off + line.len]
+    for i in line.first..line.first + line.count {
+        let t = l.toks[i]
+        let from = t.start.to_u64()
+        let to = from + t.len.to_u64()
+        if t.style == ST_PUNCT || t.style == ST_COMMENT { continue }
+        if x >= x_of(text, from, line.wide, adv, em) && x < x_of(text, to, line.wide, adv, em) {
+            return .Some((from, t.len.to_u64()))
+        }
+    }
+    .None
+}
+
+pub fn word_text(l: Lines, ix: u64, start: u64, len: u64) -> str {
+    let line = l.lines[ix]
+    l.text[line.off + start..line.off + start + len].clone()
+}
+
+pub fn line_text(l: Lines, ix: u64) -> str {
+    let line = l.lines[ix]
+    l.text[line.off..line.off + line.len].clone()
+}
+
+pub fn row_line(s: State, row: u64) -> Option<str> {
+    let .Some(p) = page_at(s, row / PAGE_ROWS) else { return .None }
+    let ix = row % PAGE_ROWS
+    if ix >= s.pages[p].data.lines.len() { return .None }
+    .Some(line_text(s.pages[p].data, ix))
+}
+
+// ---- pointer -------------------------------------------------------------------------
+
+fn clamp_scroll(top: u64, frac: f32, dy: f32, count: u64, rows: u64) -> (u64, f32) {
+    let max: u64 = if count > rows { count - rows } else { 0u64 }
+    let px = frac * ROW_H + dy
+    let whole = std.f32.floor(px / ROW_H)
+    let rest = (px - whole * ROW_H) / ROW_H
+    let next: i64 = top.to_i64() + whole.to_i64()
+    if next < 0i64 { return (0u64, 0.0) }
+    let n = next.to_u64()
+    if n >= max { return (max, 0.0) }
+    (n, rest)
+}
+
+fn scroll_to(y: f32, h: f32, count: u64, rows: u64) -> u64 {
+    let max: u64 = if count > rows { count - rows } else { 0u64 }
+    let part = between(y / h, 0.0, 1.0)
+    // f64 keeps single rows apart near the end of ten million.
+    let at = (part.to_f64() * max.to_f64()).to_u64()
+    if at > max { max } else { at }
+}
+
+fn c_count(s: State) -> u64 {
+    match s.func { .Some(f) => f.c.lines.len(), .None => 0u64 }
+}
+
+fn hover(mut s: State, pane: Pane, row: u64, word: Option<(u64, u64)>) {
+    match word {
+        .Some((start, len)) => {
+            s.hover_pane = .Some(pane)
+            s.hover_row = row
+            s.hover_start = start
+            s.hover_len = len
+        }
+        .None => { s.hover_pane = .None }
+    }
+}
+
+fn listing_pointer(mut s: State, p: Ptr) {
+    let rows = rows_in(p.h + HEAD_H)
+    if p.kind == .Wheel {
+        let (across, down) = wheel_parts(p)
+        s.list_dx = side(s.list_dx + across, LIST_COLS, s.adv, p.w)
+        let (top, frac) = clamp_scroll(s.top, s.frac, down, TOTAL_ROWS, rows)
+        s.top = top
+        s.frac = frac
+        return
+    }
+    if p.kind == .Leave {
+        s.hover_pane = .None
+        return
+    }
+    if s.drag is .Scroll { pane } && pane == .Listing {
+        if p.kind == .Up { s.drag = .None }
+        set_top(mut s, scroll_to(p.y, p.h, TOTAL_ROWS, rows))
+        return
+    }
+    if p.kind == .Down && p.x >= p.w - SB_W {
+        s.drag = .Scroll { pane: .Listing }
+        set_top(mut s, scroll_to(p.y, p.h, TOTAL_ROWS, rows))
+        return
+    }
+    let off = p.y + s.frac * ROW_H
+    if off < 0.0 { return }
+    let row = s.top + (off / ROW_H).to_u64()
+    if row >= TOTAL_ROWS { return }
+    let at_x = p.x - PAD + side(s.list_dx, LIST_COLS, s.adv, p.w)
+    let word: Option<(u64, u64)> = match page_at(s, row / PAGE_ROWS) {
+        .Some(i) => word_at(s.pages[i].data, row % PAGE_ROWS, at_x, s.adv, FONT_PT)
+        .None => .None
+    }
+    if p.kind == .Move {
+        hover(mut s, .Listing, row, word)
+        return
+    }
+    if p.kind != .Down && p.kind != .Right { return }
+    set_cursor(mut s, row)
+    let text: str = match (word, page_at(s, row / PAGE_ROWS)) {
+        (.Some((start, len)), .Some(i)) => word_text(s.pages[i].data, row % PAGE_ROWS, start, len)
+        _ => ""
+    }
+    s.marked = text.clone()
+    if p.kind == .Right {
+        let line = row_line(s, row) ?? ""
+        s.menu = .Some(Menu { x: p.wx, y: p.wy, word: text, line })
+    } else if p.clicks >= 2u32 && !text.is_empty() {
+        go_text(mut s, text)
+    }
+}
+
+// Sideways and downward movement of one wheel event. Shift turns the wheel sideways.
+fn wheel_parts(p: Ptr) -> (f32, f32) {
+    if p.shift { (p.dx + p.dy, 0.0) } else { (p.dx, p.dy) }
+}
+
+fn c_pointer(mut s: State, p: Ptr) {
+    let rows = rows_in(p.h + HEAD_H)
+    let count = c_count(s)
+    if p.kind == .Wheel {
+        let (across, down) = wheel_parts(p)
+        s.c_dx = side(s.c_dx + across, C_COLS, s.adv, p.w)
+        let (top, _) = clamp_scroll(s.c_top, 0.0, down, count, rows)
+        s.c_top = top
+        return
+    }
+    if p.kind == .Leave {
+        s.hover_pane = .None
+        return
+    }
+    if s.drag is .Scroll { pane } && pane == .CText {
+        if p.kind == .Up { s.drag = .None }
+        s.c_top = scroll_to(p.y, p.h, count, rows)
+        return
+    }
+    if p.kind == .Down && p.x >= p.w - SB_W {
+        s.drag = .Scroll { pane: .CText }
+        s.c_top = scroll_to(p.y, p.h, count, rows)
+        return
+    }
+    if p.y < 0.0 { return }
+    let row = s.c_top + (p.y / ROW_H).to_u64()
+    if row >= count { return }
+    let word: Option<(u64, u64)> = match s.func {
+        .Some(f) => word_at(f.c, row, p.x - PAD + side(s.c_dx, C_COLS, s.adv, p.w), s.adv, FONT_PT)
+        .None => .None
+    }
+    if p.kind == .Move {
+        hover(mut s, .CText, row, word)
+        return
+    }
+    if p.kind != .Down && p.kind != .Right { return }
+    let text: str = match (word, s.func) {
+        (.Some((start, len)), .Some(f)) => word_text(f.c, row, start, len)
+        _ => ""
+    }
+    s.marked = text.clone()
+    if p.kind == .Right {
+        let line: str = match s.func { .Some(f) => line_text(f.c, row), .None => "" }
+        s.menu = .Some(Menu { x: p.wx, y: p.wy, word: text, line })
+    } else if p.clicks >= 2u32 && !text.is_empty() {
+        go_text(mut s, text)
+    }
+}
+
+fn names_pointer(mut s: State, p: Ptr) {
+    let rows = rows_in(p.h + HEAD_H)
+    let count = names_count(s)
+    if p.kind == .Wheel {
+        let (top, frac) = clamp_scroll(s.names_top, s.names_frac, p.dy, count, rows)
+        s.names_top = top
+        s.names_frac = frac
+        return
+    }
+    if s.drag is .Scroll { pane } && pane == .Names {
+        if p.kind == .Up { s.drag = .None }
+        s.names_top = scroll_to(p.y, p.h, count, rows)
+        s.names_frac = 0.0
+        return
+    }
+    if p.kind == .Down && p.x >= p.w - SB_W {
+        s.drag = .Scroll { pane: .Names }
+        s.names_top = scroll_to(p.y, p.h, count, rows)
+        s.names_frac = 0.0
+        return
+    }
+    if p.kind != .Down && p.kind != .Right { return }
+    let off = p.y + s.names_frac * ROW_H
+    if off < 0.0 { return }
+    let row = s.names_top + (off / ROW_H).to_u64()
+    if row >= count { return }
+    let f = name_index(s, row)
+    s.marked = s.names[f].clone()
+    if p.kind == .Right {
+        s.menu = .Some(Menu { x: p.wx, y: p.wy, word: s.names[f].clone(), line: s.names[f].clone() })
+    } else {
+        jump(mut s, func_start(f))
+    }
+}
+
+fn hex_pointer(mut s: State, p: Ptr) {
+    let rows = rows_in(p.h + HEAD_H)
+    if p.kind == .Wheel {
+        let (across, down) = wheel_parts(p)
+        s.hex_dx = side(s.hex_dx + across, HEX_COLS, s.adv, p.w)
+        let (top, _) = clamp_scroll(s.hex_top, 0.0, down, TOTAL_BYTES / 16u64, rows)
+        s.hex_top = top
+        return
+    }
+    if s.drag is .Scroll { pane } && pane == .Hex {
+        if p.kind == .Up { s.drag = .None }
+        s.hex_top = scroll_to(p.y, p.h, TOTAL_BYTES / 16u64, rows)
+        return
+    }
+    if p.kind == .Down && p.x >= p.w - SB_W {
+        s.drag = .Scroll { pane: .Hex }
+        s.hex_top = scroll_to(p.y, p.h, TOTAL_BYTES / 16u64, rows)
+        return
+    }
+    if p.kind != .Down || p.y < 0.0 { return }
+    // A click on a byte moves the cursor to the row that holds it.
+    let line = s.hex_top + (p.y / ROW_H).to_u64()
+    let col = (p.x - PAD + side(s.hex_dx, HEX_COLS, s.adv, p.w)) / s.adv - 10.0
+    if col < 0.0 || col >= 49.0 { return }
+    let c = col.to_u64()
+    let byte = (if c >= 24u64 { c - 1u64 } else { c }) / 3u64
+    if byte < 16u64 {
+        let top_before = s.hex_top
+        jump(mut s, (line * 16u64 + byte) / 4u64)
+        s.hex_top = top_before
+    }
+}
+
+fn zoom_about(mut s: State, x: f32, y: f32, factor: f32) {
+    let z = between(s.zoom * factor, 0.03, 3.0)
+    let wx = s.pan_x + x / s.zoom
+    let wy = s.pan_y + y / s.zoom
+    s.zoom = z
+    s.pan_x = wx - x / z
+    s.pan_y = wy - y / z
+}
+
+pub fn fit_graph(mut s: State) {
+    let .Some(f) = s.func else { return }
+    let g = geo(s, s.vw, s.vh)
+    let w = f.width
+    let h = f.height
+    let zx = (g.cfg_w - 20.0) / w
+    let zy = (g.bottom_h - HEAD_H - 20.0) / h
+    s.zoom = between(if zx < zy { zx } else { zy }, 0.03, 3.0)
+    s.pan_x = w / 2.0 - g.cfg_w / 2.0 / s.zoom
+    s.pan_y = h / 2.0 - (g.bottom_h - HEAD_H) / 2.0 / s.zoom
+}
+
+fn block_at(f: Func, x: f32, y: f32) -> Option<u64> {
+    for i in 0u64..f.blocks.len() {
+        let b = f.blocks[i]
+        if x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h { return .Some(i) }
+    }
+    .None
+}
+
+fn graph_pointer(mut s: State, p: Ptr) {
+    if p.kind == .Wheel {
+        // Sideways movement pans, the rest zooms.
+        if p.dx != 0.0 { s.pan_x = s.pan_x + p.dx / s.zoom }
+        if p.dy != 0.0 {
+            let amount = between(std.f32.abs(p.dy), 0.0, 120.0) / 300.0 + 1.0
+            zoom_about(mut s, p.x, p.y, if p.dy > 0.0 { 1.0 / amount } else { amount })
+        }
+        return
+    }
+    if p.kind == .Down {
+        s.drag = .Graph { x: p.x, y: p.y, pan_x: s.pan_x, pan_y: s.pan_y, moved: false }
+        return
+    }
+    let .Graph { x, y, pan_x, pan_y, moved } = s.drag else { return }
+    let far = moved || std.f32.abs(p.x - x) > 3.0 || std.f32.abs(p.y - y) > 3.0
+    if far {
+        s.pan_x = pan_x - (p.x - x) / s.zoom
+        s.pan_y = pan_y - (p.y - y) / s.zoom
+    }
+    if p.kind == .Move {
+        s.drag = .Graph { x, y, pan_x, pan_y, moved: far }
+        return
+    }
+    s.drag = .None
+    if far || p.kind != .Up { return }
+    let row: Option<u64> = match s.func {
+        .Some(f) => match block_at(f, s.pan_x + p.x / s.zoom, s.pan_y + p.y / s.zoom) {
+            .Some(i) => .Some(f.blocks[i].first_row)
+            .None => .None
+        }
+        .None => .None
+    }
+    if row is .Some(r) {
+        // Move the listing and leave the graph where it is.
+        let keep_x = s.pan_x
+        let keep_y = s.pan_y
+        jump(mut s, r)
+        s.pan_x = keep_x
+        s.pan_y = keep_y
+    }
+}
+
+fn split_pointer(mut s: State, p: Ptr) {
+    let across = p.pane == .SplitBottom
+    let at = if across { p.y } else { p.x }
+    if p.kind == .Down {
+        s.drag = .Split { grab: at }
+        return
+    }
+    let .Split { grab } = s.drag else { return }
+    let d = at - grab
+    let g = geo(s, s.vw, s.vh)
+    match p.pane {
+        .SplitNames => { s.names_w = g.names_w + d }
+        .SplitC => { s.c_w = g.c_w - d }
+        .SplitBottom => { s.bottom_h = g.bottom_h - d }
+        .SplitHex => { s.hex_w = g.hex_w + d }
+        _ => {}
+    }
+    // Keep the stored sizes inside their limits, so a drag back responds at once.
+    let n = geo(s, s.vw, s.vh)
+    s.names_w = n.names_w
+    s.c_w = n.c_w
+    s.bottom_h = n.bottom_h
+    s.hex_w = n.hex_w
+    if p.kind == .Up { s.drag = .None }
+}
+
+pub fn pointer(mut s: State, p: Ptr) {
+    if p.adv > 0.0 { s.adv = p.adv }
+    match p.pane {
+        .Names => names_pointer(mut s, p)
+        .Listing => listing_pointer(mut s, p)
+        .CText => c_pointer(mut s, p)
+        .Hex => hex_pointer(mut s, p)
+        .Cfg => graph_pointer(mut s, p)
+        .SplitNames | .SplitC | .SplitBottom | .SplitHex => split_pointer(mut s, p)
+    }
+}
+
+// ---- keys ----------------------------------------------------------------------------
+
+fn take_menu(mut s: State) -> Option<Menu> { std.mem.replace(mut s.menu, .None) }
+
+fn copy_marked_or_line(mut s: State) {
+    let text: str = if !s.marked.is_empty() {
+        s.marked.clone()
+    } else {
+        row_line(s, s.cursor) ?? ""
+    }
+    copy(mut s, text)
+}
+
+fn copy(mut s: State, text: str) {
+    if !text.is_empty() {
+        s.note = "copied $text"
+        s.clip_out = .Some(text.clone())
+    }
+}
+
+fn toolbar_id() -> ui.Id { ui.Id.root().child("app").child("main").child("toolbar") }
+pub fn filter_field_id() -> ui.Id { toolbar_id().child("filter") }
+pub fn goto_field_id() -> ui.Id { toolbar_id().child("goto") }
+
+pub fn key(mut s: State, a: Act) {
+    let rows = list_rows(s)
+    let page: u64 = if rows > 1u64 { rows - 1u64 } else { 1u64 }
+    match a {
+        .Up => {
+            if s.cursor > 0u64 { set_cursor(mut s, s.cursor - 1u64) }
+            follow_cursor(mut s)
+        }
+        .Down => {
+            set_cursor(mut s, s.cursor + 1u64)
+            follow_cursor(mut s)
+        }
+        .PageUp => {
+            set_top(mut s, if s.top > page { s.top - page } else { 0u64 })
+            set_cursor(mut s, if s.cursor > page { s.cursor - page } else { 0u64 })
+            follow_cursor(mut s)
+        }
+        .PageDown => {
+            set_top(mut s, s.top + page)
+            set_cursor(mut s, s.cursor + page)
+            follow_cursor(mut s)
+        }
+        .Home => {
+            set_top(mut s, 0u64)
+            set_cursor(mut s, 0u64)
+        }
+        .End => {
+            set_top(mut s, TOTAL_ROWS)
+            set_cursor(mut s, TOTAL_ROWS - 1u64)
+        }
+        .Follow => {
+            let word = s.marked.clone()
+            if !word.is_empty() { go_text(mut s, word) }
+        }
+        .Back => back(mut s)
+        .FocusGoto => { s.want_focus = .Some(goto_field_id()) }
+        .FocusFilter => { s.want_focus = .Some(filter_field_id()) }
+        .Copy => copy_marked_or_line(mut s)
+        .Paste => { s.want_paste = true }
+        .Fit => fit_graph(mut s)
+        .ZoomIn => {
+            let g = geo(s, s.vw, s.vh)
+            zoom_about(mut s, g.cfg_w / 2.0, (g.bottom_h - HEAD_H) / 2.0, 1.25)
+        }
+        .ZoomOut => {
+            let g = geo(s, s.vw, s.vh)
+            zoom_about(mut s, g.cfg_w / 2.0, (g.bottom_h - HEAD_H) / 2.0, 0.8)
+        }
+        .ZoomReset => {
+            s.zoom = 0.8
+            show_block_of_cursor(mut s)
+        }
+        .GotoEnter => {
+            let text = s.goto_text.clone()
+            go_text(mut s, text)
+            s.want_focus = .Some(ui.Id.none())
+        }
+        .FilterClear => {
+            set_filter(mut s, "")
+            s.want_focus = .Some(ui.Id.none())
+        }
+        .MenuFollow => {
+            if take_menu(mut s) is .Some(m) { go_text(mut s, m.word.clone()) }
+        }
+        .MenuCopyWord => {
+            if take_menu(mut s) is .Some(m) { copy(mut s, m.word.clone()) }
+        }
+        .MenuCopyLine => {
+            if take_menu(mut s) is .Some(m) { copy(mut s, m.line.clone()) }
+        }
+        .MenuClose => { s.menu = .None }
+    }
+}
+
+// Pasted text outside a field: an address or a name to go to.
+pub fn pasted(mut s: State, text: str) {
+    let first = text.trim()
+    s.goto_text = if first.len() > 80u64 { "" } else { first.clone() }
+    go_text(mut s, first)
+}

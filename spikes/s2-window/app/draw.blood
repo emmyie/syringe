@@ -1,0 +1,522 @@
+// The window's picture. Each pane is one box whose text and rectangles are painted
+// directly, so a list of ten million rows costs only the rows on screen.
+namespace app
+
+fn rgb(v: u32) -> ui.Color { ui.Color.from_rgb(v, 1.0) }
+fn rgba(v: u32, a: f32) -> ui.Color { ui.Color.from_rgb(v, a) }
+
+fn ink(style: u8) -> ui.Color {
+    let v: u32 = match style {
+        1u8 => 0x6d7890u32 // address
+        2u8 => 0x5c5c68u32 // bytes
+        3u8 => 0x82aaffu32 // mnemonic
+        4u8 => 0xc7a0f5u32 // register
+        5u8 => 0xf0b169u32 // number
+        6u8 => 0x93d68bu32 // name
+        7u8 => 0x6f906fu32 // comment
+        8u8 => 0x989aa8u32 // punctuation
+        9u8 => 0x74cfccu32 // local
+        10u8 => 0xe2cd7eu32 // label
+        11u8 => 0xf58a9au32 // keyword
+        12u8 => 0x71c2e6u32 // type
+        13u8 => 0xd89f7bu32 // string
+        _ => 0xd6d6deu32
+    }
+    rgb(v)
+}
+
+fn mono(size: f32) -> ui.Font { ui.Font.sized(size, ui.FACE_MONO) }
+fn sans(size: f32) -> ui.Font { ui.Font.sized(size, ui.FACE_REGULAR) }
+
+fn rect(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, fill: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill })
+}
+
+fn text(mut v: ui.View<Msg>, t: str, x: f32, y: f32, w: f32, color: ui.Color, font: ui.Font) {
+    let _ = v.paint_text(t, ui.PaintText { at: ui.Rect { x, y, w, h: ROW_H }, color, font })
+}
+
+fn reply(pane: Pane, adv: f32, e: ui.InputEvent) -> ui.Reply<Msg> {
+    let p = Ptr {
+        pane, kind: .Move, x: e.x, y: e.y, w: e.rect.w, h: e.rect.h, adv
+        wx: e.rect.x + e.x, wy: e.rect.y + e.y, shift: e.mods.shift
+    }
+    match e.kind {
+        .Down { button, clicks } => match button {
+            .Left => .Send(.Pointer(Ptr { kind: .Down, clicks, ..p }))
+            .Right => .Send(.Pointer(Ptr { kind: .Right, clicks, ..p }))
+            .Middle => .Pass
+        }
+        .Move => .Send(.Pointer(p))
+        .Up { .. } | .Cancel => .Send(.Pointer(Ptr { kind: .Up, ..p }))
+        .Leave => .Send(.Pointer(Ptr { kind: .Leave, ..p }))
+        .Wheel { dx, dy, .. } => .Send(.Pointer(Ptr { kind: .Wheel, dx, dy, ..p }))
+        _ => .Pass
+    }
+}
+
+// One line of coloured words with its first character at (x, y).
+fn draw_line(mut v: ui.View<Msg>, l: Lines, ix: u64, x: f32, y: f32, adv: f32, em: f32, font: ui.Font, marked: str) {
+    if ix >= l.lines.len() { return }
+    let line = l.lines[ix]
+    let t = l.text[line.off..line.off + line.len]
+    let end = line.first + line.count
+    if !marked.is_empty() {
+        for i in line.first..end {
+            let w = l.toks[i]
+            let from = w.start.to_u64()
+            let to = from + w.len.to_u64()
+            if t[from..to] == marked {
+                let x0 = x + x_of(t, from, line.wide, adv, em)
+                let x1 = x + x_of(t, to, line.wide, adv, em)
+                rect(mut v, x0 - 1.0, y + 1.0, x1 - x0 + 2.0, em + 4.0, rgb(0x6b561cu32))
+            }
+        }
+    }
+    // Words of one colour that follow each other go out as one run.
+    let i = line.first
+    while i < end {
+        let style = l.toks[i].style
+        let from = l.toks[i].start.to_u64()
+        let to = from + l.toks[i].len.to_u64()
+        let j = i + 1u64
+        while j < end && l.toks[j].style == style {
+            to = l.toks[j].start.to_u64() + l.toks[j].len.to_u64()
+            j += 1u64
+        }
+        let x0 = x + x_of(t, from, line.wide, adv, em)
+        let x1 = x + x_of(t, to, line.wide, adv, em)
+        text(mut v, t[from..to], x0, y + 1.0, x1 - x0 + em * 4.0, ink(style), font)
+        i = j
+    }
+}
+
+fn hover_mark(mut v: ui.View<Msg>, s: State, pane: Pane, row: u64, l: Lines, ix: u64, x: f32, y: f32, adv: f32) {
+    let .Some(over) = s.hover_pane else { return }
+    if over != pane || s.hover_row != row || ix >= l.lines.len() { return }
+    let line = l.lines[ix]
+    let t = l.text[line.off..line.off + line.len]
+    let to = s.hover_start + s.hover_len
+    if to > t.len() || !t.is_char_boundary(s.hover_start) || !t.is_char_boundary(to) { return }
+    let x0 = x + x_of(t, s.hover_start, line.wide, adv, FONT_PT)
+    let x1 = x + x_of(t, to, line.wide, adv, FONT_PT)
+    rect(mut v, x0 - 1.0, y + 1.0, x1 - x0 + 2.0, ROW_H - 2.0, rgb(0x3a3a4au32))
+}
+
+fn scrollbar(mut v: ui.View<Msg>, w: f32, h: f32, top: u64, rows: u64, count: u64) {
+    if count <= rows { return }
+    let size = between(h * rows.to_f32() / count.to_f32(), 28.0, h)
+    let at = (top.to_f64() / (count - rows).to_f64()).to_f32()
+    rect(mut v, w - SB_W, 0.0, SB_W, h, rgb(0x1f1f25u32))
+    rect(mut v, w - SB_W + 2.0, between(at, 0.0, 1.0) * (h - size), SB_W - 4.0, size, rgb(0x55555fu32))
+}
+
+fn fixed(style: ui.StyleId, w: f32, h: f32) -> ui.Box {
+    ui.Box { style, w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(h) }
+}
+
+fn header(mut v: ui.View<Msg>, w: f32, title: str, detail: str) {
+    let st = v.style(ui.Style { bg: .Some(rgb(0x24242cu32)), clip_children: true })
+    let g = v.open_stack("head", fixed(st, w, HEAD_H))
+    text(mut v, title, PAD, 3.0, w, rgb(0xd6d6deu32), ui.Font.sized(12.0, ui.FACE_SEMIBOLD))
+    if !detail.is_empty() {
+        text(mut v, detail, PAD + 110.0, 3.0, w, rgb(0x85858fu32), sans(12.0))
+    }
+    v.end(g)
+}
+
+fn body_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(0x17171bu32)), clip_children: true })
+}
+
+// ---- panes ---------------------------------------------------------------------------
+
+fn names_pane(mut v: ui.View<Msg>, s: State, w: f32, h: f32, adv: f32) {
+    let pane = v.open_col("names", fixed(ui.StyleId.none(), w, h))
+    let count = names_count(s)
+    let detail = if s.names.len() < FUNC_COUNT {
+        "loading ${s.names.len()}"
+    } else if s.filter.is_empty() {
+        "$count"
+    } else {
+        "$count of ${s.names.len()}"
+    }
+    header(mut v, w, "Functions", detail)
+    let ch = h - HEAD_H
+    let st = body_style(mut v)
+    let body = v.open_stack("body", fixed(st, w, ch))
+    let rows = rows_in(h)
+    let current = func_of_row(s.cursor)
+    for k in 0u64..rows + 2u64 {
+        let row = s.names_top + k
+        if row >= count { break }
+        let y = k.to_f32() * ROW_H - s.names_frac * ROW_H
+        let f = name_index(s, row)
+        if f == current { rect(mut v, 0.0, y, w, ROW_H, rgb(0x2a3550u32)) }
+        text(mut v, s.names[f], PAD, y + 1.0, w - PAD, rgb(0xc4ccc4u32), mono(FONT_PT))
+    }
+    scrollbar(mut v, w, ch, s.names_top, rows, count)
+    v.end(body)
+    v.on_input({ move e => reply(.Names, adv, e) })
+    v.end(pane)
+}
+
+fn listing_pane(mut v: ui.View<Msg>, s: State, w: f32, h: f32, adv: f32) {
+    let pane = v.open_col("listing", fixed(ui.StyleId.none(), w, h))
+    header(mut v, w, "Disassembly", "row ${s.cursor + 1u64} of $TOTAL_ROWS")
+    let ch = h - HEAD_H
+    let st = body_style(mut v)
+    let body = v.open_stack("body", fixed(st, w, ch))
+    let rows = rows_in(h)
+    let x = PAD - side(s.list_dx, LIST_COLS, adv, w)
+    for k in 0u64..rows + 2u64 {
+        let row = s.top + k
+        if row >= TOTAL_ROWS { break }
+        let y = k.to_f32() * ROW_H - s.frac * ROW_H
+        if row == s.cursor { rect(mut v, 0.0, y, w, ROW_H, rgb(0x283247u32)) }
+        let f = func_of_row(row)
+        if row == func_start(f) { rect(mut v, 0.0, y, w, 1.0, rgb(0x3b3b47u32)) }
+        match page_at(s, row / PAGE_ROWS) {
+            .Some(i) => {
+                let ix = row % PAGE_ROWS
+                hover_mark(mut v, s, .Listing, row, s.pages[i].data, ix, x, y, adv)
+                draw_line(mut v, s.pages[i].data, ix, x, y, adv, FONT_PT, mono(FONT_PT), s.marked)
+            }
+            .None => {
+                // The page is on its way.
+                text(mut v, hex_str(addr_of_row(row), 8u64), x, y + 1.0, 100.0, rgb(0x45454fu32), mono(FONT_PT))
+                rect(mut v, x + 10.0 * adv, y + 7.0, 34.0 * adv, 4.0, rgb(0x2b2b33u32))
+            }
+        }
+    }
+    scrollbar(mut v, w, ch, s.top, rows, TOTAL_ROWS)
+    v.end(body)
+    v.on_input({ move e => reply(.Listing, adv, e) })
+    v.end(pane)
+}
+
+fn c_pane(mut v: ui.View<Msg>, s: State, w: f32, h: f32, adv: f32) {
+    let pane = v.open_col("ctext", fixed(ui.StyleId.none(), w, h))
+    let title: str = match s.func {
+        .Some(f) => if f.f < s.names.len() { s.names[f.f].clone() } else { "function ${f.f}" }
+        .None => ""
+    }
+    header(mut v, w, "C", title)
+    let ch = h - HEAD_H
+    let st = body_style(mut v)
+    let body = v.open_stack("body", fixed(st, w, ch))
+    let rows = rows_in(h)
+    match s.func {
+        .Some(f) => {
+            let count = f.c.lines.len()
+            let x = PAD - side(s.c_dx, C_COLS, adv, w)
+            for k in 0u64..rows + 2u64 {
+                let row = s.c_top + k
+                if row >= count { break }
+                let y = k.to_f32() * ROW_H
+                hover_mark(mut v, s, .CText, row, f.c, row, x, y, adv)
+                draw_line(mut v, f.c, row, x, y, adv, FONT_PT, mono(FONT_PT), s.marked)
+            }
+            scrollbar(mut v, w, ch, s.c_top, rows, count)
+        }
+        .None => { text(mut v, "waiting for the function", PAD, 4.0, w, rgb(0x6a6a75u32), sans(13.0)) }
+    }
+    v.end(body)
+    v.on_input({ move e => reply(.CText, adv, e) })
+    v.end(pane)
+}
+
+fn hex_pane(mut v: ui.View<Msg>, s: State, w: f32, h: f32, adv: f32) {
+    let pane = v.open_col("hex", fixed(ui.StyleId.none(), w, h))
+    header(mut v, w, "Hex", "")
+    let ch = h - HEAD_H
+    let st = body_style(mut v)
+    let body = v.open_stack("body", fixed(st, w, ch))
+    let rows = rows_in(h)
+    let lines = TOTAL_BYTES / 16u64
+    let cur = s.cursor * 4u64
+    let x = PAD - side(s.hex_dx, HEX_COLS, adv, w)
+    for k in 0u64..rows + 1u64 {
+        let line = s.hex_top + k
+        if line >= lines { break }
+        let y = k.to_f32() * ROW_H
+        let off = line * 16u64
+        text(mut v, hex_str(BASE_ADDR + off, 8u64), x, y + 1.0, 100.0, ink(ST_ADDR), mono(FONT_PT))
+        if cur >= off && cur < off + 16u64 {
+            let j = cur - off
+            let col = 10u64 + j * 3u64 + (if j >= 8u64 { 1u64 } else { 0u64 })
+            rect(mut v, x + col.to_f32() * adv - 2.0, y, 11.0 * adv + 4.0, ROW_H, rgb(0x283247u32))
+            rect(mut v, x + (60u64 + j).to_f32() * adv, y, 4.0 * adv, ROW_H, rgb(0x283247u32))
+        }
+        let page = off / HEX_PAGE
+        let .Some(p) = hex_at(s, page) else {
+            rect(mut v, x + 10.0 * adv, y + 7.0, 48.0 * adv, 4.0, rgb(0x2b2b33u32))
+            continue
+        }
+        let base = page * HEX_PAGE
+        let hex = ""
+        let ascii = ""
+        for j in 0u64..16u64 {
+            let i = off - base + j
+            if i >= s.hex[p].bytes.len() { break }
+            let b = s.hex[p].bytes[i]
+            if j > 0u64 { hex.push(if j == 8u64 { "  " } else { " " }) }
+            push_hex(mut hex, b.to_u64(), 2u64)
+            std.text.push_scalar(mut ascii, if b >= 32u8 && b < 127u8 { b.to_u32() } else { 46u32 })
+        }
+        text(mut v, hex, x + 10.0 * adv, y + 1.0, 60.0 * adv, rgb(0xb9b9c4u32), mono(FONT_PT))
+        text(mut v, ascii, x + 60.0 * adv, y + 1.0, 20.0 * adv, rgb(0x8d8d99u32), mono(FONT_PT))
+    }
+    scrollbar(mut v, w, ch, s.hex_top, rows, lines)
+    v.end(body)
+    v.on_input({ move e => reply(.Hex, adv, e) })
+    v.end(pane)
+}
+
+fn edge_ink(kind: u8) -> ui.Color {
+    if kind == 1u8 { rgb(0x5f9e6au32) } else if kind == 2u8 { rgb(0xc08a4au32) } else { rgb(0x6b6b7au32) }
+}
+
+fn graph_edges(mut v: ui.View<Msg>, s: State, f: Func, w: f32, h: f32) {
+    let z = s.zoom
+    let t = between(1.6 * z, 1.0, 3.0)
+    let head = between(5.0 * z, 2.0, 9.0)
+    let lo_x = s.pan_x
+    let lo_y = s.pan_y
+    let hi_x = s.pan_x + w / z
+    let hi_y = s.pan_y + h / z
+    for e in f.edges {
+        if e.max_x < lo_x || e.min_x > hi_x || e.max_y < lo_y || e.min_y > hi_y { continue }
+        let color = edge_ink(e.kind)
+        for k in 0u64..e.count - 1u64 {
+            let a = f.points[e.first + k]
+            let b = f.points[e.first + k + 1u64]
+            let x0 = (std.num.min(a.x, b.x) - s.pan_x) * z
+            let y0 = (std.num.min(a.y, b.y) - s.pan_y) * z
+            let x1 = x0 + std.f32.abs(b.x - a.x) * z
+            let y1 = y0 + std.f32.abs(b.y - a.y) * z
+            if x1 < -t || y1 < -t || x0 > w + t || y0 > h + t { continue }
+            let cx0 = between(x0 - t / 2.0, -4.0, w + 4.0)
+            let cy0 = between(y0 - t / 2.0, -4.0, h + 4.0)
+            let cx1 = between(x1 + t / 2.0, -4.0, w + 4.0)
+            let cy1 = between(y1 + t / 2.0, -4.0, h + 4.0)
+            rect(mut v, cx0, cy0, cx1 - cx0, cy1 - cy0, color)
+        }
+        let tip = f.points[e.first + e.count - 1u64]
+        let x = (tip.x - s.pan_x) * z
+        let y = (tip.y - s.pan_y) * z
+        if x > 0.0 && x < w && y > 0.0 && y < h {
+            v.tri(ui.engine.tri_solid(x - head * 0.7, y - head, x + head * 0.7, y - head, x, y, color, 1.0, ui.engine.NO_CLIP, 0u32))
+        }
+    }
+}
+
+fn graph_blocks(mut v: ui.View<Msg>, s: State, f: Func, w: f32, h: f32) {
+    let z = s.zoom
+    // Sizes step by half points, so zooming does not fill the glyph atlas with every size.
+    let size = std.f32.floor(11.0 * z * 2.0) / 2.0
+    let readable = size >= 6.0 // the renderer draws nothing smaller than 6 pt
+    let font = mono(size)
+    let adv: f32 = if readable { v.measure_text("0000000000", font) / 10.0 } else { 0.0 }
+    let current: u64 = block_of_cursor(s) ?? std.u64.MAX
+    for i in 0u64..f.blocks.len() {
+        let b = f.blocks[i]
+        let x = (b.x - s.pan_x) * z
+        let y = (b.y - s.pan_y) * z
+        let bw = b.w * z
+        let bh = b.h * z
+        if x + bw < 0.0 || y + bh < 0.0 || x > w || y > h { continue }
+        let here = i == current
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect { x, y, w: bw, h: bh }
+            fill: if here { rgb(0x283247u32) } else { rgb(0x22222au32) }
+            radius: 4.0 * z
+            border_w: if here { 2.0 } else { 1.0 }
+            border_color: if here { rgb(0x82aaffu32) } else { rgb(0x44444fu32) }
+        })
+        if !readable { continue }
+        for k in 0u64..b.lines {
+            let ty = y + (5.0 + k.to_f32() * 13.0) * z
+            if ty > h || ty + 13.0 * z < 0.0 { continue }
+            draw_line(mut v, f.node_text, b.line + k, x + 7.0 * z, ty, adv, size, font, s.marked)
+        }
+    }
+}
+
+fn graph_pane(mut v: ui.View<Msg>, s: State, w: f32, h: f32, adv: f32) {
+    let pane = v.open_col("graph", fixed(ui.StyleId.none(), w, h))
+    let detail: str = match s.func {
+        .Some(f) => "${f.blocks.len()} blocks, ${f.edges.len()} edges, ${(s.zoom * 100.0).to_u64()}%   drag to pan, wheel to zoom, F fits"
+        .None => ""
+    }
+    header(mut v, w, "Graph", detail)
+    let ch = h - HEAD_H
+    let st = body_style(mut v)
+    let body = v.open_stack("body", fixed(st, w, ch))
+    if s.func is .Some(f) {
+        graph_edges(mut v, s, f, w, ch)
+        graph_blocks(mut v, s, f, w, ch)
+    }
+    v.end(body)
+    v.on_input({ move e => reply(.Cfg, adv, e) })
+    v.end(pane)
+}
+
+fn splitter(mut v: ui.View<Msg>, key: str, pane: Pane, w: f32, h: f32, adv: f32) {
+    let st = v.style(ui.Style { bg: .Some(rgb(0x2c2c35u32)), hover_bg: .Some(rgb(0x4a5a80u32)) })
+    let g = v.open_stack(key, fixed(st, w, h))
+    v.end(g)
+    v.on_input({ move e => reply(pane, adv, e) })
+}
+
+fn toolbar(mut v: ui.View<Msg>, s: State, w: f32) {
+    let st = v.style(ui.Style { bg: .Some(rgb(0x1f1f26u32)), pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0 } })
+    let bar = v.open_row("toolbar", ui.Box { style: st, w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(TOOLBAR_H), gap: 8.0, align: .Center })
+    let label = v.style(ui.Style { font: sans(12.0), color: .Some(rgb(0x9a9aa6u32)) })
+    let input = v.style(ui.Style { bg: .Some(rgb(0x131318u32)), border_w: 1.0, border: .Some(rgb(0x3a3a46u32)), radius: 4.0 })
+    let spec = ui.FieldSpec { w: ui.Sizing.fixed(240.0), h: ui.Sizing.fixed(26.0), font: .Some(mono(12.0)), style: input }
+    v.label_styled("Filter (Ctrl+F)", label)
+    v.field("filter", "Filter functions", s.filter, spec, { move t => .Filter(t) })
+    v.on_key(.Escape, ui.Mods {}, .Key(.FilterClear))
+    v.label_styled("Go to (G)", label)
+    v.field("goto", "Go to address or name", s.goto_text, spec, { move t => .Goto(t) })
+    v.on_key(.Enter, ui.Mods {}, .Key(.GotoEnter))
+    let note = v.style(ui.Style { font: sans(12.0), color: .Some(rgb(0xe2cd7eu32)) })
+    v.label_styled(s.note, note)
+    v.end(bar)
+}
+
+fn status(mut v: ui.View<Msg>, s: State, w: f32) {
+    let st = v.style(ui.Style { bg: .Some(rgb(0x1f1f26u32)), clip_children: true })
+    let g = v.open_stack("status", fixed(st, w, STATUS_H))
+    let line = "0x${hex_str(addr_of_row(s.cursor), 8u64)}"
+    let f = func_of_row(s.cursor)
+    if f < s.names.len() {
+        line.push("   ")
+        line.push(s.names[f])
+    }
+    if !s.marked.is_empty() {
+        line.push("   marked: ")
+        line.push(s.marked)
+    }
+    if s.disconnected {
+        line.push("   the host is gone")
+    } else if waiting(s) > 0u64 {
+        line.push("   fetching")
+    }
+    text(mut v, line, PAD, 3.0, w, rgb(0xb4b4c0u32), sans(12.0))
+    text(mut v, "Enter follow   Esc back   Ctrl+C copy   Ctrl+V go to clipboard   arrows, PgUp, PgDn, Home, End   +  -  0  F graph", w - 700.0, 3.0, 700.0, rgb(0x70707cu32), sans(12.0))
+    v.end(g)
+}
+
+const MENU_W: f32 = 260.0
+
+fn menu_item(mut v: ui.View<Msg>, key: str, label: str, st: ui.StyleId, act: Act) {
+    v.button_styled(key, label, st, .Key(act))
+}
+
+// What a right click offers. It lies over the whole window, so that a click anywhere else,
+// or Escape, closes it.
+fn menu(mut v: ui.View<Msg>, s: State, w: f32, h: f32) {
+    let .Some(m) = s.menu else { return }
+    let cover = v.style(ui.Style { overlay: true, blocks_input: true })
+    let over = v.open_stack("menu", ui.Box { style: cover, w: .Fill, h: .Fill })
+    v.key(.Escape, ui.Mods {}, .Key(.MenuClose))
+    let away = v.open_stack("away", ui.Box { w: .Fill, h: .Fill })
+    v.end(away)
+    v.on_input({ move e => match e.kind {
+        .Down { .. } => .Send(.Key(.MenuClose))
+        _ => .Take
+    } })
+    let frame = v.open_col("frame", ui.Box { w: .Fill, h: .Fill })
+    let rows: f32 = if m.word.is_empty() { 1.0 } else { 3.0 }
+    v.spacer("top", ui.Sizing.fixed(MENU_W), ui.Sizing.fixed(between(m.y, 0.0, h - rows * 28.0 - 16.0)))
+    let across = v.open_row("across", ui.Box { w: .Fill, h: .Hug })
+    v.spacer("left", ui.Sizing.fixed(between(m.x, 0.0, w - MENU_W - 8.0)), ui.Sizing.fixed(1.0))
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        bg: .Some(rgb(0x26262fu32))
+        border_w: 1.0
+        border: .Some(rgb(0x4a4a58u32))
+        radius: 6.0
+        pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 }
+    })
+    let item = v.style(ui.Style {
+        hover_bg: .Some(rgb(0x3b4766u32))
+        radius: 4.0
+        font: mono(12.0)
+        color: .Some(rgb(0xd6d6deu32))
+        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0 }
+    })
+    let panel = v.open_col("panel", ui.Box { style: panel_st, w: ui.Sizing.fixed(MENU_W), h: .Hug, gap: 2.0 })
+    if !m.word.is_empty() {
+        let follow = "Go to ${m.word}"
+        let copy_word = "Copy ${m.word}"
+        menu_item(mut v, "follow", follow, item, .MenuFollow)
+        menu_item(mut v, "copy-word", copy_word, item, .MenuCopyWord)
+    }
+    menu_item(mut v, "copy-line", "Copy line", item, .MenuCopyLine)
+    v.end(panel)
+    v.end(across)
+    v.end(frame)
+    v.end(over)
+}
+
+fn chr(c: u32) -> ui.KeyIn { ui.KeyIn.Char { ch: c } }
+
+fn keys(mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    let ctrl = ui.Mods { cmd: true }
+    v.key(.Up, none, .Key(.Up))
+    v.key(.Down, none, .Key(.Down))
+    v.key(.PageUp, none, .Key(.PageUp))
+    v.key(.PageDown, none, .Key(.PageDown))
+    v.key(.Home, none, .Key(.Home))
+    v.key(.End, none, .Key(.End))
+    v.key(.Enter, none, .Key(.Follow))
+    v.key(.Escape, none, .Key(.Back))
+    v.key(chr(103u32), none, .Key(.FocusGoto)) // g
+    v.key(chr(47u32), none, .Key(.FocusFilter)) // /
+    v.key(chr(102u32), ctrl, .Key(.FocusFilter)) // Ctrl+F
+    v.key(chr(99u32), ctrl, .Key(.Copy))
+    v.key(chr(118u32), ctrl, .Key(.Paste))
+    v.key(chr(102u32), none, .Key(.Fit)) // f
+    v.key(chr(43u32), none, .Key(.ZoomIn))
+    v.key(chr(43u32), ui.Mods { shift: true }, .Key(.ZoomIn))
+    v.key(chr(61u32), none, .Key(.ZoomIn))
+    v.key(chr(45u32), none, .Key(.ZoomOut))
+    v.key(chr(48u32), none, .Key(.ZoomReset))
+}
+
+pub fn draw(_win: ui.app.Main, s: State, mut v: ui.View<Msg>) {
+    let w = v.width()
+    let h = v.height()
+    let g = geo(s, w, h)
+    let adv = v.measure_text("0000000000", mono(FONT_PT)) / 10.0
+    let back = v.style(ui.Style { bg: .Some(rgb(0x17171bu32)) })
+    let root = v.open_stack("app", ui.Box { style: back, w: .Fill, h: .Fill })
+    let column = v.open_col("main", ui.Box { w: .Fill, h: .Fill })
+    keys(mut v)
+    toolbar(mut v, s, w)
+    let body = v.open_row("body", fixed(ui.StyleId.none(), w, g.body_h))
+    names_pane(mut v, s, g.names_w, g.body_h, adv)
+    splitter(mut v, "split-names", .SplitNames, SPLIT, g.body_h, adv)
+    let right = v.open_col("right", fixed(ui.StyleId.none(), g.right_w, g.body_h))
+    let top = v.open_row("top", fixed(ui.StyleId.none(), g.right_w, g.top_h))
+    listing_pane(mut v, s, g.list_w, g.top_h, adv)
+    splitter(mut v, "split-c", .SplitC, SPLIT, g.top_h, adv)
+    c_pane(mut v, s, g.c_w, g.top_h, adv)
+    v.end(top)
+    splitter(mut v, "split-bottom", .SplitBottom, g.right_w, SPLIT, adv)
+    let bottom = v.open_row("bottom", fixed(ui.StyleId.none(), g.right_w, g.bottom_h))
+    hex_pane(mut v, s, g.hex_w, g.bottom_h, adv)
+    splitter(mut v, "split-hex", .SplitHex, SPLIT, g.bottom_h, adv)
+    graph_pane(mut v, s, g.cfg_w, g.bottom_h, adv)
+    v.end(bottom)
+    v.end(right)
+    v.end(body)
+    status(mut v, s, w)
+    v.end(column)
+    menu(mut v, s, w, h)
+    v.end(root)
+}

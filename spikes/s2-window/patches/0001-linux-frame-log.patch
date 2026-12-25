@@ -1,0 +1,57 @@
+Linux renderer: with UI_FRAME_LOG=FILE, write one line per frame (time, glyphs, runs).
+Used only to measure; it changes nothing that is drawn.
+
+--- a/pkg/ui/linux/wgpu_linux.c
++++ b/pkg/ui/linux/wgpu_linux.c
+@@ -1234,6 +1234,29 @@
+     return us > 0uLL ? us : 1uLL;
+ }
+ 
++// Frame log for measurements: with UI_FRAME_LOG=FILE, one line per rendered frame.
++//   done_ns   CLOCK_MONOTONIC when the frame was finished (presented; without a window, also
++//             done on the GPU)
++//   total_us  from entering the renderer to done_ns: text shaping, upload, encoding, present
++//   present_us  from asking for the surface texture to the return of present
++//   glyphs, runs  what the frame drew; glyphs stops at MAX_GLYPHS
++static FILE *frame_log(void) {
++    static FILE *f = NULL;
++    static bool tried = false;
++    if (!tried) {
++        tried = true;
++        const char *path = getenv("UI_FRAME_LOG");
++        if (path && path[0]) {
++            f = fopen(path, "w");
++            if (f) {
++                setvbuf(f, NULL, _IOLBF, 0);
++                fprintf(f, "# done_ns total_us present_us glyphs runs presented headless\n");
++            }
++        }
++    }
++    return f;
++}
++
+ uint64_t ui_gpu_render_scene(
+     UiGpu *g,
+     const TriInst *tris, uint32_t tri_count,
+@@ -1246,6 +1269,7 @@
+     float sidebar_w_pt
+ ) {
+     if (!g) return 0;
++    uint64_t t_begin = now_ns();
+     uint32_t ic_prefix = g->icon_run_prefix;
+     g->icon_run_prefix = 0u;
+     if (ic_prefix > run_count) ic_prefix = run_count;
+@@ -1538,6 +1562,13 @@
+     }
+     uint64_t t1 = now_ns();
+     if (!is_device_lost(g)) wgpuDevicePoll(g->device, g->headless, NULL);
++    FILE *log = frame_log();
++    if (log) {
++        uint64_t t2 = now_ns();
++        fprintf(log, "%llu %llu %llu %u %u %d %d\n", (unsigned long long)t2,
++                (unsigned long long)((t2 - t_begin) / 1000uLL), (unsigned long long)((t1 - t0) / 1000uLL),
++                gn, run_count, presented ? 1 : 0, g->headless ? 1 : 0);
++    }
+     return present_elapsed_us(presented, t0, t1);
+ }
+ 

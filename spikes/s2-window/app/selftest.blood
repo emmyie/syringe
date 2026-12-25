@@ -1,0 +1,273 @@
+// Does input do what it should? Each step posts events at places worked out from the
+// same geometry and line data the drawing uses, waits until the answers are in, and
+// checks what changed. One line per check goes to the report file.
+namespace app
+
+pub struct Selftest {
+    pub step: u64 = 0u64
+    pub posted: bool = false
+    pub wait: u64 = 0u64
+    pub failed: u64 = 0u64
+    pub report: str = ""
+    // remembered between steps
+    pub row: u64 = 0u64
+    pub word: str = ""
+    pub size: f32 = 0.0
+}
+
+fn say(mut t: Selftest, ok: bool, what: str) {
+    t.report.push(if ok { "ok    " } else { "FAIL  " })
+    t.report.push(what)
+    t.report.push("\n")
+    if !ok { t.failed += 1u64 }
+}
+
+// The first word of style `style` on the visible listing rows, as (row, window x, window
+// y, word). `skip` leaves out that many matches.
+fn find_word(s: State, style: u8, skip: u64) -> Option<(u64, f32, f32, str)> {
+    let p = places(s)
+    let left = skip
+    for k in 0u64..30u64 {
+        let row = s.top + k
+        let .Some(i) = page_at(s, row / PAGE_ROWS) else { continue }
+        let ix = row % PAGE_ROWS
+        if ix >= s.pages[i].data.lines.len() { continue }
+        let line = s.pages[i].data.lines[ix]
+        for n in line.first..line.first + line.count {
+            let tok = s.pages[i].data.toks[n]
+            if tok.style != style { continue }
+            if left > 0u64 {
+                left -= 1u64
+                continue
+            }
+            let from = tok.start.to_u64()
+            let x = p.list_x + PAD + from.to_f32() * s.adv + s.adv
+            let y = p.list_y + k.to_f32() * ROW_H + ROW_H / 2.0
+            return .Some((row, x, y, word_text(s.pages[i].data, ix, from, tok.len.to_u64())))
+        }
+    }
+    .None
+}
+
+fn click(mut out: Vec<Host>, x: f32, y: f32) {
+    out.push(move_to(x, y))
+    out.push(press(x, y))
+    out.push(release(x, y))
+}
+
+fn type_text(mut out: Vec<Host>, text: str) {
+    for c in text.chars() { out.push(typed(c)) }
+}
+
+// The events of step `n`.
+fn events(mut s: State, mut t: Selftest, n: u64) -> Vec<Host> {
+    let out: Vec<Host> = []
+    let p = places(s)
+    let g = geo(s, s.vw, s.vh)
+    if n == 0u64 {
+        // A local variable appears in the listing and in the C text.
+        if find_word(s, ST_LOCAL, 0u64) is .Some((row, x, y, w)) {
+            t.row = row
+            t.word = w
+            click(mut out, x, y)
+        }
+    } else if n == 1u64 {
+        out.push(key_down(63277i32, 0u32)) // PageDown
+    } else if n == 2u64 {
+        out.push(key_down(63275i32, 0u32)) // End
+    } else if n == 3u64 {
+        out.push(key_down(63273i32, 0u32)) // Home
+    } else if n == 4u64 {
+        out.push(key_down(103i32, 0u32)) // g
+    } else if n == 5u64 {
+        type_text(mut out, "0x801234")
+        out.push(key_down(13i32, 0u32)) // Enter
+    } else if n == 6u64 {
+        out.push(key_down(27i32, 0u32)) // Escape: back
+    } else if n == 7u64 {
+        out.push(key_down(102i32, 1u32)) // Ctrl+F
+    } else if n == 8u64 {
+        type_text(mut out, "parse_h")
+    } else if n == 9u64 {
+        click(mut out, p.names_x, p.names_y + ROW_H * 1.5) // the second match
+    } else if n == 10u64 {
+        out.push(key_down(102i32, 1u32))
+        out.push(key_down(27i32, 0u32)) // Escape in the field: clear the filter
+    } else if n == 11u64 {
+        out.push(key_down(63273i32, 0u32)) // Home
+    } else if n == 12u64 {
+        // Double click on a called function.
+        if find_word(s, ST_NAME, 1u64) is .Some((row, x, y, w)) {
+            t.word = w
+            click(mut out, x, y)
+            out.push(press(x, y))
+            out.push(release(x, y))
+        }
+    } else if n == 13u64 {
+        out.push(key_down(63273i32, 0u32))
+    } else if n == 14u64 {
+        if find_word(s, ST_NAME, 1u64) is .Some((row, x, y, w)) {
+            t.word = w
+            t.row = row
+            out.push(move_to(x, y))
+            out.push(right_press(x, y))
+            out.push(right_release(x, y))
+        }
+    } else if n == 15u64 {
+        // The first item of the menu: go there. The menu's corner is at the pointer.
+        if move s.menu is .Some(m) {
+            click(mut out, m.x + 40.0, m.y + 17.0)
+        }
+        s.menu = .None
+        if find_word(s, ST_NAME, 1u64) is .Some((row, x, y, w)) {
+            out.clear()
+            out.push(move_to(x, y))
+            out.push(right_press(x, y))
+            out.push(right_release(x, y))
+        }
+    } else if n == 16u64 {
+        if s.menu is .Some(ref) { click(mut out, ref.x + 40.0, ref.y + 17.0) }
+    } else if n == 17u64 {
+        out.push(key_down(63273i32, 0u32))
+    } else if n == 18u64 {
+        if find_word(s, ST_NAME, 1u64) is .Some((row, x, y, w)) {
+            out.push(move_to(x, y))
+            out.push(right_press(x, y))
+            out.push(right_release(x, y))
+        }
+    } else if n == 19u64 {
+        t.row = if s.menu is .Some(_) { 1u64 } else { 0u64 } // was it open?
+        out.push(key_down(27i32, 0u32))
+    } else if n == 20u64 {
+        out.push(move_to(p.c_x + 100.0, p.list_y + 100.0))
+        out.push(wheel_across(90.0))
+    } else if n == 21u64 {
+        // The splitter between listing and C text, 120 points to the left.
+        t.size = s.c_w
+        let x = p.split_c_x
+        let y = p.list_y + 100.0
+        out.push(move_to(x, y))
+        out.push(press(x, y))
+        out.push(move_to(x - 120.0, y))
+        out.push(release(x - 120.0, y))
+    } else if n == 22u64 {
+        out.push(key_down(102i32, 0u32)) // f: fit the graph
+    } else if n == 23u64 {
+        t.size = s.zoom
+        out.push(move_to(p.cfg_x + p.cfg_w / 2.0, p.cfg_y + p.cfg_h / 2.0))
+        out.push(wheel(-60.0))
+    } else if n == 24u64 {
+        out.push(key_down(48i32, 0u32)) // 0: back to 80 %
+    } else if n == 25u64 {
+        t.size = s.pan_x
+        let x = p.cfg_x + 30.0
+        let y = p.cfg_y + 30.0
+        out.push(move_to(x, y))
+        out.push(press(x, y))
+        out.push(move_to(x + 100.0, y))
+        out.push(release(x + 100.0, y))
+    } else if n == 26u64 {
+        // A block that is on screen but not the current one.
+        t.row = std.u64.MAX
+        if s.func is .Some(f) {
+            let current: u64 = block_of_cursor(s) ?? std.u64.MAX
+            for i in 0u64..f.blocks.len() {
+                let b = f.blocks[i]
+                let x = (b.x + b.w / 2.0 - s.pan_x) * s.zoom
+                let y = (b.y + b.h / 2.0 - s.pan_y) * s.zoom
+                if i != current && x > 10.0 && y > 10.0 && x < g.cfg_w - 10.0 && y < p.cfg_h - 10.0 {
+                    t.row = b.first_row
+                    click(mut out, p.cfg_x + x, p.cfg_y + y)
+                    break
+                }
+            }
+        }
+    } else if n == 27u64 {
+        // Drag the listing's scroll bar to the bottom.
+        let x = p.list_x + p.list_w - 4.0
+        out.push(move_to(x, p.list_y + 10.0))
+        out.push(press(x, p.list_y + 10.0))
+        out.push(move_to(x, p.list_y + p.list_h + 40.0))
+        out.push(release(x, p.list_y + p.list_h + 40.0))
+    }
+    out
+}
+
+pub const SELFTEST_STEPS: u64 = 28u64
+
+fn check(s: State, mut t: Selftest, n: u64) {
+    let g = geo(s, s.vw, s.vh)
+    if n == 0u64 {
+        say(mut t, !t.word.is_empty() && s.marked == t.word && s.cursor == t.row, "a click on a word marks it and puts the cursor on its row")
+    } else if n == 1u64 {
+        say(mut t, s.cursor > t.row + 20u64 && s.top > 0u64, "PageDown moves the cursor and the listing by a page")
+    } else if n == 2u64 {
+        say(mut t, s.cursor == TOTAL_ROWS - 1u64 && s.top + rows_in(g.top_h) == TOTAL_ROWS, "End goes to the last of ten million rows")
+    } else if n == 3u64 {
+        say(mut t, s.cursor == 0u64 && s.top == 0u64, "Home goes to the first row")
+    } else if n == 5u64 {
+        say(mut t, s.cursor == (0x801234u64 - BASE_ADDR) / 4u64 && s.goto_text == "0x801234", "G, an address and Enter go there")
+    } else if n == 6u64 {
+        say(mut t, s.cursor == 0u64, "Escape goes back")
+    } else if n == 8u64 {
+        let all = s.filter == "parse_h" && names_count(s) > 0u64 && names_count(s) < FUNC_COUNT
+        let right = all && s.names[name_index(s, 0u64)].contains("parse_h")
+        say(mut t, right, "Ctrl+F and typing filter 100,000 names")
+    } else if n == 9u64 {
+        let ok = names_count(s) > 1u64 && s.cursor == func_start(name_index(s, 1u64))
+        say(mut t, ok, "a click on a name goes to the function")
+    } else if n == 10u64 {
+        say(mut t, s.filter.is_empty() && names_count(s) == FUNC_COUNT, "Escape in the filter clears it")
+    } else if n == 12u64 {
+        let target = find_target(s, t.word)
+        let ok = match target { .Some(row) => s.cursor == row, .None => false }
+        say(mut t, ok && !t.word.is_empty(), "a double click on a name follows it")
+    } else if n == 14u64 {
+        let ok = match s.menu { .Some(ref) => ref.word == t.word, .None => false }
+        say(mut t, ok, "a right click opens the menu for the word under it")
+    } else if n == 16u64 {
+        let target = find_target(s, t.word)
+        let ok = match target { .Some(row) => s.cursor == row, .None => false }
+        say(mut t, ok && s.menu is .None, "the menu's first item goes to the word")
+    } else if n == 19u64 {
+        say(mut t, t.row == 1u64 && s.menu is .None, "Escape closes the menu")
+    } else if n == 20u64 {
+        say(mut t, s.c_dx > 0.0, "a sideways wheel scrolls the C text")
+    } else if n == 21u64 {
+        say(mut t, s.c_w > t.size + 100.0, "dragging a splitter resizes the panes")
+    } else if n == 22u64 {
+        say(mut t, s.zoom < 0.2, "F fits the graph into its pane")
+    } else if n == 23u64 {
+        say(mut t, s.zoom > t.size, "the wheel zooms the graph")
+    } else if n == 25u64 {
+        say(mut t, s.pan_x < t.size - 50.0, "dragging pans the graph")
+    } else if n == 26u64 {
+        say(mut t, t.row != std.u64.MAX && s.cursor == t.row, "a click on a block moves the listing to it")
+    } else if n == 27u64 {
+        say(mut t, s.top + rows_in(g.top_h) == TOTAL_ROWS, "the scroll bar reaches the last row")
+    }
+}
+
+// One pass of the self-test. Returns true when every step is done.
+pub fn selftest_step(mut s: State, mut t: Selftest, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost } {
+    // Let the events be handled and any pages arrive before looking.
+    if t.wait > 0u64 {
+        t.wait -= 1u64
+        return false
+    }
+    if waiting(s) > 0u64 { return false }
+    if t.posted {
+        check(s, mut t, t.step)
+        t.posted = false
+        t.step += 1u64
+        return t.step >= SELFTEST_STEPS
+    }
+    let step = t.step
+    let out = events(mut s, mut t, step)
+    for e in out {
+        let _ = r.with_window(ui.app.MAIN) { w => let _ = w.post_event(e.kind, e.mods, e.a, e.b) }
+    }
+    t.posted = true
+    t.wait = 8u64 + out.len()
+    false
+}
