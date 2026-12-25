@@ -39,6 +39,11 @@ fn constants() -> core.Segment {
         bytes.push((core.noise(0, core.MEMORY.to_u64(), at >> 3) >> (8 * (at & 7))).to_u8())
     }
     for (at, size, all) in pieces() { for n in 0..all.len() { bytes[at + n] = all[n] } }
+    for (at, all) in led_to() { for n in 0..all.len() { bytes[at + n] = all[n] } }
+    let at = TABLES_AT
+    for t in tables() {
+        for w in t.words { for k in 0..8u64 { bytes[at + k] = (w >> (8 * k)).to_u8() }; at += 8 }
+    }
     core.Segment { bytes, ..segment(core.RANDOM_CONSTANTS, core.RANDOM_DATA_SIZE, false, false) }
 }
 
@@ -86,6 +91,86 @@ fn pieces() -> Vec<(u64, u64, Vec<u8>)> {
     out
 }
 
+const TABLES_AT: u64 = 0x200
+const ELEMENTS: u64 = 4
+
+/// What a word of a table is. Where: an address that is the same in the C, because it only stands there by its name.
+@derive(Copy, Eq)
+enum Field { Text, Number, Where }
+
+struct Table { fields: Vec<Field>, words: Vec<u64> }
+
+/// What only tables lead to: texts of 4 letters and more, and between them other constants, which begin with a byte that
+/// no text has.
+fn led_to() -> Vec<(u64, Vec<u8>)> {
+    let rng = std.rand.seeded(0x1ed)
+    let out: Vec<(u64, Vec<u8>)> = []
+    let at: u64 = 0x500
+    for n in 0..24u64 {
+        let b: Vec<u8> = []
+        if n % 4 == 3 {
+            while at % 8 != 0 { at += 1 }
+            b.push(1 + rng.below(6).to_u8())
+            for _ in 0..7 + 8 * rng.below(3) { b.push(rng.below(256).to_u8()) }
+        } else {
+            for _ in 0..4 + rng.below(16) { b.push(0x61 + rng.below(26).to_u8()) }
+            b.push(0)
+        }
+        let next = at + b.len()
+        out.push((at, move b))
+        at = next
+    }
+    out
+}
+
+/// Tables with addresses in them, one behind the other: lists and structures of 2 and 4 words, of texts, numbers,
+/// functions, variables and other constants. Each has ELEMENTS elements.
+fn tables() -> Vec<Table> {
+    let rng = std.rand.seeded(0x7ab1e)
+    let texts: Vec<u64> = []
+    let others: Vec<u64> = []
+    for (at, b) in led_to() { if b[0] < 0x20 { others.push(core.RANDOM_CONSTANTS + at) } else { texts.push(core.RANDOM_CONSTANTS + at) } }
+    let shapes: Vec<Vec<Field>> = [
+        [.Text], [.Text, .Number], [.Number, .Text], [.Where], [.Text, .Number, .Where, .Text], [.Number, .Where],
+        [.Text, .Text], [.Number, .Number, .Text, .Where], [.Where, .Text],
+    ]
+    let out: Vec<Table> = []
+    for fields in shapes {
+        let words: Vec<u64> = []
+        let kind = rng.below(3)
+        for _ in 0..ELEMENTS {
+            for f in fields {
+                words.push(match f {
+                    .Text => texts[rng.below(texts.len())]
+                    .Number => if rng.below(4) == 0 { 0 } else if rng.below(3) == 0 { rng.below(1 << 40) } else { rng.below(200) }
+                    .Where => match (kind + if fields.len() > 1 { rng.below(3) } else { 0 }) % 3 {
+                        0 => 0x50_0000 + 16 * rng.below(8)
+                        1 => core.RANDOM_DATA + 0x100 * rng.below(8)
+                        _ => others[rng.below(others.len())]
+                    }
+                })
+            }
+        }
+        out.push(Table { fields: fields.clone(), words })
+    }
+    out
+}
+
+/// For an address in a table: how many words follow in it, and which of them are texts, a letter for each.
+fn table_from(v: u64) -> Option<str> {
+    let at = core.RANDOM_CONSTANTS + TABLES_AT
+    for t in tables() {
+        let size = 8 * t.words.len()
+        if v >= at && v < at + size {
+            let out = ""
+            for n in (v - at) / 8..t.words.len() { out.push(if t.fields[n % t.fields.len()] == .Text { "t" } else { "n" }) }
+            return .Some(out)
+        }
+        at += size
+    }
+    .None
+}
+
 /// What the program refers to: the pieces, some only by a number that may be an address and some not at all, a few numbers
 /// that only look like the address of a zero in the middle, and what the function itself names.
 fn places_for(id: u64, f: core.Func) -> core.Places {
@@ -100,6 +185,16 @@ fn places_for(id: u64, f: core.Func) -> core.Places {
         }
         n += 1
     }
+    // Of a table mostly the start, and sometimes an element or a field of one.
+    let at = core.RANDOM_CONSTANTS + TABLES_AT
+    for t in tables() {
+        let dice = core.noise(id, n, 0x92) % 100
+        if dice > 5 { list.push(core.Referred { at: core.Addr.at(at), read: 0, write: 0, taken: true, maybe: false }) }
+        if dice % 3 == 0 { list.push(core.Referred { at: core.Addr.at(at + 8 * t.fields.len() * (1 + dice / 3 % 3) + 8 * (dice / 9 % t.fields.len())), read: 8, write: 0, taken: false, maybe: false }) }
+        at += 8 * t.words.len()
+        n += 1
+    }
+    list.push(core.Referred { at: core.Addr.at(at), read: 8, write: 0, taken: false, maybe: false })
     for o in f.ops {
         if o.kind is .Global { at } { list.push(core.Referred { at, read: 0, write: 0, taken: true, maybe: false }) }
     }
@@ -288,6 +383,8 @@ fn habits(mut f: core.Func, id: u64) {
         if given.len() > 0 && rng.below(2) == 0 { past_the_width(mut f, b, given[rng.below(given.len())], rng.below(1000)) }
         read_behind_call(mut f, b)
         hand_constants(mut f, b, rng.below(1 << 20))
+        if rng.below(2) == 0 { read_table(mut f, b, rng.below(1 << 30)) }
+        if rng.below(4) == 0 { hand_table(mut f, b, rng.below(1 << 20)) }
         if rng.below(4) == 0 { part_of_address(mut f, b, rng.below(1000)) }
         if rng.below(4) == 0 { meet_constants(mut f, b, rng.below(1 << 20)) }
         if f.slots.len() > 0 && rng.below(2) == 0 { out_of_slot(mut f, b, rng.below(1000)) }
@@ -435,6 +532,82 @@ fn hand_constants(mut f: core.Func, b: u64, dice: u64) {
     let wide = part_of(mut f, mut read, byte, 64)
     keep(mut f, mut read, wide, 28)
     before_last(mut f, b, read)
+}
+
+/// Give a call the address of a table or of an element of it.
+fn hand_table(mut f: core.Func, b: u64, dice: u64) {
+    let all = tables()
+    let which = dice % all.len()
+    let at = core.RANDOM_CONSTANTS + TABLES_AT
+    for n in 0..which { at += 8 * all[n].words.len() }
+    if dice / 16 % 4 == 0 { at += 8 * all[which].fields.len() * (dice / 64 % ELEMENTS) }
+    for k in 0..f.blocks[b].ops.len() {
+        let i = f.blocks[b].ops[k].index()
+        let .Call { index } = f.ops[i].kind else { continue }
+        let c = f.calls[index.to_u64()]
+        let .Some(s) = c.signature else { continue }
+        if c.to is .Value { continue }
+        for n in 0..s.params.len() {
+            if s.params[n].bits != 64 { continue }
+            let new: Vec<core.OpId> = []
+            let base = push_op(mut f, mut new, .Global { at: core.Addr.at(at) }, 64, [])
+            f.ops[base.index()].block = core.BlockId.of(b)
+            put_at(mut f.blocks[b].ops, k, base)
+            f.ops[i].args[n] = base
+            return
+        }
+    }
+}
+
+/// Read one or two words of an element of a table with addresses in it, by an index that is known to be small or not.
+fn read_table(mut f: core.Func, b: u64, dice: u64) {
+    let all = tables()
+    let which = dice % all.len()
+    let at = core.RANDOM_CONSTANTS + TABLES_AT
+    for n in 0..which { at += 8 * all[n].words.len() }
+    let fields = all[which].fields.clone()
+    let new: Vec<core.OpId> = []
+    let place = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + 0x38) }, 64, [])
+    let any = push_op(mut f, mut new, .Load { space: core.MEMORY }, 64, [place])
+    let mask = push_op(mut f, mut new, .Const { value: ELEMENTS - 1 }, 64, [])
+    let index = push_op(mut f, mut new, .Binary { op: .And }, 64, [any, mask])
+    if dice / 16 % 3 != 0 {
+        // Through memory, so that nobody knows how small it is.
+        let home = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + 0xc00 + 8 * 26) }, 64, [])
+        let _ = push_op(mut f, mut new, .Store { space: core.MEMORY }, 0, [home, index])
+        let bits: u16 = if dice / 48 % 2 == 0 { 32 } else { 64 }
+        let back = push_op(mut f, mut new, .Load { space: core.MEMORY }, bits, [home])
+        index = part_of(mut f, mut new, back, 64)
+    }
+    let size = 8 * fields.len()
+    let by = push_op(mut f, mut new, .Const { value: size }, 64, [])
+    let far = push_op(mut f, mut new, .Binary { op: .Multiply }, 64, [index, by])
+    let first = dice / 96 % fields.len()
+    // The field is added first, or last to a pointer to the element.
+    let early = dice / 400 % 2 == 0
+    let base = push_op(mut f, mut new, .Global { at: core.Addr.at(at + if early { 8 * first } else { 0 }) }, 64, [])
+    let element = push_op(mut f, mut new, .Binary { op: .Add }, 64, [base, far])
+    for n in 0..1 + (if early { 0 } else { dice / 800 % 2 }) {
+        let field = (first + n) % fields.len()
+        let there = element
+        if !early && field > 0 {
+            let more = push_op(mut f, mut new, .Const { value: 8 * field }, 64, [])
+            there = push_op(mut f, mut new, .Binary { op: .Add }, 64, [element, more])
+        }
+        let word = push_op(mut f, mut new, .Load { space: core.MEMORY }, 64, [there])
+        let what = dice / 1600 % 8
+        let result = if fields[field] == .Text && what < 6 {
+            // A letter of it.
+            let c = push_op(mut f, mut new, .Load { space: core.MEMORY }, 8, [word])
+            part_of(mut f, mut new, c, 64)
+        } else if fields[field] == .Text {
+            // Its address as a number.
+            let x = push_op(mut f, mut new, .Const { value: 0x5555 }, 64, [])
+            push_op(mut f, mut new, .Binary { op: .Xor }, 64, [word, x])
+        } else { word }
+        keep(mut f, mut new, result, 24 + n)
+    }
+    before_last(mut f, b, new)
 }
 
 /// Compare the lowest bits of an address with 0.
@@ -787,6 +960,8 @@ fn trace(mut m: core.Machine, f: core.Func, places: core.Places, input: u64, see
                         }
                         let give = std.num.min(all, 8)
                         after.push(" W $p $give ${hex(core.noise(input, calls, 7 + i))}")
+                    } else if args[i].width == 64 && table_from(v) is .Some(kinds) {
+                        line.push(" T $p ${kinds.len} ${hex(v)} $kinds")
                     } else if args[i].width == 64 && v >= core.RANDOM_CONSTANTS && v < core.RANDOM_CONSTANTS + core.RANDOM_DATA_SIZE {
                         line.push(" K $p ${counts_from(places, v)} ${hex(v)}")
                     } else { line.push(" A $p ${args[i].width} ${hex(v)}") }

@@ -84,6 +84,9 @@ static void check_memory(void)
 
 static uint64_t masked(uint64_t v, long bits) { return bits >= 64 ? v : v & (((uint64_t)1 << bits) - 1); }
 
+/* Set while the texts of a table are compared, whose addresses come from the C. */
+static volatile int comparing;
+
 uint64_t on_call(uint64_t *registers, uint64_t *stack, unsigned callee)
 {
     if (*at != 'C') {
@@ -104,6 +107,19 @@ uint64_t on_call(uint64_t *registers, uint64_t *stack, unsigned callee)
             for (long i = 0; is != v && i < bits; i++)
                 if (((volatile unsigned char *)is)[i] != ((unsigned char *)v)[i])
                     wrong("constant behind an argument", ((unsigned char *)is)[i], ((unsigned char *)v)[i]);
+            continue;
+        }
+        if (*kind == 'T') {
+            /* A table: its texts are in the C too and so somewhere else, everything else is the same number. */
+            uint64_t v = hexadecimal();
+            char *kinds = word();
+            comparing = 1;
+            for (long i = 0; is != v && i < bits; i++) {
+                uint64_t there = ((volatile uint64_t *)is)[i], right = ((uint64_t *)v)[i];
+                if (there != right && (kinds[i] != 't' || strcmp((char *)there, (char *)right) != 0))
+                    wrong("constant behind an argument", there, right);
+            }
+            comparing = 0;
             continue;
         }
         if (*kind == 'A') {
@@ -143,6 +159,11 @@ static void on_signal(int number)
         signal(number, SIG_DFL);
         return;
     }
+    if (comparing) {
+        /* What stands where a text should be leads nowhere. */
+        snprintf(problem, sizeof problem, "constant behind an argument is no address");
+        siglongjmp(out, WRONG);
+    }
     caught = number;
     siglongjmp(out, SIGNAL);
 }
@@ -150,6 +171,7 @@ static void on_signal(int number)
 /* One run: 0, or 1 if something is wrong. *skipped counts faults that this way of compiling need not keep. */
 static int run(void *function, const char *widen, char *start, const char *way, long *skipped)
 {
+    comparing = 0;
     uint64_t words[12];
     at = start + 1;
     picture = decimal();

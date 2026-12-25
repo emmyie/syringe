@@ -260,6 +260,18 @@ priv fn only_address(f: core.Func, k: Facts, p: Plan, g: Group, touches: Vec<Tou
     true
 }
 
+/// The lowest address inside this stretch of constants that a word of it holds, up to there, if it is not a text.
+priv fn first_target(im: core.Image, places: core.Places, start: u64, count: u64) -> u64 {
+    let far = start + count
+    let at = (start + 7) & 0xffff_ffff_ffff_fff8
+    let none: Set<u64> = Set.new()
+    while at + 8 <= far {
+        if address_at(im, at) is .Some(to) { if to > at && to < far && own_text(im, places, to, none).is_none() { far = to } }
+        at += 8
+    }
+    far
+}
+
 /// How many bytes the elements from here on take that are step bytes apart: whole ones, as far as nothing else begins and
 /// they can be copied.
 priv fn elements_from(im: core.Image, places: core.Places, x: Touch, step: u64, end: u64) -> u64 {
@@ -334,6 +346,8 @@ priv fn fill_table(im: core.Image, places: core.Places, f: core.Func, k: Facts, 
     let list = true
     for t in g.touches { list = list && touches[t.to_u64()].listed }
     if list { run = entry_run(im, g.start, end) }
+    // Two lists in one: then the first does not say where the second ends.
+    for t in g.touches { if touches[t.to_u64()].home >= g.start + run || touches[t.to_u64()].at >= g.start + run { run = 0 } }
     let cut = run > 0 && g.start + run < end
     if cut { end = g.start + run }
     let count: u64 = 0
@@ -343,12 +357,15 @@ priv fn fill_table(im: core.Image, places: core.Places, f: core.Func, k: Facts, 
     for t in g.touches {
         let x = touches[t.to_u64()]
         let from = x.at.wrapping_sub(g.start)
+        // How far something goes can only be asked in front of the end.
+        if !(x.extent is .Bytes { .. }) && (x.at >= end || x.home >= end) { fail refuse("not supported yet: $where that are used from behind their end") }
         if is_before(x.at, g.start) || x.extent is .Forward { sure: false } { why = "no index may lead in front of the constants in it" }
         match x.extent {
             .Bytes { count: c } => count = std.num.max(count, from.wrapping_add(c))
             .Forward { .. } => {
                 let all = end.wrapping_sub(g.start)
-                if all > MOST_BYTES || (run > 0 && next_place(places, x.home, end) < end) {
+                // In a list of texts an address that is referred to is one more element, and too many do no harm.
+                if all > MOST_BYTES {
                     let s = stretch_from(im, places, x.home, end)
                     if step > 8 { s.count = std.num.max(s.count, elements_from(im, places, x, step, end)) }
                     all = x.home.wrapping_sub(g.start).wrapping_add(s.count)
@@ -381,6 +398,28 @@ priv fn fill_table(im: core.Image, places: core.Places, f: core.Func, k: Facts, 
     }
     if count == 0 { return }
     if count > MOST_TABLE { fail refuse("not supported yet: $where, more than $MOST_TABLE bytes") }
+    // Without a known end it ends before the first object that it leads to itself.
+    let open = false
+    for t in g.touches { open = open || touches[t.to_u64()].extent is .Forward { .. } }
+    if open && has_entries(im, g.start, count) {
+        let far = first_target(im, places, g.start, count)
+        if far < g.start + count {
+            let most: u64 = 0
+            for t in g.touches {
+                let x = touches[t.to_u64()]
+                if x.at >= far || is_before(x.at, g.start) { most = 0; break }
+                let room = far - x.at
+                if x.size > room { most = 0; break }
+                let whole = if step > 8 { (room - x.size) / step * step + std.num.max(x.size, 8) } else { room }
+                most = std.num.max(most, x.at - g.start + std.num.min(whole, room))
+                if x.extent is .Bytes { count: c } { most = std.num.max(most, x.at - g.start + c) }
+            }
+            if most > 0 && most < count && g.start + most <= far {
+                count = most
+                why = "an index into it may go further than the first thing that it leads to, where it ends here"
+            }
+        }
+    }
     if has_entries(im, g.start, count) {
         let Some(e) = entries_of(im, places, g.start, count) else {
             // Whole words, also where the first or the last use is in the middle of one.
