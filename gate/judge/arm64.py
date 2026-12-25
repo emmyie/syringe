@@ -11,14 +11,14 @@ import pathlib
 import shutil
 import tarfile
 
-from . import build, common, sandbox
+from . import build, common, layout, sandbox
 from .common import GATE_DIR, JudgeError, sha256_bytes, sha256_file
 
 TARGET = "--target=aarch64-linux-gnu"
 # -fsigned-char: plain char means what it means on x86-64.
 COMPILE = [TARGET, "-ffreestanding", "-fsigned-char", "-fno-pie", "-fno-stack-protector", "-mno-outline-atomics"]
 LINK = [TARGET, "-nostdlib", "-static", "-fuse-ld=lld", "-Wl,--build-id=none"]
-OBJECTS = ("driver.o", "gate_rt.o", "observers.o", "libc.o")
+OBJECTS = ("driver.o", "gate_rt.o", "observers.o", "libc.o", "globals.o")
 EMULATOR = "qemu-aarch64"
 SLOWER = 4  # how much longer an emulated program may take than a native one
 
@@ -72,17 +72,24 @@ def system_flags(where):
 
 
 class Reference:
-    """The original source, built for ARM64."""
+    """The original source, built for ARM64, with its globals laid out anew (see layout.py).
+
+    The module is built with optimisation as high as that of any original. Where a Clang original does not use an
+    argument, its callers never set it, and an answer can only pass anything. A build of the source that still reads
+    the argument there would turn a right answer down."""
 
     def __init__(self, toolchain, emulator, directory, module, names):
         directory.mkdir(parents=True)
         build.write_sources(directory, module, names, "plain", "")
+        layout.lay_apart(directory, module, names)
         free_files(directory)
         clang = toolchain.cc["clang"]
         compile_ = [clang, "-std=gnu17", *COMPILE, *system_flags("free"), "-w"]
-        lines = [build.command(*compile_, "-O1", *(build.observer_defines(names) if source == "observers" else []),
+        lines = [build.command(*compile_, "-O3" if source == "module" else "-O1",
+                               *(build.observer_defines(names) if source == "observers" else []),
                                "-c", f"{source}.c", "-o", f"{source}.o")
                  for source in ("module", "driver", "gate_rt", "observers")]
+        lines.append(build.command(*compile_, "-c", "globals.s", "-o", "globals.o"))
         lines.append(build.command(*compile_, "-O2", "-fno-builtin", "-c", "free/libc.c", "-o", "libc.o"))
         lines.append(build.command(clang, *LINK, *OBJECTS, "module.o", "-o", "program"))
         toolchain.must(directory, "\n".join(lines), f"building {directory.name} for ARM64")

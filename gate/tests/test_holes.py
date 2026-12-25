@@ -351,6 +351,93 @@ class GuidedInputs(unittest.TestCase):
             self.assertEqual(lab.judge("f0")[0], "passed")
 
 
+def neighbours_module():
+    """Three arrays and a scalar, and a function that works on one of the arrays."""
+    arrays = [Global("g1", "array", "u16", 16), Global("g2", "array", "u16", 16), Global("g3", "array", "u32", 16)]
+    f = Function("f0", "u32", [Param("f0_p0", "val", "u32")], 0)
+    f.body = [("raw", "$0[$1 & 15u] += 3;", ("g1", "f0_p0")), ("raw", "return $0[($1 >> 4) & 15u];", ("g1", "f0_p0"))]
+    return Module([Global("g0", "scalar", "i32"), *arrays], [f])
+
+
+class NeighbourNames(unittest.TestCase):
+    """An answer is linked with the original's globals. Through the name of one array an answer can reach the one
+    beside it: out of bounds in C, and right only as long as both lie where the original had them."""
+
+    BUILDS = ("gcc-O0", "gcc-O2", "clang-O0", "clang-O2")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.lab = Bench(neighbours_module(), 1, "neighbours", "holes", 1024, cls.BUILDS)
+
+    def through(self, spec, other):
+        """The right answer for one build, with g1 reached through another global at that build's distance."""
+        made = self.lab.inputs.builds[self.lab.case("f0", spec).program]
+        where = made.truth["globals"]
+        answer = self.lab.answer("f0", spec)
+        names = {address: name for name, address in answer["refs"].items()}
+        element = "uint32_t" if other in ("g0", "g3") else "uint16_t"
+        kind = f"{element} {names[where[other]['address']]}"
+        kind += "" if other == "g0" else "[]"
+        base = names[where[other]["address"]]
+        base = f"&{base}" if other == "g0" else base
+        offset = where["g1"]["address"] - where[other]["address"]
+        return (f"extern {kind};\nuint32_t NAME(uint32_t a) {{ uint16_t *w = (uint16_t *)((uintptr_t){base} "
+                f"+ ({offset})); w[a & 15u] += 3; return w[(a >> 4) & 15u]; }}\n")
+
+    def test_the_right_answer_passes(self):
+        for spec in self.BUILDS:
+            with self.subTest(spec):
+                verdict, why = self.lab.judge("f0", spec=spec)
+                self.assertEqual(verdict, "passed", why)
+
+    def test_an_array_is_not_where_it_was_as_seen_from_another(self):
+        for spec in self.BUILDS:
+            for other in ("g0", "g2", "g3"):
+                with self.subTest(f"{spec} through {other}"):
+                    verdict, why = self.lab.judge("f0", self.through(spec, other), spec)
+                    self.assertEqual(verdict, "wrong", why)
+
+    def test_no_distance_of_a_build_is_met_again_on_arm64(self):
+        def places(program):
+            return {row["name"]: row["value"] for row in truth.symbols(program) if row["name"] in "g0 g1 g2 g3".split()}
+
+        for reference, _ in self.lab.inputs.references.values():
+            there = places(reference.program)
+            for program, made in self.lab.inputs.builds.items():
+                here = places(made.program)
+                for a in here:
+                    for b in here:
+                        if a != b:
+                            self.assertNotEqual(there[a] - there[b], here[a] - here[b], f"{program}: {a} and {b}")
+
+
+class ArgumentsNeverSet(unittest.TestCase):
+    """Where a function that Clang built does not use an argument, its callers leave the register alone: the program
+    has no such argument there, and an answer for the caller can only pass anything."""
+
+    def test_a_right_answer_that_passes_anything_is_accepted(self):
+        many = [("ext", "ext_note", [("const", "i32", i), ("name", "f0_p0")], None) for i in range(10)]
+        first = Function("f0", "u32", [Param("f0_p0", "val", "u32"), Param("f0_p1", "val", "u64"),
+                                       Param("f0_q0", "ptr", "u8")], 0)
+        first.body = [("raw", "for (uint32_t i = 0; i < ($0 & 15u); i++) { for (uint32_t j = 0; j < 10u; j++) { "
+                       "if ((uint16_t)($1 - $2[14]) > 9u) break; $1 = $3 <= $4; } ext_note(9, i); }",
+                       ("f0_p0", "f0_p1", "f0_q0", "g1", "g0")), *many, ("return", ("name", "f0_p0"))]
+        caller = Function("f1", "u32", [Param("f1_p0", "val", "u32")], 1)
+        caller.body = [("raw", "return $0($1, 5u, &$2[3]) + 1u;", ("f0", "f1_p0", "g2"))]
+        module = Module([Global("g0", "scalar", "i32"), Global("g1", "scalar", "i16"),
+                         Global("g2", "array", "u8", 32)], [first, caller])
+        lab = Bench(module, 2, "never-set", "holes", 1024, ("clang-O2",))
+        self.assertEqual(lab.judge("f1")[0], "passed")
+        answer = lab.answer("f1")
+        code = answer["code"]
+        declared = re.search(r"uint32_t (\w+)\(uint32_t \w+, uint64_t \w+, uint8_t \*\w+\);", code)
+        changed = code.replace(declared.group(0), f"uint32_t {declared.group(1)}(uint32_t, uint64_t, uint64_t);")
+        changed, count = re.subn(rf"5u, &\w+\[3\]\)", "5u, 0)", changed)
+        self.assertEqual(count, 1, code)
+        verdict, why = lab.judge("f1", changed.replace(answer["name"] + "(", "NAME("))
+        self.assertEqual(verdict, "passed", why)
+
+
 class Memory(unittest.TestCase):
     def test_a_store_moved_past_an_outside_call(self):
         self.assertEqual(bench().judge("f3")[0], "passed")
