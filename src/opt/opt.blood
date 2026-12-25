@@ -27,6 +27,13 @@ pub fn simplify(im: core.Image, mut f: core.Func, rules: Rules) {
     let _ = simplify_report(im, mut f, rules, false)
 }
 
+/// simplify, knowing where the code of the whole program loads and stores: accessed holds the memory that some
+/// instruction reads or writes at a constant address (for an array, its first element), sorted by start, without
+/// overlaps. A number there is surely an address.
+pub fn simplify_knowing(im: core.Image, accessed: Vec<core.Range>, mut f: core.Func, rules: Rules) {
+    let _ = report_knowing(im, accessed, mut f, rules, false)
+}
+
 struct Run {
     rules: Rules
     /// Run core.verify after every change. Slow: for tests.
@@ -36,6 +43,11 @@ struct Run {
 
 /// simplify, telling what it did.
 pub fn simplify_report(im: core.Image, mut f: core.Func, rules: Rules, check: bool) -> Report {
+    report_knowing(im, [], mut f, rules, check)
+}
+
+/// simplify_knowing, telling what it did.
+pub fn report_knowing(im: core.Image, accessed: Vec<core.Range>, mut f: core.Func, rules: Rules, check: bool) -> Report {
     if !(f.stage is .Ssa) || f.blocks.len() == 0 {
         return Report { fired: Vec.filled(RULE_COUNT, 0u64), steps: 0, rounds: 0, stopped: .None, broken: [] }
     }
@@ -57,8 +69,12 @@ pub fn simplify_report(im: core.Image, mut f: core.Func, rules: Rules, check: bo
     s.materialize(mut f)
     // Last, when every constant has its value: what is left of them that is an address gets its name.
     if enter(f, mut s, run, .Address) {
-        numbers_pass(im, mut f, mut s)
+        numbers_pass(im, accessed, mut f, mut s)
         leave(im, mut f, mut s, mut run)
+        if enter(f, mut s, run, .Address) {
+            rebase_pass(im, accessed, mut f, mut s)
+            leave(im, mut f, mut s, mut run)
+        }
         if enter(f, mut s, run, .Dead) {
             dead_pass(mut f, mut s)
             leave(im, mut f, mut s, mut run)
