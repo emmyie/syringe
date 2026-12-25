@@ -1,0 +1,154 @@
+// Graphs, Shapes and traces as text, for failure messages and examples.
+
+namespace shape
+
+fn graph_text(g: core.Graph) -> str {
+    let out: str = ""
+    for b in 0..g.blocks.len() {
+        let gb_ending = g.blocks[b].ending
+        let quiet = if g.blocks[b].silent { " silent" } else { "" }
+        out.push("  $b: $gb_ending$quiet ->")
+        for t in g.blocks[b].succs { out.push(" ${t.index()}") }
+        out.push("\n")
+    }
+    out
+}
+
+/// A condition from its tokens: after a finished side comes the operator, after both the closing bracket.
+fn test_text(ix: Index, node: u64) -> str {
+    let out: str = ""
+    let after: Vec<str> = []
+    let from = ix.token_from[node].to_u64()
+    for t in from..from + ix.token_count[node].to_u64() {
+        let token = ix.tokens[t]
+        if out.len() > 2000 { out.push("..."); break }
+        if token.kind == AND || token.kind == OR {
+            out.push("(")
+            after.push(")")
+            after.push(if token.kind == AND { " && " } else { " || " })
+            continue
+        }
+        if token.kind == ALWAYS { out.push("1") }
+        else {
+            if token.negated { out.push("!") }
+            out.push("c${token.block}")
+        }
+        while after.len() > 0 {
+            let next = after.pop() ?? ""
+            let closed = next == ")"
+            out.push(next)
+            if !closed { break }
+        }
+    }
+    out
+}
+
+/// A line still to be written: a node, or plain text, at some indentation.
+struct Line { node: u32, text: str, indent: u64 }
+
+fn line_text(text: str, indent: u64) -> Line { Line { node: NONE, text: text.clone(), indent } }
+fn line_node(n: core.NodeId, indent: u64) -> Line { Line { node: n.index().to_u32(), text: "", indent } }
+
+/// The lines a node turns into, in order.
+fn expand(g: core.Graph, s: core.Shape, ix: Index, n: u64, d: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    match s.nodes[n] {
+        .Block { block } => {
+            for l in s.labels { if l.index() == block.index() { out.push(line_text("L${block.index()}:", d)) } }
+            if block.index() < g.blocks.len() && !g.blocks[block.index()].silent { out.push(line_text("s${block.index()};", d)) }
+        }
+        .Sequence { items } => { for item in items { out.push(line_node(item, d)) } }
+        .If { then, otherwise, .. } => {
+            out.push(line_text("if (${test_text(ix, n)}) {", d))
+            out.push(line_node(then, d + 1))
+            if otherwise is .Some(o) {
+                out.push(line_text("} else {", d))
+                out.push(line_node(o, d + 1))
+            }
+            out.push(line_text("}", d))
+        }
+        .While { body, .. } => {
+            out.push(line_text("while (${test_text(ix, n)}) {", d))
+            out.push(line_node(body, d + 1))
+            out.push(line_text("}", d))
+        }
+        .DoWhile { body, .. } => {
+            out.push(line_text("do {", d))
+            out.push(line_node(body, d + 1))
+            out.push(line_text("} while (${test_text(ix, n)});", d))
+        }
+        .Forever { body } => {
+            out.push(line_text("for (;;) {", d))
+            out.push(line_node(body, d + 1))
+            out.push(line_text("}", d))
+        }
+        .Switch { block, cases } => {
+            out.push(line_text("switch (v${block.index()}) {", d))
+            let last = if block.index() < g.blocks.len() { g.blocks[block.index()].succs.len() } else { 0 }
+            for case in cases {
+                for arm in case.arms {
+                    let head = if arm.to_u64() + 1 == last { "default:" } else { "case $arm:" }
+                    out.push(line_text(head, d))
+                }
+                out.push(line_node(case.body, d + 1))
+            }
+            out.push(line_text("}", d))
+        }
+        .Break => out.push(line_text("break;", d)),
+        .Continue => out.push(line_text("continue;", d)),
+        .Goto { to } => out.push(line_text("goto L${to.index()};", d)),
+        .End { block } => out.push(line_text("return r${block.index()};", d)),
+    }
+    out
+}
+
+/// s must have been through examine(), which moved its conditions into ix.
+fn shape_text(g: core.Graph, s: core.Shape, ix: Index) -> str {
+    let out: str = ""
+    let todo: Vec<Line> = []
+    todo.push(line_node(s.root, 1))
+    let steps = 0u64
+    while todo.len() > 0 && steps < 4000 {
+        steps = steps + 1
+        let top = todo.len() - 1
+        let node = todo[top].node
+        let indent = todo[top].indent
+        let text = todo[top].text.clone()
+        todo.truncate(top)
+        if node == NONE {
+            for _ in 0..indent { out.push("  ") }
+            out.push(text)
+            out.push("\n")
+        } else if node.to_u64() < s.nodes.len() {
+            let lines = expand(g, s, ix, node.to_u64(), indent)
+            lines.reverse()
+            for l in move lines { todo.push(move l) }
+        }
+    }
+    if todo.len() > 0 { out.push("  ...\n") }
+    out
+}
+
+fn event_text(e: u64) -> str {
+    let kind = e >> 56
+    let block = (e >> 24) & 4294967295
+    let value = e & 16777215
+    if kind == 1 { "s$block" }
+    else if kind == 2 { "c$block=$value" }
+    else if kind == 3 { "v$block=$value" }
+    else { "return r$block" }
+}
+
+/// The two traces up to the first difference.
+fn trace_text(a: Vec<u64>, sa: Status, b: Vec<u64>, sb: Status) -> str {
+    let same = 0u64
+    while same < a.len() && same < b.len() && a[same] == b[same] { same = same + 1 }
+    let out: str = "  same: "
+    let from = if same > 40 { same - 40 } else { 0 }
+    if from > 0 { out.push("... ") }
+    for i in from..same { out.push("${event_text(a[i])} ") }
+    let next_a = if same < a.len() { event_text(a[same]) } else { "end ($sa)" }
+    let next_b = if same < b.len() { event_text(b[same]) } else { "end ($sb)" }
+    out.push("\n  then graph: $next_a, shape: $next_b\n")
+    out
+}

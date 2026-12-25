@@ -1,0 +1,117 @@
+namespace shape
+
+/// "No block", "no list".
+priv const UNSET: u64 = 18446744073709551615u64
+/// The most conditions that are joined into one cond, so that no cond gets too long to read or too deep to walk.
+priv const MAX_LEAVES: u64 = 16
+
+@derive(Copy, Eq, Show)
+priv enum Kind { Jump, Branch, Switch, Return, Stop }
+
+/// A joined condition. A reference to one is its index times two, plus one if the opposite is meant.
+@derive(Copy)
+priv enum Joined {
+    Leaf { block: u64 }
+    Join { and: bool, a: u64, b: u64 }
+}
+
+/// The graph as it gets structured. Block numbers are those of the input. Two things differ from it. Jumps through
+/// silent blocks that only jump go straight to the end, and those blocks stand just before that end: they print
+/// nothing, so their place does not matter. And a silent condition that only one branch leads to is part of that
+/// branch's cond.
+priv struct Flow {
+    /// The blocks of the input. Higher numbers are headers added for loops that shared one: see split.
+    blocks: u64
+    root: u64
+    kind: Vec<Kind>
+    silent: Vec<bool>
+    /// One entry for each arm, in the order of the input.
+    succs: Vec<Vec<u64>>
+    /// The cond of a Branch, a reference into conds.
+    cond: Vec<u64>
+    conds: Vec<Joined>
+    /// Blocks whose place is just before this one.
+    moved: Vec<Vec<u64>>
+}
+
+/// Read the graph. A block whose successors do not fit its ending has no meaning: it is taken as one that stops.
+priv fn read(g: core.Graph) -> Flow {
+    let n = g.blocks.len()
+    let f = Flow { blocks: n, root: 0, kind: [], silent: [], succs: [], cond: [], conds: [], moved: [] }
+    for i in 0..n {
+        let block = g.blocks[i]
+        let succs: Vec<u64> = []
+        let good = true
+        for s in block.succs {
+            if s.index() >= n { good = false }
+            succs.push(s.index())
+        }
+        let kind: Kind = match block.ending {
+            .Jump => if succs.len() == 1 { .Jump } else { .Stop },
+            .Branch => if succs.len() == 2 { .Branch } else { .Stop },
+            .Switch => if succs.len() > 0 { .Switch } else { .Stop },
+            .Return => .Return,
+            .Stop => .Stop,
+        }
+        if !good || kind == .Return || kind == .Stop { succs.clear() }
+        f.kind.push(if good { kind } else { .Stop })
+        f.silent.push(block.silent)
+        f.succs.push(move succs)
+        f.cond.push(f.conds.len() * 2)
+        f.conds.push(.Leaf { block: i })
+        f.moved.push([])
+    }
+    f
+}
+
+priv fn reached_from(succs: Vec<Vec<u64>>, root: u64) -> Vec<bool> {
+    let seen = Vec.filled(succs.len(), false)
+    let work: Vec<u64> = [root]
+    seen[root] = true
+    while (try work.pop()) is .Ok(v) {
+        for s in succs[v] {
+            if !seen[s] {
+                seen[s] = true
+                work.push(s)
+            }
+        }
+    }
+    seen
+}
+
+/// For every block, where a jump to it ends up after all silent jumps. A circle of silent jumps keeps one of its
+/// blocks, which then stands for an endless loop.
+priv fn targets(f: Flow) -> Vec<u64> {
+    let n = f.kind.len()
+    let end = Vec.filled(n, UNSET)
+    let on_path = Vec.filled(n, false)
+    let path: Vec<u64> = []
+    for start in 0..n {
+        let at = start
+        while end[at] == UNSET && !on_path[at] && f.silent[at] && f.kind[at] == .Jump {
+            on_path[at] = true
+            path.push(at)
+            at = f.succs[at][0]
+        }
+        let last = if end[at] == UNSET { at } else { end[at] }
+        end[at] = last
+        while (try path.pop()) is .Ok(p) {
+            end[p] = last
+            on_path[p] = false
+        }
+    }
+    end
+}
+
+/// Lead every edge past the silent jumps.
+priv fn thread(mut f: Flow) {
+    let seen = reached_from(f.succs, 0)
+    let end = targets(f)
+    f.root = end[0]
+    for v in 0..f.kind.len() {
+        for k in 0..f.succs[v].len() {
+            f.succs[v][k] = end[f.succs[v][k]]
+        }
+        if seen[v] && end[v] != v { f.moved[end[v]].push(v) }
+    }
+}

@@ -1,0 +1,164 @@
+// Graphs of about 100,000 blocks: structure() must answer in time, and the answer must still be right.
+
+namespace shape
+
+const BIG: u64 = 100000
+
+fn chain() -> core.Graph {
+    let blocks: Vec<core.GraphBlock> = []
+    for i in 0..BIG - 1 { blocks.push(block(.Jump, false, ids([i + 1]))) }
+    blocks.push(block(.Return, false, []))
+    core.Graph { blocks }
+}
+
+/// Branches in a row that all leave to one block.
+fn ladder() -> core.Graph {
+    let blocks: Vec<core.GraphBlock> = []
+    for i in 0..BIG - 1 { blocks.push(block(.Branch, false, ids([i + 1, BIG - 1]))) }
+    blocks.push(block(.Return, false, []))
+    core.Graph { blocks }
+}
+
+/// Ifs inside ifs, `depth` deep, each with something after the inner one.
+fn nested_ifs(depth: u64) -> core.Graph {
+    let blocks: Vec<core.GraphBlock> = []
+    // Block i tests; block depth is the middle; block depth + 1 + i is what follows the if of block i.
+    for i in 0..depth { blocks.push(block(.Branch, false, ids([i + 1, depth + 1 + i]))) }
+    blocks.push(block(.Jump, false, ids([depth + depth])))
+    blocks.push(block(.Return, false, []))
+    for i in 1..depth { blocks.push(block(.Jump, false, ids([depth + i]))) }
+    core.Graph { blocks }
+}
+
+/// while loops inside while loops, `depth` deep.
+fn nested_loops(depth: u64) -> core.Graph {
+    let blocks: Vec<core.GraphBlock> = []
+    let exit = 2 * depth + 1
+    // Block i is the test of loop i. Block depth is the innermost body. Block depth + i is what runs after
+    // loop i has ended, and goes back to the test of loop i - 1.
+    for i in 0..depth {
+        let out = if i == 0 { exit } else { depth + i }
+        blocks.push(block(.Branch, true, ids([i + 1, out])))
+    }
+    blocks.push(block(.Jump, false, ids([depth - 1])))
+    for i in 1..depth { blocks.push(block(.Jump, false, ids([i - 1]))) }
+    // Two unused numbers, so that exit comes last.
+    blocks.push(block(.Jump, false, ids([exit])))
+    blocks.push(block(.Jump, false, ids([exit])))
+    blocks.push(block(.Return, false, []))
+    core.Graph { blocks }
+}
+
+/// a && b && c && ... as the test of one if.
+fn long_and() -> core.Graph {
+    let n = BIG
+    let blocks: Vec<core.GraphBlock> = []
+    for i in 0..n { blocks.push(block(.Branch, i > 0, ids([i + 1, n + 1]))) }
+    blocks.push(block(.Jump, false, ids([n + 1])))
+    blocks.push(block(.Return, false, []))
+    core.Graph { blocks }
+}
+
+fn wide_switch() -> core.Graph {
+    let n = BIG
+    let blocks: Vec<core.GraphBlock> = []
+    let arms: Vec<core.BlockId> = []
+    for i in 0..n { arms.push(core.BlockId.of(i + 1)) }
+    blocks.push(block(.Switch, false, move arms))
+    for _ in 0..n { blocks.push(block(.Jump, false, ids([n + 1]))) }
+    blocks.push(block(.Return, false, []))
+    core.Graph { blocks }
+}
+
+/// Switches in a row whose case blocks fall into one another.
+fn switch_chain() -> core.Graph {
+    let blocks: Vec<core.GraphBlock> = []
+    for k in 0..BIG / 5 {
+        let at = k * 5
+        blocks.push(block(.Switch, false, ids([at + 1, at + 2, at + 3, at + 4])))
+        blocks.push(block(.Jump, false, ids([at + 2])))
+        blocks.push(block(.Jump, false, ids([at + 3])))
+        blocks.push(block(.Jump, false, ids([at + 5])))
+        blocks.push(block(.Jump, false, ids([at + 5])))
+    }
+    blocks.push(block(.Return, false, []))
+    core.Graph { blocks }
+}
+
+fn big_random() -> core.Graph {
+    let r = std.rand.seeded(99)
+    let blocks: Vec<core.GraphBlock> = []
+    for i in 0..BIG { blocks.push(random_block(mut r, i, BIG)) }
+    // Random endings end a path soon, so give every other block a way on.
+    for i in 0..BIG - 1 {
+        if i % 2 == 0 {
+            blocks[i] = block(.Branch, false, ids([i + 1, r.below(BIG)]))
+        }
+    }
+    core.Graph { blocks }
+}
+
+/// One small loop with two entries after another.
+fn many_irreducible() -> core.Graph {
+    let blocks: Vec<core.GraphBlock> = []
+    for k in 0..BIG / 3 {
+        let at = k * 3
+        blocks.push(block(.Branch, false, ids([at + 1, at + 2])))
+        blocks.push(block(.Branch, false, ids([at + 2, at + 3])))
+        blocks.push(block(.Branch, false, ids([at + 1, at + 3])))
+    }
+    blocks.push(block(.Return, false, []))
+    core.Graph { blocks }
+}
+
+fn silent_cycle() -> core.Graph {
+    let blocks: Vec<core.GraphBlock> = []
+    for i in 0..BIG { blocks.push(block(.Jump, true, ids([(i + 1) % BIG]))) }
+    core.Graph { blocks }
+}
+
+/// Structure, check and walk one large graph, and print what each took.
+fn time_one(name: str, g: core.Graph) needs { std.test.Asserts } {
+    let b = bench()
+        let start = std.perf.now_ns()
+    let s = structure(g)
+    let made = std.perf.now_ns()
+    if examine(g, mut s, mut b.ix) is .Some(why) { report(name, g, why, 3, 2000) }
+    let checked = std.perf.now_ns()
+    if compare(g, s, 3, 300000, 5, mut b) is .Some(why) { report(name, g, why, 3, 2000) }
+    let walked = std.perf.now_ns()
+    let ms = (made - start) / 1000000
+    tell("$name: ${g.blocks.len()} blocks, structure $ms ms, check ${(checked - made) / 1000000} ms, walks ${(walked - checked) / 1000000} ms, ${b.ix.gotos} gotos")
+    // measures time
+    assert ms < 5000
+}
+
+@timeout(ms: 120000)
+test "large: straight chain" { time_one("straight chain", chain()) }
+
+@timeout(ms: 120000)
+test "large: ladder of branches" { time_one("ladder", ladder()) }
+
+@timeout(ms: 120000)
+test "large: nested ifs 30000 deep" { time_one("nested ifs", nested_ifs(30000)) }
+
+@timeout(ms: 120000)
+test "large: nested loops 30000 deep" { time_one("nested loops", nested_loops(30000)) }
+
+@timeout(ms: 120000)
+test "large: chain of 100000 conditions" { time_one("&& chain", long_and()) }
+
+@timeout(ms: 120000)
+test "large: switch of 100000 arms" { time_one("wide switch", wide_switch()) }
+
+@timeout(ms: 120000)
+test "large: switches that fall through" { time_one("switch chain", switch_chain()) }
+
+@timeout(ms: 120000)
+test "large: random edges" { time_one("random edges", big_random()) }
+
+@timeout(ms: 120000)
+test "large: many irreducible loops" { time_one("irreducible", many_irreducible()) }
+
+@timeout(ms: 120000)
+test "large: silent jumps in a cycle" { time_one("silent cycle", silent_cycle()) }

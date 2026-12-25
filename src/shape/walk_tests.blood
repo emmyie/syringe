@@ -1,0 +1,544 @@
+// The judge for structure(): a static check of the Shape against the graph, and two walkers, one over the
+// graph and one over the Shape with the meaning C11 gives to the statements, which must see the same things.
+// Nothing here recurses: every walk keeps its own stack or follows parent links.
+
+namespace shape
+
+const NONE: u32 = 4294967295u32
+const YES: u32 = 4294967294u32
+const NO: u32 = 4294967293u32
+
+/// One leaf of a condition, with where to go on: the number of another leaf, YES or NO. NONE as block: Always.
+@derive(Copy, Eq)
+struct Leaf { block: u32, negated: bool, yes: u32, no: u32 }
+
+/// What the walker needs to know about a Shape, all made in one pass. Lists are indexed by node or block number.
+struct Index {
+    parent: Vec<u32>
+    /// Which item of a Sequence or which case of a Switch a node is.
+    slot: Vec<u32>
+    brk: Vec<u32>
+    cont: Vec<u32>
+    /// The first leaf of the node's test.
+    first: Vec<u32>
+    tokens: Vec<Token>
+    token_from: Vec<u32>
+    token_count: Vec<u32>
+    leaves: Vec<Leaf>
+    /// Where the node's table of arm positions starts in arms. The table gives the case number.
+    table: Vec<u32>
+    arms: Vec<u32>
+    /// The Block node of each block.
+    label: Vec<u32>
+    gotos: u64
+}
+
+struct Tally { blocks: Vec<u32>, leaves: Vec<u32>, switches: Vec<u32>, ends: Vec<u32>, gotos: Vec<u32> }
+
+struct Visit { node: u32, parent: u32, slot: u32, brk: u32, cont: u32, depth: u32 }
+
+struct Pending { entry: u32, yes: u32, no: u32 }
+
+/// A piece of a condition. The pieces stand in the order of reading, an operator before its two sides.
+@derive(Copy, Eq)
+struct Token { kind: u32, block: u32, negated: bool }
+
+const OF: u32 = 0u32
+const AND: u32 = 1u32
+const OR: u32 = 2u32
+const ALWAYS: u32 = 3u32
+
+/// Take a condition apart into tokens. This uses the tree up, so that even a chain of 100000 is never
+/// followed or dropped by recursion.
+fn tokens_of(move t: core.Test, mut out: Vec<Token>) {
+    let todo: Vec<core.Test> = []
+    todo.push(move t)
+    while todo.len() > 0 {
+        let node = todo.pop() ?? core.Test.Always
+        match move node {
+            .And { a, b } => {
+                out.push(Token { kind: AND, block: NONE, negated: false })
+                let x = move a
+                let y = move b
+                todo.push(std.Box.take(mut y))
+                todo.push(std.Box.take(mut x))
+            }
+            .Or { a, b } => {
+                out.push(Token { kind: OR, block: NONE, negated: false })
+                let x = move a
+                let y = move b
+                todo.push(std.Box.take(mut y))
+                todo.push(std.Box.take(mut x))
+            }
+            .Of { block, negated } => out.push(Token { kind: OF, block: block.index().to_u32(), negated }),
+            .Always => out.push(Token { kind: ALWAYS, block: NONE, negated: false }),
+        }
+    }
+}
+
+/// Move every condition of the shape into the index, leaving Always behind.
+fn strip(mut s: core.Shape, mut ix: Index) {
+    for i in 0..s.nodes.len() {
+        let taken = std.mem.replace(mut s.nodes[i], core.Node.Break)
+        let from = ix.tokens.len()
+        let back: core.Node = match move taken {
+            .If { when, then, otherwise } => {
+                tokens_of(move when, mut ix.tokens)
+                .If { when: .Always, then, otherwise }
+            }
+            .While { when, body } => {
+                tokens_of(move when, mut ix.tokens)
+                .While { when: .Always, body }
+            }
+            .DoWhile { when, body } => {
+                tokens_of(move when, mut ix.tokens)
+                .DoWhile { when: .Always, body }
+            }
+            other => other,
+        }
+        s.nodes[i] = move back
+        ix.token_from[i] = from.to_u32()
+        ix.token_count[i] = (ix.tokens.len() - from).to_u32()
+    }
+}
+
+/// The leaves of a node's condition in reading order, with their jumps. Returns the number of the first one.
+fn flatten(ix: Index, node: u64, mut leaves: Vec<Leaf>) -> u32 {
+    let start = leaves.len()
+    // Labels 0 and 1 stand for true and false; the others are bound to a leaf when it is written.
+    let labels: Vec<u32> = [YES, NO, NONE]
+    let todo: Vec<Pending> = []
+    todo.push(Pending { entry: 2u32, yes: 0u32, no: 1u32 })
+    let from = ix.token_from[node].to_u64()
+    for t in from..from + ix.token_count[node].to_u64() {
+        let token = ix.tokens[t]
+        let p = todo.pop() ?? Pending { entry: 2u32, yes: 0u32, no: 1u32 }
+        if token.kind == AND || token.kind == OR {
+            let mid = labels.len().to_u32()
+            labels.push(NONE)
+            todo.push(Pending { entry: mid, yes: p.yes, no: p.no })
+            if token.kind == AND { todo.push(Pending { entry: p.entry, yes: mid, no: p.no }) }
+            else { todo.push(Pending { entry: p.entry, yes: p.yes, no: mid }) }
+        } else {
+            labels[p.entry.to_u64()] = leaves.len().to_u32()
+            leaves.push(Leaf { block: token.block, negated: token.negated, yes: p.yes, no: p.no })
+        }
+    }
+    for i in start..leaves.len() {
+        leaves[i].yes = labels[leaves[i].yes.to_u64()]
+        leaves[i].no = labels[leaves[i].no.to_u64()]
+    }
+    start.to_u32()
+}
+
+fn silent_of(g: core.Graph, b: core.BlockId) -> bool {
+    b.index() < g.blocks.len() && g.blocks[b.index()].silent
+}
+
+/// Whether an else branch is nothing but one If, which C writes as "else if".
+fn is_else_if(g: core.Graph, s: core.Shape, id: core.NodeId) -> bool {
+    if id.index() >= s.nodes.len() { return false }
+    match s.nodes[id.index()] {
+        .If { .. } => true,
+        .Sequence { items } => {
+            let count = 0u64
+            let found = false
+            for item in items {
+                if item.index() >= s.nodes.len() { return false }
+                match s.nodes[item.index()] {
+                    .Block { block } if silent_of(g, block) => {}
+                    .If { .. } => { found = true; count = count + 1 }
+                    _ => { count = count + 1 }
+                }
+            }
+            found && count == 1
+        }
+        _ => false,
+    }
+}
+
+fn reachable(g: core.Graph) -> Vec<bool> {
+    let seen: Vec<bool> = Vec.filled(g.blocks.len(), false)
+    let todo: Vec<u64> = [0]
+    seen[0] = true
+    while todo.len() > 0 {
+        let b = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        for t in g.blocks[b].succs {
+            if !seen[t.index()] {
+                seen[t.index()] = true
+                todo.push(t.index())
+            }
+        }
+    }
+    seen
+}
+
+fn index_new(nodes: u64, blocks: u64) -> Index {
+    Index {
+        parent: Vec.filled(nodes, NONE), slot: Vec.filled(nodes, 0u32), brk: Vec.filled(nodes, NONE),
+        cont: Vec.filled(nodes, NONE), first: Vec.filled(nodes, NONE), leaves: [],
+        table: Vec.filled(nodes, NONE), tokens: [], token_from: Vec.filled(nodes, 0u32), token_count: Vec.filled(nodes, 0u32),
+        arms: [], label: Vec.filled(blocks, NONE), gotos: 0,
+    }
+}
+
+/// Note the test of a node and hold it to the rules about leaves. While tests must start in a silent block.
+fn take_test(g: core.Graph, node: u64, is_while: bool, mut ix: Index, mut tally: Tally) -> Option<str> {
+    let start = flatten(ix, node, mut ix.leaves)
+    ix.first[node] = start
+    for i in start.to_u64()..ix.leaves.len() {
+        let b = ix.leaves[i].block
+        if b == NONE { continue }
+        if b.to_u64() >= g.blocks.len() { return .Some("test names a block that does not exist") }
+        let gb_silent = g.blocks[b.to_u64()].silent
+        if g.blocks[b.to_u64()].ending != core.Ending.Branch { return .Some("test leaf for block $b, which is no Branch") }
+        if i > start.to_u64() && !gb_silent { return .Some("later test leaf names block $b, which is not silent") }
+        if i == start.to_u64() && is_while && !gb_silent { return .Some("while test starts in block $b, which is not silent") }
+        tally.leaves[b.to_u64()] = tally.leaves[b.to_u64()] + 1
+    }
+    .None
+}
+
+/// Note a switch node: fill its arm table and check the positions.
+fn take_switch(g: core.Graph, block: u64, cases: Vec<core.Case>, node: u64, mut ix: Index) -> Option<str> {
+    if g.blocks[block].ending != core.Ending.Switch { return .Some("switch on block $block, which is no Switch") }
+    let n = g.blocks[block].succs.len()
+    let start = ix.arms.len()
+    ix.table[node] = start.to_u32()
+    for _ in 0..n { ix.arms.push(NONE) }
+    for c in 0..cases.len() {
+        for arm in cases[c].arms {
+            let pos = arm.to_u64()
+            if pos >= n { return .Some("switch of block $block: arm $arm out of range") }
+            if ix.arms[start + pos] != NONE { return .Some("switch of block $block: arm $arm twice") }
+            ix.arms[start + pos] = c.to_u32()
+        }
+    }
+    if ix.arms[start + n - 1] != NONE {
+        for pos in 0..n {
+            if ix.arms[start + pos] == NONE { return .Some("switch of block $block: a value is missing but default is not") }
+        }
+    }
+    .None
+}
+
+/// Note one node and put its children on the work list, in reverse so that they are seen in order.
+fn take_node(g: core.Graph, s: core.Shape, v: Visit, mut ix: Index, mut tally: Tally, mut todo: Vec<Visit>) -> Option<str> {
+    let n = v.node.to_u64()
+    let inner = v.depth + 1
+    match s.nodes[n] {
+        .Block { block } => {
+            if block.index() >= g.blocks.len() { return .Some("Block names a block that does not exist") }
+            tally.blocks[block.index()] = tally.blocks[block.index()] + 1
+            ix.label[block.index()] = v.node
+        }
+        .Sequence { items } => {
+            let k = items.len()
+            while k > 0 {
+                k = k - 1
+                todo.push(Visit { node: items[k].index().to_u32(), parent: v.node, slot: k.to_u32(), brk: v.brk, cont: v.cont, depth: v.depth })
+            }
+        }
+        .If { then, otherwise, .. } => {
+            if take_test(g, n, false, mut ix, mut tally) is .Some(w) { return .Some(w) }
+            if otherwise is .Some(o) {
+                let depth = if is_else_if(g, s, o) { v.depth } else { inner }
+                todo.push(Visit { node: o.index().to_u32(), parent: v.node, slot: 1u32, brk: v.brk, cont: v.cont, depth })
+            }
+            todo.push(Visit { node: then.index().to_u32(), parent: v.node, slot: 0u32, brk: v.brk, cont: v.cont, depth: inner })
+        }
+        .While { body, .. } => {
+            if take_test(g, n, true, mut ix, mut tally) is .Some(w) { return .Some(w) }
+            todo.push(Visit { node: body.index().to_u32(), parent: v.node, slot: 0u32, brk: v.node, cont: v.node, depth: inner })
+        }
+        .DoWhile { body, .. } => {
+            if take_test(g, n, false, mut ix, mut tally) is .Some(w) { return .Some(w) }
+            todo.push(Visit { node: body.index().to_u32(), parent: v.node, slot: 0u32, brk: v.node, cont: v.node, depth: inner })
+        }
+        .Forever { body } => {
+            todo.push(Visit { node: body.index().to_u32(), parent: v.node, slot: 0u32, brk: v.node, cont: v.node, depth: inner })
+        }
+        .Switch { block, cases } => {
+            if block.index() >= g.blocks.len() { return .Some("switch on a block that does not exist") }
+            tally.switches[block.index()] = tally.switches[block.index()] + 1
+            if take_switch(g, block.index(), cases, n, mut ix) is .Some(w) { return .Some(w) }
+            let k = cases.len()
+            while k > 0 {
+                k = k - 1
+                todo.push(Visit { node: cases[k].body.index().to_u32(), parent: v.node, slot: k.to_u32(), brk: v.node, cont: v.cont, depth: inner })
+            }
+        }
+        .Break => { if v.brk == NONE { return .Some("break outside every loop and switch") } }
+        .Continue => { if v.cont == NONE { return .Some("continue outside every loop") } }
+        .Goto { to } => {
+            if to.index() >= g.blocks.len() { return .Some("goto to a block that does not exist") }
+            tally.gotos[to.index()] = tally.gotos[to.index()] + 1
+            ix.gotos = ix.gotos + 1
+        }
+        .End { block } => {
+            if block.index() >= g.blocks.len() { return .Some("End names a block that does not exist") }
+            tally.ends[block.index()] = tally.ends[block.index()] + 1
+        }
+    }
+    .None
+}
+
+/// The rules about how often each block is mentioned, and about the labels.
+fn check_tally(g: core.Graph, s: core.Shape, tally: Tally) -> Option<str> {
+    let live = reachable(g)
+    let labelled: Vec<bool> = Vec.filled(g.blocks.len(), false)
+    for l in s.labels {
+        if l.index() >= g.blocks.len() { return .Some("label for a block that does not exist") }
+        if labelled[l.index()] { return .Some("block ${l.index()} twice in labels") }
+        labelled[l.index()] = true
+    }
+    for b in 0..g.blocks.len() {
+        let blocks = tally.blocks[b]
+        let leaves = tally.leaves[b]
+        let switches = tally.switches[b]
+        let ends = tally.ends[b]
+        let gotos = tally.gotos[b]
+        if labelled[b] != (gotos > 0) { return .Some("labels and goto targets disagree at block $b") }
+        if !live[b] {
+            if blocks + leaves + switches + ends + gotos > 0 { return .Some("unreachable block $b is mentioned") }
+            continue
+        }
+        if blocks > 1 { return .Some("block $b has $blocks Block nodes") }
+        if gotos > 0 && blocks != 1 { return .Some("goto to block $b, which has no Block node") }
+        if !g.blocks[b].silent && blocks != 1 { return .Some("block $b is not silent and has no Block node") }
+        let ending = g.blocks[b].ending
+        if leaves != (if ending == core.Ending.Branch { 1u32 } else { 0u32 }) { return .Some("block $b has $leaves test leaves") }
+        if switches != (if ending == core.Ending.Switch { 1u32 } else { 0u32 }) { return .Some("block $b has $switches switches") }
+        let returns = ending == core.Ending.Return || ending == core.Ending.Stop
+        if ends != (if returns { 1u32 } else { 0u32 }) { return .Some("block $b has $ends End nodes") }
+        if blocks + leaves + switches + ends + gotos == 0 { return .Some("silent block $b is mentioned nowhere") }
+    }
+    .None
+}
+
+/// Check the whole tree and fill the index. The answer is what is wrong, if anything.
+fn examine(g: core.Graph, mut s: core.Shape, mut ix: Index) -> Option<str> {
+    let total = s.nodes.len()
+    let count = g.blocks.len()
+    ix = index_new(total, count)
+    strip(mut s, mut ix)
+    let tally = Tally {
+        blocks: Vec.filled(count, 0u32), leaves: Vec.filled(count, 0u32), switches: Vec.filled(count, 0u32),
+        ends: Vec.filled(count, 0u32), gotos: Vec.filled(count, 0u32),
+    }
+    let seen: Vec<bool> = Vec.filled(total, false)
+    let todo: Vec<Visit> = []
+    todo.push(Visit { node: s.root.index().to_u32(), parent: NONE, slot: 0u32, brk: NONE, cont: NONE, depth: 0u32 })
+    while todo.len() > 0 {
+        let top = todo.len() - 1
+        let v = Visit {
+            node: todo[top].node, parent: todo[top].parent, slot: todo[top].slot,
+            brk: todo[top].brk, cont: todo[top].cont, depth: todo[top].depth,
+        }
+        todo.truncate(top)
+        let n = v.node.to_u64()
+        if n >= total { return .Some("node number out of range") }
+        if seen[n] { return .Some("node $n is used twice") }
+        seen[n] = true
+        if v.depth > 34u32 { return .Some("nested deeper than 34 at node $n") }
+        ix.parent[n] = v.parent
+        ix.slot[n] = v.slot
+        ix.brk[n] = v.brk
+        ix.cont[n] = v.cont
+        if take_node(g, s, v, mut ix, mut tally, mut todo) is .Some(w) { return .Some(w) }
+    }
+    check_tally(g, s, tally)
+}
+
+// ---------------------------------------------------------------------------
+// The walkers.
+
+@derive(Copy, Eq, Show)
+enum Status {
+    Cut
+    Spin
+    Ended
+    FellOff
+    NoTarget
+}
+
+/// bias 0: even chances. 1: mostly true and mostly the first arm. 2: mostly false and mostly the default.
+@derive(Copy)
+struct Run { seed: u64, bias: u64 }
+
+struct Walk {
+    trace: Vec<u64>
+    /// How often each block's condition has been evaluated.
+    times: Vec<u32>
+    idle: u64
+}
+
+fn Walk.reset(mut w: Walk, blocks: u64) {
+    w.trace.clear()
+    w.times.clear()
+    for _ in 0..blocks { w.times.push(0u32) }
+    w.idle = 0
+}
+
+fn event(mut w: Walk, kind: u64, block: u64, value: u64) {
+    w.trace.push((kind << 56) | (block << 24) | value)
+    w.idle = 0
+}
+
+fn roll(mut w: Walk, run: Run, block: u64) -> u64 {
+    let k = w.times[block].to_u64()
+    w.times[block] = w.times[block] + 1
+    std.rand.splitmix_mix(std.rand.splitmix_mix(run.seed) ^ ((block << 32) | k))
+}
+
+fn condition(mut w: Walk, run: Run, block: u64) -> bool {
+    let h = roll(mut w, run, block)
+    let v = if run.bias == 0 { (h & 1) == 1 } else if run.bias == 1 { h % 16 != 0 } else { h % 16 == 0 }
+    event(mut w, 2, block, if v { 1 } else { 0 })
+    v
+}
+
+fn choice(mut w: Walk, run: Run, block: u64, n: u64) -> u64 {
+    let h = roll(mut w, run, block)
+    let v = if run.bias != 0 && (h >> 40) % 8 != 0 { if run.bias == 1 { 0 } else { n - 1 } } else { h % n }
+    event(mut w, 3, block, v)
+    v
+}
+
+fn walk_graph(g: core.Graph, run: Run, limit: u64, mut w: Walk) -> Status {
+    w.reset(g.blocks.len())
+    let at = 0u64
+    let bound = g.blocks.len() + 2
+    while w.trace.len() < limit {
+        if w.idle > bound { return .Spin }
+        w.idle = w.idle + 1
+        if !g.blocks[at].silent { event(mut w, 1, at, 0) }
+        if w.trace.len() >= limit { return .Cut }
+        match g.blocks[at].ending {
+            .Jump => { at = g.blocks[at].succs[0].index() }
+            .Branch => {
+                let v = condition(mut w, run, at)
+                at = g.blocks[at].succs[if v { 0u64 } else { 1u64 }].index()
+            }
+            .Switch => {
+                let pos = choice(mut w, run, at, g.blocks[at].succs.len())
+                at = g.blocks[at].succs[pos].index()
+            }
+            .Return => { event(mut w, 4, at, 0); return .Ended }
+            .Stop => { event(mut w, 4, at, 0); return .Ended }
+        }
+    }
+    .Cut
+}
+
+/// Evaluate a condition from its first leaf. None if the trace got full on the way.
+fn test_value(ix: Index, node: u64, run: Run, limit: u64, mut w: Walk) -> Option<bool> {
+    let at = ix.first[node]
+    while at != YES && at != NO {
+        let leaf = ix.leaves[at.to_u64()]
+        if leaf.block == NONE {
+            at = leaf.yes
+        } else {
+            if w.trace.len() >= limit { return .None }
+            let v = condition(mut w, run, leaf.block.to_u64())
+            at = if v != leaf.negated { leaf.yes } else { leaf.no }
+        }
+    }
+    .Some(at == YES)
+}
+
+/// Where control is: about to start a node, or a node has just come to its end. STOP ends the walk.
+@derive(Copy)
+struct Place { node: u32, done: bool }
+
+fn enter(n: core.NodeId) -> Place { Place { node: n.index().to_u32(), done: false } }
+fn after(n: u32) -> Place { Place { node: n, done: true } }
+
+/// What happens after node `child` came to its normal end, seen from its parent.
+fn step_done(s: core.Shape, ix: Index, child: u64, run: Run, limit: u64, mut w: Walk) -> Option<Place> {
+    let p = ix.parent[child]
+    let n = p.to_u64()
+    match s.nodes[n] {
+        .Sequence { items } => {
+            let next = ix.slot[child].to_u64() + 1
+            if next < items.len() { .Some(enter(items[next])) } else { .Some(after(p)) }
+        }
+        .While { body, .. } => {
+            let v = test_value(ix, n, run, limit, mut w)?
+            .Some(if v { enter(body) } else { after(p) })
+        }
+        .DoWhile { body, .. } => {
+            let v = test_value(ix, n, run, limit, mut w)?
+            .Some(if v { enter(body) } else { after(p) })
+        }
+        .Forever { body } => .Some(enter(body)),
+        .Switch { cases, .. } => {
+            let next = ix.slot[child].to_u64() + 1
+            if next < cases.len() { .Some(enter(cases[next].body)) } else { .Some(after(p)) }
+        }
+        _ => .Some(after(p)),
+    }
+}
+
+/// The body of a loop: completing it is what `continue` does.
+fn body_of(s: core.Shape, loop_node: u64) -> u64 {
+    match s.nodes[loop_node] {
+        .While { body, .. } => body.index(),
+        .DoWhile { body, .. } => body.index(),
+        .Forever { body } => body.index(),
+        _ => 0,
+    }
+}
+
+/// Only for a Shape that examine() has passed.
+fn walk_shape(g: core.Graph, s: core.Shape, ix: Index, run: Run, limit: u64, mut w: Walk) -> Status {
+    w.reset(g.blocks.len())
+    let here = enter(s.root)
+    // Between two events a walk that is not stuck cannot take more steps than this.
+    let bound = 4 * s.nodes.len() + 10
+    while w.trace.len() < limit {
+        if w.idle > bound { return .Spin }
+        w.idle = w.idle + 1
+        let n = here.node.to_u64()
+        if here.done {
+            if ix.parent[n] == NONE { return .FellOff }
+            let .Some(next) = step_done(s, ix, n, run, limit, mut w) else { return .Cut }
+            here = next
+            continue
+        }
+        match s.nodes[n] {
+            .Block { block } => {
+                if !g.blocks[block.index()].silent { event(mut w, 1, block.index(), 0) }
+                here = after(here.node)
+            }
+            .Sequence { items } => { here = if items.len() > 0 { enter(items[0]) } else { after(here.node) } }
+            .If { then, otherwise, .. } => {
+                let .Some(v) = test_value(ix, n, run, limit, mut w) else { return .Cut }
+                here = if v { enter(then) } else if otherwise is .Some(o) { enter(o) } else { after(here.node) }
+            }
+            .While { body, .. } => {
+                let .Some(v) = test_value(ix, n, run, limit, mut w) else { return .Cut }
+                here = if v { enter(body) } else { after(here.node) }
+            }
+            .DoWhile { body, .. } => { here = enter(body) }
+            .Forever { body } => { here = enter(body) }
+            .Switch { block, cases } => {
+                let count = g.blocks[block.index()].succs.len()
+                let pos = choice(mut w, run, block.index(), count)
+                let start = ix.table[n].to_u64()
+                let c = ix.arms[start + pos]
+                if c == NONE { c = ix.arms[start + count - 1] }
+                here = if c == NONE { after(here.node) } else { enter(cases[c.to_u64()].body) }
+            }
+            .Break => { here = after(ix.brk[n]) }
+            .Continue => { here = after(body_of(s, ix.cont[n].to_u64()).to_u32()) }
+            .Goto { to } => {
+                if ix.label[to.index()] == NONE { return .NoTarget }
+                here = Place { node: ix.label[to.index()], done: false }
+            }
+            .End { block } => { event(mut w, 4, block.index(), 0); return .Ended }
+        }
+    }
+    .Cut
+}

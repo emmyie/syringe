@@ -1,0 +1,101 @@
+namespace shape
+
+/// The blocks that can be reached from the root, each after those it leads to (but for loops).
+priv fn postorder(succs: Vec<Vec<u64>>, root: u64) -> Vec<u64> {
+    let seen = Vec.filled(succs.len(), false)
+    let order: Vec<u64> = []
+    let path: Vec<u64> = [root]
+    let next: Vec<u64> = [0]
+    seen[root] = true
+    while path.len() > 0 {
+        let top = path.len() - 1
+        let v = path[top]
+        let k = next[top]
+        if k < succs[v].len() {
+            next[top] = k + 1
+            let s = succs[v][succs[v].len() - 1 - k]
+            if !seen[s] {
+                seen[s] = true
+                path.push(s)
+                next.push(0)
+            }
+        } else {
+            order.push(v)
+            path.truncate(top)
+            next.truncate(top)
+        }
+    }
+    order
+}
+
+/// How a branch and the silent branch after it become one. The block that stays keeps `first && second` or
+/// `first || second`, with the second or its opposite, and goes to yes or no.
+@derive(Copy)
+priv struct Union { second: u64, and: bool, negate: bool, yes: u64, no: u64 }
+
+/// Can a take its successor on one side into its cond? Both must have the other successor in common. The second
+/// condition is then evaluated exactly when the graph evaluates it, as in C.
+priv fn union_of(f: Flow, preds: Vec<u64>, a: u64, side: u64) -> Option<Union> {
+    let b = f.succs[a][side]
+    let other = f.succs[a][1 - side]
+    if b == a || b == other || b == f.root || preds[b] != 1 { return .None }
+    if f.kind[b] != .Branch || !f.silent[b] { return .None }
+    let yes = f.succs[b][0]
+    let no = f.succs[b][1]
+    if yes == no || yes == b || no == b { return .None }
+    if side == 0 {
+        // a holds: go on to b. a fails: other.
+        if no == other { return .Some(Union { second: b, and: true, negate: false, yes, no: other }) }
+        if yes == other { return .Some(Union { second: b, and: true, negate: true, yes: no, no: other }) }
+    } else {
+        // a holds: other. a fails: go on to b.
+        if yes == other { return .Some(Union { second: b, and: false, negate: false, yes: other, no }) }
+        if no == other { return .Some(Union { second: b, and: false, negate: true, yes: other, no: yes }) }
+    }
+    .None
+}
+
+/// Join short-circuit conditions, the later ones first.
+priv fn join(mut f: Flow) {
+    let order = postorder(f.succs, f.root)
+    let preds = Vec.filled(f.kind.len(), 0u64)
+    for v in order {
+        let list = f.succs[v]
+        for k in 0..list.len() {
+            // A branch with both sides to one place counts once.
+            if f.kind[v] == .Branch && k == 1 && list[0] == list[1] { continue }
+            preds[list[k]] += 1
+        }
+    }
+    let leaves = Vec.filled(f.kind.len(), 1u64)
+    for a in order {
+        if f.kind[a] != .Branch { continue }
+        let side = 0u64
+        while side < 2 {
+            if union_of(f, preds, a, side) is .Some(u) && leaves[a] + leaves[u.second] <= MAX_LEAVES {
+                let other = f.succs[a][1 - side]
+                preds[other] -= 1
+                leaves[a] += leaves[u.second]
+                let second = if u.negate { f.cond[u.second] ^ 1 } else { f.cond[u.second] }
+                let first = f.cond[a]
+                f.cond[a] = f.conds.len() * 2
+                f.conds.push(.Join { and: u.and, a: first, b: second })
+                f.succs[a][0] = u.yes
+                f.succs[a][1] = u.no
+                let moved = std.mem.take(mut f.moved[u.second])
+                for m in moved { f.moved[a].push(m) }
+                side = 0
+            } else {
+                side += 1
+            }
+        }
+    }
+}
+
+priv fn normalise(g: core.Graph) -> Flow {
+    let f = read(g)
+    thread(mut f)
+    join(mut f)
+    split(mut f)
+    f
+}

@@ -1,0 +1,84 @@
+namespace shape
+
+/// The loops and how they are nested. A loop is known by its header. The number n, one past the blocks, means "in no
+/// loop" and is the root of the tree.
+priv struct Loops {
+    header: Vec<bool>
+    /// The innermost loop that holds the block; a header is in its own loop.
+    of: Vec<u64>
+    tree: Tree
+}
+
+priv fn find(mut up: Vec<u64>, v: u64) -> u64 {
+    let at = v
+    while up[at] != at {
+        up[at] = up[up[at]]
+        at = up[at]
+    }
+    at
+}
+
+/// Tarjan's interval finding, the inner loops first. A loop entered at several places gets the one the walk saw first
+/// as its header; the edges to the other places are cut, so that every loop has one entry.
+priv fn loops(mut e: Edges, d: Dfs) -> Loops {
+    let n = e.out.len()
+    let header = Vec.filled(n, false)
+    let of = Vec.filled(n, n)
+    let outer = Vec.filled(n, n)
+    let merged: Vec<u64> = [i for i in 0..n]
+    let marked = Vec.filled(n, UNSET)
+    let body: Vec<u64> = []
+    for i in 0..d.order.len() {
+        let w = d.order[d.order.len() - 1 - i]
+        body.clear()
+        for p in e.preds[w] {
+            if !walk_holds(d, w, p) { continue }
+            header[w] = true
+            let r = find(mut merged, p)
+            if r != w && marked[r] != w {
+                marked[r] = w
+                body.push(r)
+            }
+        }
+        if !header[w] { continue }
+        let j = 0u64
+        while j < body.len() {
+            let x = body[j]
+            j += 1
+            for k in 0..e.preds[x].len() {
+                let y = e.preds[x][k]
+                if e.cut[x][k] || walk_holds(d, x, y) { continue }
+                let r = find(mut merged, y)
+                if !walk_holds(d, w, r) {
+                    e.cut[x][k] = true
+                } else if r != w && marked[r] != w {
+                    marked[r] = w
+                    body.push(r)
+                }
+            }
+        }
+        for x in body {
+            merged[x] = w
+            if header[x] { outer[x] = w } else { of[x] = w }
+        }
+        of[w] = w
+    }
+    let tree = new_tree(n + 1)
+    tree_root(mut tree, n)
+    for v in d.order {
+        if header[v] { tree_add(mut tree, v, outer[v]) }
+    }
+    Loops { header, of, tree }
+}
+
+priv fn in_loop(l: Loops, h: u64, v: u64) -> bool {
+    let at = l.of[v]
+    l.tree.depth[at] >= l.tree.depth[h] && ancestor_at(l.tree, at, l.tree.depth[h]) == h
+}
+
+/// The outermost loop that an edge from a to b leaves, UNSET if it leaves none.
+priv fn loop_left(l: Loops, a: u64, b: u64) -> u64 {
+    let from = l.of[a]
+    let common = common_ancestor(l.tree, from, l.of[b])
+    if from == common { UNSET } else { ancestor_at(l.tree, from, l.tree.depth[common] + 1) }
+}

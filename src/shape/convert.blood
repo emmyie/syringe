@@ -1,0 +1,161 @@
+namespace shape
+
+/// How an If is written.
+@derive(Copy)
+priv struct IfForm {
+    /// The list in the braces after the condition, and whether the condition is turned round for it.
+    then: u64
+    negate: bool
+    /// The else list, or UNSET.
+    other: u64
+    /// A list that moves to after the If, or UNSET.
+    after: u64
+}
+
+/// A branch that does not come back needs no else: the other one follows the If and is indented no further. An empty
+/// branch is turned away.
+priv fn if_form(x: Facts, then: u64, other: u64, rest: Side) -> IfForm {
+    let form = IfForm { then, negate: false, other, after: UNSET }
+    if other == UNSET { return form }
+    if x.list_size[other] == 0 {
+        form.other = UNSET
+    } else if x.list_size[then] == 0 {
+        form.then = other
+        form.negate = true
+        form.other = UNSET
+    } else {
+        let falls_then = x.list_falls[then]
+        let falls_other = x.list_falls[other]
+        // Which of the two moves: the one the depth count expects, if the other one allows it.
+        let move_then = !falls_other && (falls_then || rest == .Then
+            || (rest == .Neither && x.list_size[then] > x.list_size[other]))
+        if move_then {
+            form.then = other
+            form.negate = true
+            form.other = UNSET
+            form.after = then
+        } else if !falls_then {
+            form.other = UNSET
+            form.after = other
+        }
+    }
+    form
+}
+
+priv struct Writer {
+    nodes: Vec<core.Node>
+    /// The node of each statement that has one.
+    made: Vec<core.NodeId>
+}
+
+priv fn add(mut w: Writer, move node: core.Node) -> core.NodeId {
+    let id = core.NodeId.of(w.nodes.len())
+    w.nodes.push(move node)
+    id
+}
+
+/// The statements of a list with all that moves up into it, without recursion.
+priv fn items(o: Out, x: Facts, w: Writer, list: u64) -> Vec<core.NodeId> {
+    let found: Vec<core.NodeId> = []
+    let lists: Vec<u64> = [list]
+    let at: Vec<u64> = [0]
+    while lists.len() > 0 {
+        let top = lists.len() - 1
+        let l = lists[top]
+        let k = at[top]
+        if k == o.lists[l].len() {
+            lists.truncate(top)
+            at.truncate(top)
+            continue
+        }
+        at[top] = k + 1
+        let q = o.lists[l][k]
+        if x.hidden[q] { continue }
+        found.push(w.made[q])
+        if o.parts[q] is .If { then, other, rest, .. } {
+            let form = if_form(x, then, other, rest)
+            if form.after != UNSET {
+                lists.push(form.after)
+                at.push(0)
+            }
+        }
+    }
+    found
+}
+
+/// The node for a list: the statement itself if there is just one.
+priv fn list_node(o: Out, x: Facts, mut w: Writer, list: u64) -> core.NodeId {
+    let found = items(o, x, w, list)
+    if found.len() == 1 { return found[0] }
+    add(mut w, .Sequence { items: move found })
+}
+
+/// The cond behind a reference. The depth is bounded by MAX_LEAVES.
+priv fn test_of(p: Plan, reference: u64) -> core.Test {
+    let negated = reference % 2 == 1
+    match p.f.conds[reference / 2] {
+        .Leaf { block } => .Of { block: core.BlockId.of(block), negated },
+        .Join { and, a, b } => {
+            let first = std.Box.new(test_of(p, a ^ (reference % 2)))
+            let second = std.Box.new(test_of(p, b ^ (reference % 2)))
+            if and != negated {
+                .And { a: move first, b: move second }
+            } else {
+                .Or { a: move first, b: move second }
+            }
+        }
+    }
+}
+
+priv fn node_of(p: Plan, o: Out, x: Facts, mut w: Writer, q: u64) -> core.Node {
+    match o.parts[q] {
+        .Block { block } => .Block { block: core.BlockId.of(block) },
+        .If { cond, then, other, rest } => {
+            let form = if_form(x, then, other, rest)
+            let body = list_node(o, x, mut w, form.then)
+            let otherwise: Option<core.NodeId> =
+                if form.other == UNSET { .None } else { .Some(list_node(o, x, mut w, form.other)) }
+            let when = test_of(p, if form.negate { cond ^ 1 } else { cond })
+            .If { when: move when, then: body, otherwise }
+        }
+        .While { cond, body } => {
+            let inner = list_node(o, x, mut w, body)
+            .While { when: test_of(p, cond), body: inner }
+        }
+        .DoWhile { cond, body } => {
+            let inner = list_node(o, x, mut w, body)
+            .DoWhile { when: test_of(p, cond), body: inner }
+        }
+        .Forever { body } => .Forever { body: list_node(o, x, mut w, body) },
+        .Switch { block, arms, bodies } => {
+            let cases: Vec<core.Case> = []
+            for i in 0..arms.len() {
+                let positions: Vec<u32> = [a.to_u32() for a in arms[i]]
+                let body = list_node(o, x, mut w, bodies[i])
+                cases.push(core.Case { arms: move positions, body })
+            }
+            .Switch { block: core.BlockId.of(block), cases: move cases }
+        }
+        .Break => .Break,
+        .Continue => .Continue,
+        .Goto { to } => .Goto { to: core.BlockId.of(to) },
+        .End { block } => .End { block: core.BlockId.of(block) },
+    }
+}
+
+/// Statements inside others have higher numbers, so going down makes every node after those it holds.
+priv fn convert(p: Plan, o: Out) -> core.Shape {
+    let x = facts(p, o)
+    let w = Writer { nodes: [], made: Vec.filled(o.parts.len(), core.NodeId.of(0)) }
+    for i in 0..o.parts.len() {
+        let q = o.parts.len() - 1 - i
+        if x.hidden[q] { continue }
+        let node = node_of(p, o, x, mut w, q)
+        let id = add(mut w, move node)
+        w.made[q] = id
+    }
+    let root = list_node(o, x, mut w, 0)
+    let labels: Vec<core.BlockId> = [core.BlockId.of(v) for v in 0..o.named.len() if o.named[v]]
+    let nodes = std.mem.take(mut w.nodes)
+    core.Shape { nodes: move nodes, root, labels: move labels }
+}

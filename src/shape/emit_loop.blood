@@ -1,0 +1,82 @@
+namespace shape
+
+priv fn put_loop(p: Plan, mut o: Out, h: u64, ctx: Ctx, list: u64, depth: u64) {
+    let brk = p.out[h]
+    // The block whose way out follows the loop.
+    let from = UNSET
+    let body = new_list(mut o)
+    match p.style[h] {
+        .While => {
+            from = h
+            put_while(p, mut o, h, brk, list, body, depth)
+        }
+        .DoWhile => {
+            from = p.tail_of[h]
+            put_do(p, mut o, h, brk, list, body, depth)
+        }
+        .Forever => {
+            add_part(mut o, list, .Forever { body })
+            let inner = Ctx { next: h, brk, cont: h }
+            put_block(p, mut o, h, body)
+            put_exit(p, mut o, h, inner, body, depth + 1)
+        }
+    }
+    // The tasks for the body are on the stack. Those for what follows go to another list, so their turn does not
+    // matter.
+    let follows = p.follows[h]
+    push_joins(mut o, follows, ctx, list, depth)
+    if brk != UNSET && p.after[brk] != h {
+        let after = Ctx { next: follows.get(0) ?? ctx.next, brk: ctx.brk, cont: ctx.cont }
+        edge(p, mut o, from, brk, after, list, depth)
+    }
+}
+
+priv fn put_while(p: Plan, mut o: Out, h: u64, brk: u64, list: u64, body: u64, depth: u64) {
+    let stays = if p.f.succs[h][0] == brk { 1u64 } else { 0u64 }
+    let inside = p.f.succs[h][stays]
+    put_block(p, mut o, h, list)
+    add_part(mut o, list, .While { cond: p.f.cond[h] ^ stays, body })
+    let joins = joins_of(p, h)
+    let inner = Ctx { next: h, brk, cont: h }
+    push_joins(mut o, joins, inner, body, depth + 1)
+    let first = Ctx { next: joins.get(0) ?? h, brk, cont: h }
+    edge(p, mut o, h, inside, first, body, depth + 1)
+}
+
+priv fn put_do(p: Plan, mut o: Out, h: u64, brk: u64, list: u64, body: u64, depth: u64) {
+    let cond = p.tail_of[h]
+    let back = if p.f.succs[cond][0] == h { 0u64 } else { 1u64 }
+    add_part(mut o, list, .DoWhile { cond: p.f.cond[cond] ^ back, body })
+    put_block(p, mut o, h, body)
+    if cond == h { return }
+    // continue goes to the condition, past the statements of the cond block.
+    let cont = if p.f.silent[cond] { cond } else { UNSET }
+    o.stack.push(.Tail { v: cond, list: body })
+    put_exit(p, mut o, h, Ctx { next: cond, brk, cont }, body, depth + 1)
+}
+
+priv fn build(p: Plan) -> Out {
+    let n = p.f.kind.len()
+    let o = Out {
+        parts: [], lists: [], stack: [], later: [], named: Vec.filled(n, false),
+        group: Vec.filled(n, UNSET), seen: Vec.filled(n, UNSET),
+    }
+    let root = new_list(mut o)
+    let top = Ctx { next: UNSET, brk: UNSET, cont: UNSET }
+    o.stack.push(.Node { v: p.f.root, ctx: top, list: root, depth: 0 })
+    let late = 0u64
+    while true {
+        if (try o.stack.pop()) is .Ok(task) {
+            match move task {
+                .Node { v, ctx, list, depth } => put_node(p, mut o, v, ctx, list, depth),
+                .Tail { v, list } => put_block(p, mut o, v, list),
+            }
+        } else if late < o.later.len() {
+            o.stack.push(.Node { v: o.later[late], ctx: top, list: root, depth: 0 })
+            late += 1
+        } else {
+            break
+        }
+    }
+    o
+}

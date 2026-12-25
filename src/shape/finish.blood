@@ -1,0 +1,99 @@
+namespace shape
+
+/// What is known about a statement or a list once the lists inside it are complete.
+priv struct Facts {
+    /// Can control reach the end of it? When in doubt, yes.
+    falls: Vec<bool>
+    /// Is there a break in it that leaves whatever is around it?
+    breaks: Vec<bool>
+    /// The number of statements in it.
+    size: Vec<u64>
+    hidden: Vec<bool>
+    list_falls: Vec<bool>
+    list_breaks: Vec<bool>
+    list_size: Vec<u64>
+}
+
+/// A list is what its statements are. Only the last one decides whether the end is reached: an earlier one that is
+/// not completed leaves the rest to gotos, which go on to the end all the same.
+priv fn sum_list(o: Out, mut x: Facts, list: u64) {
+    let falls = true
+    let breaks = false
+    let size = 0u64
+    for q in o.lists[list] {
+        if x.hidden[q] { continue }
+        falls = x.falls[q]
+        breaks = breaks || x.breaks[q]
+        size += x.size[q]
+    }
+    x.list_falls[list] = falls
+    x.list_breaks[list] = breaks
+    x.list_size[list] = size
+}
+
+/// A silent block prints nothing, so it needs no statement of its own where its cond, switch or return stands, unless
+/// a goto needs the label.
+priv fn silent_and_shown_elsewhere(p: Plan, o: Out, block: u64) -> bool {
+    p.f.silent[block] && !o.named[block] && p.f.kind[block] != .Jump
+}
+
+/// Facts of statement q; the statements inside it have higher numbers and are done.
+priv fn study(p: Plan, o: Out, mut x: Facts, q: u64) {
+    match o.parts[q] {
+        .Block { block } => {
+            x.hidden[q] = silent_and_shown_elsewhere(p, o, block)
+        }
+        .If { then, other, .. } => {
+            sum_list(o, mut x, then)
+            if other != UNSET { sum_list(o, mut x, other) }
+            x.falls[q] = x.list_falls[then] || other == UNSET || x.list_falls[other]
+            x.breaks[q] = x.list_breaks[then] || (other != UNSET && x.list_breaks[other])
+            x.size[q] += x.list_size[then] + if other == UNSET { 0 } else { x.list_size[other] }
+        }
+        .While { body, .. } => {
+            sum_list(o, mut x, body)
+            x.size[q] += x.list_size[body]
+        }
+        .DoWhile { body, .. } => {
+            sum_list(o, mut x, body)
+            x.size[q] += x.list_size[body]
+        }
+        .Forever { body } => {
+            sum_list(o, mut x, body)
+            x.falls[q] = x.list_breaks[body]
+            x.size[q] += x.list_size[body]
+        }
+        .Switch { block, arms, bodies } => {
+            let named = 0u64
+            for a in arms { named += a.len() }
+            for body in bodies {
+                sum_list(o, mut x, body)
+                x.size[q] += x.list_size[body]
+            }
+            let falls = named < p.f.succs[block].len() || bodies.len() == 0
+            for body in bodies {
+                if x.list_breaks[body] { falls = true }
+            }
+            x.falls[q] = falls || x.list_falls[bodies[bodies.len() - 1]]
+        }
+        .Break => {
+            x.falls[q] = false
+            x.breaks[q] = true
+        }
+        .Continue => { x.falls[q] = false }
+        .Goto { .. } => { x.falls[q] = false }
+        .End { .. } => { x.falls[q] = false }
+    }
+}
+
+priv fn facts(p: Plan, o: Out) -> Facts {
+    let n = o.parts.len()
+    let m = o.lists.len()
+    let x = Facts {
+        falls: Vec.filled(n, true), breaks: Vec.filled(n, false), size: Vec.filled(n, 1u64),
+        hidden: Vec.filled(n, false), list_falls: Vec.filled(m, true), list_breaks: Vec.filled(m, false),
+        list_size: Vec.filled(m, 0u64),
+    }
+    for i in 0..n { study(p, o, mut x, n - 1 - i) }
+    x
+}
