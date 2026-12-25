@@ -1,0 +1,302 @@
+namespace core
+
+fn read(text: view str) -> Func {
+    try { parse(text, x86_64())? } catch {
+        e => {
+            let message = "line ${e.line}: ${e.message}"
+            assert message == ""
+            Func.new(Addr.at(0))
+        }
+    }
+}
+
+/// Whether two functions are the same in everything but their dead operations; if not, what differs.
+fn difference(a: Func, b: Func) -> str {
+    if a.entry != b.entry { return "entry" }
+    if (a.stage is .Ssa) != (b.stage is .Ssa) { return "stage" }
+    if a.signature != b.signature { return "signature" }
+    if a.slots != b.slots { return "slots" }
+    if a.ranges != b.ranges { return "ranges" }
+    if a.warnings != b.warnings { return "warnings" }
+    if a.sources != b.sources { return "sources" }
+    if a.switches != b.switches { return "switches" }
+    if a.wide != b.wide { return "wide" }
+    if a.calls.len() != b.calls.len() { return "calls ${a.calls.len()} ${b.calls.len()}" }
+    for i in 0..a.calls.len() {
+        if a.calls[i].to != b.calls[i].to || a.calls[i].signature != b.calls[i].signature
+            || a.calls[i].preserved != b.calls[i].preserved || a.calls[i].extra != b.calls[i].extra {
+            return "call $i"
+        }
+    }
+    if a.intrinsics.len() != b.intrinsics.len() { return "intrinsics" }
+    for i in 0..a.intrinsics.len() {
+        if a.intrinsics[i].name != b.intrinsics[i].name || a.intrinsics[i].reads != b.intrinsics[i].reads
+            || a.intrinsics[i].writes != b.intrinsics[i].writes
+            || a.intrinsics[i].reads_memory != b.intrinsics[i].reads_memory
+            || a.intrinsics[i].writes_memory != b.intrinsics[i].writes_memory
+            || a.intrinsics[i].may_not_return != b.intrinsics[i].may_not_return {
+            return "intrinsic $i"
+        }
+    }
+    if a.blocks.len() != b.blocks.len() { return "blocks" }
+    for i in 0..a.blocks.len() {
+        if a.blocks[i].ops != b.blocks[i].ops { return "ops of b$i" }
+        if a.blocks[i].preds != b.blocks[i].preds { return "preds of b$i" }
+        if a.blocks[i].succs != b.blocks[i].succs { return "succs of b$i" }
+        if a.blocks[i].handler != b.blocks[i].handler { return "handler of b$i" }
+        if a.blocks[i].start != b.blocks[i].start { return "start of b$i" }
+        for id in a.blocks[i].ops {
+            let k = id.index()
+            if k >= b.ops.len() { return "v$k is missing" }
+            if a.ops[k].kind != b.ops[k].kind { return "kind of v$k" }
+            if a.ops[k].bits != b.ops[k].bits { return "width of v$k" }
+            if a.ops[k].args != b.ops[k].args { return "operands of v$k" }
+            if a.ops[k].block != b.ops[k].block { return "block of v$k" }
+            if a.ops[k].source != b.ops[k].source { return "source of v$k" }
+        }
+    }
+    ""
+}
+
+/// Both directions: the text is what show writes, and reading it again gives the same function.
+fn check_canonical(text: view str) {
+    let f = read(text)
+    let written = show(f, x86_64())
+    let expected: str = text.to_owned()
+    assert written == expected
+    let again = read(written)
+    let what = difference(f, again)
+    assert what == ""
+}
+
+const LOOP: str = r#"func 0x401136 ssa
+  signature (rdi:32, rsi:64) -> rax:32
+  slot -40 32
+b0:
+  v0:32 = param 0
+  v1:64 = frame -40
+  v2:32 = load v1
+  jump b1
+b1: preds b0 b1
+  v4:32 = phi v0 v5
+  v5:32 = add v4 v2
+  v6:1 = lessu v5 v0
+  store v1 v5
+  branch v6 b1 b2
+b2:
+  return v5
+"#
+
+test "a function reads and writes back" {
+    check_canonical(LOOP)
+    let f = read(LOOP)
+    assert verify(f, x86_64()).is_empty()
+    assert f.blocks.len() == 3
+    assert f.blocks[1].preds == [BlockId.of(0), BlockId.of(1)]
+    // Unnamed operations take the free numbers.
+    assert f.ops[3].kind == .Jump
+    assert f.ops[7].kind is .Store { .. }
+    assert f.ops[8].kind == .Branch
+}
+
+const EVERYTHING: str = r#"func 0x401000 ssa
+  signature (rdi:32, stack+8:64, ...) -> eax:32 noreturn debug kept(r10)
+  slot -64 32
+  range 0x401000 80
+  range fs:0x10 8
+  warning 0x401004 "a \"doubt\" \\ here\n"
+  source 1 = 0x401000 0x401004
+  source 2 =
+  spare call#2 0x1234 (rdi:64) -> xmm0:64 library keeps(rbx)
+  spare intrinsic#1 "unused" reads(rax) writes_memory
+  spare switch#1 1 2 0xffffffffffffffff
+  spare wide#1 0x1 0x2
+b0: start=0x401000
+  v0:32 = param 0
+  v1:64 = entry rbx
+  v2:64 = frame -64
+  v3:64 = global 0x404000
+  v4:8 = undefined @1
+  v5:64 = const 0xffffffffffffffff
+  v6:32 = const 0
+  v7:128 = const 0x10000000000000002
+  v8:512 = const 0xf0000000000000000000000000000000000000000000000000000000000000001
+  v9:32 = not v0
+  v10:32 = neg v0
+  v11:32 = popcount v0
+  v12:32 = clz v0
+  v13:32 = ctz v0
+  v14:32 = bswap v0
+  v15:32 = add v0 v6
+  v16:32 = sub v0 v6
+  v17:32 = mul v0 v6
+  v18:32 = divu v0 v6
+  v19:32 = divs v0 v6
+  v20:32 = remu v0 v6
+  v21:32 = rems v0 v6
+  v22:32 = and v0 v6
+  v23:32 = or v0 v6
+  v24:32 = xor v0 v6
+  v25:32 = shl v0 v6
+  v26:32 = shr v0 v6
+  v27:32 = sar v0 v6
+  v28:32 = rol v0 v6
+  v29:32 = ror v0 v6
+  v30:64 = divwideu v7 v5
+  v31:64 = divwides v7 v5
+  v32:64 = remwideu v7 v5
+  v33:64 = remwides v7 v5
+  v34:1 = eq v0 v6
+  v35:1 = ne v0 v6
+  v36:1 = lessu v0 v6
+  v37:1 = lessequ v0 v6
+  v38:1 = lesss v0 v6
+  v39:1 = lesseqs v0 v6
+  v40:1 = uaddo v0 v6
+  v41:1 = saddo v0 v6
+  v42:1 = ssubo v0 v6
+  v43:1 = umulo v0 v6
+  v44:1 = smulo v0 v6
+  v45:64 = zext v0
+  v46:64 = sext v0
+  v47:8 = extract v0 16
+  v48:64 = concat v0 v6
+  v49:32 = select v34 v0 v6
+  v50:32 = load v2 @2
+  v51:64 = load.fs v2
+  v52:64 = load.gs v2
+  v53:8 = load.s7 v2
+  store v2 v50
+  store.fs v2 v51
+  call 0x401100 (rdi:32) -> eax:32 kept(r11) [v0] keeps(rbx, rsp, r11)
+  v57:32 = after v56 eax
+  v58:64 = after v56 rdx
+  v59 = call import 3 (rdi:64, ...) noreturn [v1; v5 v6] keeps(rbx)
+  v60 = call v3 () user
+  intrinsic "rdtsc" reads() writes(rax)
+  jump b1
+b1:
+  switch v0 [1 b2, 0xffffffff b2] b3
+b2: preds b1 b1 handler b4
+  v64 = call 0x401200
+  jump b5
+b3:
+  jumpto v3
+b4:
+  stop
+b5:
+  v68:32 = phi v0
+  return v68
+"#
+
+test "every operation and every table is written and read" {
+    // Reading is enough here: the order of the lines and the numbers are what show would choose or not.
+    let f = read(EVERYTHING)
+    let written = show(f, x86_64())
+    let again = read(written)
+    let what = difference(f, again)
+    assert what == ""
+    assert show(again, x86_64()) == written
+    assert f.calls.len() == 5
+    assert f.switches.len() == 2
+    assert f.wide.len() == 3
+    assert f.intrinsics.len() == 2
+    assert f.signature == .Some(Signature {
+        params: [
+            Carrier { place: .Register { loc: Loc { offset: 56, bits: 64 } }, bits: 32 },
+            Carrier { place: .Stack { offset: 8 }, bits: 64 },
+        ],
+        result: .Some(Carrier { place: .Register { loc: Loc { offset: 0, bits: 32 } }, bits: 32 }),
+        variadic: true, stops: true, origin: .Debug, kept: [Loc { offset: 80, bits: 64 }],
+    })
+    assert f.wide[0] == [2u64, 1]
+    assert f.calls[1].extra == 2
+}
+
+test "lines that say what would be assumed anyway are not written" {
+    let f = read("func 0x10 machine\nb0:\n  v0:64 = get rax\n  v1 = put rbx v0\n  v2 = return\n")
+    let written = show(f, x86_64())
+    assert written == "func 0x10 machine\nb0:\n  v0:64 = get rax\n  put rbx v0\n  return\n"
+}
+
+test "names out of order and gaps survive" {
+    let text = r#"func 0x10 ssa
+b0:
+  v9:32 = const 1
+  v2:32 = const 2
+  v0 = jump b1
+b1:
+  v7:32 = add v9 v2
+  call#3 0x20 () keeps(rbx)
+  v5 = call#1 0x30 ()
+  stop
+"#
+    let f = read(text)
+    let again = read(show(f, x86_64()))
+    let what = difference(f, again)
+    assert what == ""
+    assert f.ops[0].kind == .Jump
+    assert f.ops[8].kind is .Call { .. }
+    assert f.ops[5].kind is .Call { .. }
+    assert f.calls.len() == 4
+}
+
+fn refusal(text: view str) -> str {
+    try {
+        let _ = parse(text, x86_64())?
+        "read"
+    } catch {
+        e => "${e.line}: ${e.message}"
+    }
+}
+
+test "errors name the line" {
+    assert refusal("") == "1: the text is empty"
+    assert refusal("b0:\n") == "1: expected \"func\""
+    assert refusal("func 0x10 ssa\n") == "1: there is no block"
+    assert refusal("func 0x10 ssa\nb0:\n  v0:32 = frob v1\n") == "3: there is no operation \"frob\""
+    assert refusal("func 0x10 ssa\nb0:\n\n  // note\n  jump b1\n") == "5: there is no block b1"
+    assert refusal("func 0x10 ssa\nb0:\n  v0:64 = get raz\n") == "3: \"raz\" is not a register of x86-64"
+    assert refusal("func 0x10 ssa\nb0:\n  v0:8 = const 1\n  v0:8 = const 2\n") == "4: v0 is written twice"
+    assert refusal("func 0x10 ssa\nb0:\nb0:\n  stop\n") == "3: block b0 is written twice"
+    assert refusal("func 0x10 ssa\nb1:\n  stop\n") == "3: block b0 is named but never written"
+    assert refusal("func 0x10 ssa\nb0:\n  stop stop\n") == "3: unexpected \"stop\""
+    assert refusal("func 0x10 ssa\n  warning 0x10 \"open\nb0:\n") == "2: a string has no closing quote"
+    assert refusal("func 0x10 ssa\nb0:\n  v4000000000:8 = const 1\n") == "3: v4000000000 is too large for a text of this size"
+    assert refusal("func 0x10 ssa\nb0:\n  switch#1 v0 [1] \n  switch#1 v0 [2]\n") == "4: switch#1 is written in two ways"
+}
+
+test "a damaged text is refused or read, never more" {
+    let bytes: [u8] = EVERYTHING
+    let pieces = ["v99999999999", "b7", "[", "]", "\"", "-", "#", "@", "0x", "99999999999999999999999999999", "call",
+        "switch", "const", "spare", "source", "= ", ":", "preds", "\\", "é", "loc(", "stack+", "\n", "func"]
+    let rng = std.rand.seeded(1)
+    let read_some: u64 = 0
+    for _ in 0..3000 {
+        let at = rng.below(bytes.len())
+        let end = std.num.min(bytes.len(), at + rng.below(12))
+        let damaged = std.bytes.Bytes.new()
+        damaged.push_bytes(bytes[0..at])
+        damaged.push_str(pieces[rng.below(pieces.len())])
+        damaged.push_bytes(bytes[end..bytes.len()])
+        let text = damaged.to_str() ?? "func"
+        try {
+            let f = parse(text, x86_64())?
+            // Whatever was read can be checked and written.
+            let _ = verify(f, x86_64())
+            let _ = show(f, x86_64())
+            read_some += 1
+        } catch {
+            _ => {}
+        }
+    }
+    assert read_some > 0
+}
+
+test "a negative number is the pattern at the operation's width" {
+    let f = read("func 0x10 ssa\nb0:\n  v0:8 = const -1\n  v1:64 = const -2\n  v2:100 = const -1\n  switch v1 [-2 b1] b1\nb1:\n  stop\n")
+    assert f.ops[0].kind == .Const { value: 255 }
+    assert f.ops[1].kind == .Const { value: 0xffff_ffff_ffff_fffe }
+    assert f.wide[0] == [u64.MAX, 0xf_ffff_ffff]
+    assert f.switches[0] == [0xffff_ffff_ffff_fffe]
+}

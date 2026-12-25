@@ -1,0 +1,878 @@
+namespace core
+
+// Reads the text form of a Func. The grammar is at the top of text.blood. The reader takes what is written, also
+// where it breaks the rules of the IR (a wrong number of operands, a wrong width), so that a test can hand such a
+// function to core.verify. It refuses only what has no place in a Func.
+
+/// Why a text is no function: the line, counted from 1, and what is wrong there.
+@derive(Eq, Show)
+pub struct SyntaxError { line: u64, message: str }
+
+struct Word {
+    text: str
+    /// Written in quotes; text is what they held.
+    quoted: bool
+}
+
+struct Line {
+    number: u64
+    tokens: Vec<Word>
+    at: u64 = 0
+}
+
+fn syntax(line: u64, move message: str) -> SyntaxError { SyntaxError { line, message } }
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 46u8
+}
+
+fn digit_value(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u64())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u64())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u64())
+    } else {
+        .None
+    }
+}
+
+fn tokenize(line: view str, number: u64) -> Line fails { SyntaxError } {
+    let out = Line { number, tokens: [] }
+    let bytes: [u8] = line
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b == 32u8 || b == 9u8 || b == 13u8 {
+            i += 1
+        } else if b == 47u8 && i + 1 < n && bytes[i + 1] == 47u8 {
+            break
+        } else if b == 34u8 {
+            let (text, after) = read_quoted(bytes, i, number)?
+            out.tokens.push(Word { text, quoted: true })
+            i = after
+        } else if is_word_byte(b) || (b == 45u8 && i + 1 < n && is_word_byte(bytes[i + 1])) {
+            let j = i + 1
+            while j < n && is_word_byte(bytes[j]) { j += 1 }
+            out.tokens.push(Word { text: line[i..j].clone(), quoted: false })
+            i = j
+        } else if b == 45u8 && i + 1 < n && bytes[i + 1] == 62u8 {
+            out.tokens.push(Word { text: "->", quoted: false })
+            i += 2
+        } else {
+            out.tokens.push(Word { text: punctuation(b, number)?, quoted: false })
+            i += 1
+        }
+    }
+    out
+}
+
+fn punctuation(b: u8, line: u64) -> str fails { SyntaxError } {
+    if b == 40u8 { "(" }
+    else if b == 41u8 { ")" }
+    else if b == 91u8 { "[" }
+    else if b == 93u8 { "]" }
+    else if b == 44u8 { "," }
+    else if b == 58u8 { ":" }
+    else if b == 61u8 { "=" }
+    else if b == 59u8 { ";" }
+    else if b == 64u8 { "@" }
+    else if b == 35u8 { "#" }
+    else if b == 43u8 { "+" }
+    else if b == 63u8 { "?" }
+    else { fail syntax(line, "unexpected character") }
+}
+
+/// A string in quotes starting at byte from: what it holds, and the byte after the closing quote.
+fn read_quoted(bytes: [u8], from: u64, line: u64) -> (str, u64) fails { SyntaxError } {
+    let held: Vec<u8> = []
+    let n = bytes.len()
+    let i = from + 1
+    while i < n && bytes[i] != 34u8 {
+        if bytes[i] != 92u8 {
+            held.push(bytes[i])
+            i += 1
+            continue
+        }
+        if i + 1 >= n { fail syntax(line, "a string ends in the middle of an escape") }
+        let e = bytes[i + 1]
+        i += 2
+        if e == 110u8 {
+            held.push(10u8)
+        } else if e == 116u8 {
+            held.push(9u8)
+        } else if e == 34u8 || e == 92u8 {
+            held.push(e)
+        } else if e == 120u8 && i + 1 < n {
+            let .Some(hi) = digit_value(bytes[i]) else { fail syntax(line, "\\x takes two hexadecimal digits") }
+            let .Some(lo) = digit_value(bytes[i + 1]) else { fail syntax(line, "\\x takes two hexadecimal digits") }
+            held.push((hi * 16 + lo).to_u8())
+            i += 2
+        } else {
+            fail syntax(line, "unknown escape in a string")
+        }
+    }
+    if i >= n { fail syntax(line, "a string has no closing quote") }
+    let text = try { std.text.from_utf8(held)? } catch {
+        std.Malformed => fail syntax(line, "a string is not UTF-8")
+    }
+    (text, i + 1)
+}
+
+/// A number without a sign, decimal or with 0x, of at most 512 bits.
+fn read_magnitude(word: view str) -> Option<Bits> {
+    let bytes: [u8] = word
+    let n = bytes.len()
+    if n == 0 { return .None }
+    let hex = n > 2 && bytes[0] == 48u8 && (bytes[1] == 120u8 || bytes[1] == 88u8)
+    let base: u64 = if hex { 16 } else { 10 }
+    let value = [0u64; 8]
+    for i in (if hex { 2u64 } else { 0 })..n {
+        let .Some(d) = digit_value(bytes[i]) else { return .None }
+        if d >= base { return .None }
+        let carry = d
+        for k in 0..8u64 {
+            let p = std.u64.mul_wide(value[k], base)
+            let (sum, c) = std.u64.add_carry(p.lo, carry, 0)
+            value[k] = sum
+            carry = p.hi.wrapping_add(c)
+        }
+        if carry != 0 { return .None }
+    }
+    .Some(Bits.from_words(value, 512))
+}
+
+/// The number after a one-letter prefix, as in v12 or b3.
+fn numbered(word: view str, prefix: u8) -> Option<u64> {
+    let bytes: [u8] = word
+    if bytes.len() < 2 || bytes.len() > 11 || bytes[0] != prefix { return .None }
+    let n: u64 = 0
+    for i in 1..bytes.len() {
+        let .Some(d) = digit_value(bytes[i]) else { return .None }
+        if d > 9 { return .None }
+        n = n * 10 + d
+    }
+    .Some(n)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// One line.
+
+fn Line.peek(l: Line) -> view str {
+    if l.at < l.tokens.len() && !l.tokens[l.at].quoted { l.tokens[l.at].text[0..l.tokens[l.at].text.len] } else { "" }
+}
+
+fn Line.done(l: Line) -> bool { l.at >= l.tokens.len() }
+
+fn Line.error(l: Line, move message: str) -> SyntaxError { syntax(l.number, message) }
+
+fn Line.accept(mut l: Line, word: view str) -> bool {
+    if l.peek() == word {
+        l.at += 1
+        true
+    } else {
+        false
+    }
+}
+
+fn Line.word(mut l: Line) -> str fails { SyntaxError } {
+    if l.done() { fail l.error("the line ends too early") }
+    if l.tokens[l.at].quoted { fail l.error("a string where a word was expected") }
+    l.at += 1
+    l.tokens[l.at - 1].text.clone()
+}
+
+fn Line.expect(mut l: Line, word: str) fails { SyntaxError } {
+    if !l.accept(word) { fail l.error("expected \"$word\"") }
+}
+
+fn Line.quoted(mut l: Line) -> str fails { SyntaxError } {
+    if l.done() || !l.tokens[l.at].quoted { fail l.error("expected a string in quotes") }
+    l.at += 1
+    l.tokens[l.at - 1].text.clone()
+}
+
+/// A number without a sign that fits 64 bits.
+fn Line.number(mut l: Line) -> u64 fails { SyntaxError } {
+    let word = l.word()?
+    let .Some(n) = read_magnitude(word) else { fail l.error("\"$word\" is not a number") }
+    if n.resize(64).resize(512) != n { fail l.error("\"$word\" is too large") }
+    n.low()
+}
+
+fn Line.small(mut l: Line, most: u64) -> u64 fails { SyntaxError } {
+    let n = l.number()?
+    if n > most { fail l.error("$n is too large here") }
+    n
+}
+
+/// A number with an optional minus: whether it had one, and its magnitude.
+fn Line.signed(mut l: Line) -> (bool, Bits) fails { SyntaxError } {
+    let word = l.word()?
+    let negative = std.text.starts_with(word, "-")
+    let digits: view str = if negative { word[1..word.len] } else { word[0..word.len] }
+    let .Some(n) = read_magnitude(digits) else { fail l.error("\"$word\" is not a number") }
+    (negative, n)
+}
+
+/// A number of 64 bits, where -1 stands for the pattern of all ones.
+fn Line.pattern(mut l: Line) -> u64 fails { SyntaxError } {
+    let (negative, n) = l.signed()?
+    if n.resize(64).resize(512) != n { fail l.error("a number is too large") }
+    if negative { 0u64.wrapping_sub(n.low()) } else { n.low() }
+}
+
+fn Line.offset(mut l: Line) -> i64 fails { SyntaxError } {
+    let (negative, n) = l.signed()?
+    let most: u64 = if negative { 1u64 << 63 } else { i64.MAX.to_u64() }
+    if n.resize(64).resize(512) != n || n.low() > most { fail l.error("an offset is out of range") }
+    if negative { 0u64.wrapping_sub(n.low()).to_i64() } else { n.low().to_i64() }
+}
+
+fn Line.value(mut l: Line) -> OpId fails { SyntaxError } {
+    let word = l.word()?
+    let .Some(n) = numbered(word, 118u8) else { fail l.error("expected a value such as v1, found \"$word\"") }
+    if n > 0xffff_fffe { fail l.error("v$n is too large") }
+    OpId.of(n)
+}
+
+/// All the values that follow.
+fn Line.values(mut l: Line, mut out: Vec<OpId>) fails { SyntaxError } {
+    while numbered(l.peek(), 118u8) is .Some(_) { out.push(l.value()?) }
+}
+
+fn Line.block_ref(mut l: Line, blocks: u64) -> BlockId fails { SyntaxError } {
+    let word = l.word()?
+    let .Some(n) = numbered(word, 98u8) else { fail l.error("expected a block such as b1, found \"$word\"") }
+    if n >= blocks { fail l.error("there is no block b$n") }
+    BlockId.of(n)
+}
+
+fn Line.block_refs(mut l: Line, blocks: u64, mut out: Vec<BlockId>) fails { SyntaxError } {
+    while numbered(l.peek(), 98u8) is .Some(_) { out.push(l.block_ref(blocks)?) }
+}
+
+fn space_named(word: view str) -> Option<u16> {
+    if word == "fs" { return .Some(FS) }
+    if word == "gs" { return .Some(GS) }
+    match numbered(word, 115u8) {
+        .Some(n) => if n <= 0xffff { .Some(n.to_u16()) } else { .None },
+        .None => .None,
+    }
+}
+
+fn Line.address(mut l: Line) -> Addr fails { SyntaxError } {
+    let space = MEMORY
+    if space_named(l.peek()) is .Some(s) {
+        space = s
+        l.at += 1
+        l.expect(":")?
+    }
+    Addr { space, offset: l.number()? }
+}
+
+fn Line.location(mut l: Line, arch: Arch) -> Loc fails { SyntaxError } {
+    let word = l.word()?
+    if word == "loc" {
+        l.expect("(")?
+        let offset = l.small(0xffff_ffff)?
+        l.expect(",")?
+        let bits = l.small(0xffff)?
+        l.expect(")")?
+        return Loc { offset: offset.to_u32(), bits: bits.to_u16() }
+    }
+    match arch.register(word) {
+        .Some(loc) => loc,
+        .None => fail l.error("\"$word\" is not a register of ${arch.name}"),
+    }
+}
+
+/// word(LOC, ...)
+fn Line.locations(mut l: Line, arch: Arch) -> Vec<Loc> fails { SyntaxError } {
+    let out: Vec<Loc> = []
+    l.expect("(")?
+    while !l.accept(")") {
+        out.push(l.location(arch)?)
+        let _ = l.accept(",")
+    }
+    out
+}
+
+fn Line.carrier(mut l: Line, arch: Arch) -> Carrier fails { SyntaxError } {
+    let place = if l.accept("stack") {
+        l.expect("+")?
+        Place.Stack { offset: l.small(0xffff_ffff)?.to_u32() }
+    } else {
+        Place.Register { loc: l.location(arch)? }
+    }
+    l.expect(":")?
+    Carrier { place, bits: l.small(0xffff)?.to_u16() }
+}
+
+fn Line.signature(mut l: Line, arch: Arch) -> Signature fails { SyntaxError } {
+    let out = Signature { params: [], result: .None, variadic: false, stops: false, origin: .Inferred, kept: [] }
+    l.expect("(")?
+    while !l.accept(")") {
+        if l.accept("...") {
+            out.variadic = true
+        } else {
+            out.params.push(l.carrier(arch)?)
+        }
+        let _ = l.accept(",")
+    }
+    if l.accept("->") { out.result = .Some(l.carrier(arch)?) }
+    while true {
+        if l.accept("noreturn") {
+            out.stops = true
+        } else if l.accept("library") {
+            out.origin = .Library
+        } else if l.accept("debug") {
+            out.origin = .Debug
+        } else if l.accept("user") {
+            out.origin = .User
+        } else if l.accept("kept") {
+            out.kept = l.locations(arch)?
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// The part of a call after "call" and its index: the call and its operands.
+fn Line.call(mut l: Line, arch: Arch) -> (Call, Vec<OpId>) fails { SyntaxError } {
+    let args: Vec<OpId> = []
+    let to = if l.accept("import") {
+        Callee.Import { index: l.small(0xffff_ffff)?.to_u32() }
+    } else if numbered(l.peek(), 118u8) is .Some(_) {
+        args.push(l.value()?)
+        Callee.Value
+    } else if l.accept("?") {
+        Callee.Value
+    } else {
+        Callee.Function { at: l.address()? }
+    }
+    let out = Call { to, signature: .None, preserved: [], extra: 0 }
+    if l.peek() == "(" { out.signature = .Some(l.signature(arch)?) }
+    if l.accept("[") {
+        l.values(mut args)?
+        if l.accept(";") {
+            let before = args.len()
+            l.values(mut args)?
+            out.extra = (args.len() - before).to_u32()
+        }
+        l.expect("]")?
+        if l.accept("extra") { out.extra = l.small(0xffff_ffff)?.to_u32() }
+    }
+    if l.accept("keeps") { out.preserved = l.locations(arch)? }
+    (out, args)
+}
+
+/// The part of an intrinsic after "intrinsic" and its index: the intrinsic and its operands.
+fn Line.intrinsic(mut l: Line, arch: Arch) -> (Intrinsic, Vec<OpId>) fails { SyntaxError } {
+    let out = Intrinsic {
+        name: l.quoted()?, reads_memory: false, writes_memory: false, may_not_return: false, reads: [], writes: [],
+    }
+    let args: Vec<OpId> = []
+    if l.accept("[") {
+        l.values(mut args)?
+        l.expect("]")?
+    }
+    while true {
+        if l.accept("reads") {
+            out.reads = l.locations(arch)?
+        } else if l.accept("writes") {
+            out.writes = l.locations(arch)?
+        } else if l.accept("reads_memory") {
+            out.reads_memory = true
+        } else if l.accept("writes_memory") {
+            out.writes_memory = true
+        } else if l.accept("may_not_return") {
+            out.may_not_return = true
+        } else {
+            break
+        }
+    }
+    (out, args)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The whole text.
+
+/// Numbers as they are handed out to operations or to the entries of one side table.
+struct Numbers {
+    free: FreeNumbers
+    /// used[n]: something already has number n.
+    used: Vec<bool>
+    next: u64 = 0
+}
+
+struct Reader {
+    f: Func
+    arch_pointer_bits: u16
+    ops: Numbers
+    calls: Numbers
+    switches: Numbers
+    wide: Numbers
+    intrinsics: Numbers
+    blocks: u64
+    /// Which blocks have had their line, and whether it gave preds and succs.
+    seen: Vec<bool>
+    preds_given: Vec<bool>
+    succs_given: Vec<bool>
+    current: Option<BlockId> = .None
+}
+
+fn Numbers.new(named: Vec<u64>, lines: u64) -> Numbers {
+    let most: u64 = 0
+    for n in named { most = std.num.max(most, n + 1) }
+    let size = most + lines + 2
+    let out = Numbers { free: FreeNumbers.new(size), used: Vec.filled(size, false) }
+    for n in named { out.free.take(n) }
+    out
+}
+
+/// The number for the next line: the one it names, or the next free one.
+fn Numbers.give(mut n: Numbers, named: Option<u64>) -> u64 {
+    let k = match named { .Some(k) => k, .None => n.free.next(n.next) }
+    n.free.take(k)
+    n.next = k + 1
+    k
+}
+
+/// Mark k as taken; false if it already was.
+fn Numbers.claim(mut n: Numbers, k: u64) -> bool {
+    if k >= n.used.len() { return false }
+    let fresh = !n.used[k]
+    n.used[k] = true
+    fresh
+}
+
+/// What the lines name, which a reader must know before it hands out numbers.
+struct Named {
+    ops: Vec<u64>
+    calls: Vec<u64>
+    switches: Vec<u64>
+    wide: Vec<u64>
+    intrinsics: Vec<u64>
+    blocks: u64
+}
+
+fn survey(lines: Vec<Line>, limit: u64) -> Named fails { SyntaxError } {
+    let out = Named { ops: [], calls: [], switches: [], wide: [], intrinsics: [], blocks: 0 }
+    for l in lines {
+        let n = l.tokens.len()
+        if n >= 2 && (l.tokens[1].text == ":" || l.tokens[1].text == "=") {
+            if numbered(l.tokens[0].text, 118u8) is .Some(v) {
+                if v >= limit { fail l.error("v$v is too large for a text of this size") }
+                out.ops.push(v)
+            } else if numbered(l.tokens[0].text, 98u8) is .Some(b) {
+                if b >= lines.len() { fail l.error("block numbers run from 0 without gaps") }
+                out.blocks = std.num.max(out.blocks, b + 1)
+            }
+        }
+        for i in 1..std.num.max(n, 1) {
+            if i + 1 >= n || l.tokens[i].text != "#" || l.tokens[i].quoted { continue }
+            let .Some(k) = read_magnitude(l.tokens[i + 1].text) else { continue }
+            if k.low() >= limit || k.resize(64).resize(512) != k { fail l.error("an index is too large") }
+            let table: view str = l.tokens[i - 1].text[0..l.tokens[i - 1].text.len]
+            if table == "call" { out.calls.push(k.low()) }
+            else if table == "switch" { out.switches.push(k.low()) }
+            else if table == "const" || table == "wide" { out.wide.push(k.low()) }
+            else if table == "intrinsic" { out.intrinsics.push(k.low()) }
+        }
+    }
+    out
+}
+
+/// Read one function. A text that show wrote comes back as the same Func, apart from dead operations.
+pub fn parse(text: view str, arch: Arch) -> Func fails { SyntaxError } {
+    let lines: Vec<Line> = []
+    let number: u64 = 0
+    let source: str = text.to_owned()
+    for line in std.text.lines_views(source) {
+        number += 1
+        let l = tokenize(line, number)?
+        if !l.tokens.is_empty() { lines.push(move l) }
+    }
+    if lines.is_empty() { fail syntax(1, "the text is empty") }
+    let named = survey(lines, 1048576 + 4 * text.len)?
+    let count = lines.len()
+    let r = Reader {
+        f: Func.new(Addr.at(0)),
+        arch_pointer_bits: arch.pointer_bits,
+        ops: Numbers.new(named.ops, count),
+        calls: Numbers.new(named.calls, count),
+        switches: Numbers.new(named.switches, count),
+        wide: Numbers.new(named.wide, count),
+        intrinsics: Numbers.new(named.intrinsics, count),
+        blocks: named.blocks,
+        seen: Vec.filled(named.blocks, false),
+        preds_given: Vec.filled(named.blocks, false),
+        succs_given: Vec.filled(named.blocks, false),
+    }
+    for _ in 0..named.blocks { let _ = r.f.add_block(.None) }
+    read_first_line(mut r, mut lines[0])?
+    for i in 1..count {
+        read_line(mut r, mut lines[i], arch)?
+        if !lines[i].done() {
+            let rest = lines[i].tokens[lines[i].at].text.clone()
+            fail lines[i].error("unexpected \"$rest\"")
+        }
+    }
+    finish(mut r, lines[count - 1].number)?
+    let Reader { f, .. } = move r
+    f
+}
+
+fn read_first_line(mut r: Reader, mut l: Line) fails { SyntaxError } {
+    l.expect("func")?
+    r.f.entry = l.address()?
+    if l.accept("ssa") {
+        r.f.stage = .Ssa
+    } else if !l.accept("machine") {
+        fail l.error("expected \"ssa\" or \"machine\"")
+    }
+    if !l.done() { fail l.error("the line goes on after the stage") }
+}
+
+fn read_line(mut r: Reader, mut l: Line, arch: Arch) fails { SyntaxError } {
+    if l.tokens.len() >= 2 && l.tokens[1].text == ":" && numbered(l.peek(), 98u8) is .Some(_) {
+        return read_block_line(mut r, mut l)?
+    }
+    if r.current is .Some(b) { return read_op(mut r, mut l, b, arch)? }
+    read_header(mut r, mut l, arch)?
+}
+
+fn read_header(mut r: Reader, mut l: Line, arch: Arch) fails { SyntaxError } {
+    if l.accept("signature") {
+        r.f.signature = .Some(l.signature(arch)?)
+    } else if l.accept("slot") {
+        let offset = l.offset()?
+        r.f.slots.push(Slot { offset, size: l.number()? })
+    } else if l.accept("range") {
+        let start = l.address()?
+        r.f.ranges.push(Range { start, size: l.number()? })
+    } else if l.accept("warning") {
+        let at = l.address()?
+        r.f.warnings.push(Warning { at, text: l.quoted()? })
+    } else if l.accept("source") {
+        read_source(mut r, mut l)?
+    } else if l.accept("spare") {
+        read_spare(mut r, mut l, arch)?
+    } else {
+        fail l.error("expected a header line or a block such as b0:")
+    }
+}
+
+fn read_source(mut r: Reader, mut l: Line) fails { SyntaxError } {
+    let n = l.small(1048576)?
+    l.expect("=")?
+    while r.f.sources.len() <= n { r.f.sources.push([]) }
+    let set: Vec<Addr> = []
+    while !l.done() { set.push(l.address()?) }
+    r.f.sources[n] = move set
+}
+
+fn read_spare(mut r: Reader, mut l: Line, arch: Arch) fails { SyntaxError } {
+    let table = l.word()?
+    l.expect("#")?
+    let k = l.number()?
+    if table == "call" {
+        let (call, _) = l.call(arch)?
+        put_call(mut r, l, k, move call)?
+    } else if table == "intrinsic" {
+        let (n, _) = l.intrinsic(arch)?
+        put_intrinsic(mut r, l, k, move n)?
+    } else if table == "switch" {
+        let values: Vec<u64> = []
+        while !l.done() { values.push(l.pattern()?) }
+        put_switch(mut r, l, k, move values)?
+    } else if table == "wide" {
+        let words: Vec<u64> = []
+        while !l.done() { words.push(l.pattern()?) }
+        put_wide(mut r, l, k, move words)?
+    } else {
+        fail l.error("there is no side table \"$table\"")
+    }
+}
+
+fn read_block_line(mut r: Reader, mut l: Line) fails { SyntaxError } {
+    let id = l.block_ref(r.blocks)?
+    let b = id.index()
+    l.expect(":")?
+    if r.seen[b] { fail l.error("block b$b is written twice") }
+    r.seen[b] = true
+    r.current = .Some(id)
+    while !l.done() {
+        if l.accept("start") {
+            l.expect("=")?
+            r.f.blocks[b].start = .Some(l.address()?)
+        } else if l.accept("preds") {
+            r.preds_given[b] = true
+            l.block_refs(r.blocks, mut r.f.blocks[b].preds)?
+        } else if l.accept("succs") {
+            r.succs_given[b] = true
+            l.block_refs(r.blocks, mut r.f.blocks[b].succs)?
+        } else if l.accept("handler") {
+            r.f.blocks[b].handler = .Some(l.block_ref(r.blocks)?)
+        } else {
+            fail l.error("expected start=, preds, succs or handler")
+        }
+    }
+}
+
+fn read_op(mut r: Reader, mut l: Line, block: BlockId, arch: Arch) fails { SyntaxError } {
+    let named: Option<u64> = .None
+    let bits: u16 = 0
+    if l.tokens.len() >= 2 && (l.tokens[1].text == ":" || l.tokens[1].text == "=") {
+        let value = l.value()?
+        named = .Some(value.raw.to_u64())
+        if l.accept(":") { bits = l.small(0xffff)?.to_u16() }
+        l.expect("=")?
+    }
+    let number = r.ops.give(named)
+    if !r.ops.claim(number) { fail l.error("v$number is written twice") }
+    let (kind, args, targets) = read_kind(mut r, mut l, bits, arch)?
+    let source = NO_SOURCE
+    if l.accept("@") {
+        let n = l.small(1048576)?
+        source = SourceId.of(n)
+    }
+    let b = block.index()
+    if ends_block(kind) && !r.succs_given[b] { r.f.blocks[b].succs = move targets }
+    while r.f.ops.len() <= number {
+        r.f.ops.push(Op { kind: .Dead, bits: 0, args: [], block: BlockId.of(0), source: NO_SOURCE })
+    }
+    r.f.ops[number] = Op { kind, bits, args: move args, block, source }
+    r.f.blocks[b].ops.push(OpId.of(number))
+}
+
+/// An operation from its name on: what it does, its operands and, if it ends a block, where it can go.
+fn read_kind(mut r: Reader, mut l: Line, bits: u16, arch: Arch) -> (Kind, Vec<OpId>, Vec<BlockId>)
+fails { SyntaxError } {
+    let args: Vec<OpId> = []
+    let targets: Vec<BlockId> = []
+    let word = l.word()?
+    if word == "call" {
+        let named = read_index(mut l)?
+        let (call, operands) = l.call(arch)?
+        let k = r.calls.give(named)
+        put_call(mut r, l, k, move call)?
+        return (.Call { index: k.to_u32() }, operands, targets)
+    }
+    if word == "intrinsic" {
+        let named = read_index(mut l)?
+        let (n, operands) = l.intrinsic(arch)?
+        let k = r.intrinsics.give(named)
+        put_intrinsic(mut r, l, k, move n)?
+        return (.Intrinsic { index: k.to_u32() }, operands, targets)
+    }
+    if word == "const" {
+        let kind = read_const(mut r, mut l, bits)?
+        return (kind, args, targets)
+    }
+    if word == "switch" {
+        let kind = read_switch(mut r, mut l, mut args, mut targets)?
+        return (kind, args, targets)
+    }
+    if word == "jump" || word == "branch" {
+        l.values(mut args)?
+        l.block_refs(r.blocks, mut targets)?
+        let kind = if word == "jump" { Kind.Jump } else { Kind.Branch }
+        return (kind, args, targets)
+    }
+    if word == "after" {
+        l.values(mut args)?
+        return (.After { loc: l.location(arch)? }, args, targets)
+    }
+    if word == "put" {
+        let loc = l.location(arch)?
+        l.values(mut args)?
+        return (.Put { loc }, args, targets)
+    }
+    let kind = read_leaf(mut l, word, arch)?
+    let kind = match kind {
+        .Some(k) => k,
+        .None => {
+            let found = read_plain(word)
+            let .Some(k) = found else { fail l.error("there is no operation \"$word\"") }
+            k
+        },
+    }
+    l.values(mut args)?
+    if kind is .Extract { .. } {
+        return (.Extract { from: l.small(0xffff)?.to_u16() }, args, targets)
+    }
+    (kind, args, targets)
+}
+
+/// The operations that are written with something other than values.
+fn read_leaf(mut l: Line, word: view str, arch: Arch) -> Option<Kind> fails { SyntaxError } {
+    let kind = if word == "global" {
+        Kind.Global { at: l.address()? }
+    } else if word == "frame" {
+        Kind.Frame { offset: l.offset()? }
+    } else if word == "param" {
+        Kind.Param { index: l.small(0xffff_ffff)?.to_u32() }
+    } else if word == "entry" {
+        Kind.Entry { loc: l.location(arch)? }
+    } else if word == "get" {
+        Kind.Get { loc: l.location(arch)? }
+    } else {
+        return .None
+    }
+    .Some(kind)
+}
+
+/// The operations that are a name and values.
+fn read_plain(word: view str) -> Option<Kind> {
+    if arithmetic_named(word) is .Some(k) { return .Some(k) }
+    let dot = bytes_before_dot(word)
+    let stem: view str = word[0..dot]
+    if stem == "load" || stem == "store" {
+        let space = if dot == word.len {
+            MEMORY
+        } else {
+            match space_named(word[dot + 1..word.len]) { .Some(s) => s, .None => return .None }
+        }
+        return .Some(if stem == "load" { Kind.Load { space } } else { Kind.Store { space } })
+    }
+    let kind = if word == "undefined" { Kind.Undefined }
+    else if word == "dead" { Kind.Dead }
+    else if word == "zext" { Kind.ZeroExtend }
+    else if word == "sext" { Kind.SignExtend }
+    else if word == "extract" { Kind.Extract { from: 0 } }
+    else if word == "concat" { Kind.Concat }
+    else if word == "select" { Kind.Select }
+    else if word == "phi" { Kind.Phi }
+    else if word == "jumpto" { Kind.JumpTo }
+    else if word == "return" { Kind.Return }
+    else if word == "stop" { Kind.Stop }
+    else { return .None }
+    .Some(kind)
+}
+
+fn bytes_before_dot(word: view str) -> u64 {
+    let bytes: [u8] = word
+    for i in 0..bytes.len() { if bytes[i] == 46u8 { return i } }
+    bytes.len()
+}
+
+/// "#N" after the name of a side table's operation, if it is there.
+fn read_index(mut l: Line) -> Option<u64> fails { SyntaxError } {
+    if l.accept("#") { .Some(l.number()?) } else { .None }
+}
+
+fn read_const(mut r: Reader, mut l: Line, bits: u16) -> Kind fails { SyntaxError } {
+    let named = read_index(mut l)?
+    let (negative, magnitude) = l.signed()?
+    if named == .None && bits <= 64 {
+        if magnitude.resize(64).resize(512) != magnitude { fail l.error("the constant needs more than 64 bits") }
+        let low = magnitude.low()
+        let value = if negative { 0u64.wrapping_sub(low) & low_mask(bits) } else { low }
+        return .Const { value }
+    }
+    let value = if negative { eval_unary(.Negate, magnitude) } else { magnitude }
+    let count = words_for(std.num.min(bits, WIDEST))
+    // A number that does not fit keeps its words, for verify to see.
+    if !negative {
+        for i in count..8 { if value.words[i] != 0 { count = i + 1 } }
+    }
+    let words = [value.words[i] for i in 0..count]
+    if negative && count > 0 && bits % 64 != 0 {
+        words[count - 1] = words[count - 1] & low_mask(bits % 64)
+    }
+    let k = r.wide.give(named)
+    put_wide(mut r, l, k, move words)?
+    .Wide { index: k.to_u32() }
+}
+
+fn read_switch(mut r: Reader, mut l: Line, mut args: Vec<OpId>, mut targets: Vec<BlockId>) -> Kind
+fails { SyntaxError } {
+    let named = read_index(mut l)?
+    l.values(mut args)?
+    l.expect("[")?
+    let values: Vec<u64> = []
+    while !l.accept("]") {
+        values.push(l.pattern()?)
+        if numbered(l.peek(), 98u8) is .Some(_) { targets.push(l.block_ref(r.blocks)?) }
+        let _ = l.accept(",")
+    }
+    l.block_refs(r.blocks, mut targets)?
+    let k = r.switches.give(named)
+    put_switch(mut r, l, k, move values)?
+    .Switch { index: k.to_u32() }
+}
+
+fn put_call(mut r: Reader, l: Line, k: u64, move call: Call) fails { SyntaxError } {
+    let fresh = r.calls.claim(k)
+    while r.f.calls.len() <= k && k < r.calls.used.len() {
+        r.f.calls.push(Call { to: .Function { at: Addr.at(0) }, signature: .None, preserved: [], extra: 0 })
+    }
+    if k >= r.f.calls.len() { fail l.error("call#$k is out of range") }
+    if fresh {
+        r.f.calls[k] = move call
+        return
+    }
+    let same = r.f.calls[k].to == call.to && r.f.calls[k].signature == call.signature
+        && r.f.calls[k].preserved == call.preserved && r.f.calls[k].extra == call.extra
+    if !same { fail l.error("call#$k is written in two ways") }
+}
+
+fn put_intrinsic(mut r: Reader, l: Line, k: u64, move n: Intrinsic) fails { SyntaxError } {
+    let fresh = r.intrinsics.claim(k)
+    while r.f.intrinsics.len() <= k && k < r.intrinsics.used.len() {
+        r.f.intrinsics.push(Intrinsic {
+            name: "", reads_memory: false, writes_memory: false, may_not_return: false, reads: [], writes: [],
+        })
+    }
+    if k >= r.f.intrinsics.len() { fail l.error("intrinsic#$k is out of range") }
+    if fresh {
+        r.f.intrinsics[k] = move n
+        return
+    }
+    let same = r.f.intrinsics[k].name == n.name && r.f.intrinsics[k].reads_memory == n.reads_memory
+        && r.f.intrinsics[k].writes_memory == n.writes_memory
+        && r.f.intrinsics[k].may_not_return == n.may_not_return && r.f.intrinsics[k].reads == n.reads
+        && r.f.intrinsics[k].writes == n.writes
+    if !same { fail l.error("intrinsic#$k is written in two ways") }
+}
+
+fn put_switch(mut r: Reader, l: Line, k: u64, move values: Vec<u64>) fails { SyntaxError } {
+    let fresh = r.switches.claim(k)
+    while r.f.switches.len() <= k && k < r.switches.used.len() { r.f.switches.push([]) }
+    if k >= r.f.switches.len() { fail l.error("switch#$k is out of range") }
+    if fresh {
+        r.f.switches[k] = move values
+    } else if r.f.switches[k] != values {
+        fail l.error("switch#$k is written in two ways")
+    }
+}
+
+fn put_wide(mut r: Reader, l: Line, k: u64, move words: Vec<u64>) fails { SyntaxError } {
+    let fresh = r.wide.claim(k)
+    while r.f.wide.len() <= k && k < r.wide.used.len() { r.f.wide.push([]) }
+    if k >= r.f.wide.len() { fail l.error("wide#$k is out of range") }
+    if fresh {
+        r.f.wide[k] = move words
+    } else if r.f.wide[k] != words {
+        fail l.error("wide#$k is written in two ways")
+    }
+}
+
+/// What can only be checked at the end: every block has its line, and preds follow from the targets.
+fn finish(mut r: Reader, last: u64) fails { SyntaxError } {
+    if r.blocks == 0 { fail syntax(last, "there is no block") }
+    for b in 0..r.blocks {
+        if !r.seen[b] { fail syntax(last, "block b$b is named but never written") }
+    }
+    for b in 0..r.blocks {
+        for i in 0..r.f.blocks[b].succs.len() {
+            let s = r.f.blocks[b].succs[i].index()
+            if !r.preds_given[s] { r.f.blocks[s].preds.push(BlockId.of(b)) }
+        }
+    }
+}
