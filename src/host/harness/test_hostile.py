@@ -178,7 +178,7 @@ def test_goes_when_alone(lab):
     assert host.wait(15) == 0
     assert 1.0 < time.monotonic() - start < 8, time.monotonic() - start
     assert not os.path.exists(lab.socket_path(prog))
-    assert sorted(os.listdir(lab.path("work"))) == ["prog", "prog.syringe"]
+    assert os.listdir(lab.path("work")) == ["prog"], "looking at a program left something beside it"
 
 
 def test_client_starts_host(lab):

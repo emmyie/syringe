@@ -6,6 +6,9 @@ usage: tools/build.py check [PACKAGE...]          blood check
        tools/build.py build [syringe] [window]    release builds, into build/bin/
        tools/build.py assemble [--window]         only make the workspace, build/ws/
 
+Without packages, check and test take all but the window, which needs Blood's UI library: name it to have it too. Its
+tests talk to the stand-in host, which is built for them first.
+
 A package is a folder of src/. Blood compiles C files only if they lie inside a package, so the sources and the
 libraries pinned in src/deps.json are copied into one workspace, build/ws/. Only files that differ are written, and
 files that are no longer there are removed. Archives are kept in the user's cache folder; SYRINGE_MIRROR names a
@@ -199,7 +202,13 @@ def main():
     assemble(WINDOW in rest)
     if not rest:
         rest = sorted(p.parent.name for p in SRC.glob("*/package.blood") if p.parent.name != WINDOW)
+        print(f"build: without {WINDOW}, which has to be named", file=sys.stderr)
     fetch_packages()
+    if command == "test" and WINDOW in rest:
+        (BUILD / "bin").mkdir(exist_ok=True)
+        failed = blood("build", "--release", package_name("standin"), "-o", BUILD / "bin" / "standin")
+        if failed:
+            return failed
     return blood(command, *[package_name(name) for name in rest], *more)
 
 
