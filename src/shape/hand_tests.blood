@@ -187,3 +187,45 @@ test "judge: && and ||" {
     let top = list(mut m, [first, either, last, end])
     holds("or", g, done(move m, top, []))
 }
+
+/// A loop around a switch of which two cases leave the loop to one return, where break would mean the switch.
+fn leaving(silent: bool) -> core.Graph {
+    core.Graph { blocks: [
+        block(.Jump, false, ids([1])),
+        block(.Switch, false, ids([2, 3, 4])),
+        block(.Branch, false, ids([5, 4])),
+        block(.Branch, false, ids([5, 4])),
+        block(.Jump, false, ids([1])),
+        block(.Return, silent, []),
+    ] }
+}
+
+/// The number of goto statements and of End nodes of block b.
+fn gotos_and_ends(s: core.Shape, b: u64) -> (u64, u64) {
+    let gotos = 0u64
+    let ends = 0u64
+    for i in 0..s.nodes.len() {
+        match s.nodes[i] {
+            .Goto { .. } => { gotos += 1 }
+            .End { block } => { if block.index() == b { ends += 1 } }
+            _ => {}
+        }
+    }
+    (gotos, ends)
+}
+
+test "a shared return is written where a goto would stand" {
+    let g = leaving(true)
+    let s = structure(g)
+    if verdict(g, s) is .Some(why) { std.test.fail_msg(why) }
+    let (gotos, ends) = gotos_and_ends(s, 5)
+    assert gotos == 0 && ends == 2
+}
+
+test "a return with statements before it is gone to, not written twice" {
+    let g = leaving(false)
+    let s = structure(g)
+    if verdict(g, s) is .Some(why) { std.test.fail_msg(why) }
+    let (gotos, ends) = gotos_and_ends(s, 5)
+    assert gotos > 0 && ends == 1
+}
