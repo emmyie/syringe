@@ -1,0 +1,252 @@
+namespace ssa
+
+// Values that are only there because a register is never empty. A variable that is set on some ways only, and used only
+// if a flag says that it was, starts with whatever its register held: an argument that does not exist, or what a call left.
+// The machine code reads it, but it cannot matter. This finds the flag and shows it: on every way on which the old value
+// stays, the flag has a number that the comparison in front of the use excludes. Then the old value becomes 0.
+
+/// One value that nobody meant, and what depends on it through phis and calculations.
+priv struct Leftover { of: core.OpId, touched: Set<u32> }
+
+/// Block and all it dominates are only reached if a condition came out as yes. steps are the operations that make it from
+/// flag and from constants, the condition last.
+priv struct Guard { flag: core.OpId, steps: Vec<core.OpId>, yes: bool, block: u32 }
+
+priv const MOST_PARTS: u64 = 16
+priv const MOST_TOUCHED: u64 = 256
+priv const MOST_CLAIMS: u64 = 1024
+
+/// Replace what cannot matter where phis take it. Says whether there was something.
+priv fn forget_guarded(im: core.Image, mut f: core.Func, tree: Tree) -> bool {
+    let sources: Vec<core.OpId> = []
+    for b in f.blocks {
+        for id in b.ops { if f.ops[id.index()].kind is .Entry { .. } | .After { .. } | .Undefined { sources.push(id) } }
+    }
+    if sources.len() == 0 { return false }
+    let guards = guards_of(f)
+    if guards.len() == 0 { return false }
+    let users = Users.of(f)
+    let gone = Set.new<u32>()
+    for e in sources {
+        let Some(l) = leftover(f, users, e) else { continue }
+        if all_guarded(f, guards, tree, l) { let _ = gone.insert(e.raw) }
+    }
+    if gone.len() == 0 { return false }
+    // One zero for each width, at the very start.
+    let zeros: Map<u16, core.OpId> = Map.new<u16, core.OpId>()
+    let made: Vec<core.OpId> = []
+    for b in 0..f.blocks.len() {
+        for n in 0..f.blocks[b].ops.len() {
+            let op = f.blocks[b].ops[n].index()
+            if f.ops[op].kind != core.Kind.Phi { continue }
+            for k in 0..f.ops[op].args.len() {
+                if !gone.contains(f.ops[op].args[k].raw) { continue }
+                let bits = f.ops[op].bits
+                let zero = zeros.lookup(bits) ?? loose(mut f, core.BlockId { raw: 0 }, core.NO_SOURCE, f.constant_kind(core.Bits.zero(bits)), bits, [])
+                if zeros.lookup(bits).is_none() {
+                    zeros.insert(bits, zero)
+                    made.push(zero)
+                }
+                f.ops[op].args[k] = zero
+            }
+        }
+    }
+    for id in f.blocks[0].ops { made.push(id) }
+    f.blocks[0].ops = move made
+    true
+}
+
+/// What depends on a value that phis take. Nothing if no phi does, or if it is too much.
+priv fn leftover(f: core.Func, users: Users, e: core.OpId) -> Option<Leftover> {
+    let touched = Set.new<u32>()
+    let work: Vec<core.OpId> = []
+    for n in users.first[e.index()]..users.first[e.index() + 1] {
+        let u = core.OpId { raw: users.list[n.to_u64()] }
+        if f.ops[u.index()].kind == core.Kind.Phi { work.push(u) }
+    }
+    while work.try_pop() is .Some(v) {
+        if v == e || !touched.insert(v.raw) { continue }
+        if touched.len() > MOST_TOUCHED { return .None }
+        for n in users.first[v.index()]..users.first[v.index() + 1] {
+            let u = core.OpId { raw: users.list[n.to_u64()] }
+            if only_calculates(f, u) { work.push(u) }
+        }
+    }
+    if touched.len() == 0 { .None } else { .Some(Leftover { of: e, touched }) }
+}
+
+/// An operation that does nothing but make its value from its operands.
+priv fn only_calculates(f: core.Func, id: core.OpId) -> bool {
+    f.ops[id.index()].bits > 0 && !has_effect(f, id) && !can_fault(f, id) && !(f.ops[id.index()].kind is .After { .. } | .Load { .. })
+}
+
+/// Whether every use that does something stands behind a comparison that fails as long as the old value is there.
+priv fn all_guarded(f: core.Func, guards: Vec<Guard>, tree: Tree, l: Leftover) -> bool {
+    let checked = Set.new<(u32, u32)>()
+    let left = MOST_CLAIMS
+    for b in tree.order {
+        for id in f.blocks[b.to_u64()].ops {
+            if only_calculates(f, id) { continue }
+            for a in f.ops[id.index()].args {
+                if !l.touched.contains(a.raw) || !checked.insert((a.raw, b)) { continue }
+                let found = false
+                for g in guards {
+                    if left == 0 { return false }
+                    left -= 1
+                    if !tree.dominates(g.block, b) { continue }
+                    if excludes(f, tree, l, g, a, mut left) {
+                        found = true
+                        break
+                    }
+                }
+                if !found { return false }
+            }
+        }
+    }
+    true
+}
+
+/// The conditions of all branches that depend on one phi only.
+priv fn guards_of(f: core.Func) -> Vec<Guard> {
+    let out: Vec<Guard> = []
+    for b in 0..f.blocks.len() {
+        if f.blocks[b].preds.len() != 1 { continue }
+        let from = f.blocks[b].preds[0].index()
+        let last = f.blocks[from].ops[f.blocks[from].ops.len() - 1]
+        if f.ops[last.index()].kind != core.Kind.Branch || f.blocks[from].succs[0] == f.blocks[from].succs[1] { continue }
+        let steps: Vec<core.OpId> = []
+        let Some(flag) = flag_behind(f, f.ops[last.index()].args[0], mut steps) else { continue }
+        out.push(Guard { flag, steps: move steps, yes: f.blocks[from].succs[0].index() == b, block: b.to_u32() })
+    }
+    out
+}
+
+/// The only phi that a condition is calculated from, if there is nothing else but constants.
+priv fn flag_behind(f: core.Func, root: core.OpId, mut steps: Vec<core.OpId>) -> Option<core.OpId> {
+    let flag: Option<core.OpId> = .None
+    let work: Vec<(core.OpId, bool)> = [(root, false)]
+    while work.try_pop() is .Some((id, ready)) {
+        if steps.contains(id) { continue }
+        if f.ops[id.index()].kind == core.Kind.Phi {
+            if flag.is_some() && flag != .Some(id) { return .None }
+            flag = .Some(id)
+            continue
+        }
+        if ready {
+            if steps.len() == MOST_PARTS { return .None }
+            steps.push(id)
+            continue
+        }
+        if !only_calculates(f, id) || work.len() > 4 * MOST_PARTS { return .None }
+        if f.ops[id.index()].args.len() == 0 && f.constant_value(id).is_none() { return .None }
+        work.push((id, true))
+        for a in f.ops[id.index()].args { work.push((a, false)) }
+    }
+    flag
+}
+
+/// Whether nobody gets past a guard while its flag has this value, which is a constant.
+priv fn contradicts(f: core.Func, g: Guard, v: core.OpId) -> bool {
+    let Some(n) = f.constant_value(v) else { return false }
+    let had: Vec<core.Bits> = []
+    for id in g.steps {
+        if f.constant_value(id) is .Some(c) {
+            had.push(c)
+            continue
+        }
+        let args: Vec<core.Bits> = []
+        for a in f.ops[id.index()].args {
+            if a == g.flag { args.push(n.clone()) } else if g.steps.find_index({ x => x == a }) is .Some(k) { args.push(had[k].clone()) } else { return false }
+        }
+        let Some(.Ok(c)) = core.evaluate(f.ops[id.index()].kind, f.ops[id.index()].bits, args) else { return false }
+        had.push(c)
+    }
+    let last = if had.len() == 0 { n } else { had[had.len() - 1].clone() }
+    last.is_zero() == g.yes
+}
+
+/// Whether this holds: as long as value depends on the leftover, the flag has a number with which nobody gets past the guard.
+///
+/// The claim is followed from phi to phi together with the flag, and what is met again is taken for granted: the claims
+/// are about one step on the way each, so if every step keeps them, they are true after any number of steps.
+priv fn excludes(f: core.Func, tree: Tree, l: Leftover, g: Guard, value: core.OpId, mut left: u64) -> bool {
+    let seen = Set.new<(u32, u32)>()
+    let work: Vec<(core.OpId, core.OpId)> = [(value, g.flag)]
+    while work.try_pop() is .Some((v, flag)) {
+        if !seen.insert((v.raw, flag.raw)) { continue }
+        if left == 0 { return false }
+        left -= 1
+        let op = f.ops[v.index()]
+        let other = f.ops[flag.index()]
+        // Always the one that was set last is followed back: only then both are looked at in the same moment.
+        if other.kind == core.Kind.Phi && other.block != op.block && tree.dominates(op.block.raw, other.block.raw) {
+            for there in other.args {
+                if contradicts(f, g, there) { continue }
+                if f.constant_value(there).is_some() { return false }
+                work.push((v, there))
+            }
+            continue
+        }
+        if op.kind != core.Kind.Phi {
+            for a in op.args { if l.touched.contains(a.raw) { work.push((a, flag)) } }
+            continue
+        }
+        let together = other.kind == core.Kind.Phi && other.block == op.block
+        for k in 0..op.args.len() {
+            let a = op.args[k]
+            if a != l.of && !l.touched.contains(a.raw) { continue }
+            let there = if together { other.args[k] } else { flag }
+            if contradicts(f, g, there) { continue }
+            // The old value itself comes with a flag that says nothing, or with one that allows the use.
+            if a == l.of || f.constant_value(there).is_some() { return false }
+            work.push((a, there))
+        }
+    }
+    true
+}
+
+/// Say so if an argument may not exist. A variable that is set on some ways only looks just like an argument that gets
+/// another value on them, as long as nothing is done with what is there at the start itself. An argument in front of one
+/// that is used exists in any case.
+priv fn doubt_params(im: core.Image, mut f: core.Func, need: Vec<u16>, signature: core.Signature) {
+    let users = Users.of(f)
+    let doubted: Vec<(u64, core.Loc)> = []
+    let certain: u64 = 0
+    for id in f.blocks[0].ops {
+        let .Entry { loc } = f.ops[id.index()].kind else { continue }
+        if id.index() >= need.len() || need[id.index()] == 0 || starts_at(im.abi.float_args, loc) { continue }
+        let Some((k, _)) = param_of(f, id, signature) else { continue }
+        let direct = false
+        for n in users.first[id.index()]..users.first[id.index() + 1] {
+            if f.ops[users.list[n.to_u64()].to_u64()].kind != core.Kind.Phi { direct = true }
+        }
+        if direct {
+            certain = std.num.max(certain, k + 1)
+            continue
+        }
+        let comes_back = goes_round(f, users, id)
+        if !comes_back { doubted.push((k, loc)) } else { certain = std.num.max(certain, k + 1) }
+    }
+    let first = f.blocks[0].ops[f.blocks[0].ops.len() - 1]
+    for (k, loc) in doubted { if k >= certain { warn(mut f, first, "whether the function takes ${im.arch.register_name(loc) ?? "a register"} is a guess") } }
+}
+
+/// Whether something that is made from a value comes together with it again: a variable that is carried on from round to
+/// round is meant. Everything counts that a value can go through, also calls that take it and give back the next.
+priv fn goes_round(f: core.Func, users: Users, e: core.OpId) -> bool {
+    let made = Set.new<u32>()
+    let work: Vec<core.OpId> = [e]
+    while work.try_pop() is .Some(v) {
+        for n in users.first[v.index()]..users.first[v.index() + 1] {
+            let u = core.OpId { raw: users.list[n.to_u64()] }
+            let passes = f.ops[u.index()].bits > 0 || f.ops[u.index()].kind is .Call { .. }
+            if passes && made.insert(u.raw) { work.push(u) }
+        }
+    }
+    for x in made.items_view() {
+        let op = f.ops[x.to_u64()]
+        if op.kind != core.Kind.Phi { continue }
+        for a in op.args { if made.contains(a.raw) && f.ops[a.index()].kind != core.Kind.Phi { return true } }
+    }
+    false
+}

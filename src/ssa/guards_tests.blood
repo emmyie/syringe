@@ -1,0 +1,180 @@
+namespace ssa
+
+/// A loop that puts something into rcx for some numbers only, notes that in dl, and stores it afterwards if dl says so.
+/// noted is what dl gets on the way on which rcx stays as it is.
+fn flagged(noted: str) -> str {
+    r#"func 0x1000 machine
+b0:
+  v0:8 = const 0
+  put dl v0
+  v1:64 = const 0
+  put r8 v1
+  jump b1
+b1: preds b0 b4
+  v2:32 = get edi
+  v3:32 = get r8d
+  v4:1 = lesss v2 v3
+  branch v4 b2 b3
+b2: preds b1
+  v5:64 = get r8
+  v6:64 = const 0x600000
+  v7:64 = add v5 v6
+  put rcx v7
+  v8:8 = const 1
+  put dl v8
+  jump b4
+b3: preds b1
+  NOTED
+  jump b4
+b4: preds b2 b3
+  v9:32 = get r8d
+  v10:32 = const 1
+  v11:32 = add v9 v10
+  v12:64 = zext v11
+  put r8 v12
+  v13:32 = const 6
+  v14:1 = eq v11 v13
+  branch v14 b5 b1
+b5: preds b4
+  v15:8 = get dl
+  v16:8 = const 0
+  v17:1 = eq v15 v16
+  branch v17 b7 b6
+b6: preds b5
+  v18:64 = const 0x600100
+  v19:64 = get rcx
+  store v18 v19
+  jump b7
+b7: preds b5 b6
+  v20:64 = get rsi
+  put rax v20
+  return
+"#.replace("  NOTED\n", noted)
+}
+
+fn takes(g: core.Func) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if g.signature is .Some(s) { for p in s.params { if p.place is .Register { loc } { out.push(loc.offset) } } }
+    out
+}
+
+test "what a register held at the start is no argument if a flag keeps it from being used" {
+    let g = check_text(flagged(""), 30)
+    assert takes(g) == [reg("rdi").offset, reg("rsi").offset]
+    assert g.warnings.len() == 0
+}
+
+test "a flag that can be set without the register keeps the argument, with a warning" {
+    let g = check_text(flagged("  v30:8 = const 1\n  put dl v30\n"), 30)
+    assert takes(g).contains(reg("rcx").offset)
+    let told = g.warnings.any { w => w.text == "whether the function takes rcx is a guess" }
+    assert told
+}
+
+test "a flag that belongs to a later round than the value says nothing" {
+    // r9 takes over rcx at the end of each round, and is used in the next one, when the flag is already another.
+    let g = check_text(r#"func 0x1000 machine
+b0:
+  v0:64 = get rcx
+  put r11 v0
+  v1:64 = const 7
+  put r9 v1
+  v2:32 = const 0
+  put r8d v2
+  jump b1
+b1: preds b0 b6
+  v3:32 = get edi
+  v4:32 = get r8d
+  v5:32 = shr v3 v4
+  v6:32 = const 1
+  v7:32 = and v5 v6
+  v8:32 = const 0
+  v9:1 = eq v7 v8
+  branch v9 b2 b3
+b2: preds b1
+  v10:64 = get r11
+  put rcx v10
+  v11:8 = const 0
+  put dl v11
+  jump b4
+b3: preds b1
+  v12:64 = const 9
+  put rcx v12
+  v13:8 = const 1
+  put dl v13
+  jump b4
+b4: preds b2 b3
+  v14:8 = get dl
+  v15:8 = const 0
+  v16:1 = eq v14 v15
+  branch v16 b6 b5
+b5: preds b4
+  v17:64 = const 0x600100
+  v18:64 = load v17
+  v19:64 = get r9
+  v20:64 = add v18 v19
+  store v17 v20
+  jump b6
+b6: preds b4 b5
+  v21:64 = get rcx
+  put r9 v21
+  v22:32 = get r8d
+  v23:32 = const 1
+  v24:32 = add v22 v23
+  v25:64 = zext v24
+  put r8 v25
+  v26:32 = const 6
+  v27:1 = eq v24 v26
+  branch v27 b7 b1
+b7: preds b6
+  return
+"#, 30)
+    assert takes(g).contains(reg("rcx").offset)
+}
+
+test "bits that a shift to the left can only move up do not matter if only the low ones are used" {
+    let g = check_text(r#"func 0x1000 machine
+b0:
+  v20:64 = get r14
+  v0:16 = get di
+  put r14w v0
+  v1:32 = get r14d
+  v2:32 = get esi
+  v3:32 = or v1 v2
+  v4:32 = get edx
+  v5:32 = const 31
+  v6:32 = and v4 v5
+  v7:32 = shl v3 v6
+  v8:16 = extract v7 0
+  v9:64 = zext v8
+  v10:64 = const 0x600000
+  store v10 v9
+  put rax v9
+  put r14 v20
+  return
+"#, 30)
+    assert takes(g) == [reg("rdi").offset, reg("rsi").offset, reg("rdx").offset]
+    assert g.warnings.len() == 0
+}
+
+fn named(name: str) -> core.Known { core.Known { functions: [core.KnownFunction { at: core.Addr.at(0x1000), name: name.clone(), signature: .None }] } }
+
+test "main takes what C's library hands over and gives back an int" {
+    let text = r#"func 0x1000 machine
+b0:
+  v0:64 = get rdx
+  v1:64 = load v0
+  v2:64 = get rcx
+  v3:64 = add v1 v2
+  v4:64 = const 0x600000
+  store v4 v3
+  put rax v1
+  return
+"#
+    let g = must_convert(test_image(), read_func(text), named("main"))
+    assert takes(g) == [reg("rdi").offset, reg("rsi").offset, reg("rdx").offset]
+    let Some(s) = g.signature else { return }
+    assert s.result == .Some(core.Carrier { place: .Register { loc: reg("rax") }, bits: 32 })
+    let other = must_convert(test_image(), read_func(text), named("other"))
+    assert takes(other).len() == 4
+}

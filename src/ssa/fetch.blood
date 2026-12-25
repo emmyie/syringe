@@ -1,0 +1,422 @@
+namespace ssa
+
+// Functions that go through their variable arguments themselves. What compilers make of va_arg is spread over the code:
+// a count of the bytes used in the area of saved registers, an address that moves over the arguments on the stack, and a
+// branch that chooses between them. This follows what the list would hold through the function, and shows for each load
+// from the area or from the stack that it takes just the next argument. Only then the loads become operations on a list.
+// If one of them does not fit, nothing is changed, and the function is refused for what it does with its arguments.
+
+/// A number that a value is above another one: base is an operation, or one of the two below for plain numbers and for
+/// addresses in the frame.
+@derive(Copy, Eq)
+priv struct Sum { base: u32, add: i64 }
+
+const JUST_NUMBER: u32 = 0xffff_fffe
+const IN_FRAME: u32 = 0xffff_fffd
+
+priv fn Sum.plus(s: Sum, n: i64) -> Sum { Sum { base: s.base, add: s.add.wrapping_add(n) } }
+
+/// A value as a sum, seen through additions of constants.
+priv fn sum_of(f: core.Func, v: core.OpId) -> Sum {
+    let at = v
+    let add: i64 = 0
+    for _ in 0..16 {
+        let op = f.ops[at.index()]
+        match op.kind {
+            .Const { value } => return Sum { base: JUST_NUMBER, add: add.wrapping_add(core.small_signed(value, op.bits)) }
+            .Frame { offset } => return Sum { base: IN_FRAME, add: add.wrapping_add(offset) }
+            .Binary { op: .Add } => {
+                if number_of(f, op.args[1]) is .Some(n) {
+                    add = add.wrapping_add(core.small_signed(n, op.bits))
+                    at = op.args[0]
+                } else if number_of(f, op.args[0]) is .Some(n) {
+                    add = add.wrapping_add(core.small_signed(n, op.bits))
+                    at = op.args[1]
+                } else { break }
+            }
+            _ => break
+        }
+    }
+    Sum { base: at.raw, add }
+}
+
+/// What is known of a function that keeps its lists to itself: where they are, and where the registers are saved.
+priv struct Quiet { fixed: Fixed, lists: Vec<i64> }
+
+/// What a load reads: the area at a count of used bytes, or the stack at an address.
+@derive(Copy, Eq)
+priv enum Source {
+    Saved { count: Sum }
+    Above { place: Sum }
+}
+
+/// What the list holds at some place in the code, as far as it is known. full: the area is used up.
+@derive(Copy, Eq)
+priv struct Held { count: Option<Sum>, place: Option<Sum>, full: bool }
+
+priv struct Cursor {
+    area: i64
+    /// Of the area, the part that is used by fixed arguments, and all of it.
+    first: i64
+    end: i64
+    /// The first argument on the stack.
+    above: i64
+    /// Phis of counts, and values that were made from the address of the first argument on the stack.
+    counts: Set<u32>
+    places: Set<u32>
+    shapes: Shapes
+}
+
+/// The two that a list starts with.
+priv fn Cursor.fresh(c: Cursor) -> Held {
+    Held { count: .Some(Sum { base: JUST_NUMBER, add: c.first }), place: .Some(Sum { base: IN_FRAME, add: c.above }), full: false }
+}
+
+/// Where a load reads, if it is about the arguments.
+priv fn source_of(c: Cursor, f: core.Func, id: core.OpId) -> Option<Source> {
+    if !(f.ops[id.index()].kind is .Load { space: 0 }) { return .None }
+    source_at(c, f, f.ops[id.index()].args[0])
+}
+
+priv fn source_at(c: Cursor, f: core.Func, address: core.OpId) -> Option<Source> {
+    let s = sum_of(f, address)
+    if s.base == IN_FRAME {
+        if s.add >= c.above { return .Some(.Above { place: s }) }
+        if s.add >= c.area + c.first && s.add < c.area + c.end { return .Some(.Saved { count: Sum { base: JUST_NUMBER, add: s.add - c.area } }) }
+        return .None
+    }
+    if s.base == JUST_NUMBER { return .None }
+    if c.places.contains(s.base) { return .Some(.Above { place: s }) }
+    let op = f.ops[s.base.to_u64()]
+    if op.kind != (core.Kind.Binary { op: .Add }) { return .None }
+    for (a, b) in [(op.args[0], op.args[1]), (op.args[1], op.args[0])] {
+        let base = sum_of(f, a)
+        if base.base != IN_FRAME { continue }
+        let away = base.add.wrapping_add(s.add).wrapping_sub(c.area)
+        // Far from the area, it is something else.
+        if away < -64 || away > c.end { continue }
+        return .Some(.Saved { count: count_of(f, b).plus(away) })
+    }
+    .None
+}
+
+/// A count has 32 bits, and is never so large that extending it matters.
+priv fn count_of(f: core.Func, v: core.OpId) -> Sum {
+    let s = sum_of(f, v)
+    if s.base < IN_FRAME && f.ops[s.base.to_u64()].kind == core.Kind.ZeroExtend { sum_of(f, f.ops[s.base.to_u64()].args[0]).plus(s.add) } else { s }
+}
+
+/// Whether a count is known to be so high that the area is used up, where block b begins or after going there from one block.
+priv fn used_up(c: Cursor, f: core.Func, count: Option<Sum>, from: Option<core.BlockId>, b: u64) -> bool {
+    let Some(s) = count else { return false }
+    if s.base == JUST_NUMBER { return s.add >= c.end }
+    if s.base >= IN_FRAME { return false }
+    let id = core.OpId { raw: s.base }
+    let shape = if from is .Some(p) { c.shapes.along(f, id, p, core.BlockId.of(b)) } else { c.shapes.at(f, id, b.to_u32()) }
+    match shape {
+        .Number { range } => range.low >= 0 && range.high < 0x1000_0000 && range.low + s.add >= c.end
+        _ => false
+    }
+}
+
+/// Go over a block. Gives what the list holds at its end, and notes each load that takes the next argument, with whether the
+/// list has to be started right before it. fits becomes false if one takes another.
+priv fn pass(c: Cursor, f: core.Func, b: u64, at_start: Held, mut loads: Vec<(core.OpId, bool)>, mut fits: bool) -> Held {
+    let held = at_start
+    for id in f.blocks[b].ops {
+        let Some(source) = source_of(c, f, id) else { continue }
+        if f.ops[id.index()].bits > 64 { fits = false }
+        match source {
+            .Saved { count } => {
+                let start = held.count != .Some(count)
+                if start {
+                    held = c.fresh()
+                    if held.count != .Some(count) {
+                        fits = false
+                        held = Held { count: .None, place: .None, full: false }
+                        continue
+                    }
+                }
+                if !in_area(c, f, f.ops[id.index()].args[0], b) { fits = false }
+                loads.push((id, start))
+                held.count = .Some(count.plus(8))
+            }
+            .Above { place } => {
+                if held.place != .Some(place) || !(held.full || used_up(c, f, held.count, .None, b)) {
+                    fits = false
+                    held.place = .None
+                    continue
+                }
+                loads.push((id, false))
+                held.place = .Some(place.plus(8))
+                held.full = true
+            }
+        }
+    }
+    held
+}
+
+/// Whether an address is really inside the area, at a register that is not fixed.
+priv fn in_area(c: Cursor, f: core.Func, address: core.OpId, b: u64) -> bool {
+    match c.shapes.at(f, address, b.to_u32()) {
+        .Address { range, .. } => range.low >= c.area + c.first && range.high <= c.area + c.end - 8
+        _ => false
+    }
+}
+
+/// What the list holds where a block begins, from the blocks before it that are known so far. again gets the ways on which
+/// the list has to be started: those that bring the first count and the first place, whatever the list held before.
+priv fn enter(c: Cursor, f: core.Func, b: u64, ends: Vec<Option<Held>>, mut again: Vec<u64>) -> Held {
+    let nothing = Held { count: .None, place: .None, full: false }
+    if b == 0 { return nothing }
+    // Several phis can look like the two. Those count that hold what the list holds on every way.
+    let counts: Vec<Option<core.OpId>> = []
+    let places: Vec<Option<core.OpId>> = []
+    for id in f.blocks[b].ops {
+        if f.ops[id.index()].kind != core.Kind.Phi { continue }
+        if counts.len() < 4 && c.counts.contains(id.raw) { counts.push(.Some(id)) }
+        if places.len() < 4 && c.places.contains(id.raw) { places.push(.Some(id)) }
+    }
+    if counts.len() == 0 { counts.push(.None) }
+    if places.len() == 0 { places.push(.None) }
+    let best = nothing
+    let known: u64 = 0
+    for x in counts {
+        for y in places {
+            let ways: Vec<u64> = []
+            let held = join_ways(c, f, b, ends, x, y, mut ways)
+            let n: u64 = (if held.count.is_some() { 2 } else { 0 }) + (if held.place.is_some() { 1 } else { 0 })
+            if n <= known { continue }
+            known = n
+            best = held
+            again = move ways
+        }
+    }
+    best
+}
+
+/// The same if these phis are the two.
+priv fn join_ways(c: Cursor, f: core.Func, b: u64, ends: Vec<Option<Held>>, count_phi: Option<core.OpId>, place_phi: Option<core.OpId>, mut again: Vec<u64>) -> Held {
+    let out: Option<Held> = .None
+    for k in 0..f.blocks[b].preds.len() {
+        let p = f.blocks[b].preds[k]
+        let Some(one) = ends[p.index()] else { continue }
+        if !can_go(f, p, b) { continue }
+        let full = one.full || used_up(c, f, one.count, .Some(p), b)
+        let count = one.count
+        let place = one.place
+        if count_phi is .Some(phi) {
+            let comes = sum_of(f, f.ops[phi.index()].args[k])
+            let first = c.fresh()
+            let moves = if place_phi is .Some(q) { first.place == .Some(sum_of(f, f.ops[q.index()].args[k])) } else { true }
+            if count != .Some(comes) && first.count == .Some(comes) && moves {
+                again.push(k)
+                count = first.count
+                place = first.place
+                full = false
+            }
+            count = if count == .Some(comes) { .Some(Sum { base: phi.raw, add: 0 }) } else { Option<Sum>.None }
+        }
+        if place_phi is .Some(phi) {
+            place = if place == .Some(sum_of(f, f.ops[phi.index()].args[k])) { .Some(Sum { base: phi.raw, add: 0 }) } else { Option<Sum>.None }
+        }
+        if out is .Some(had) {
+            if had.count != count { count = .None }
+            if had.place != place { place = .None }
+            full = full && had.full
+        }
+        out = .Some(Held { count, place, full })
+    }
+    out ?? Held { count: .None, place: .None, full: false }
+}
+
+/// Whether the way from one block to the next can be taken at all: not if a constant decides for the other one.
+priv fn can_go(f: core.Func, from: core.BlockId, to: u64) -> bool {
+    let b = f.blocks[from.index()]
+    let last = b.ops[b.ops.len() - 1]
+    if f.ops[last.index()].kind != core.Kind.Branch { return true }
+    let Some(n) = number_of(f, f.ops[last.index()].args[0]) else { return true }
+    (if n == 0 { b.succs[1] } else { b.succs[0] }).index() == to
+}
+
+/// Values that are made from others by phis and by adding constants: forward from those that pass first, or back.
+priv fn made_from_above(im: core.Image, f: core.Func) -> Set<u32> {
+    let out = Set.new<u32>()
+    let users = Users.of(f)
+    let work: Vec<core.OpId> = []
+    for b in f.blocks {
+        for id in b.ops {
+            if f.ops[id.index()].kind is .Frame { offset } { if offset >= im.abi.stack_args_at.to_i64() { work.push(id) } }
+        }
+    }
+    let seen = Set.new<u32>()
+    while work.try_pop() is .Some(v) {
+        if !seen.insert(v.raw) { continue }
+        for n in users.first[v.index()]..users.first[v.index() + 1] {
+            let u = core.OpId { raw: users.list[n.to_u64()] }
+            let op = f.ops[u.index()]
+            let goes_on = op.kind == core.Kind.Phi || (op.kind == (core.Kind.Binary { op: .Add }) && (number_of(f, op.args[0]).is_some() || number_of(f, op.args[1]).is_some()))
+            if !goes_on { continue }
+            if op.kind == core.Kind.Phi { let _ = out.insert(u.raw) }
+            work.push(u)
+        }
+    }
+    out
+}
+
+/// The phis that a count goes through, from the counts that loads from the area use.
+priv fn counts_used(c: Cursor, f: core.Func) -> Set<u32> {
+    let out = Set.new<u32>()
+    let work: Vec<Sum> = []
+    for b in f.blocks {
+        for id in b.ops { if source_of(c, f, id) is .Some(s) { if s is .Saved { count } { work.push(count) } } }
+    }
+    while work.try_pop() is .Some(s) {
+        if s.base >= IN_FRAME || f.ops[s.base.to_u64()].kind != core.Kind.Phi || !out.insert(s.base) { continue }
+        for a in f.ops[s.base.to_u64()].args { work.push(sum_of(f, a)) }
+    }
+    out
+}
+
+/// Compilers choose the address first and load behind the choice. The memory never changes, so each way can load on its own.
+priv fn load_before_choice(c: Cursor, mut f: core.Func) {
+    for b in 0..f.blocks.len() {
+        for n in 0..f.blocks[b].ops.len() {
+            let id = f.blocks[b].ops[n]
+            if !(f.ops[id.index()].kind is .Load { space: 0 }) { continue }
+            let phi = f.ops[id.index()].args[0]
+            if f.ops[phi.index()].kind != core.Kind.Phi || f.ops[phi.index()].block.index() != b || !mixes(c, f, phi) { continue }
+            let ways = f.blocks[b].preds.all { p => f.blocks[p.index()].succs.len() == 1 }
+            if !ways { continue }
+            let bits = f.ops[id.index()].bits
+            let source = f.ops[id.index()].source
+            let loaded: Vec<core.OpId> = []
+            for k in 0..f.blocks[b].preds.len() {
+                let p = f.blocks[b].preds[k]
+                let from = f.ops[phi.index()].args[k]
+                let v = loose(mut f, p, source, .Load { space: 0 }, bits, [from])
+                let last = f.blocks[p.index()].ops.len() - 1
+                let end = f.blocks[p.index()].ops[last]
+                f.blocks[p.index()].ops[last] = v
+                f.blocks[p.index()].ops.push(end)
+                loaded.push(v)
+            }
+            let joined = loose(mut f, core.BlockId.of(b), source, .Phi, bits, move loaded)
+            let ops: Vec<core.OpId> = [joined]
+            for x in f.blocks[b].ops { ops.push(x) }
+            f.blocks[b].ops = move ops
+            // Another name until the next tidying.
+            f.ops[id.index()].kind = .ZeroExtend
+            f.ops[id.index()].args[0] = joined
+        }
+    }
+}
+
+/// Whether an address is chosen from the area on one way and from the stack on another.
+priv fn mixes(c: Cursor, f: core.Func, phi: core.OpId) -> bool {
+    let saved = false
+    for a in f.ops[phi.index()].args {
+        match source_at(c, f, a) {
+            .Some(.Saved { .. }) => saved = true
+            .Some(.Above { .. }) => {}
+            .None => return false
+        }
+    }
+    saved
+}
+
+/// Turn the loads into operations on a list, if all of them fit. Says whether it did. list is where the list goes.
+priv fn follow_list(im: core.Image, mut f: core.Func, fixed: Fixed, list: i64) -> bool {
+    let g = f.clone()
+    let step = im.abi.stack_arg_step.to_i64()
+    let c = Cursor {
+        area: fixed.area, first: fixed.integers.to_i64() * step, end: im.abi.integer_args.len().to_i64() * step, above: im.abi.stack_args_at.to_i64(),
+        counts: Set.new<u32>(), places: made_from_above(im, g), shapes: shapes_of(im, g),
+    }
+    if step != 8 { return false }
+    load_before_choice(c, mut g)
+    remove_dead(mut g)
+    c.places = made_from_above(im, g)
+    c.shapes = shapes_of(im, g)
+    c.counts = counts_used(c, g)
+    // From the start along all ways, until nothing changes. Mostly what is known of a block only gets less.
+    let ends: Vec<Option<Held>> = Vec.filled(g.blocks.len(), .None)
+    let work: Vec<u64> = [0]
+    let steps: u64 = 0
+    while work.try_pop() is .Some(b) {
+        steps += 1
+        if steps > 16 * g.blocks.len() + 64 { return false }
+        let ignored: Vec<u64> = []
+        let loads: Vec<(core.OpId, bool)> = []
+        let fits = true
+        let end = pass(c, g, b, enter(c, g, b, ends, mut ignored), mut loads, mut fits)
+        if ends[b] == .Some(end) { continue }
+        ends[b] = .Some(end)
+        for s in g.blocks[b].succs { if can_go(g, core.BlockId.of(b), s.index()) { work.push(s.index()) } }
+    }
+    let loads: Vec<(core.OpId, bool)> = []
+    let ways: Vec<(u64, u64)> = []
+    let never: Vec<core.OpId> = []
+    let fits = true
+    for b in 0..g.blocks.len() {
+        if ends[b].is_none() {
+            // Nobody comes here, so what it loads is of no interest.
+            for id in g.blocks[b].ops { if source_of(c, g, id).is_some() { never.push(id) } }
+            continue
+        }
+        let again: Vec<u64> = []
+        let _ = pass(c, g, b, enter(c, g, b, ends, mut again), mut loads, mut fits)
+        for k in again {
+            // Starting it for one way out must not touch the others.
+            if g.blocks[g.blocks[b].preds[k].index()].succs.len() != 1 { fits = false }
+            ways.push((g.blocks[b].preds[k].index(), b))
+        }
+    }
+    if !fits || loads.len() == 0 { return false }
+    for id in never {
+        g.ops[id.index()].kind = .Undefined
+        g.ops[id.index()].args.clear()
+    }
+    use_list(im, mut g, list, loads, ways)
+    for b in 0..g.blocks.len() {
+        let old = std.mem.take(mut g.blocks[b].ops)
+        g.blocks[b].ops = [id for id in old if !saves_register(im, g, fixed, id)]
+    }
+    remove_dead(mut g)
+    forget_empty_branches(mut g)
+    remove_dead(mut g)
+    f = move g
+    true
+}
+
+/// Put the operations in: a start at the end of each block in ways and before the loads that say so, a fetch for each load.
+priv fn use_list(im: core.Image, mut f: core.Func, list: i64, loads: Vec<(core.OpId, bool)>, ways: Vec<(u64, u64)>) {
+    let wanted: Map<u32, bool> = Map.new<u32, bool>()
+    for (id, start) in loads { wanted.insert(id.raw, start) }
+    for b in 0..f.blocks.len() {
+        let old = std.mem.take(mut f.blocks[b].ops)
+        let at = Spot { block: core.BlockId.of(b), source: core.NO_SOURCE, out: [] }
+        for n in 0..old.len() {
+            let id = old[n]
+            at.source = f.ops[id.index()].source
+            let load = wanted.lookup(id.raw)
+            let start = (n + 1 == old.len() && ways.any({ w => w.0 == b })) || load == .Some(true)
+            if start {
+                let place = make(mut f, mut at, .Frame { offset: list }, im.arch.pointer_bits, [])
+                let _ = operate(im, mut f, mut at, START_LIST, place, .None)
+            }
+            if load.is_some() {
+                let bits = f.ops[id.index()].bits
+                let from = core.Loc { offset: im.abi.integer_results[0].offset, bits: if bits <= 32 { 32 } else { 64 } }
+                let place = make(mut f, mut at, .Frame { offset: list }, im.arch.pointer_bits, [])
+                let op = operate(im, mut f, mut at, FETCH, place, .Some(from))
+                let v = make(mut f, mut at, .After { loc: from }, from.bits, [op])
+                // Another name until the next tidying.
+                f.ops[id.index()].kind = if bits < from.bits { .Extract { from: 0 } } else { .ZeroExtend }
+                f.ops[id.index()].args[0] = v
+            }
+            at.out.push(id)
+        }
+        f.blocks[b].ops = std.mem.take(mut at.out)
+    }
+}

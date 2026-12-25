@@ -43,7 +43,7 @@ priv fn plan_calls(im: core.Image, mut f: core.Func, known: core.Known, own: Opt
             for c in s.params {
                 if c.place is .Register { loc } { plan.reads.push(core.Loc { offset: loc.offset, bits: whole_bytes(c.bits) }) }
             }
-            guess = s.variadic
+            guess = s.variadic || s.more
         }
         for l in kept_by(plan.signature) { if !call_keeps(f, out.len(), l) { f.calls[out.len()].preserved.push(l) } }
         plan.certain = plan.reads.len()
@@ -253,7 +253,7 @@ priv fn in_register(loc: core.Loc) -> core.Carrier { core.Carrier { place: .Regi
 priv fn decide_arguments(im: core.Image, mut f: core.Func, mut plans: Vec<Plan>, offered: Offered, sp: Vec<i64>) {
     let calls: Vec<core.OpId> = []
     for b in f.blocks { for id in b.ops { if f.ops[id.index()].kind is .Call { .. } { calls.push(id) } } }
-    let stored = stored_offsets(im, f)
+    let stored = Stored { stored: stored_offsets(im, f), room: room_only(im, f) }
     for id in calls {
         let .Call { index } = f.ops[id.index()].kind else { continue }
         let n = index.to_u64()
@@ -272,6 +272,15 @@ priv fn decide_arguments(im: core.Image, mut f: core.Func, mut plans: Vec<Plan>,
                 }
                 plans[n].extra = extra.len()
                 takes.append_move(move extra)
+            } else if s.more {
+                let beyond = guess_extras(im, f, plans[n], offered, id, sp[n], stored, .None)
+                if beyond.len() > 0 || !nothing_more(im, f, plans[n], offered, id) {
+                    plans[n].guessed = true
+                    warn_guess(mut f, id, plans[n].name)
+                }
+                for c in beyond { takes.push(c) }
+                takes = in_order(im, takes)
+                plans[n].signature = .Some(core.Signature { params: takes.clone(), ..s.clone() })
             }
             plans[n].takes = move takes
         } else if plans[n].own {
@@ -286,13 +295,39 @@ priv fn decide_arguments(im: core.Image, mut f: core.Func, mut plans: Vec<Plan>,
             let takes = [in_register(im.abi.integer_args[k]) for k in 0..used]
             let vectors = guess_count(f, offered, id, 1 + count, plans[n].reads.len() - count)
             for k in 0..vectors { takes.push(in_register(plans[n].reads[count + k])) }
-            if used == count { guess_stack(im, mut takes, sp[n], stored) }
+            if used == count { guess_stack(im, f, id, mut takes, sp[n], stored) }
             plans[n].takes = move takes
             plans[n].guessed = true
-            let what = if plans[n].name.len() > 0 { plans[n].name.clone() } else { "the function called here" }
-            warn(mut f, id, "what $what takes is a guess")
+            warn_guess(mut f, id, plans[n].name)
         }
     }
+}
+
+priv fn warn_guess(mut f: core.Func, id: core.OpId, name: str) {
+    let what = if name.len() > 0 { name.clone() } else { "the function called here" }
+    warn(mut f, id, "what $what takes is a guess")
+}
+
+/// Whether a call hands over nothing beyond the certain arguments, for sure: the next place for each sort of them holds
+/// what an earlier call left behind, on every path. Places are filled in order.
+priv fn nothing_more(im: core.Image, f: core.Func, plan: Plan, offered: Offered, id: core.OpId) -> bool {
+    let (integers, floats) = free_registers(im, plan)
+    // Without a free register the next ones would be on the stack, where nothing tells.
+    if integers.len() == 0 { return false }
+    let lost = Traits { lost: true }
+    offer(offered, id, 1) == lost && (floats.len() == 0 || offer(offered, id, 1 + integers.len()) == lost)
+}
+
+/// Arguments in the order in which signatures list them: whole numbers in registers, floating-point ones, the stack.
+priv fn in_order(im: core.Image, all: Vec<core.Carrier>) -> Vec<core.Carrier> {
+    let out: Vec<core.Carrier> = []
+    for sort in 0..3u32 {
+        for c in all {
+            let its: u32 = match c.place { .Stack { .. } => 2, .Register { loc } => if starts_at(im.abi.float_args, loc) { 1 } else { 0 } }
+            if its == sort { out.push(c) }
+        }
+    }
+    out
 }
 
 /// How many arguments on the stack the function itself loads or stores directly, at most 64.
@@ -340,14 +375,56 @@ priv fn stored_offsets(im: core.Image, f: core.Func) -> Map<i64, i64> {
     out
 }
 
+/// What stored_offsets and room_only found.
+priv struct Stored { stored: Map<i64, i64>, room: Set<i64> }
+
+/// Where nothing is stored but registers as the caller left them, and none that is kept for the caller. A push of such a
+/// register can hand it over or make room.
+priv fn room_only(im: core.Image, f: core.Func) -> Set<i64> {
+    let out = Set.new<i64>()
+    let other = Set.new<i64>()
+    for b in f.blocks {
+        for id in b.ops {
+            if f.ops[id.index()].args.len() != 2 { continue }
+            let Some((offset, _)) = direct(f, id) else { continue }
+            if f.ops[f.ops[id.index()].args[1].index()].kind is .Entry { .. } | .Undefined { let _ = out.insert(offset) } else { let _ = other.insert(offset) }
+        }
+    }
+    for x in other.items_view() { let _ = out.remove(x) }
+    out
+}
+
+/// Whether some way to a call comes past another call after something was stored at a place. Arguments are set right
+/// before their call: they belong to the callee, which can change them, so nobody leaves them there for the next one.
+priv fn waits_over_call(f: core.Func, call: core.OpId, offset: i64) -> bool {
+    let seen = Set.new<u32>()
+    let first = f.ops[call.index()].block.index()
+    let work: Vec<(u64, u64)> = [(first, f.blocks[first].ops.find_index({ x => x == call }) ?? 0)]
+    while work.try_pop() is .Some((b, from)) {
+        let n = from
+        let stored = false
+        while n > 0 && !stored {
+            n -= 1
+            let id = f.blocks[b].ops[n]
+            if f.ops[id.index()].kind is .Call { .. } { return true }
+            if f.ops[id.index()].args.len() == 2 { if direct(f, id) is .Some((o, _)) { stored = o == offset } }
+        }
+        if stored { continue }
+        for p in f.blocks[b].preds { if seen.insert(p.raw) { work.push((p.index(), f.blocks[p.index()].ops.len())) } }
+    }
+    false
+}
+
 /// How many arguments on the stack are looked for if nobody knows how many there are.
 priv const MOST_GUESSED: u32 = 64
 
 /// Arguments beyond the registers, as far as something was stored where they would be.
-priv fn guess_stack(im: core.Image, mut takes: Vec<core.Carrier>, sp: i64, stored: Map<i64, i64>) {
+priv fn guess_stack(im: core.Image, f: core.Func, call: core.OpId, mut takes: Vec<core.Carrier>, sp: i64, stored: Stored) {
     for k in 0..MOST_GUESSED {
         let offset = im.abi.stack_args_at + k * im.abi.stack_arg_step
-        let Some(size) = stored.lookup(sp - im.arch.call_pushes.to_i64() + offset.to_i64()) else { break }
+        let at = sp - im.arch.call_pushes.to_i64() + offset.to_i64()
+        let Some(size) = stored.stored.lookup(at) else { break }
+        if stored.room.contains(at) && waits_over_call(f, call, at) { break }
         takes.push(core.Carrier { place: .Stack { offset }, bits: (size * 8).to_u16() })
     }
 }
@@ -364,7 +441,7 @@ priv fn free_registers(im: core.Image, plan: Plan) -> (Vec<core.Loc>, Vec<core.L
 }
 
 /// What a variadic call seems to take beyond the signature.
-priv fn guess_extras(im: core.Image, f: core.Func, plan: Plan, offered: Offered, id: core.OpId, sp: i64, stored: Map<i64, i64>, said: Option<u64>) -> Vec<core.Carrier> {
+priv fn guess_extras(im: core.Image, f: core.Func, plan: Plan, offered: Offered, id: core.OpId, sp: i64, stored: Stored, said: Option<u64>) -> Vec<core.Carrier> {
     let (integers, floats) = free_registers(im, plan)
     let used = guess_count(f, offered, id, 1, integers.len())
     let out = [in_register(integers[k]) for k in 0..used]
@@ -372,7 +449,7 @@ priv fn guess_extras(im: core.Image, f: core.Func, plan: Plan, offered: Offered,
     let most = if said is .Some(n) { std.num.min(floats.len(), n - std.num.min(n, im.abi.float_args.len() - floats.len())) } else { floats.len() }
     let vectors = guess_count(f, offered, id, 1 + integers.len(), most)
     for k in 0..vectors { out.push(in_register(floats[k])) }
-    if used == integers.len() { guess_stack(im, mut out, sp, stored) }
+    if used == integers.len() { guess_stack(im, f, id, mut out, sp, stored) }
     out
 }
 
