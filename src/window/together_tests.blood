@@ -1,0 +1,193 @@
+/// The window's half of test_together.py, which runs it beside a real host and a real MCP server. It does what it is
+/// told over a socket and answers with what is on screen; all judging is done there. Without the environment that
+/// test_together.py sets, it is reported as skipped.
+namespace window
+
+const PATIENCE_MS: u64 = 60000u64
+
+fn one_turn(mut g: Rig) needs { proto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    g.r.wake_now()
+    let _ = turn(mut g.a, mut g.r)
+    std.time.sleep(std.time.millis(1i64))
+}
+
+/// Turns, with no input, until the C, the listing and the given row of the list all show `word`, or time is up.
+/// What is missing is for the reader of the answer to see.
+fn await_word(mut g: Rig, word: str, row: u64) needs { proto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    let until = proto.Sys.now_ms() + PATIENCE_MS
+    while proto.Sys.now_ms() < until {
+        one_turn(mut g)
+        let in_c = false
+        if g.a.s.view is .Some(v) {
+            for r in v.rows {
+                if !v.stale && r.text.contains(word) { in_c = true }
+            }
+        }
+        let in_listing = false
+        for i in g.a.s.asm_top..g.a.s.asm_top + asm_rows(g.a.s) {
+            if asm_text(g.a.s, i).contains(word) { in_listing = true }
+        }
+        if in_c && in_listing && list_name(g.a.s, row) == word { return }
+    }
+}
+
+/// Turns until the edit that was just sent is either refused or reported as on disk. Returns at once then, so that
+/// whoever asked can stop the host right after the report.
+fn until_saved(mut g: Rig, before: u64) needs { proto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    let until = proto.Sys.now_ms() + PATIENCE_MS
+    while proto.Sys.now_ms() < until {
+        one_turn(mut g)
+        if !g.a.s.popup.error.is_empty() { return }
+        if g.a.s.popup.kind == .None && g.a.s.edited > before && g.a.s.on_disk >= g.a.s.edited { return }
+    }
+}
+
+fn click_word(mut g: Rig, line: u64, word: str) needs { std.test.Asserts, proto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    // A click in a corner first: two commands can follow each other so fast that their clicks on one word
+    // would count as a double click, which follows the name.
+    g.click((1.0, 1.0))
+    g.click(c_spot(g.a.s, line, word))
+}
+
+/// Opens the field to rename the function `name`, on a word of the C that is shown, and types `new`.
+fn type_name(mut g: Rig, name: str, new: str) needs { std.test.Asserts, proto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    click_word(mut g, c_find(g.a.s, "$name("), name)
+    g.key("n")
+    check(g.a.s.popup.kind == .Rename, "no field to rename $name")
+    g.text(new)
+}
+
+/// A comment on the first line below the head that belongs to an instruction. Returns that instruction's address.
+fn comment(mut g: Rig, text: str) -> u64 needs { std.test.Asserts, proto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    let line: u64 = NONE
+    let word = ""
+    if g.a.s.view is .Some(v) {
+        for i in 1u64..v.rows.len() {
+            if v.addrs[i].is_empty() { continue }
+            for t in 0u64..v.rows[i].spans.len() {
+                if is_word(v.rows[i].spans[t].kind) {
+                    line = i
+                    word = v.rows[i].word(t)
+                    break
+                }
+            }
+            if line != NONE { break }
+        }
+    }
+    check(line != NONE, "no line to comment on")
+    click_word(mut g, line, word)
+    g.key(";")
+    check(g.a.s.popup.kind == .Comment, "no field for a comment")
+    let at = g.a.s.popup.at.offset
+    let before = g.a.s.edited
+    g.text(text)
+    press_key(mut g.r, "enter")
+    until_saved(mut g, before)
+    at
+}
+
+/// One line for each thing on screen, the first letter saying what it is.
+fn seen(g: Rig, row: u64) -> str {
+    let s = g.a.s
+    let out = "L ${list_name(s, row)}\n"
+    if s.view is .Some(v) {
+        for r in v.rows { out.push("C ${r.text}\n") }
+    }
+    for i in s.asm_top..s.asm_top + asm_rows(s) { out.push("A ${asm_text(s, i)}\n") }
+    out.push("E ${s.popup.error}\n")
+    out.push("S ${if s.edited > 0u64 && s.on_disk >= s.edited { "saved" } else { "" }}\n")
+    out
+}
+
+fn obey(mut g: Rig, command: str, mut row: u64) -> str needs { std.test.Asserts, proto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    let w = command.split(" ")
+    let verb = w[0u64].clone()
+    let extra = ""
+    if verb == "show" {
+        // The function at an address, and its row in the list.
+        row = std.num.parse_u64(w[2u64]) catch { _ => 0u64 }
+        g.goto(w[1u64])
+        g.a.s.names_top = row
+        g.a.s.names_frac = 0.0
+        check(g.pump(), "not quiet after going to ${w[1u64]}")
+    } else if verb == "rename" || verb == "rename-now" || verb == "type-name" {
+        type_name(mut g, w[1u64], w[2u64])
+        if verb != "type-name" {
+            let before = g.a.s.edited
+            press_key(mut g.r, "enter")
+            until_saved(mut g, before)
+        }
+    } else if verb == "enter" {
+        let before = g.a.s.edited
+        press_key(mut g.r, "enter")
+        until_saved(mut g, before)
+    } else if verb == "escape" {
+        g.key("esc")
+    } else if verb == "comment" {
+        let at = comment(mut g, command[verb.len() + 1u64..command.len()].clone())
+        extra = "@ $at\n"
+    } else if verb == "undo" {
+        let before = g.a.s.edited
+        press_key(mut g.r, "ctrl+z")
+        until_saved(mut g, before)
+    } else if verb == "await" {
+        await_word(mut g, w[1u64], row)
+    } else {
+        check(verb == "see", "not understood: $command")
+    }
+    // The answer shows the screen at rest, but for "rename-now": that one comes back the moment the change is
+    // reported as saved, so that the host can be killed right then.
+    if verb != "rename-now" && verb != "await" { check(g.pump(), "not quiet after $command") }
+    "${seen(g, row)}$extra"
+}
+
+fn shown_stale(s: State) -> bool {
+    match s.view { .Some(v) => v.stale, .None => false }
+}
+
+@timeout(ms: 600000)
+test "together with the real host" {
+    provide { std.sys.Host } {
+        if (std.sys.Env.var("TOGETHER_FOLDER") ?? "").is_empty() { std.test.skip("run by test_together.py") }
+    }
+    provide { proto.Sys } { provide { std.sys.Host } { provide { ui.WindowHost } {
+        let folder: str = std.sys.Env.var("TOGETHER_FOLDER") ?? ""
+        let program: str = std.sys.Env.var("TOGETHER_PROGRAM") ?? ""
+        let fd = proto.Sys.connect(folder, "window.sock")
+        check(fd >= 0, "nobody listens in $folder")
+        let line = proto.Conn.new(fd, 1048576u64)
+        let s = State.new()
+        s.vw = 1600.0
+        s.vh = 950.0
+        s.to_open = .Some(program.clone())
+        // No command to start a host: only the one that already runs is used.
+        let g = Rig {
+            a: App { s, launch: [] }
+            r: ui.app.Runner.open_headless<ui.app.Main, Msg>(ui.BackingScale.Scale1x)
+            program
+        }
+        defer g.r.close()
+        defer g.a.close()
+        let quietly = g.pump()
+        let st = g.a.s
+        check(quietly, "the program did not open: ${st.open_error} up=${st.conn == .Up} status=${st.status.is_some()} sent=${st.sent.len()} func=${st.func.is_some()} view=${st.view.is_some()} working=${st.working.is_some()} stale=${shown_stale(st)} asked=${st.asked.is_some()} jump=${st.jump.is_some()} want=${st.want.is_some()} nowhere=${st.nowhere}")
+        let row: u64 = 0u64
+        let _ = line.send("ready")
+        let quit = false
+        while !quit && !line.closed {
+            line.flush()
+            line.fill(65536u64)
+            let next: proto.Take<str> = line.take()
+            match move next {
+                .Got(command) => {
+                    if command == "quit" { quit = true }
+                    else { let _ = line.send(obey(mut g, command, mut row)) }
+                }
+                // The window goes on turning, as it does for a person who is only looking.
+                .More => one_turn(mut g)
+                .Bad(why) => check(false, why)
+            }
+        }
+        check(quit, "the test went away")
+    } } }
+}
