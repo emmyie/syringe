@@ -11,7 +11,12 @@ enum { ZX_OK = 0, ZX_TRUNCATED = 1, ZX_INVALID = 2, ZX_TOO_LONG = 3, ZX_BAD_ARGU
 enum { ZX_MODE_64 = 64, ZX_MODE_32 = 32 };
 enum { ZX_KIND_NONE = 0, ZX_KIND_REGISTER, ZX_KIND_MEMORY, ZX_KIND_POINTER, ZX_KIND_IMMEDIATE };
 enum { ZX_READ = 1, ZX_WRITE = 2, ZX_COND_READ = 4, ZX_COND_WRITE = 8 };
-enum { ZX_SIGNED = 1, ZX_RELATIVE = 2, ZX_HAS_DISPLACEMENT = 4 };
+/* operand flags. ZX_MASK_OPERAND is the write mask of an EVEX instruction, ZX_ZEROING says that the elements it
+ * leaves out become zero. */
+enum { ZX_SIGNED = 1, ZX_RELATIVE = 2, ZX_HAS_DISPLACEMENT = 4, ZX_MASK_OPERAND = 8, ZX_ZEROING = 16 };
+/* zx_insn.evex: the broadcast (1 1to2, 2 1to4, 3 1to8, 4 1to16, 5 1to32, 6 1to64, ...) in the low 4 bits, only if
+ * the prefix chooses it; the rounding mode (1 rn, 2 rd, 3 ru, 4 rz) in the next 3; then "suppress all exceptions". */
+enum { ZX_BROADCAST = 0x0f, ZX_ROUNDING_SHIFT = 4, ZX_ROUNDING = 0x70, ZX_SAE = 0x80 };
 enum { ZX_MEM_ACCESS = 1, ZX_MEM_ADDRESS_ONLY = 2, ZX_MEM_MIB = 3, ZX_MEM_VECTOR = 4 };
 enum { ZX_FLOW_NEXT = 0, ZX_FLOW_JUMP, ZX_FLOW_BRANCH, ZX_FLOW_CALL, ZX_FLOW_RETURN, ZX_FLOW_SYSTEM };
 enum { ZX_LOCK = 1, ZX_REP = 2, ZX_REPE = 4, ZX_REPNE = 8 };
@@ -37,7 +42,7 @@ typedef struct {
     uint16_t op;
     uint8_t length, status;
     uint8_t flow, noperands, has_target, address_bits;
-    uint8_t operand_bits, reserved;
+    uint8_t operand_bits, evex;
     uint16_t attributes;
     zx_operand operands[ZX_OPERANDS];
 } zx_insn;
@@ -54,7 +59,7 @@ ZX_AT(zx_insn, flags_written, 20); ZX_AT(zx_insn, flags_zero, 24); ZX_AT(zx_insn
 ZX_AT(zx_insn, flags_undefined, 32); ZX_AT(zx_insn, op, 36); ZX_AT(zx_insn, length, 38);
 ZX_AT(zx_insn, status, 39); ZX_AT(zx_insn, flow, 40); ZX_AT(zx_insn, noperands, 41);
 ZX_AT(zx_insn, has_target, 42); ZX_AT(zx_insn, address_bits, 43);
-ZX_AT(zx_insn, operand_bits, 44); ZX_AT(zx_insn, reserved, 45); ZX_AT(zx_insn, attributes, 46);
+ZX_AT(zx_insn, operand_bits, 44); ZX_AT(zx_insn, evex, 45); ZX_AT(zx_insn, attributes, 46);
 ZX_AT(zx_insn, operands, 48);
 
 /* Decode one instruction at code[0]. Returns the status, which is also in out->status.
