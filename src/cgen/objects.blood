@@ -228,6 +228,25 @@ priv fn touch(f: core.Func, k: Facts, p: Plan, address: core.OpId, bits: u16, wr
 @derive(Copy)
 priv struct Spot { at: u64, start: u64, size: u64, symbol: u32 }
 
+priv fn is_shared(shared: Map<u64, str>, y: core.Symbol) -> bool {
+    match shared.lookup(y.at.offset) { .Some(n) => legal(n) == legal(y.name), .None => false }
+}
+
+/// Names of variables that the program holds for a library, by address: stderr, environ. Everybody uses the program's
+/// copy, so in C it has to have exactly this name. The loader fills such a variable in from the import with its name.
+priv fn shared_names(im: core.Image, spots: Vec<Spot>) -> Map<u64, str> {
+    let out: Map<u64, str> = Map.new()
+    for r in im.relocations {
+        let .Import { import, addend: 0 } = r.value else { continue }
+        let i = first_spot(spots, r.at.offset)
+        // Someone may point into the middle of it.
+        if i == spots.len() || spots[i].at - r.at.offset >= r.bytes || r.at.space != core.MEMORY { continue }
+        let n = im.imports[import.to_u64()]
+        if n.kind != .Function && n.slot != .Some(r.at) { let _ = out.insert(r.at.offset, n.name.clone()) }
+    }
+    out
+}
+
 /// The first spot at or behind an address.
 priv fn first_spot(spots: Vec<Spot>, at: u64) -> u64 {
     let lo: u64 = 0
@@ -245,15 +264,23 @@ priv fn spots_of(im: core.Image, touches: Vec<Touch>) -> Vec<Spot> {
     spots.sort_by_key { s => s.at }
     spots.dedup_by { a, b => a.at == b.at }
     if spots.len() == 0 { return spots }
+    let shared = shared_names(im, spots)
     for n in 0..im.symbols.len() {
         let y = im.symbols[n]
         if y.at.space != core.MEMORY || y.kind == .Other || y.name.len() == 0 { continue }
+        // Without a size it is a mark that the linker sets where something begins or ends, like __TMC_END__, and says
+        // nothing about what lies there.
+        if y.kind == .Object && y.size == 0 { continue }
         let i = first_spot(spots, y.at.offset)
         while i < spots.len() && (spots[i].at == y.at.offset || spots[i].at - y.at.offset < y.size) {
             let old = spots[i]
-            // The smallest one around it, and of several names the first in the alphabet.
-            let better = old.symbol == NONE || y.size < old.size
-                || (y.size == old.size && y.name < im.symbols[old.symbol.to_u64()].name)
+            // The one that a library shares, then the smallest one around it, and of several names the first in the
+            // alphabet.
+            let better = if old.symbol == NONE { true } else {
+                let was = im.symbols[old.symbol.to_u64()]
+                let (a, b) = (is_shared(shared, y), is_shared(shared, was))
+                if a != b { a } else { y.size < old.size || (y.size == old.size && y.name < was.name) }
+            }
             if better { spots[i] = Spot { at: old.at, start: y.at.offset, size: y.size, symbol: n.to_u32() } }
             i += 1
         }
@@ -306,10 +333,13 @@ priv struct Group {
     data: Vec<u8>
     /// What nobody could find out about them.
     why: str
+    /// A list of open arguments.
+    list: bool
 }
 
 /// Find the globals and stack slots that the text names, and say how they are declared.
 priv fn find_objects(im: core.Image, known: core.Known, places: core.Places, mut m: Maker, mut n: Names) fails { core.Refused } {
+    check_addresses(im, m)?
     let touches = touches_of(m.f, m.g, m.k, m.p, m.text_of)
     let ends = ends_of(m.f, m.g, m.p)
     let groups = group(im, m.f, touches, mut ends)?
@@ -318,16 +348,20 @@ priv fn find_objects(im: core.Image, known: core.Known, places: core.Places, mut
             let touch = touches[t.to_u64()]
             g.write = g.write || touch.write
             g.loose = g.loose || touch.moving
-            if touch.size == 0 && becomes_pointer(m.f, m.k, m.p, touch.op) {
+            if touch.size != 0 { continue }
+            // Constants cannot be written, whatever becomes of their address. As a number it must not change.
+            let constants = !g.stack && im.constant(core.Addr.at(g.start), 1).is_some()
+            if constants && !im.executable(core.Addr.at(g.start)) && !stays_address(m.f, m.k, m.p, touch.op) { g.write = true }
+            if becomes_pointer(m.f, m.k, m.p, touch.op) {
                 g.loose = true
-                // Constants cannot be written, whatever becomes of their address. As a number it must not change.
-                let fixed = !g.stack && im.constant(core.Addr.at(g.start), 1).is_some() && stays_address(m.f, m.k, m.p, touch.op)
-                g.write = g.write || !fixed
+                g.write = g.write || !constants
             }
         }
     }
     groups = join_tables(im, groups, touches)
-    for g in mut groups { fill_table(im, places, mut g, touches) }
+    find_lists(m.f, m.g, m.p, mut groups, touches)?
+    for g in mut groups { check_code(im, known, m.f, mut g, touches)? }
+    for g in mut groups { fill_table(im, places, m.f, m.k, mut g, touches)? }
     for i in 0..groups.len() {
         let kept = may_be_shared(groups, i)
         let object = declare(im, known, m, groups[i], touches, kept, mut n)
@@ -350,6 +384,104 @@ priv fn becomes_pointer(f: core.Func, k: Facts, p: Plan, op: u32) -> bool {
     false
 }
 
+/// The address of a function is that of its start. One inside is a label that something jumps to, and C cannot name it.
+priv fn check_code(im: core.Image, known: core.Known, f: core.Func, mut g: Group, touches: Vec<Touch>) fails { core.Refused } {
+    if g.stack { return }
+    for t in g.touches {
+        let at = core.Addr.at(touches[t.to_u64()].at)
+        if touches[t.to_u64()].size != 0 || at == f.entry || !im.executable(at) { continue }
+        let inside = at.offset != g.start
+        for r in f.ranges { inside = inside || r.holds(at) }
+        if inside { fail refuse("not supported yet: the address 0x${hex(at.offset)} inside a function") }
+        if g.symbol != NONE || known.find(at).is_some() { continue }
+        let stub = false
+        for i in im.imports { stub = stub || i.stubs.contains(at) }
+        if !stub { g.why = "only its address is used, and nothing else says that a function begins there" }
+    }
+}
+
+/// Refuse what would reach other memory as soon as the program is put together anew, although nothing in the text shows it.
+priv fn check_addresses(im: core.Image, m: Maker) fails { core.Refused } {
+    for b in m.g.order {
+        for id in m.f.blocks[b.to_u64()].ops {
+            let op = m.f.ops[id.index()]
+            if !m.p.needed[id.index()] { continue }
+            let count: u64 = match op.kind { .Load { .. } | .Store { .. } | .FillMemory => 1, .CopyMemory { .. } => 2, _ => 0 }
+            for n in 0..count {
+                let parts = parts_of(m.f, m.p, op.args[n])
+                let at = place_text(m.f, op.source)
+                let named = false
+                for (t, by) in parts.terms { if by == 1 && place_of(m.f.ops[t.to_u64()].kind).is_some() { named = true } }
+                if !named {
+                    // In a program that can move no such number stands in the code.
+                    let bare = !im.movable && near_memory(im, parts.disp.to_u64())
+                    if bare { fail refuse("memory at 0x${hex(parts.disp.to_u64())}, a number of which nothing says what lies there$at") }
+                    continue
+                }
+                if starts_in_front(m.f, parts) { fail refuse("an index that begins in front of the variable it is added to$at") }
+            }
+        }
+    }
+}
+
+/// Whether a number is an address in the program or just outside: a loop may count up to the end of the last array. Small
+/// numbers are distances from some pointer, wherever the program lies.
+priv fn near_memory(im: core.Image, at: u64) -> bool {
+    if at < 0x1_0000 { return false }
+    for s in im.segments {
+        let from = s.start.offset
+        if s.start.space == core.MEMORY && at.wrapping_sub(from.wrapping_sub(0x1000)) <= s.size.wrapping_add(0x2000) { return true }
+    }
+    false
+}
+
+/// Whether the access is out of its object the first time: a loop that begins with a number so far below 0. It means
+/// another object then, the one that ends here.
+priv fn starts_in_front(f: core.Func, parts: Parts) -> bool {
+    if parts.terms.len() != 2 { return false }
+    for (t, by) in parts.terms {
+        let op = f.ops[t.to_u64()]
+        if !(op.kind is .Phi) || by < 0 || by > 0x1_0000 { continue }
+        for a in op.args {
+            let Some(c) = constant(f, a.raw) else { continue }
+            let v = signed_value(c, op.bits)
+            if v < 0 && v > -0x1000_0000 && v * by + parts.disp < 0 && parts.disp < 0x1000_0000 { return true }
+        }
+    }
+    false
+}
+
+/// Whether an address is one that the text itself makes, so that comparing it with that of the constants at `at` gives the
+/// same as in the program. What comes from elsewhere can be the address that the constants have there.
+priv fn is_from_here(f: core.Func, op: core.OpId, at: u64) -> bool {
+    let seen: Set<u32> = Set.new()
+    let work: Vec<core.OpId> = [op]
+    while work.try_pop() is .Some(i) {
+        if !seen.insert(i.raw) { continue }
+        if seen.len() > 200 { return false }
+        let o = f.ops[i.index()]
+        match o.kind {
+            .Global { .. } | .Frame { .. } | .Const { .. } => {}
+            .Phi => { for a in o.args { work.push(a) } }
+            .Select => { work.push(o.args[1]); work.push(o.args[2]) }
+            .Binary { op: .Add } | .Binary { op: .Subtract } => {
+                // The other one is the index.
+                if origins(f, o.args[0]).len() > 0 { work.push(o.args[0]) }
+                else if o.kind is .Binary { op: .Add } && origins(f, o.args[1]).len() > 0 { work.push(o.args[1]) }
+                else { return false }
+            }
+            // What strchr(text, c) gives back is an address in the text.
+            .After { .. } => {
+                let given = false
+                for a in f.ops[o.args[0].index()].args { given = given || place_of(f.ops[a.index()].kind) == .Some(at) }
+                if !given { return false }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
 /// Whether an address and all that is computed from it only lead to memory, are compared, or are handed on.
 priv fn stays_address(f: core.Func, k: Facts, p: Plan, op: u32) -> bool {
     let seen: Set<u32> = Set.new()
@@ -361,15 +493,24 @@ priv fn stays_address(f: core.Func, k: Facts, p: Plan, op: u32) -> bool {
             if !p.needed[u.to_u64()] { continue }
             let o = f.ops[u.to_u64()]
             match o.kind {
-                .Load { .. } | .Store { .. } | .Compare { .. } | .Call { .. } | .Return => {}
+                .Load { .. } | .Store { .. } | .Call { .. } | .Return => {}
+                .Compare { .. } => {
+                    let other = if o.args[0].raw == i { o.args[1] } else { o.args[0] }
+                    if !is_from_here(f, other, place_of(f.ops[op.to_u64()].kind) ?? 0) { return false }
+                }
                 .FillMemory | .CopyMemory { .. } => if o.args[2].raw == i { return false }
-                .Phi | .Binary { op: .Add } => work.push(u)
+                .Phi | .Concat | .Binary { op: .Add } => work.push(u)
                 .Select => { if o.args[0].raw == i { return false }; work.push(u) }
                 .Binary { op: .Subtract } => {
                     if o.args[1].raw != i { work.push(u); continue }
                     // The distance from the start of the same constants.
                     let from = origins(f, o.args[0])
                     let at = place_of(f.ops[op.to_u64()].kind)
+                    // strchr(text, c) - text: the call has the address too.
+                    let other = f.ops[o.args[0].index()]
+                    if from.len() == 0 && other.kind is .After { .. } {
+                        for a in f.ops[other.args[0].index()].args { if place_of(f.ops[a.index()].kind) == at { from.push(a.raw) } }
+                    }
                     if from.len() == 0 { return false }
                     for x in from { if place_of(f.ops[x.to_u64()].kind) != at { return false } }
                 }
@@ -440,7 +581,7 @@ priv fn group(im: core.Image, f: core.Func, touches: Vec<Touch>, mut ends: Vec<(
             || (s.symbol == NONE && !t.stack && groups[last - 1].symbol == NONE && s.start < until))
         if !same {
             groups.push(Group {
-                start: s.start, stack: t.stack, size: s.size, symbol: s.symbol, touches: [], loose: false, write: false, data: [], why: "",
+                start: s.start, stack: t.stack, size: s.size, symbol: s.symbol, touches: [], loose: false, write: false, data: [], why: "", list: false,
             })
             until = s.start
         }
@@ -482,8 +623,35 @@ priv fn holds_end(im: core.Image, f: core.Func, t: Touch, ends: Vec<(u32, u32)>)
     false
 }
 
+priv fn lowest_bit(v: u64) -> u64 { v & 0u64.wrapping_sub(v) }
+
+/// Whether the last bits of an address may matter: x | 4 is what a compiler writes for x + 4 where it knows that x is a
+/// multiple of 8. Only operations on bits can do that. Calls do not count: nothing is known there.
+priv fn bits_matter(f: core.Func, k: Facts, p: Plan, op: u32) -> bool {
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [op]
+    while work.try_pop() is .Some(i) {
+        if !seen.insert(i) { continue }
+        if seen.len() > 200 { return true }
+        for u in users(k, i) {
+            if !p.needed[u.to_u64()] { continue }
+            match f.ops[u.to_u64()].kind {
+                .Load { .. } | .Store { .. } | .Compare { .. } | .Call { .. } | .Return | .FillMemory | .CopyMemory { .. } | .Intrinsic { .. } => {}
+                .Phi | .Select | .Concat | .Binary { op: .Add } | .Binary { op: .Subtract } => work.push(u)
+                _ => return true
+            }
+        }
+    }
+    false
+}
+
 /// How an object is declared. It gets an ordinary type if every access is a whole element of one size in its right place;
 /// else it is bytes, and each access says what it reads.
+///
+/// An ordinary type also promises that the object lies at a multiple of its size. For what the text defines itself, that is
+/// so. For what is defined elsewhere nobody knows: that the address in this program is such a multiple can be chance, as an
+/// array of bytes is often read in larger pieces. With the promise a compiler writes x | 1 for x + 1, and ARM64 has
+/// loads that cannot name an odd address. So such an object gets one of the types that may lie anywhere.
 priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: Vec<Touch>, kept: bool, mut n: Names) -> Object {
     let size: u64 = 0
     let even = true
@@ -506,18 +674,27 @@ priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: 
     let code = g.data.len() == 0 && !g.stack && size == 0 && im.executable(place)
     let aligned = size != 0 && g.start % size == 0 && (g.size == 0 || g.size % size == 0)
     // C has no way to write a number of 128 bits.
+    let own = g.stack || g.data.len() > 0
+    // The most that the program itself can count on.
+    let shown = if g.stack { stack_alignment(im, g.start) } else { std.num.min(lowest_bit(g.start), 16) }
+    let counts = false
+    for i in g.touches {
+        let t = touches[i.to_u64()]
+        if t.size != 0 { continue }
+        if own && shown > 1 && bits_matter(m.f, m.k, m.p, t.op) { counts = true }
+    }
     let plain = even && aligned && natural((size * 8).to_u16()) && !(g.data.len() > 0 && size > 8)
-    let elem = if code { VOID } else if plain {
-        Elem { bits: (size * 8).to_u16(), signed: element_sign(m, g, touches) > 0, loose: false, kept }
+    let elem = if code || g.list { VOID } else if plain {
+        Elem { bits: (size * 8).to_u16(), signed: element_sign(m, g, touches) > 0, loose: !own && size > 1, kept }
     } else { Elem { kept, ..BYTE } }
-    let array = g.data.len() > 0 || !plain || many || (g.size > size && g.size > 0) || (passed && size == 0)
-    let name = if g.stack { stack_name(mut n, m.f.entry, g.start.to_i64(), array) } else {
+    let array = !g.list && (g.data.len() > 0 || !plain || many || (g.size > size && g.size > 0) || (passed && size == 0))
+    let name = if g.list { list_name(mut n, m.f.entry, g.start.to_i64()) } else if g.stack { stack_name(mut n, m.f.entry, g.start.to_i64(), array) } else {
         if code { function_name(im, known, mut n, place) } else if g.data.len() > 0 { table_name(mut n, place) } else { global_name(im, mut n, place, g.symbol) }
     }
     Object {
         start: g.start, stack: g.stack, size: g.size, elem, array, code, cleared: g.stack && read && !write && !passed, name,
-        aligned: if g.stack && !plain && size > 1 { stack_alignment(im, g.start) } else { 0 },
-        data: g.data.clone(), only_read: !passed, why: g.why.clone(),
+        aligned: if own && (counts && (!plain || shown > size) || g.stack && !plain && size > 1) { shown } else { 0 },
+        list: g.list, data: g.data.clone(), only_read: !passed, why: g.why.clone(),
     }
 }
 

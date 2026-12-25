@@ -1,0 +1,68 @@
+namespace cgen
+
+// Functions with a variable number of arguments. The list of the open ones is made by __builtin_va_start in a slot of its
+// own. How it looks inside is the business of the compiler and differs between processors: on x86-64 it is an array of one
+// struct of 24 bytes, on ARM64 a struct of 32. So it is declared as what it is, and never looked into.
+//
+// Handed on as an argument, both ways give the address: an array becomes a pointer, and ARM64 passes a large struct as the
+// address of a copy. So a function of which nothing is known gets &args as a void *, and what came in as a parameter is
+// the address of a list. __builtin_va_end does nothing on either processor and is left out.
+
+priv const LIST: str = "__builtin_va_list"
+priv const START: str = "__builtin_va_start"
+/// On x86-64.
+priv const LIST_SIZE: u64 = 24
+
+/// The slot that an operation prepares as a list, if it does.
+priv fn list_of(f: core.Func, i: u64) -> Option<Spot> {
+    let .Intrinsic { index } = f.ops[i].kind else { return .None }
+    if f.intrinsics[index.to_u64()].name != START || f.ops[i].args.len() != 1 { return .None }
+    let .Frame { offset } = f.ops[f.ops[i].args[0].index()].kind else { return .None }
+    let s = slot_at(f, offset.to_u64())?
+    if s.start == offset.to_u64() && s.size == LIST_SIZE { .Some(s) } else { .None }
+}
+
+/// Mark the pieces of the stack that are lists. Nothing may look into them.
+priv fn find_lists(f: core.Func, g: Graph, p: Plan, mut groups: Vec<Group>, touches: Vec<Touch>) fails { core.Refused } {
+    let starts: Vec<u64> = []
+    for b in g.order {
+        for id in f.blocks[b.to_u64()].ops {
+            if !p.needed[id.index()] { continue }
+            if list_of(f, id.index()) is .Some(s) { if !starts.contains(s.start) { starts.push(s.start) } }
+        }
+    }
+    for n in mut groups {
+        if !n.stack || !starts.contains(n.start) { continue }
+        for t in n.touches {
+            let x = touches[t.to_u64()]
+            if x.size != 0 || x.at != n.start { fail refuse("not supported yet: a list of arguments that the function looks into") }
+        }
+        n.list = true
+    }
+}
+
+/// __builtin_va_start(args, a1);
+priv fn start_list(mut m: Maker, mut t: Vec<Statement>, i: u64, mut out: Vec<u32>) fails { core.Refused } {
+    let o = m.object[m.f.ops[i].args[0].index()]
+    if o == NONE || m.last == NONE { fail refuse("fault in Syringe: a list of arguments without a place") }
+    let list = add(mut m, .Name { index: m.objects[o.to_u64()].name }, [])
+    let last = add(mut m, .Name { index: m.last }, [])
+    let node = call_word(mut m, START, [list, last])
+    m.printed[i] += 1
+    out.push(state(mut m, mut t, .Do { node }, []))
+}
+
+/// A list as an argument for a function that is declared to take one.
+priv fn as_list(mut m: Maker, e: Ex) -> Ex {
+    let n = m.nodes[e.node.to_u64()]
+    if n.form is .Prefix { op: .Address } {
+        if m.nodes[n.args[0].to_u64()].form is .Name { index } {
+            for o in m.objects { if o.list && o.name == index { return Ex { node: n.args[0], ..e } } }
+        }
+    }
+    let x = number(mut m, e)
+    let index = m.words.len().to_u32()
+    m.words.push("$LIST *")
+    let there = add(mut m, .CastWord { index }, [x.node])
+    Ex { node: add(mut m, .Prefix { op: .Follow }, [there]), ..e }
+}

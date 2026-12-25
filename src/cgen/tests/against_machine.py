@@ -82,9 +82,11 @@ PLANTS = {
     "constants whose address is a number": ("objects.blood", "g.write = g.write || !fixed", "g.write = g.write || g.stack || im.constant(core.Addr.at(g.start), 1).is_none()"),
     "zeros behind a text left out": ("tables.blood", "let literal = gap == 0 ||", "let literal = gap >= 0 ||"),
     "more texts behind a text left out": ("tables.blood", "    if more < next {\n", "    if more < next && size > 1 { return Stretch { count: size, literal: true, why: \"\" } }\n    if more < next {\n"),
-    "zeros cut off by a number": ("tables.blood", "!is_certain(places, far) && ", "places.find(core.Addr.at(far)).is_none() && "),
+    "zeros cut off by a number": ("tables.blood", "far - at < MOST_BYTES && im", "places.find(core.Addr.at(far)).is_none() && im"),
+    "zeros behind an address in the same field left out": ("tables.blood", "let ends = next == end || ", "let ends = true || "),
+    "a foreign object takes an ordinary type": ("objects.blood", "loose: !own && size > 1", "loose: false"),
     "a distance on the stack leads into another slot": ("objects.blood", "home: if stack && slot_at(f, at).is_none() { there } else { at }", "home: if stack { there } else { at }"),
-    "lives that overlap": ("live.blood", "j += 1 } else { return true }", "j += 1 } else { return a.len() > 1 }"),
+    "lives that overlap": ("live.blood", "j += 1 } else { return true }", "j += 1 } else { return false }"),
 }
 
 

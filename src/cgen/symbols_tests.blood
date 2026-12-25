@@ -1,0 +1,60 @@
+namespace cgen
+
+const SETS_ONE: str = "func 0x401000 ssa
+  signature ()
+  range 0x401000 64
+b0:
+  v0:64 = global 0x600010
+  v1:32 = const 1
+  store v0 v1
+  return
+"
+
+test "a mark of the linker is not the name of what lies there" {
+    let im = image()
+    named(mut im, "__TMC_END__", 0x60_0010, 0)
+    assert has(c_with(im, SETS_ONE, Options {}), ["data_600010 = 1"]) == ""
+    named(mut im, "counter", 0x60_0010, 4)
+    assert has(c_with(im, SETS_ONE, Options {}), ["counter = 1"]) == ""
+    // The other order in the file.
+    let im = image()
+    named(mut im, "counter", 0x60_0010, 4)
+    named(mut im, "__TMC_END__", 0x60_0010, 0)
+    assert has(c_with(im, SETS_ONE, Options {}), ["counter = 1"]) == ""
+}
+
+test "a variable shared with a library has the library's name" {
+    let im = image()
+    named(mut im, "__stderr_other", 0x60_0010, 4)
+    named(mut im, "stderr@GLIBC_2.2.5", 0x60_0010, 8)
+    im.imports.push(core.Import { name: "stderr", version: "GLIBC_2.2.5", kind: .Object, slot: .None, stubs: [] })
+    let import = (im.imports.len() - 1).to_u32()
+    im.relocations.push(core.Relocation { at: core.Addr.at(0x60_0010), bytes: 8, value: .Import { import, addend: 0 } })
+    let c = c_with(im, SETS_ONE, Options {})
+    assert has(c, ["extern ", "stderr"]) == ""
+    assert lacks(c, ["stderr_", "__stderr_other"]) == ""
+}
+
+/// Hands an address of code on.
+fn hands_on(at: str) -> str {
+    "func 0x401000 ssa
+  signature ()
+  range 0x401000 64
+b0:
+  v0:64 = global $at
+  v1:64 = global 0x600010
+  store v1 v0
+  return
+"
+}
+
+test "an address inside a function is no function" {
+    let im = image()
+    im.symbols.push(core.Symbol { name: "other", at: core.Addr.at(0x50_0300), size: 32, kind: .Function, global: true })
+    assert has(c_with(im, hands_on("0x401010"), Options {}), ["refused: not supported yet: the address 0x401010 inside a function"]) == ""
+    assert has(c_with(im, hands_on("0x500308"), Options {}), ["refused: not supported yet: the address 0x500308 inside a function"]) == ""
+    assert has(c_with(im, hands_on("0x500300"), Options {}), ["other"]) == ""
+    assert has(c_with(im, hands_on("0x401000"), Options {}), ["= (uint64_t)"]) == ""
+    // Somewhere else it may be a function.
+    assert lacks(c_with(im, hands_on("0x500800"), Options {}), ["refused"]) == ""
+}
