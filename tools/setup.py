@@ -120,7 +120,7 @@ def main():
 
     cc = TOOLS / "cc"
     cc.write_text("#!/bin/sh\n" + " ".join([
-        "exec", shlex.quote(clang), "-DUI_LINUX_HAS_WGPU=1",
+        "exec", shlex.quote(clang), "-Wno-unused-command-line-argument", "-DUI_LINUX_HAS_WGPU=1",
         shlex.quote(f"-I{wgpu}/include"), shlex.quote(f"-L{wgpu}/lib"),
         shlex.quote(f"-Wl,-rpath,{wgpu}/lib"), '"$@"']) + "\n")
     cc.chmod(0o755)
