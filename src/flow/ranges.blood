@@ -24,9 +24,41 @@ priv fn linear(v: Values, node: u32) -> (u32, u64) {
     (node, 0)
 }
 
-/// What a set of values of base says about var: the same, if base is var or var extended to more bits.
+/// A value as some bits of another, for comparing: two values with the same pair are the same number. So the low
+/// byte of x masked with 7 is x masked with 7, and a check of the one bounds the other.
+priv fn low_bits(v: Values, node: u32) -> (u32, u64) {
+    let n = node
+    let kept = mask(v.width(node))
+    loop {
+        let t = v.term(n)
+        if t.a == NONE || v.width(t.a) > 64 { break }
+        match t.kind {
+            .Binary { op } => {
+                if op != .And { break }
+                let Some(k) = v.number(t.b) else { break }
+                kept = kept & k
+            }
+            .Extract { from } => { if from != 0 { break } }
+            .ZeroExtend => { kept = kept & mask(v.width(t.a)) }
+            .SignExtend => { if kept > (mask(v.width(t.a)) >> 1) { break } }
+            _ => break
+        }
+        n = t.a
+    }
+    (n, kept)
+}
+
+/// What a set of values of base says about var: the same, if base is var, var extended to more bits, or the same
+/// bits of the same value.
 priv fn about(v: Values, base: u32, var: u32, move set: Set) -> Option<Set> {
     if base == var { return .Some(move set) }
+    let width = v.width(var)
+    if width <= 64 && v.width(base) <= 64 {
+        let same = low_bits(v, base)
+        if same == low_bits(v, var) && same.1 < mask(width) {
+            return .Some(set.intersect(Set.between(0, same.1, v.width(base))))
+        }
+    }
     let t = v.term(base)
     if t.a != var { return .None }
     let narrow = v.width(var)
@@ -229,7 +261,10 @@ priv fn built_binary(v: Values, t: Term, op: core.Binary, a: Set, b: Set) -> Set
                 Set.full(bits)
             }
         }
-        .Subtract => if n is .Some(k) { a.add(0u64.wrapping_sub(k) & top, bits) } else { Set.full(bits) },
+        .Subtract => {
+            if n is .Some(k) { return a.add(0u64.wrapping_sub(k) & top, bits) }
+            match remainder_below(v, t) { .Some(d) => Set.between(0, d - 1, bits), .None => Set.full(bits) }
+        }
         .And => Set.between(0, std.num.min(a.largest(), b.largest()), bits)
         .Or | .Xor => {
             let fill = a.largest() | b.largest()

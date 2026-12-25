@@ -1,0 +1,135 @@
+namespace flow
+
+// A compiler divides by a fixed number with a multiplication and a shift. A switch on a remainder then needs no
+// check of its index: that x - (x / d) * d is below d is all there is to say, and it has to be seen in this shape.
+
+/// How deep a sum of parts of one quotient is taken apart.
+priv const QUOTIENT_DEPTH: u64 = 12
+
+/// The value m * (x / d), x taken without sign.
+@derive(Copy)
+struct Quotient { x: u32, d: u64, m: u64 }
+
+/// 2^k divided by by, rounded up. Nothing if it does not fit in 64 bits.
+priv fn power_over(k: u64, by: u64) -> Option<u64> {
+    if by < 2 || k > 127 { return .None }
+    let quotient: u64 = 0
+    let rest: u64 = 0
+    // Long division of a one followed by k zeros.
+    for i in 0..(k + 1) {
+        let carry = rest >> 63
+        rest = (rest << 1) | (if i == 0 { 1u64 } else { 0 })
+        if quotient >> 63 != 0 { return .None }
+        quotient = quotient << 1
+        if carry != 0 || rest >= by {
+            rest = rest.wrapping_sub(by)
+            quotient = quotient | 1
+        }
+    }
+    if rest == 0 { return .Some(quotient) }
+    if quotient == std.u64.MAX { .None } else { .Some(quotient + 1) }
+}
+
+/// The product of a value of width bits with a fixed number, shifted right by k bits: x / d, where the number is
+/// near enough to 2^k / d. That is so for every x if factor * d lies between 2^k and 2^k + 2^(k - width).
+priv fn divided(v: Values, product: u32, k: u64) -> Option<Quotient> {
+    let t = v.term(product)
+    if !(t.kind == (TermKind.Binary { op: .Multiply })) { return .None }
+    let wide = v.term(t.a)
+    if wide.kind != .ZeroExtend { return .None }
+    let factor = match v.number(t.b) {
+        .Some(n) => n,
+        .None => {
+            let other = v.term(t.b)
+            if other.kind != .ZeroExtend { return .None }
+            let Some(n) = v.number(other.a) else { return .None }
+            n
+        }
+    }
+    let width = v.width(wide.a).to_u64()
+    if width == 0 || width > 64 || factor < 2 || k < width || k - width >= 64 { return .None }
+    // The product must not lose its top.
+    if t.bits.to_u64() < width + 64 - factor.leading_zeros() { return .None }
+    let Some(d) = power_over(k, factor) else { return .None }
+    let low = if k >= 64 { 0u64 } else { 1u64 << k }
+    let over = factor.wrapping_mul(d).wrapping_sub(low)
+    if d < 2 || over > (1u64 << (k - width)) { return .None }
+    .Some(Quotient { x: wide.a, d, m: 1 })
+}
+
+/// The node as a multiple of a quotient, if it is one.
+priv fn quotient_of(v: Values, node: u32, depth: u64) -> Option<Quotient> {
+    if depth > QUOTIENT_DEPTH || node == NONE { return .None }
+    let t = v.term(node)
+    match t.kind {
+        .Extract { from } => {
+            if from != 0 { return divided(v, t.a, from.to_u64()) }
+            kept(quotient_of(v, t.a, depth + 1)?, v, t.bits)
+        }
+        .ZeroExtend => quotient_of(v, t.a, depth + 1)
+        .Binary { op } => quotient_step(v, t, op, depth)
+        _ => .None
+    }
+}
+
+/// The quotient, if all its values fit in bits bits.
+priv fn kept(q: Quotient, v: Values, bits: u16) -> Option<Quotient> {
+    let most = mask(v.width(q.x)) / q.d
+    if most != 0 && q.m > mask(bits) / most { return .None }
+    .Some(q)
+}
+
+priv fn quotient_step(v: Values, t: Term, op: core.Binary, depth: u64) -> Option<Quotient> {
+    let n = v.number(t.b)
+    match op {
+        .ShiftRight => {
+            let k = n?
+            if k >= 64 { return .None }
+            // A shift of the product, of its upper half, or of a quotient.
+            let inner = v.term(t.a)
+            if inner.kind is .Extract { from } && from != 0 {
+                if divided(v, inner.a, from.to_u64() + k) is .Some(q) { return .Some(q) }
+            }
+            if divided(v, t.a, k) is .Some(q) { return .Some(q) }
+            let q = quotient_of(v, t.a, depth + 1)?
+            if q.m != 1 || q.d > (std.u64.MAX >> k) { return .None }
+            .Some(Quotient { x: q.x, d: q.d << k, m: 1 })
+        }
+        // Clearing the low bits of a quotient divides it and multiplies it again.
+        .And => {
+            let low = mask(t.bits) - (n? & mask(t.bits))
+            if (low & low.wrapping_add(1)) != 0 || low >= 0x1_0000 { return .None }
+            let q = quotient_of(v, t.a, depth + 1)?
+            if q.m != 1 || q.d > std.u64.MAX / (low + 1) { return .None }
+            .Some(Quotient { x: q.x, d: q.d * (low + 1), m: low + 1 })
+        }
+        .ShiftLeft => {
+            let k = n?
+            let q = quotient_of(v, t.a, depth + 1)?
+            if k >= 32 || q.m > (std.u64.MAX >> k) { return .None }
+            kept(Quotient { x: q.x, d: q.d, m: q.m << k }, v, t.bits)
+        }
+        .Multiply => {
+            let k = n?
+            let q = quotient_of(v, t.a, depth + 1)?
+            if k == 0 || q.m > std.u64.MAX / k { return .None }
+            kept(Quotient { x: q.x, d: q.d, m: q.m * k }, v, t.bits)
+        }
+        .Add => {
+            let a = quotient_of(v, t.a, depth + 1)?
+            let b = quotient_of(v, t.b, depth + 1)?
+            if a.x != b.x || a.d != b.d || a.m > std.u64.MAX - b.m { return .None }
+            kept(Quotient { x: a.x, d: a.d, m: a.m + b.m }, v, t.bits)
+        }
+        _ => .None
+    }
+}
+
+/// If the node is what is left of dividing a value by a fixed number, that number.
+priv fn remainder_below(v: Values, t: Term) -> Option<u64> {
+    if !(t.kind == (TermKind.Binary { op: .Subtract })) { return .None }
+    let q = quotient_of(v, t.b, 0)?
+    // The value itself, or its low bits.
+    let same = t.a == q.x || (v.term(t.a).kind is .Extract { from } && from == 0 && v.term(t.a).a == q.x)
+    if same && q.m == q.d { .Some(q.d) } else { .None }
+}
