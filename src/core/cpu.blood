@@ -1,0 +1,60 @@
+namespace core
+
+/// What a processor's package supplies. Everything else asks for this and does not know which processor it is.
+pub service Cpu {
+    /// The instruction at this address. Never reads outside the image, whatever the bytes are.
+    fn decode(im: Image, at: Addr) -> Result<Insn, DecodeError>
+    /// Add what the instruction does to the end of a block, in stage Machine, with insn.at as the source of every
+    /// operation. It adds no operation that ends a block and makes no new block: where the processor goes next is the
+    /// answer. If the answer is Unsupported, nothing was added.
+    fn lift(im: Image, insn: Insn, mut f: Func, block: BlockId) -> Lifted
+    /// The instruction as assembly text, without its address and bytes. Addresses in it carry an Entity.Place, so that
+    /// whoever shows it can put a name there.
+    fn text(insn: Insn) -> Vec<Token>
+}
+
+@derive(Eq, Show)
+pub enum Lifted {
+    /// On to the next instruction.
+    Next
+    Jump { to: Addr }
+    /// To to if the value of one bit is 1, else on to the next instruction.
+    Branch { when: OpId, to: Addr }
+    /// Func.calls[index] was added and is the last operation. Then on to the next instruction, if it returns.
+    Call { index: u32 }
+    JumpTo { address: OpId }
+    Return
+    Stop
+    /// Has no meaning here yet. why names the instruction: "vpgatherdd".
+    Unsupported { why: str }
+}
+
+/// What is known about the functions of a program from outside the one being worked on. Sorted by address, one entry
+/// for each address.
+@derive(Eq, Show, bind.Pack)
+pub struct Known { functions: Vec<KnownFunction> }
+
+@derive(Eq, Show, bind.Pack)
+pub struct KnownFunction {
+    at: Addr
+    /// Empty if it has none.
+    name: str
+    signature: Option<Signature>
+}
+
+pub fn Known.none() -> Known { Known { functions: [] } }
+
+pub fn Known.find(k: Known, at: Addr) -> Option<view KnownFunction> {
+    let lo: u64 = 0
+    let hi = k.functions.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if k.functions[mid].at < at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < k.functions.len() && k.functions[lo].at == at { .Some(k.functions[lo]) } else { .None }
+}
+
+/// This function cannot be decompiled, for a reason the user can read: "not supported yet: vpgatherdd at 0x401190".
+/// Refusing is always allowed and guessing never is.
+@derive(Eq, Show)
+pub struct Refused { reason: str }

@@ -1,0 +1,108 @@
+namespace core
+
+/// Part of the register file: bits bits from byte offset offset on. Registers that share bytes overlap: on
+/// x86-64 al is the first byte of rax and ah the second. A flag is one byte whose value is 0 or 1, and has bits 1.
+/// Every other place is a whole number of bytes.
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+pub struct Loc { offset: u32, bits: u16 }
+
+pub fn Loc.bytes(l: Loc) -> u32 { (l.bits.to_u32() + 7) / 8 }
+
+pub fn Loc.overlaps(a: Loc, b: Loc) -> bool {
+    a.offset < b.offset + b.bytes() && b.offset < a.offset + a.bytes()
+}
+
+pub fn Loc.covers(a: Loc, b: Loc) -> bool {
+    a.offset <= b.offset && b.offset + b.bytes() <= a.offset + a.bytes()
+}
+
+pub struct Register { name: str, loc: Loc }
+
+/// A processor, as data. Passes ask this and never the name.
+pub struct Arch {
+    name: str
+    pointer_bits: u16
+    /// Byte order of data in memory. Instructions can have another one.
+    big_endian: bool
+    /// The size of the register file in bytes.
+    register_bytes: u32
+    /// All names, widest first among those that start at the same offset.
+    registers: Vec<Register>
+    stack: Loc
+    /// The register that receives the return address on processors where a call does not push it.
+    link: Option<Loc>
+    /// Bytes that a call pushes: 8 on x86-64, 0 on ARM64.
+    call_pushes: u32
+    /// The longest instruction, and what the start of one is a multiple of.
+    longest: u32
+    code_align: u32
+}
+
+/// A calling convention, as data.
+pub struct Abi {
+    name: str
+    /// Where whole numbers and pointers go, in order.
+    integer_args: Vec<Loc>
+    /// Where floating-point numbers go, in order.
+    float_args: Vec<Loc>
+    /// True if argument n takes both the n-th integer and the n-th float place (Windows).
+    args_share_places: bool
+    /// Where the first argument on the stack lies, in bytes above the stack pointer at the callee's first
+    /// instruction, and how far apart they are.
+    stack_args_at: u32
+    stack_arg_step: u32
+    /// Where whole numbers and pointers are returned: the low part first.
+    integer_results: Vec<Loc>
+    float_results: Vec<Loc>
+    /// What a call leaves as it was. Everything else may hold anything afterwards.
+    preserved: Vec<Loc>
+    /// Holds the number of vector registers in use when a variadic function is called (al on x86-64 Linux).
+    variadic_count: Option<Loc>
+    /// Bytes below the stack pointer that signals leave alone.
+    red_zone: u32
+}
+
+/// One argument or result: where it is, and how many of its low bits mean something.
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub struct Carrier { place: Place, bits: u16 }
+
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum Place {
+    Register { loc: Loc }
+    /// Bytes above the stack pointer at the callee's first instruction.
+    Stack { offset: u32 }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+pub enum Origin {
+    /// Worked out from code. Can be wrong.
+    Inferred
+    /// From a list of known functions.
+    Library
+    /// From the file's debug information.
+    Debug
+    /// The user said so.
+    User
+}
+
+/// What a function takes and gives back. params is in the order of the C parameters.
+@derive(Eq, Show, bind.Pack)
+pub struct Signature {
+    params: Vec<Carrier>
+    result: Option<Carrier>
+    /// Takes more arguments than params lists, as printf does.
+    variadic: bool
+    /// Never returns to its caller.
+    stops: bool
+    origin: Origin
+}
+
+pub fn Arch.register_name(a: Arch, l: Loc) -> Option<str> {
+    for r in a.registers { if r.loc == l { return .Some(r.name.clone()) } }
+    .None
+}
+
+pub fn Arch.register(a: Arch, name: view str) -> Option<Loc> {
+    for r in a.registers { if r.name == name { return .Some(r.loc) } }
+    .None
+}

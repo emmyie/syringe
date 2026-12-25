@@ -1,0 +1,272 @@
+/// The intermediate form. One form serves from the first lifted instruction to the last pass before C.
+///
+/// A function is a graph of blocks. A block is a list of operations and ends in one that says where to go. An
+/// operation makes at most one value, which is known by the operation's id and never changes: temporaries are in
+/// SSA form from the start. Registers are different: lifted code reads and writes them with Get and Put, and the ssa
+/// package replaces those by values. Verification (core.verify) knows both stages.
+///
+/// Numbers are bit patterns without a sign: the operation decides how to read them. All arithmetic wraps. What an
+/// operation does in every case is written here, and the interpreter (core.Machine) is the same rules in code.
+/// If the two disagree, one of them has a fault; no pass may rely on what is not written here.
+namespace core
+
+@derive(Copy, Eq, Ord, Hash, Show, std.arena.Ordinal)
+pub struct OpId { raw: u32 }
+@derive(Copy, Eq, Ord, Hash, Show, std.arena.Ordinal)
+pub struct BlockId { raw: u32 }
+/// A set of instruction addresses. See Func.sources.
+@derive(Copy, Eq, Ord, Hash, Show, std.arena.Ordinal)
+pub struct SourceId { raw: u32 }
+
+pub enum Stage {
+    /// As lifted: registers are read and written with Get and Put, calls list no arguments.
+    Machine
+    /// No Get and no Put. Every value an operation uses is computed before it on every path. Calls list their
+    /// arguments, and what they change is read with After.
+    Ssa
+}
+
+pub struct Func {
+    entry: Addr
+    stage: Stage
+    /// Indexed by id: f.ops[id.index()]. Removed operations stay, as Dead.
+    ops: Vec<Op>
+    /// The first block is where the function starts. Nothing jumps to it: the maker adds an empty block if needed.
+    blocks: Vec<Block>
+    /// The addresses of the instructions that an operation came from, sorted. Set 0 is empty. A pass that makes one
+    /// operation out of several gives it the union.
+    sources: Vec<Vec<Addr>>
+    calls: Vec<Call>
+    switches: Vec<Vec<u64>>
+    intrinsics: Vec<Intrinsic>
+    /// Constants wider than 64 bits: 64-bit words, the low one first.
+    wide: Vec<Vec<u64>>
+    /// Known after the ssa package has been over it.
+    signature: Option<Signature>
+    slots: Vec<Slot>
+    /// The machine code this is, in address order. A function need not be in one piece.
+    ranges: Vec<Range>
+    /// Doubts that the user has to see: an answer with one of these is marked.
+    warnings: Vec<Warning>
+}
+
+@derive(Eq, Show, bind.Pack)
+pub struct Warning { at: Addr, text: str }
+
+pub struct Block {
+    ops: Vec<OpId>
+    /// Who can come here. A block that comes here twice (both ways of a branch) is listed twice.
+    preds: Vec<BlockId>
+    /// Where the last operation can go. Its order is explained at Kind.
+    succs: Vec<BlockId>
+    /// Where a call in this block goes on if it throws. Not one of succs. Until handlers are understood, a function
+    /// with one of these carries a warning.
+    handler: Option<BlockId>
+    start: Option<Addr>
+}
+
+pub struct Op {
+    kind: Kind
+    /// The width of the value it makes, 1 to 512, or 0 if it makes none.
+    bits: u16
+    args: Vec<OpId>
+    block: BlockId
+    source: SourceId
+}
+
+/// What an operation does. Operands are in Op.args, in the order given here; "same width" is about them and the
+/// result. A Kind says everything that is not an operand.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// Removed. It is in no block and nothing uses it.
+    Dead
+    /// Some value, but nobody can say which: the processor's manual leaves it open. Two uses of the same operation see
+    /// the same value. Never the word for "not analysed".
+    Undefined
+    /// At most 64 bits. The bits above the width are 0.
+    Const { value: u64 }
+    /// More than 64 bits: Func.wide[index].
+    Wide { index: u32 }
+    /// An address inside the program or of an import's slot. It moves with the program, so it is not a Const.
+    Global { at: Addr }
+    /// The stack pointer at the function's first instruction, plus offset.
+    Frame { offset: i64 }
+    /// Argument number index of Func.signature. Only in the first block, only in stage Ssa.
+    Param { index: u32 }
+    /// What a register held at the function's first instruction, if it is no argument. Only in the first block, only
+    /// in stage Ssa. If one is left at the end that is not a preserved register being saved, something is not understood.
+    Entry { loc: Loc }
+    /// The register's value now. Only in stage Machine.
+    Get { loc: Loc }
+    /// (value) The register holds it from now on. Other bytes of the file stay. Makes no value. Only in stage Machine.
+    Put { loc: Loc }
+    /// (a), same width.
+    Unary { op: Unary }
+    /// (a, b), same width.
+    Binary { op: Binary }
+    /// (a, b) of the same width; makes 1 bit.
+    Compare { op: Compare }
+    /// (a), makes a wider value: zeros above, or copies of the top bit.
+    ZeroExtend
+    SignExtend
+    /// (a) The bits from bit from on, as many as the result is wide, all inside a. from 0 is truncation.
+    Extract { from: u16 }
+    /// (high, low) The width is the sum of both.
+    Concat
+    /// (condition of 1 bit, a, b): a if the condition is 1, else b. Same width. Both are always computed.
+    Select
+    /// (address) Reads bits / 8 bytes, in the byte order of the space. Faults where nothing is.
+    Load { space: u16 }
+    /// (address, value) Makes no value.
+    Store { space: u16 }
+    /// One operand for each of Block.preds, in that order. All phis stand at the start of their block and take
+    /// their values at the same moment.
+    Phi
+    /// Func.calls[index]. Operands: the target if Call.to is Value, then the arguments in the order of the signature,
+    /// then those beyond it if it is variadic. Makes no value.
+    /// In stage Machine it lists no arguments: they are in registers and memory. The stack pointer is afterwards what
+    /// it was before: pushing the return address and taking it off again are both part of the call.
+    Call { index: u32 }
+    /// (call) What a register holds right after that call. Only in stage Ssa; stands directly after its call.
+    After { loc: Loc }
+    /// Func.intrinsics[index]. Something with declared effects that has no operation here.
+    Intrinsic { index: u32 }
+
+    // The rest end a block.
+
+    /// To succs[0].
+    Jump
+    /// (condition of 1 bit) To succs[0] if it is 1, else to succs[1].
+    Branch
+    /// (value) To succs[n] if the value equals Func.switches[index][n], which are all different, else to the last of
+    /// succs, which is one longer.
+    Switch { index: u32 }
+    /// (address) To an address that is computed and whose possible values are not known. No succs. A function with one is
+    /// not understood.
+    JumpTo
+    /// (values) Back to the caller. In stage Ssa the operand is the result, if the signature has one. In stage Machine there
+    /// is none.
+    Return
+    /// Does not go on: after a call that never returns, or an instruction that stops the program (ud2, hlt).
+    Stop
+}
+
+@derive(Copy, Eq, Show)
+pub enum Unary {
+    Not
+    Negate
+    /// How many bits are 1.
+    CountOnes
+    /// How many zeros above the highest 1, and below the lowest; the width if there is no 1.
+    LeadingZeros
+    TrailingZeros
+    /// The bytes in the opposite order. The width is a multiple of 16.
+    ReverseBytes
+}
+
+@derive(Copy, Eq, Show)
+pub enum Binary {
+    Add
+    Subtract
+    /// The low half of the product.
+    Multiply
+    /// Towards zero. Division by 0 faults, and so does the smallest signed number divided by -1, for the remainder too.
+    DivideUnsigned
+    DivideSigned
+    RemainderUnsigned
+    /// Has the sign of the first operand.
+    RemainderSigned
+    And
+    Or
+    Xor
+    /// Shifts read b as an unsigned number. From the width on, everything is shifted out: 0, or copies of the top bit.
+    /// Processors that look at some bits of the amount only have that written out by the lifter.
+    ShiftLeft
+    ShiftRight
+    ShiftRightSigned
+    /// By b modulo the width.
+    RotateLeft
+    RotateRight
+}
+
+@derive(Copy, Eq, Show)
+pub enum Compare {
+    Equal
+    NotEqual
+    LessUnsigned
+    LessEqualUnsigned
+    LessSigned
+    LessEqualSigned
+    /// Whether the exact result does not fit the width. (A subtraction does not fit unsigned if a is less than b.)
+    AddOverflowsUnsigned
+    AddOverflowsSigned
+    SubtractOverflowsSigned
+    MultiplyOverflowsUnsigned
+    MultiplyOverflowsSigned
+}
+
+/// Where a call goes and what is known about it.
+pub struct Call {
+    to: Callee
+    /// Who says what it takes. Nothing in stage Machine, and never nothing in stage Ssa.
+    signature: Option<Signature>
+    /// Registers that are the same afterwards. Everything else is not.
+    preserved: Vec<Loc>
+    /// How many of the operands are beyond the signature, for a variadic function.
+    extra: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum Callee {
+    Function { at: Addr }
+    /// Image.imports[index].
+    Import { index: u32 }
+    /// The first operand.
+    Value
+}
+
+/// What a named operation may touch. If a pass does not know the name, this is all it may assume.
+pub struct Intrinsic {
+    name: str
+    reads_memory: bool
+    writes_memory: bool
+    /// Can end the program or go somewhere else (a trap, a system call).
+    may_not_return: bool
+    /// Registers it reads and writes, in stage Machine. In stage Ssa they are operands, and After gives the results.
+    reads: Vec<Loc>
+    writes: Vec<Loc>
+}
+
+/// A piece of the function's own stack memory that stays memory, because its address is used. offset counts like
+/// Frame. Slots do not overlap. Whoever finds that two might be reached through one pointer makes them one slot.
+@derive(Copy, Eq, Show)
+pub struct Slot { offset: i64, size: u64 }
+
+pub const NO_SOURCE: SourceId = SourceId { raw: 0 }
+
+pub fn Func.new(entry: Addr) -> Func {
+    Func {
+        entry, stage: .Machine, ops: [], blocks: [], sources: [[]],
+        calls: [], switches: [], intrinsics: [], wide: [], signature: .None, slots: [], ranges: [], warnings: [],
+    }
+}
+
+pub fn Func.add_block(mut f: Func, start: Option<Addr>) -> BlockId {
+    f.blocks.push(Block { ops: [], preds: [], succs: [], handler: .None, start })
+    BlockId.of(f.blocks.len() - 1)
+}
+
+/// Make an operation at the end of a block. Its place among the others is the caller's to change.
+pub fn Func.push(mut f: Func, block: BlockId, kind: Kind, bits: u16, move args: Vec<OpId>, source: SourceId) -> OpId {
+    let id = OpId.of(f.ops.len())
+    f.ops.push(Op { kind, bits, args: move args, block, source })
+    f.blocks[block.index()].ops.push(id)
+    id
+}
+
+/// Add an edge: to becomes the last of from's succs, and from the last of to's preds. If to has phis, they need an
+/// operand for it.
+pub fn Func.link(mut f: Func, from: BlockId, to: BlockId) {
+    f.blocks[from.index()].succs.push(to)
+    f.blocks[to.index()].preds.push(from)
+}

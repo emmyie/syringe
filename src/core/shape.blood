@@ -1,0 +1,75 @@
+namespace core
+
+/// The control flow of a function, as input for whoever finds the ifs and loops in it. Block n of the graph is
+/// block n of the Func it was made from.
+pub struct Graph { blocks: Vec<GraphBlock> }
+
+pub struct GraphBlock {
+    succs: Vec<BlockId>
+    ending: Ending
+    /// Nothing happens in this block apart from computing its condition: no statement would be printed for it. Only such
+    /// a block may become the second part of && or ||, or the test at the top of a while loop.
+    silent: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Ending {
+    Jump
+    /// succs[0] if the block's condition holds, else succs[1].
+    Branch
+    /// One of succs, the last one if no value fits. As Kind.Switch.
+    Switch
+    Return
+    Stop
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.arena.Ordinal)
+pub struct NodeId { raw: u32 }
+
+/// The same control flow as C statements: a tree whose nodes are in a list. Every block of the graph that can be reached
+/// is printed exactly once.
+pub struct Shape {
+    nodes: Vec<Node>
+    root: NodeId
+    /// Blocks that some Goto names: they need a label.
+    labels: Vec<BlockId>
+}
+
+pub enum Node {
+    /// What the block does, without its ending.
+    Block { block: BlockId }
+    Sequence { items: Vec<NodeId> }
+    If { when: Test, then: NodeId, otherwise: Option<NodeId> }
+    /// while (when) body
+    While { when: Test, body: NodeId }
+    /// do body while (when)
+    DoWhile { when: Test, body: NodeId }
+    /// for (;;) body
+    Forever { body: NodeId }
+    /// switch over the value of block. The cases stand in this order in the text. One that does not end in a jump away falls
+    /// into the next one.
+    Switch { block: BlockId, cases: Vec<Case> }
+    /// Out of the innermost loop or switch.
+    Break
+    /// To the test of the innermost loop.
+    Continue
+    /// To the start of the block, wherever it stands.
+    Goto { to: BlockId }
+    /// The Return or Stop at the end of the block. For a Stop after a call that never returns nothing needs to be printed.
+    End { block: BlockId }
+}
+
+pub struct Case {
+    /// Positions in the block's succs. The last position there is the default.
+    arms: Vec<u32>
+    body: NodeId
+}
+
+/// A condition. Blocks after the first one in reading order are silent.
+pub enum Test {
+    /// The condition of the block's Branch, or its opposite.
+    Of { block: BlockId, negated: bool }
+    And { a: Box<Test>, b: Box<Test> }
+    Or { a: Box<Test>, b: Box<Test> }
+    Always
+}
