@@ -1,0 +1,322 @@
+namespace x86
+
+// The vector operations against their definitions, written here lane by lane over plain numbers.
+
+/// Two values whose lanes of every width meet the ends of their ranges: equal ones, zero, the largest and smallest
+/// signed numbers, all ones, and some without any pattern.
+const LEFT_LOW: u64 = 0x80007fff00ff0180
+const LEFT_HIGH: u64 = 0xffffffff7fffffff
+const RIGHT_LOW: u64 = 0x80007ffe0100ff7f
+const RIGHT_HIGH: u64 = 0x00000001ffffffff
+
+fn samples() -> Vec<(u64, u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64, u64)> = []
+    out.push((LEFT_LOW, LEFT_HIGH, RIGHT_LOW, RIGHT_HIGH))
+    out.push((RIGHT_LOW, RIGHT_HIGH, LEFT_LOW, LEFT_HIGH))
+    out.push((0x8000800080008000u64, 0x7f7f7f7f80808080u64, 0x8000800080008000u64, 0x80808080ffffffffu64))
+    out.push((0x0123456789abcdefu64, 0xfedcba9876543210u64, 0x1111111111111111u64, 0x8000000000000000u64))
+    out.push((0u64, u64.MAX, u64.MAX, 0x7fffffffffffffffu64))
+    out
+}
+
+/// Lane i of w bits.
+fn lane_of(low: u64, high: u64, i: u64, w: u64) -> u64 {
+    let at = i * w
+    let word = if at < 64 { low } else { high }
+    (word >> (at % 64)) & core_mask(w.to_u32().to_u16())
+}
+
+/// Lanes of w bits, the first lowest, as the two halves of a register.
+fn packed(lanes: [u64], w: u64) -> (u64, u64) {
+    let low: u64 = 0
+    let high: u64 = 0
+    for i in 0..lanes.len() {
+        let v = lanes[i] & core_mask(w.to_u32().to_u16())
+        if i * w < 64 { low = low | (v << (i * w)) } else { high = high | (v << (i * w - 64)) }
+    }
+    (low, high)
+}
+
+@overflow(wrap)
+fn as_signed(v: u64, w: u64) -> i64 {
+    let top = 1u64 << (w - 1)
+    if w < 64 && v >= top { v.to_i64() - (top + top).to_i64() } else { v.to_i64() }
+}
+
+fn clamp(v: i64, low: i64, high: i64) -> i64 { if v < low { low } else if v > high { high } else { v } }
+
+@overflow(wrap)
+fn bits_of(v: i64) -> u64 { v.to_u64() }
+
+/// The result of one pair of lanes, by the name of the operation.
+@overflow(wrap)
+fn reference(name: view str, x: u64, y: u64, w: u64) -> u64 {
+    let all = core_mask(w.to_u32().to_u16())
+    let top = 1i64 << std.num.min(w - 1, 62u64).to_i64()
+    let sx = as_signed(x, w)
+    let sy = as_signed(y, w)
+    if name == "add" { (x + y) & all }
+    else if name == "sub" { (x - y) & all }
+    else if name == "eq" { if x == y { all } else { 0 } }
+    else if name == "gt" { if sx > sy { all } else { 0 } }
+    else if name == "minu" { if x < y { x } else { y } }
+    else if name == "maxu" { if x > y { x } else { y } }
+    else if name == "mins" { if sx < sy { x } else { y } }
+    else if name == "maxs" { if sx > sy { x } else { y } }
+    else if name == "mullo" { (x * y) & all }
+    else if name == "mulhs" { (bits_of(sx * sy) >> w) & all }
+    else if name == "mulhu" { ((x * y) >> w) & all }
+    else if name == "addus" { if x + y > all { all } else { x + y } }
+    else if name == "adds" { bits_of(clamp(sx + sy, -top, top - 1)) & all }
+    else if name == "subus" { if x < y { 0 } else { x - y } }
+    else if name == "subs" { bits_of(clamp(sx - sy, -top, top - 1)) & all }
+    else if name == "avg" { (x + y + 1) / 2 }
+    else { bits_of(if sy < 0 { -sy } else { sy }) & all }
+}
+
+/// Run an instruction on xmm0 and xmm1 over all samples and give xmm0 to the check.
+fn on_samples(hex: view str, check: ((u64, u64, u64, u64), (u64, u64)) -> ()) needs { Zx, std.test.Asserts } {
+    let l = lifting(hex)
+    for sample in samples() {
+        let s = Sim.new()
+        s.set_wide("xmm0", sample.0, sample.1)
+        s.set_wide("xmm1", sample.2, sample.3)
+        assert s.carry_out(l) == "next"
+        check(sample, s.wide("xmm0"))
+    }
+}
+
+test "arithmetic lane by lane" {
+    provide { std.Unsafe, Zx } {
+        let cases: Vec<(str, str, u64)> = []
+        for c in [("66 0f fc c1", "add", 8u64), ("66 0f fd c1", "add", 16u64), ("66 0f fe c1", "add", 32u64),
+            ("66 0f d4 c1", "add", 64u64), ("66 0f f8 c1", "sub", 8u64), ("66 0f f9 c1", "sub", 16u64),
+            ("66 0f fa c1", "sub", 32u64), ("66 0f fb c1", "sub", 64u64), ("66 0f 74 c1", "eq", 8u64),
+            ("66 0f 76 c1", "eq", 32u64), ("66 0f 64 c1", "gt", 8u64), ("66 0f 65 c1", "gt", 16u64),
+            ("66 0f da c1", "minu", 8u64), ("66 0f de c1", "maxu", 8u64), ("66 0f ea c1", "mins", 16u64),
+            ("66 0f ee c1", "maxs", 16u64), ("66 0f 38 39 c1", "mins", 32u64), ("66 0f 38 3f c1", "maxu", 32u64),
+            ("66 0f d5 c1", "mullo", 16u64), ("66 0f 38 40 c1", "mullo", 32u64), ("66 0f e5 c1", "mulhs", 16u64),
+            ("66 0f e4 c1", "mulhu", 16u64), ("66 0f dc c1", "addus", 8u64), ("66 0f dd c1", "addus", 16u64),
+            ("66 0f ec c1", "adds", 8u64), ("66 0f ed c1", "adds", 16u64), ("66 0f d8 c1", "subus", 8u64),
+            ("66 0f d9 c1", "subus", 16u64), ("66 0f e8 c1", "subs", 8u64), ("66 0f e9 c1", "subs", 16u64),
+            ("66 0f e0 c1", "avg", 8u64), ("66 0f e3 c1", "avg", 16u64), ("66 0f 38 1c c1", "abs", 8u64),
+            ("66 0f 38 1e c1", "abs", 32u64)] {
+            let l = lifting(c.0)
+            for sample in samples() {
+                let s = Sim.new()
+                s.set_wide("xmm0", sample.0, sample.1)
+                s.set_wide("xmm1", sample.2, sample.3)
+                assert s.carry_out(l) == "next"
+                let want: Vec<u64> = []
+                for i in 0..128 / c.2 {
+                    let x = lane_of(sample.0, sample.1, i, c.2)
+                    let y = lane_of(sample.2, sample.3, i, c.2)
+                    want.push(reference(c.1, x, y, c.2))
+                }
+                let expected = packed(want, c.2)
+                let got = s.wide("xmm0")
+                if got.0 != expected.0 || got.1 != expected.1 {
+                    std.test.fail_msg("${c.1} ${c.2}: ${got.0} ${got.1}, not ${expected.0} ${expected.1}")
+                }
+            }
+        }
+    }
+}
+
+fn run_pair(hex: view str, a: (u64, u64), b: (u64, u64)) -> (u64, u64) needs { Zx, std.test.Asserts } {
+    let s = Sim.new()
+    s.set_wide("xmm0", a.0, a.1)
+    s.set_wide("xmm1", b.0, b.1)
+    assert s.run(hex) == "next"
+    s.wide("xmm0")
+}
+
+fn same(got: (u64, u64), low: u64, high: u64) needs { std.test.Asserts } {
+    if got.0 != low || got.1 != high { std.test.fail_msg("${got.0} ${got.1}, not $low $high") }
+}
+
+const A: (u64, u64) = (0x1716151413121110, 0x1f1e1d1c1b1a1918)
+const B: (u64, u64) = (0x2726252423222120, 0x2f2e2d2c2b2a2928)
+
+test "unpacking and shuffling put the lanes where the manual's figures show them" {
+    provide { std.Unsafe, Zx } {
+        same(run_pair("66 0f 60 c1", A, B), 0x2313221221112010, 0x2717261625152414)     // punpcklbw
+        same(run_pair("66 0f 68 c1", A, B), 0x2b1b2a1a29192818, 0x2f1f2e1e2d1d2c1c)     // punpckhbw
+        same(run_pair("66 0f 61 c1", A, B), 0x2322131221201110, 0x2726171625241514)     // punpcklwd
+        same(run_pair("66 0f 69 c1", A, B), 0x2b2a1b1a29281918, 0x2f2e1f1e2d2c1d1c)     // punpckhwd
+        same(run_pair("66 0f 62 c1", A, B), 0x2322212013121110, 0x2726252417161514)     // punpckldq
+        same(run_pair("66 0f 6a c1", A, B), 0x2b2a29281b1a1918, 0x2f2e2d2c1f1e1d1c)     // punpckhdq
+        same(run_pair("66 0f 6c c1", A, B), A.0, B.0)                                   // punpcklqdq
+        same(run_pair("66 0f 6d c1", A, B), A.1, B.1)                                   // punpckhqdq
+        same(run_pair("66 0f 70 c1 1b", A, B), 0x2b2a29282f2e2d2c, 0x2322212027262524)  // pshufd 0x1b
+        same(run_pair("f2 0f 70 c1 1b", A, B), 0x2120232225242726, B.1)                 // pshuflw
+        same(run_pair("f3 0f 70 c1 1b", A, B), B.0, 0x29282b2a2d2c2f2e)                 // pshufhw
+        // shufps 0x4e: lanes 2 and 3 of the first, then 0 and 1 of the second.
+        same(run_pair("0f c6 c1 4e", A, B), A.1, B.0)
+        same(run_pair("66 0f c6 c1 01", A, B), A.1, B.0)                                // shufpd 1
+        // pshufb: byte i of the second picks from the first; its top bit gives 0.
+        same(run_pair("66 0f 38 00 c1", A, (0x0f80010203ff1000u64, 0u64)), 0x1f00111213001010,
+            0x1010101010101010)
+        same(run_pair("66 0f 3a 0f c1 04", A, B), 0x2b2a292827262524, 0x131211102f2e2d2c)    // palignr 4
+        same(run_pair("66 0f 3a 0f c1 14", A, B), 0x1b1a191817161514, 0x000000001f1e1d1c)    // palignr 20
+        same(run_pair("66 0f 3a 0e c1 a5", A, B), 0x1716252413122120, 0x2f2e1d1c2b2a1918)    // pblendw 0xa5
+    }
+}
+
+test "shifts of lanes and of the whole register" {
+    provide { std.Unsafe, Zx } {
+        let v = (0x8000000180000001u64, 0xffff00017fff0001u64)
+        let none = (0u64, 0u64)
+        same(run_pair("66 0f 71 f0 03", v, none), 0x0000000800000008, 0xfff80008fff80008)      // psllw 3
+        same(run_pair("66 0f 72 f0 1f", v, none), 0x8000000080000000, 0x8000000080000000)      // pslld 31
+        same(run_pair("66 0f 73 f0 40", v, none), 0, 0)                                        // psllq 64
+        same(run_pair("66 0f 71 d0 10", v, none), 0, 0)                                        // psrlw 16
+        same(run_pair("66 0f 73 d0 01", v, none), 0x40000000c0000000, 0x7fff8000bfff8000)      // psrlq 1
+        same(run_pair("66 0f 71 e0 0f", v, none), 0xffff0000ffff0000, 0xffff000000000000)      // psraw 15
+        same(run_pair("66 0f 72 e0 c8", v, none), 0xffffffffffffffff, 0xffffffff00000000)      // psrad 200
+        // By a register: the whole low 64 bits count, so a number above 2^32 is as large as it looks.
+        same(run_pair("66 0f d2 c1", v, (4u64, 99u64)), 0x0800000008000000, 0x0ffff00007fff000)   // psrld
+        same(run_pair("66 0f d2 c1", v, (0x100000000u64, 0u64)), 0, 0)
+        same(run_pair("66 0f e1 c1", v, (u64.MAX, 0u64)), 0xffff0000ffff0000, 0xffff000000000000) // psraw
+        same(run_pair("66 0f 73 f8 03", A, none), 0x1413121110000000, 0x1c1b1a1918171615)      // pslldq 3
+        same(run_pair("66 0f 73 d8 05", A, none), 0x1c1b1a1918171615, 0x00000000001f1e1d)  // psrldq 5
+        same(run_pair("66 0f 73 d8 10", A, none), 0, 0)
+    }
+}
+
+test "products and sums across lanes" {
+    provide { std.Unsafe, Zx } {
+        let a = (0x00000007ffffffffu64, 0x12345678fffffffeu64)
+        let b = (0x00000009ffffffffu64, 0x9abcdef000000003u64)
+        same(run_pair("66 0f f4 c1", a, b), 0xfffffffe00000001, 0x2fffffffa)        // pmuludq
+        same(run_pair("66 0f 38 28 c1", a, b), 1, 0xfffffffffffffffa)               // pmuldq
+        // pmaddwd: -32768 * -32768 twice wraps to 0x80000000; 2 * 3 + -1 * 5 = 1.
+        same(run_pair("66 0f f5 c1", (0x0002ffff80008000u64, 0u64), (0x0003000580008000u64, 0u64)),
+            0x0000000180000000, 0)
+        // psadbw: eight distances of 255 in one half, 1 + 2 in the other.
+        same(run_pair("66 0f f6 c1", (0x00ff00ff00ff00ffu64, 0x0000000000000503u64),
+            (0xff00ff00ff00ff00u64, 0x0000000000000602u64)), 2040, 2)
+        same(run_pair("66 0f 63 c1", (0x7fff8000007f0080u64, 0u64), (0xff80ff7f0100ffffu64, 0u64)),
+            0x000000007f807f7f, 0x0000000080807fff)                                // packsswb
+        same(run_pair("66 0f 67 c1", (0x7fff800000ff0100u64, 0u64), (0u64, 0u64)), 0x00000000ff00ffff, 0)
+        same(run_pair("66 0f 6b c1", (0x7fffffff80000000u64, 0u64), (0x0000123400008000u64, 0u64)),
+            0x000000007fff8000, 0x0000000012347fff)                                 // packssdw
+        same(run_pair("66 0f 38 2b c1", (0xffffffff00010000u64, 0u64), (0x0000000000001234u64, 0u64)),
+            0x000000000000ffff, 0x0000000000001234)                                 // packusdw
+        same(run_pair("66 0f 38 30 c1", A, B), 0x0023002200210020, 0x0027002600250024)   // pmovzxbw
+        same(run_pair("66 0f 38 32 c1", A, B), 0x20, 0x21)                               // pmovzxbq
+        same(run_pair("66 0f 38 25 c1", A, (0x80000000ffffffffu64, 0u64)), u64.MAX, 0xffffffff80000000)
+    }
+}
+
+test "moves between registers, halves and memory" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        s.set_wide("xmm0", A.0, A.1)
+        s.set_wide("xmm1", B.0, B.1)
+        s.set("rbx", 0x3000)
+        s.poke(0x3000, 64, 0x1122334455667788)
+        s.poke(0x3008, 64, 0x99aabbccddeeff00u64)
+        assert s.run("f3 0f 10 c1") == "next"           // movss xmm0, xmm1: the rest stays
+        same(s.wide("xmm0"), 0x1716151423222120, A.1)
+        assert s.run("f2 0f 10 c1") == "next"           // movsd xmm0, xmm1
+        same(s.wide("xmm0"), B.0, A.1)
+        assert s.run("f3 0f 10 03") == "next"           // movss from memory clears the rest
+        same(s.wide("xmm0"), 0x55667788, 0)
+        assert s.run("f3 0f 7e c1") == "next"           // movq xmm0, xmm1
+        same(s.wide("xmm0"), B.0, 0)
+        assert s.run("f3 0f 6f 03") == "next"           // movdqu
+        same(s.wide("xmm0"), 0x1122334455667788, 0x99aabbccddeeff00u64)
+        assert s.run("0f 12 c1") == "next"              // movhlps
+        same(s.wide("xmm0"), B.1, 0x99aabbccddeeff00u64)
+        assert s.run("0f 16 c1") == "next"              // movlhps
+        same(s.wide("xmm0"), B.1, B.0)
+        assert s.run("0f 12 03") == "next"              // movlps
+        same(s.wide("xmm0"), 0x1122334455667788, B.0)
+        assert s.run("0f 16 03") == "next"              // movhps
+        same(s.wide("xmm0"), 0x1122334455667788, 0x1122334455667788)
+        assert s.run("f2 0f 12 c1") == "next"           // movddup
+        same(s.wide("xmm0"), B.0, B.0)
+        assert s.run("0f 17 03") == "next"              // movhps [rbx]
+        assert s.peek(0x3000, 64) == B.0 && s.peek(0x3008, 64) == 0x99aabbccddeeff00u64
+        assert s.run("f2 0f 11 03") == "next"           // movsd [rbx]
+        assert s.peek(0x3000, 64) == B.0
+        assert s.run("66 0f 6e c3") == "next"           // movd xmm0, ebx
+        same(s.wide("xmm0"), 0x3000, 0)
+        assert s.run("66 48 0f 6e c3") == "next"        // movq xmm0, rbx
+        same(s.wide("xmm0"), 0x3000, 0)
+        s.set("rbx", u64.MAX)
+        assert s.run("66 0f 7e c3") == "next"           // movd ebx, xmm0 clears the upper half
+        assert s.get("rbx") == 0x3000
+    }
+}
+
+test "the legacy forms leave the upper parts of ymm and zmm alone" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        let l = sim_loc("zmm0")
+        let v = core.Bits.zero(512)
+        for i in 0..8u64 { v.words[i] = 0x100 + i }
+        s.put_bits(l, v)
+        assert s.run("66 0f ef c0") == "next"           // pxor xmm0, xmm0
+        let after = s.bits(l)
+        assert after.words[0] == 0 && after.words[1] == 0
+        for i in 2..8u64 { assert after.words[i] == 0x100 + i }
+    }
+}
+
+test "logic, masks, single lanes and ptest" {
+    provide { std.Unsafe, Zx } {
+        same(run_pair("66 0f ef c1", A, B), A.0 ^ B.0, A.1 ^ B.1)
+        same(run_pair("66 0f db c1", A, B), A.0 & B.0, A.1 & B.1)
+        same(run_pair("66 0f eb c1", A, B), A.0 | B.0, A.1 | B.1)
+        same(run_pair("66 0f df c1", A, B), (A.0 ^ u64.MAX) & B.0, (A.1 ^ u64.MAX) & B.1)
+        let s = Sim.new()
+        s.set_wide("xmm1", 0x8000000000000080u64, 0x0080000080000000u64)
+        assert s.run("66 0f d7 c1") == "next"           // pmovmskb
+        assert s.get("rax") == 0x4881
+        assert s.run("0f 50 c1") == "next"              // movmskps
+        assert s.get("rax") == 0x6
+        assert s.run("66 0f 50 c1") == "next"           // movmskpd
+        assert s.get("rax") == 0x1
+        s.set_wide("xmm1", A.0, A.1)
+        s.set("rax", u64.MAX)
+        assert s.run("66 0f 3a 14 c8 11") == "next"     // pextrb eax, xmm1, 17: lane 1
+        assert s.get("rax") == 0x11
+        assert s.run("66 0f c5 c1 09") == "next"        // pextrw eax, xmm1, 9: lane 1
+        assert s.get("rax") == 0x1312
+        assert s.run("66 0f 3a 16 c8 02") == "next"     // pextrd
+        assert s.get("rax") == 0x1b1a1918
+        assert s.run("66 48 0f 3a 16 c8 01") == "next"  // pextrq
+        assert s.get("rax") == A.1
+        s.set("rbx", 0x3000)
+        assert s.run("66 0f 3a 15 0b 03") == "next"     // pextrw [rbx]
+        assert s.peek(0x3000, 16) == 0x1716
+        s.set_wide("xmm0", A.0, A.1)
+        s.set("rax", 0xeeeeeeeeeeeeeeeeu64)
+        assert s.run("66 0f 3a 20 c0 05") == "next"     // pinsrb 5
+        same(s.wide("xmm0"), 0x1716ee1413121110, A.1)
+        assert s.run("66 0f c4 c0 07") == "next"        // pinsrw 7
+        same(s.wide("xmm0"), 0x1716ee1413121110, 0xeeee1d1c1b1a1918u64)
+        assert s.run("66 48 0f 3a 22 c0 01") == "next"  // pinsrq 1
+        same(s.wide("xmm0"), 0x1716ee1413121110, 0xeeeeeeeeeeeeeeeeu64)
+        s.set_wide("xmm0", 0x0f, 0)
+        s.set_wide("xmm1", 0xf0, 0)
+        s.set_flags("cpazso")
+        assert s.run("66 0f 38 17 c1") == "next"        // ptest: nothing in common, and bits missing
+        assert s.flags() == "---z--"
+        s.set_wide("xmm1", 0x05, 0)
+        assert s.run("66 0f 38 17 c1") == "next"
+        assert s.flags() == "c-----"
+    }
+}
+
+test "a misaligned address is not refused, since no operation can state the fault" {
+    provide { std.Unsafe, Zx } {
+        let s = Sim.new()
+        s.set("rbx", 0x3001)
+        s.set_wide("xmm0", A.0, A.1)
+        assert s.run("0f 29 03") == "next"              // movaps [rbx], xmm0
+        assert s.peek(0x3001, 64) == A.0 && s.peek(0x3009, 64) == A.1
+    }
+}
