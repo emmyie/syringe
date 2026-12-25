@@ -1,0 +1,77 @@
+namespace core
+
+const DATA: u64 = 0x3000
+
+/// One segment of 64 bytes with the numbers 1 to 64 in it.
+fn program(write: bool, settled: bool, move relocations: Vec<Relocation>) -> Image {
+    Image {
+        arch: x86_64(), abi: sysv_x86_64(), moved_by: 0, movable: true, entry: .None,
+        segments: [Segment {
+            start: Addr.at(DATA), size: 72, bytes: [(i + 1).to_u8() for i in 0..64u64],
+            access: Access { read: true, write }, settled,
+        }],
+        sections: [], symbols: [], imports: [], relocations: move relocations, listed_starts: [], notes: [],
+    }
+}
+
+fn filled(at: u64, bytes: u64, move value: RelocationValue) -> Relocation {
+    Relocation { at: Addr.at(DATA + at), bytes, value }
+}
+
+test "a constant is what no instruction and no loader changes" {
+    let plain = program(false, false, [])
+    assert plain.constant(Addr.at(DATA), 1) == .Some(1)
+    assert plain.constant(Addr.at(DATA + 4), 4) == .Some(0x0807_0605)
+    assert plain.constant(Addr.at(DATA + 56), 8) == .Some(0x403f_3e3d_3c3b_3a39)
+    // The zeros behind the bytes of the file belong to it, what lies behind the segment does not.
+    assert plain.constant(Addr.at(DATA + 62), 4) == .Some(0x403f)
+    assert plain.constant(Addr.at(DATA + 71), 1) == .Some(0)
+    assert plain.constant(Addr.at(DATA + 71), 2) == .None
+    assert plain.constant(Addr.at(DATA - 1), 1) == .None
+    assert program(true, false, []).constant(Addr.at(DATA), 1) == .None
+    assert program(true, true, []).constant(Addr.at(DATA), 1) == .Some(1)
+}
+
+test "what the loader fills in is no constant, to the byte" {
+    let im = program(true, true, [
+        filled(8, 8, .Import { import: 0, addend: 0 }),
+        filled(16, 8, .Inside { to: Addr.at(0x1234) }),
+        filled(40, 20, .Other { kind: 5 }),
+    ])
+    // Every place and every size: only a byte in common counts.
+    for at in 0..72u64 {
+        for bytes in 1..9u64 {
+            let touched = false
+            for i in at..at + bytes { if (i >= 8 && i < 24) || (i >= 40 && i < 60) { touched = true } }
+            let there = at + bytes <= 72
+            assert (im.constant(Addr.at(DATA + at), bytes) is .Some(_)) == (there && !touched)
+        }
+    }
+}
+
+test "an address inside the program comes as an address" {
+    let list: Vec<Relocation> = [
+        filled(8, 8, .Import { import: 0, addend: 0 }),
+        filled(16, 8, .Inside { to: Addr.at(0x1234) }),
+        filled(24, 4, .Inside { to: Addr.at(0x1238) }),
+    ]
+    let im = program(true, true, move list)
+    assert im.pointer(Addr.at(DATA + 16)) == .Some(Addr.at(0x1234))
+    for at in [0u64, 8, 12, 15, 17, 24, 32, 71] { assert im.pointer(Addr.at(DATA + at)) == .None }
+    // The program can change it: it is no longer known.
+    let open = program(true, false, [filled(16, 8, .Inside { to: Addr.at(0x1234) })])
+    assert open.pointer(Addr.at(DATA + 16)) == .None
+}
+
+test "a segment that ends with the address space" {
+    let im = program(false, false, [])
+    im.segments[0].start = Addr.at(u64.MAX - 71)
+    assert im.constant(Addr.at(u64.MAX), 1) == .Some(0)
+    assert im.constant(Addr.at(u64.MAX - 7), 8) == .Some(0)
+    assert im.constant(Addr.at(u64.MAX - 6), 8) == .None
+    im.relocations = [filled(0, 1, .Other { kind: 0 })]
+    im.relocations[0].at = Addr.at(u64.MAX)
+    assert im.constant(Addr.at(u64.MAX - 7), 8) == .None
+    // One place further down only the last byte of the file is read, a 64, and the zeros behind it.
+    assert im.constant(Addr.at(u64.MAX - 8), 8) == .Some(64)
+}
