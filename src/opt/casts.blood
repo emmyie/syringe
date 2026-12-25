@@ -39,14 +39,20 @@ priv fn extract_rule(mut f: core.Func, mut s: State, id: core.OpId, from: u16) -
             let lw = width(f, low)
             if from + w <= lw { return extract_of(mut f, mut s, id, low, from) }
             if from >= lw { return extract_of(mut f, mut s, id, high, from - lw) }
-            if from == 0 {
-                let part = s.low(mut f, id, high, w - lw)
-                return s.become(mut f, id, .Concat, w, [part, low])
+            // Across the boundary: the two ends, if the low one is a part that stands by itself.
+            if from == 0 || has_boundary(f, low, from) {
+                let part = s.low(mut f, id, high, from + w - lw)
+                let rest = if from == 0 {
+                    low
+                } else {
+                    s.make(mut f, id, .Extract { from }, lw - from, [low])
+                }
+                return s.become(mut f, id, .Concat, w, [part, rest])
             }
             false
         }
         .Binary { op } => {
-            let Some(by) = const_of(f, x.args[1]) else { return false }
+            let Some(by) = amount_of(f, x.args[1]) else { return false }
             let y = x.args[0]
             match op {
                 // The bits of a right shift come from further up, as long as none of them is filled in.
@@ -135,12 +141,74 @@ priv fn concat_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
     false
 }
 
+/// Parts that lie in v and begin at this bit, so that an Extract from there on goes away.
+fn has_boundary(f: core.Func, v: core.OpId, at: u16) -> bool {
+    let v = v
+    let at = at
+    for _ in 0..16u32 {
+        let x = seen(f, v)
+        if x.kind == core.Kind.Concat {
+            let low = x.args[1]
+            let lw = width(f, low)
+            if at == lw { return true }
+            if at < lw {
+                v = low
+            } else {
+                v = x.args[0]
+                at -= lw
+            }
+        } else if x.kind == core.Kind.ZeroExtend {
+            v = x.args[0]
+            if at >= width(f, v) { return at == width(f, v) }
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+/// A right shift that drops whole parts of a Concat: what is left is the upper parts, filled up.
+priv fn shift_rule(mut f: core.Func, mut s: State, id: core.OpId, signed: bool) -> bool {
+    let w = width(f, id)
+    let Some(by) = amount_of(f, arg(f, id, 1)) else { return false }
+    if by == 0 || by >= w.to_u64() { return false }
+    let by = by.to_u16()
+    let x = seen(f, arg(f, id, 0))
+    // Zeros that were put above stay above, whether the shift comes before or after.
+    if x.kind == core.Kind.ZeroExtend {
+        let inner = x.args[0]
+        let iw = width(f, inner)
+        if kind(f, inner) != core.Kind.Concat || by >= iw { return false }
+        let amount = s.constant_bits(mut f, id, iw, by.to_u64())
+        let shifted = s.make(mut f, id, .Binary { op: .ShiftRight }, iw, [inner, amount])
+        return to_cast(mut f, mut s, id, .ZeroExtend, w, shifted)
+    }
+    if x.kind != core.Kind.Concat { return false }
+    let high = x.args[0]
+    let low = x.args[1]
+    let lw = width(f, low)
+    let fill: core.Kind = if signed { .SignExtend } else { .ZeroExtend }
+    if by == lw { return to_cast(mut f, mut s, id, fill, w, high) }
+    if by > lw {
+        let amount = s.constant_bits(mut f, id, w - lw, (by - lw).to_u64())
+        let op: core.Binary = if signed { .ShiftRightSigned } else { .ShiftRight }
+        let shifted = s.make(mut f, id, .Binary { op }, w - lw, [high, amount])
+        return to_cast(mut f, mut s, id, fill, w, shifted)
+    }
+    if !has_boundary(f, low, by) { return false }
+    let rest = s.make(mut f, id, .Extract { from: by }, lw - by, [low])
+    let joined = s.make(mut f, id, .Concat, w - by, [high, rest])
+    to_cast(mut f, mut s, id, fill, w, joined)
+}
+
 pub fn casts_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
     match kind(f, id) {
         .Extract { from } => extract_rule(mut f, mut s, id, from)
         .ZeroExtend => zero_extend_rule(mut f, mut s, id)
         .SignExtend => sign_extend_rule(mut f, mut s, id)
         .Concat => concat_rule(mut f, mut s, id)
+        .Binary { op } => (op == .ShiftRight || op == .ShiftRightSigned)
+            && shift_rule(mut f, mut s, id, op == .ShiftRightSigned)
         _ => false
     }
 }

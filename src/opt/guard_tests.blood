@@ -1,0 +1,84 @@
+/// The stack protector goes where the whole pattern is there, and stays with each part that is missing.
+namespace opt
+
+/// The test image with the import that reports a damaged stack.
+fn guarded_image() -> core.Image {
+    let im = test_image(false)
+    im.imports.push(core.Import { name: "__stack_chk_fail", version: "", kind: .Function, slot: .None, stubs: [] })
+    im.imports.push(core.Import { name: "other", version: "", kind: .Function, slot: .None, stubs: [] })
+    im
+}
+
+const KEPT: str = "keeps(rbx, rsp, rbp, r12, r13, r14, r15)"
+
+/// The entry of a protected function: the value goes into the slot at -16.
+fn entry() -> str {
+    "func 0x10 ssa\n  signature (edi:32) -> eax:32\n  slot -88 88\nb0:\n  v0:32 = param 0\n  v1:64 = const 40\n  v2:64 = load.fs v1\n  v3:64 = frame -16\n  store v3 v2\n  v4:64 = frame -88\n  store v4 v0\n"
+}
+
+/// The end as gcc 14 writes it: compare, return if equal, else report.
+fn check_and_return(lines: view str, condition: view str, result: view str) -> str {
+    "${entry()}$lines  v10:64 = load v3\n  v11:64 = load.fs v1\n$condition  branch v19 b1 b2\nb1: preds b0\n  call import 0 () noreturn $KEPT\n  stop\nb2: preds b0\n  return $result\n"
+}
+
+priv fn guards_left(f: core.Func) -> u64 { count_ops(f) { kind => kind is .Load { .. } } }
+
+@timeout(ms: 600000)
+test "a stack protector goes" {
+    let im = guarded_image()
+    let shapes = [
+        // sub rdx, fs:0x28; jne
+        check_and_return("", "  v19:1 = ne v10 v11\n", "v0"),
+        // xor rax, fs:0x28; jne
+        check_and_return("", "  v12:64 = xor v10 v11\n  v13:64 = const 0\n  v19:1 = ne v12 v13\n", "v0"),
+        // gcc leaves 0 in the register and a void function seems to return it.
+        check_and_return("", "  v12:64 = sub v10 v11\n  v19:1 = ne v10 v11\n", "v0"),
+        // Something is done between, with a call.
+        check_and_return("  call import 1 (rdi:64) -> rax:64 [v4] $KEPT\n", "  v19:1 = ne v10 v11\n", "v0"),
+    ]
+    for text in shapes {
+        let out = checked_with(text, Rules.all(), im, 200)
+        let branches = count_ops(out.f) { kind => kind is .Branch }
+        let said = if guards_left(out.f) == 0 && branches == 0 { "" } else { "still there:\n${shown(out.f)}" }
+        assert said == ""
+        assert out.fired[Rule.StackGuard.index()] > 0
+    }
+}
+
+@timeout(ms: 600000)
+test "a part of a stack protector stays" {
+    let im = guarded_image()
+    let good = check_and_return("", "  v19:1 = ne v10 v11\n", "v0")
+    let other_call = std.text.replace(good.clone(), "call import 0 () noreturn", "call import 1 () noreturn")
+    let parts = [
+        // The other way does not report.
+        other_call,
+        // The address of the slot goes somewhere.
+        check_and_return("  call import 1 (rdi:64) -> rax:64 [v3] $KEPT\n", "  v19:1 = ne v10 v11\n", "v0"),
+        // The slot is written again.
+        check_and_return("  v5:64 = zext v0\n  store v3 v5\n", "  v19:1 = ne v10 v11\n", "v0"),
+        // A part of the slot is read.
+        check_and_return("  v5:32 = load v3\n", "  v19:1 = ne v10 v11\n", "v5"),
+        // The value is used for something else too.
+        check_and_return("", "  v12:64 = add v10 v11\n  v13:32 = extract v12 0\n  v19:1 = ne v10 v11\n", "v13"),
+        // The comparison is with something else.
+        check_and_return("", "  v12:64 = const 0\n  v19:1 = ne v10 v12\n", "v0"),
+        // Not the place where the value is kept.
+        std.text.replace(good.clone(), "const 40", "const 48"),
+        // One way out goes past the check.
+        "${entry()}  v5:32 = const 7\n  v6:1 = eq v0 v5\n  branch v6 b3 b4\nb3: preds b0\n  return v5\nb4: preds b0\n  v10:64 = load v3\n  v11:64 = load.fs v1\n  v19:1 = ne v10 v11\n  branch v19 b1 b2\nb1: preds b4\n  call import 0 () noreturn $KEPT\n  stop\nb2: preds b4\n  return v0\n",
+    ]
+    for text in parts {
+        let out = checked_with(text.clone(), Rules.all(), im, 200)
+        let said = if out.fired[Rule.StackGuard.index()] == 0 { "" } else { "removed from:\n$text\n${shown(out.f)}" }
+        assert said == ""
+    }
+}
+
+/// Returns that come before the value is stored need no check.
+@timeout(ms: 600000)
+test "a way out before the protector is set up" {
+    let text = "func 0x10 ssa\n  signature (edi:32) -> eax:32\n  slot -88 88\nb0:\n  v0:32 = param 0\n  v5:32 = const 7\n  v6:1 = eq v0 v5\n  branch v6 b1 b2\nb1: preds b0\n  return v5\nb2: preds b0\n  v1:64 = const 40\n  v2:64 = load.fs v1\n  v3:64 = frame -16\n  store v3 v2\n  v10:64 = load v3\n  v11:64 = load.fs v1\n  v19:1 = eq v10 v11\n  branch v19 b3 b4\nb3: preds b2\n  return v0\nb4: preds b2\n  call import 0 () noreturn $KEPT\n  stop\n"
+    let out = checked_with(text, Rules.all(), guarded_image(), 200)
+    assert guards_left(out.f) == 0
+}

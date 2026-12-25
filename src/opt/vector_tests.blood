@@ -1,0 +1,53 @@
+/// Shifts and parts of values put together from others, as sums over vectors are full of, and wide constants.
+namespace opt
+
+/// Two 8-bit parameters a and b (and a third, unused, so that the inputs are drawn and not all 65536 tried); v2 is b above a above b, 24 bits, with a part that begins at bit 8 and at 16.
+priv fn joined(lines: view str, result: view str, bits: u16) -> str {
+    "func 0x10 ssa\n  signature (dil:8, sil:8, dl:8) -> rax:$bits\nb0:\n  v0:8 = param 0\n  v1:8 = param 1\n  v2:16 = concat v0 v1\n  v3:24 = concat v1 v2\n$lines  return $result\n"
+}
+
+priv fn shifts(f: core.Func) -> u64 {
+    count_ops(f) { kind => kind is .Binary { .. } }
+}
+
+/// Every amount, both right shifts, every input: what is compared is the whole run.
+@timeout(ms: 600000)
+test "a right shift of parts put together" {
+    for k in 1..24u64 {
+        for op in ["shr", "sar"] {
+            let text = joined("  v4:24 = const $k\n  v5:24 = $op v3 v4\n", "v5", 24)
+            let out = checked_with(text, Rules.all(), test_image(false), 300)
+            // Where the shift drops whole parts there is none left.
+            let said = if (k != 8 && k != 16) || shifts(out.f) == 0 { "" } else { "left:\n${shown(out.f)}" }
+            assert said == ""
+        }
+    }
+}
+
+@timeout(ms: 600000)
+test "a part of parts put together" {
+    for from in 0..23u64 {
+        for bits in 1..25u64 - from {
+            let text = joined("  v5:$bits = extract v3 $from\n", "v5", bits.to_u16())
+            let _ = checked_with(text, Rules.all(), test_image(false), 300)
+        }
+    }
+    // One part again, through a shift and an extract.
+    let text = joined("  v4:24 = const 16\n  v5:24 = shr v3 v4\n  v6:8 = extract v5 0\n", "v6", 8)
+    let out = checked_with(text, Rules.all(), test_image(false), 300)
+    assert kind(out.f, returned(out.f)) is .Param { .. }
+}
+
+@timeout(ms: 600000)
+test "wide constants from memory that cannot change" {
+    for bits in [128u16, 256] {
+        let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = global $CONSTANTS\n  v2:$bits = load v1\n  store v0 v2\n  return v0\n"
+        let out = checked_with(text, Rules.all(), test_image(false), 100)
+        assert count_ops(out.f) { kind => kind is .Load { .. } } == 0
+        assert count_ops(out.f) { kind => kind is .Wide { .. } } == 1
+    }
+    // Memory that can be written is read when the program runs.
+    let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = global $GLOBALS\n  v2:128 = load v1\n  store v0 v2\n  return v0\n"
+    let out = checked_with(text, Rules.all(), test_image(false), 100)
+    assert count_ops(out.f) { kind => kind is .Load { .. } } == 1
+}

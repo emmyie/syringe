@@ -1,0 +1,252 @@
+/// The stack protector of compilers: a value that the thread keeps at fs:0x28 is copied into the frame on entry and
+/// compared with before the function returns, and a difference means that something wrote past a buffer. C has no
+/// way to say this; a program compiled anew gets a protector of its own. It is removed only where the whole
+/// pattern is found: then every comparison says "equal" in every run that does not write past a buffer.
+namespace opt
+
+/// Where x86-64 Linux keeps the value.
+const GUARD_AT: u64 = 0x28
+/// How many blocks of one jump each may lie before the call that reports the damage.
+const MOST_HOPS: u32 = 8
+
+priv fn is_guard(f: core.Func, v: core.OpId) -> bool {
+    let o = f.ops[v.index()]
+    let .Load { space } = o.kind else { return false }
+    space == core.FS && o.bits == 64 && is_const(f, o.args[0], GUARD_AT)
+}
+
+/// One comparison of the value in the frame with the value of the thread.
+struct Check {
+    compare: core.OpId
+    /// The block whose branch decides by it.
+    block: u64
+    /// True if it asks whether the two are equal.
+    equal: bool
+    stored: core.OpId
+    fresh: core.OpId
+}
+
+struct Pattern {
+    /// The store that puts the value into the frame, and where it stands.
+    store: core.OpId
+    at: u64
+    loads: Vec<core.OpId>
+    uses: Uses
+}
+
+/// The store of the value into the frame, if there is exactly one: the store, its block and its offset.
+priv fn saved(f: core.Func) -> Option<(core.OpId, u64, i64)> {
+    let found: Option<(core.OpId, u64, i64)> = .None
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let o = f.ops[id.index()]
+            let .Store { space } = o.kind else { continue }
+            if space != core.MEMORY || !is_guard(f, o.args[1]) { continue }
+            let .Frame { offset } = kind(f, o.args[0]) else { return .None }
+            if found is .Some(_) { return .None }
+            found = .Some((id, b, offset))
+        }
+    }
+    found
+}
+
+/// Whether nothing but the protector touches the eight bytes at offset. Adds the loads of them to loads.
+@overflow(wrap)
+priv fn kept_apart(f: core.Func, store: core.OpId, offset: i64, mut loads: Vec<core.OpId>) -> bool {
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let o = f.ops[id.index()]
+            for k in 0..o.args.len() {
+                let .Frame { offset: other } = kind(f, o.args[k]) else { continue }
+                // How far the other begins behind the eight bytes, and how far before them.
+                let behind = (other - offset).to_u64()
+                let before = (offset - other).to_u64()
+                let bytes: u64 = match o.kind {
+                    .Load { .. } if k == 0 => o.bits.to_u64() / 8
+                    .Store { .. } if k == 0 => width(f, o.args[1]).to_u64() / 8
+                    // An address that points into them.
+                    _ => 1
+                }
+                if behind >= 8 && before >= bytes { continue }
+                if id == store && k == 0 { continue }
+                if !(o.kind is .Load { .. }) || k != 0 || other != offset || o.bits != 64 { return false }
+                loads.push(id)
+            }
+        }
+    }
+    true
+}
+
+/// Whether the block, or one that it only jumps on to, calls __stack_chk_fail and goes no further.
+priv fn reports(im: core.Image, f: core.Func, block: u64) -> bool {
+    let b = block
+    for _ in 0..MOST_HOPS {
+        let called = false
+        for id in f.blocks[b].ops {
+            let o = f.ops[id.index()]
+            match o.kind {
+                .Const { .. } => {}
+                .Call { index } => {
+                    if called || !is_fail(im, f.calls[index.to_u64()].to) { return false }
+                    called = true
+                }
+                .Stop => return called
+                .Jump => {}
+                _ => return false
+            }
+        }
+        if f.blocks[b].succs.len() != 1 { return false }
+        // A call that ends its block is followed by the block that stops.
+        if called { return stops(f, f.blocks[b].succs[0].index()) }
+        b = f.blocks[b].succs[0].index()
+    }
+    false
+}
+
+priv fn stops(f: core.Func, b: u64) -> bool {
+    f.blocks[b].ops.len() == 1 && kind(f, f.blocks[b].ops[0]) == core.Kind.Stop
+}
+
+priv fn is_fail(im: core.Image, to: core.Callee) -> bool {
+    let name: str = "__stack_chk_fail"
+    match to {
+        .Import { index } => index.to_u64() < im.imports.len() && im.imports[index.to_u64()].name == name
+        // In a program with its libraries inside it is a function like the others, known by its symbol.
+        .Function { at } => {
+            for symbol in im.symbols { if symbol.at == at && symbol.name == name { return true } }
+            false
+        }
+        .Value => false
+    }
+}
+
+/// What is made of the values of the frame and the thread.
+struct Uses {
+    checks: Vec<Check>
+    /// One minus the other, or xor: 0 where the two are equal. gcc leaves it in a register.
+    zeros: Vec<core.OpId>
+}
+
+/// The comparisons that the loads feed, each the whole condition of one branch. Nothing if a value of the frame or
+/// of the thread is used for anything but comparing the two.
+priv fn uses_of(f: core.Func, s: State, loads: Vec<core.OpId>, stored: core.OpId) -> Option<Uses> {
+    let wanted = Vec.filled(f.ops.len(), false)
+    for id in loads { wanted[id.index()] = true }
+    let branches: Vec<(core.OpId, u64)> = []
+    for b in 0..f.blocks.len() {
+        let n = f.blocks[b].ops.len()
+        if n > 0 && kind(f, f.blocks[b].ops[n - 1]) == core.Kind.Branch {
+            branches.push((arg(f, f.blocks[b].ops[n - 1], 0), b))
+        }
+    }
+    branches.sort_unstable_by { a, b => a.0.index().cmp(b.0.index()) }
+    let out = Uses { checks: [], zeros: [] }
+    // For each value, how many of its uses are among these.
+    let found = Vec.filled(f.ops.len(), 0u32)
+    let checked = Vec.filled(f.ops.len(), false)
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let o = f.ops[id.index()]
+            if o.args.len() != 2 { continue }
+            let side: u64 = if wanted[o.args[0].index()] { 0 } else { 1 }
+            let a = o.args[side]
+            let t = o.args[1 - side]
+            if !wanted[a.index()] { continue }
+            if !is_guard(f, t) || t == stored { return .None }
+            found[a.index()] += 1
+            found[t.index()] += 1
+            match o.kind {
+                .Compare { op } => {
+                    if (op != .Equal && op != .NotEqual) || s.uses[id.index()] != 1 { return .None }
+                    let Some(block) = branch_on(branches, id) else { return .None }
+                    checked[a.index()] = true
+                    out.checks.push(Check { compare: id, block, equal: op == .Equal, stored: a, fresh: t })
+                }
+                .Binary { op } => {
+                    if op != .Subtract && op != .Xor { return .None }
+                    out.zeros.push(id)
+                }
+                _ => return .None
+            }
+        }
+    }
+    if out.checks.len() == 0 { return .None }
+    for id in loads { if !checked[id.index()] || s.uses[id.index()] != found[id.index()] { return .None } }
+    for check in out.checks { if s.uses[check.fresh.index()] != found[check.fresh.index()] { return .None } }
+    .Some(out)
+}
+
+priv fn branch_on(branches: Vec<(core.OpId, u64)>, condition: core.OpId) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = branches.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if branches[mid].0.index() < condition.index() { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < branches.len() && branches[lo].0 == condition { .Some(branches[lo].1) } else { .None }
+}
+
+/// Whether the store comes before the load in every run.
+priv fn follows(f: core.Func, order: Order, at: u64, store: core.OpId, load: core.OpId) -> bool {
+    let b = f.ops[load.index()].block.index()
+    if b != at { return order.dominates(at, b) }
+    let stored = false
+    for id in f.blocks[at].ops {
+        if id == store { stored = true }
+        if id == load { return stored }
+    }
+    false
+}
+
+/// Whether there is no way from the store to a return, or to a jump out of the function, that passes no check.
+priv fn checked_before_leaving(f: core.Func, pattern: Pattern) -> bool {
+    let checking = Vec.filled(f.blocks.len(), false)
+    for check in pattern.uses.checks { checking[check.block] = true }
+    let seen = Vec.filled(f.blocks.len(), false)
+    let todo: Vec<u64> = [pattern.at]
+    while todo.try_pop() is .Some(b) {
+        if seen[b] || checking[b] { continue }
+        seen[b] = true
+        let n = f.blocks[b].ops.len()
+        if n > 0 && kind(f, f.blocks[b].ops[n - 1]) is .Return | .JumpTo { return false }
+        for to in f.blocks[b].succs { todo.push(to.index()) }
+    }
+    true
+}
+
+/// The whole pattern, or nothing if any part of it is not as it has to be.
+priv fn pattern_of(im: core.Image, f: core.Func, s: State) -> Option<Pattern> {
+    let (store, at, offset) = saved(f)?
+    let stored = f.ops[store.index()].args[1]
+    if s.uses[stored.index()] != 1 { return .None }
+    let loads: Vec<core.OpId> = []
+    if !kept_apart(f, store, offset, mut loads) { return .None }
+    let uses = uses_of(f, s, loads, stored)?
+    let order = Order.of(f)
+    for load in loads { if !follows(f, order, at, store, load) { return .None } }
+    for check in uses.checks {
+        let differ: u64 = if check.equal { 1 } else { 0 }
+        if f.blocks[check.block].succs.len() != 2 || !reports(im, f, f.blocks[check.block].succs[differ].index()) {
+            return .None
+        }
+    }
+    let pattern = Pattern { store, at, loads: move loads, uses }
+    if !checked_before_leaving(f, pattern) { return .None }
+    .Some(pattern)
+}
+
+/// Removes the stack protector: the comparisons become true, and the value is neither stored nor loaded.
+pub fn guard_pass(im: core.Image, mut f: core.Func, mut s: State) {
+    if im.arch.pointer_bits != 64 || has_handlers(f) { return }
+    let Some(pattern) = pattern_of(im, f, s) else { return }
+    let stored = f.ops[pattern.store.index()].args[1]
+    for check in pattern.uses.checks {
+        let value: u64 = if check.equal { 1 } else { 0 }
+        if !s.become(mut f, check.compare, .Const { value }, 1, []) { return }
+    }
+    for id in pattern.uses.zeros { if !to_constant(mut f, mut s, id, 0) { return } }
+    for check in pattern.uses.checks { if s.uses[check.fresh.index()] == 0 { s.kill(mut f, check.fresh) } }
+    for id in pattern.loads { if s.uses[id.index()] == 0 { s.kill(mut f, id) } }
+    s.kill(mut f, pattern.store)
+    if s.uses[stored.index()] == 0 { s.kill(mut f, stored) }
+}

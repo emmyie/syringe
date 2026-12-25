@@ -1,0 +1,464 @@
+/// Numbers that are addresses of the program. A compiler writes the address of a global into a program that cannot
+/// be moved as a plain number, and in C a number points nowhere once the program is compiled anew. A number that
+/// lies in a section with data, or is the start of a function, becomes Global where it is used as an address may
+/// be used; where only the evidence is weak the user is told.
+namespace opt
+
+/// So many different numbers of one function are looked up in the symbols; a program's symbols are many.
+const MOST_NUMBERS: u64 = 512
+/// How many phis and selects one zero extension may be moved above.
+const MOST_WIDENED: u64 = 64
+/// So many warnings about one function are enough.
+const MOST_ADDRESS_WARNINGS: u64 = 8
+
+/// What a place of the program is known by.
+@derive(Copy, Eq, Show)
+enum Evidence {
+    /// A symbol starts there or covers it.
+    Symbol
+    /// A function of the program starts there.
+    Function
+    /// This function loads or stores there.
+    Accessed
+    /// A text that C could have written starts there.
+    Text
+    /// Only that it lies among the data.
+    Weak
+}
+
+/// The linker's own tables, which no program has the address of as a constant.
+priv fn is_table(name: str) -> bool {
+    let whole = [".interp", ".hash", ".dynsym", ".dynstr", ".dynamic", ".got", ".got.plt", ".eh_frame", ".eh_frame_hdr"]
+    for one in whole { if name == one { return true } }
+    let starts = [".gnu.", ".note", ".rel.", ".rela"]
+    for one in starts { if std.text.starts_with(name.clone(), one.clone()) { return true } }
+    false
+}
+
+/// Whether the number lies among the data of the program; with end, also just behind the last of a section, where
+/// a loop over an array stops.
+priv fn among_data(im: core.Image, v: u64, end: bool) -> bool {
+    let at = core.Addr.at(v)
+    // Without a list of sections only the segments tell, headers and gaps included.
+    if im.sections.len() == 0 {
+        return im.segment_of(at) is .Some(n) && !im.segments[n].access.execute
+    }
+    for i in 0..im.sections.len() {
+        let r = im.sections[i].range
+        if im.sections[i].access.execute || r.start.space != core.MEMORY || r.start.offset == 0 { continue }
+        let inside = r.holds(at) || (end && v >= r.start.offset && v - r.start.offset == r.size && r.size > 0)
+        if inside && !is_table(im.sections[i].name.clone()) { return true }
+    }
+    false
+}
+
+priv fn holds_sorted(sorted: Vec<core.Addr>, x: core.Addr) -> bool {
+    let lo: u64 = 0
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if sorted[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    lo < sorted.len() && sorted[lo] == x
+}
+
+priv fn starts_function(im: core.Image, v: u64) -> bool {
+    let at = core.Addr.at(v)
+    if holds_sorted(im.listed_starts, at) || (im.entry is .Some(e) && e == at) { return true }
+    for i in 0..im.symbols.len() {
+        if im.symbols[i].at == at && im.symbols[i].kind == .Function { return true }
+    }
+    for i in 0..im.imports.len() {
+        for stub in im.imports[i].stubs { if stub == at { return true } }
+    }
+    false
+}
+
+priv fn symbol_covers(im: core.Image, v: u64) -> bool {
+    for i in 0..im.symbols.len() {
+        let symbol = im.symbols[i].at
+        if symbol.space != core.MEMORY || symbol.offset > v { continue }
+        if symbol.offset == v || v - symbol.offset < im.symbols[i].size { return true }
+    }
+    false
+}
+
+/// The longest text that is looked at.
+const MOST_TEXT: u64 = 4096
+
+/// Whether a text that ends with 0 starts at v, in memory that is not written: printable characters and line
+/// ends, at least one, and in front of them the end of the one before or the start of the memory.
+@overflow(wrap)
+priv fn text_starts(im: core.Image, v: u64) -> bool {
+    let at = core.Addr.at(v)
+    let Some(n) = im.segment_of(at) else { return false }
+    if im.segments[n].access.write { return false }
+    if v > im.segments[n].start.offset && im.byte(core.Addr.at(v - 1)) is .Some(before) && before != 0 {
+        let begins = false
+        for i in 0..im.sections.len() { begins = begins || im.sections[i].range.start == at }
+        if !begins { return false }
+    }
+    for i in 0..MOST_TEXT {
+        let Some(byte) = im.byte(core.Addr.at(v + i)) else { return false }
+        if byte == 0 { return i > 0 }
+        if !((byte >= 0x20 && byte < 0x7f) || byte == 9 || byte == 10 || byte == 13 || byte == 27) { return false }
+    }
+    false
+}
+
+priv fn evidence(im: core.Image, accessed: Vec<core.Addr>, v: u64) -> Evidence {
+    if symbol_covers(im, v) { return .Symbol }
+    if starts_function(im, v) { return .Function }
+    if holds_sorted(accessed, core.Addr.at(v)) { return .Accessed }
+    if text_starts(im, v) { return .Text }
+    .Weak
+}
+
+/// How many of the operands of an operation are addresses of memory, from the first on.
+pub fn address_operands(f: core.Func, id: core.OpId) -> u64 {
+    match f.ops[id.index()].kind {
+        .Load { space } => if space == core.MEMORY { 1 } else { 0 }
+        .Store { space } => if space == core.MEMORY { 1 } else { 0 }
+        .Atomic { space, .. } => if space == core.MEMORY { 1 } else { 0 }
+        .CompareExchange { space } => if space == core.MEMORY { 1 } else { 0 }
+        .FillMemory => 1
+        .CopyMemory { .. } => 2
+        .Call { index } => if f.calls[index.to_u64()].to is .Value { 1 } else { 0 }
+        .JumpTo => 1
+        _ => 0
+    }
+}
+
+/// One use of a value: operand k of an operation.
+@derive(Copy)
+struct Use {
+    user: core.OpId
+    k: u64
+}
+
+priv fn uses_in(f: core.Func) -> Vec<Vec<Use>> {
+    let out: Vec<Vec<Use>> = [[] for _ in 0..f.ops.len()]
+    for b in 0..f.blocks.len() {
+        for user in f.blocks[b].ops {
+            let args = f.ops[user.index()].args
+            for k in 0..args.len() { out[args[k].index()].push(Use { user, k }) }
+        }
+    }
+    out
+}
+
+/// The operands whose value an address carries on to the result: an address plus a number is an address.
+priv fn carried(f: core.Func, id: core.OpId) -> (u64, u64) {
+    let o = f.ops[id.index()]
+    if o.bits != 64 { return (0, 0) }
+    match o.kind {
+        .Binary { op } => if op == .Add { (0, 2) } else if op == .Subtract { (0, 1) } else { (0, 0) }
+        .Phi => (0, o.args.len())
+        .Select => (1, 3)
+        _ => (0, 0)
+    }
+}
+
+/// Which values are addresses as far as the function shows: the frame, places of the program, what is loaded or
+/// stored through, and what is made of these by adding, phis and selects.
+priv fn based_values(f: core.Func) -> Vec<bool> {
+    let based = Vec.filled(f.ops.len(), false)
+    let todo: Vec<core.OpId> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let o = f.ops[id.index()]
+            if o.kind is .Frame { .. } | .Global { .. } { based[id.index()] = true }
+            for k in 0..address_operands(f, id) { todo.push(o.args[k]) }
+        }
+    }
+    // Backwards from what is loaded through: its parts are addresses too, all but a constant offset.
+    while todo.try_pop() is .Some(v) {
+        if based[v.index()] { continue }
+        based[v.index()] = true
+        let (from, to) = carried(f, v)
+        for k in from..to {
+            let a = f.ops[v.index()].args[k]
+            if const_of(f, a) is .None { todo.push(a) }
+        }
+    }
+    // Forwards: what is made of an address. A few passes reach everything that a loop carries round.
+    let order = Order.of(f)
+    for _ in 0..3u32 {
+        for b in order.blocks {
+            for id in f.blocks[b].ops {
+                if based[id.index()] { continue }
+                let (from, to) = carried(f, id)
+                for k in from..to { if based[f.ops[id.index()].args[k].index()] { based[id.index()] = true } }
+            }
+        }
+    }
+    based
+}
+
+/// The places that the function loads from or stores to, where the address is a constant or an array's start.
+priv fn accessed_places(f: core.Func) -> Vec<core.Addr> {
+    let out: Vec<core.Addr> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            for k in 0..address_operands(f, id) {
+                let a = f.ops[id.index()].args[k]
+                if kind(f, a) is .Global { at } { out.push(at) }
+                if binary(f, a) is .Some((op, x, y)) && op == .Add {
+                    if kind(f, x) is .Global { at } { out.push(at) }
+                    if kind(f, y) is .Global { at } { out.push(at) }
+                }
+            }
+        }
+    }
+    out.sort_unstable_by { a, b => a.cmp(b) }
+    out
+}
+
+/// Whether an operand in this position is a number: nobody multiplies, divides or shifts an address, and one
+/// whose low part is all that is looked at is not used as one.
+priv fn number_position(f: core.Func, u: Use) -> bool {
+    let o = f.ops[u.user.index()]
+    match o.kind {
+        .Binary { op } => match op {
+            .Add | .Subtract => false
+            // Cutting an address down to its alignment keeps it one.
+            .And | .Or | .Xor => const_of(f, o.args[1 - u.k]) is .None
+            .Multiply | .DivideUnsigned | .DivideSigned | .RemainderUnsigned | .RemainderSigned | .ShiftLeft
+                | .ShiftRight | .ShiftRightSigned | .RotateLeft | .RotateRight => true
+        }
+        .Unary { .. } | .DivideWide { .. } | .SignExtend | .ZeroExtend => true
+        .Extract { .. } => o.bits < 64
+        .FillMemory => u.k >= 2
+        .CopyMemory { .. } => u.k >= 2
+        .Select => u.k == 0
+        .Atomic { op, .. } => op != .Exchange && u.k == 1
+        _ => false
+    }
+}
+
+/// Whether a value made by adding, a phi or a select is used only as a number in the end.
+priv fn only_number(f: core.Func, uses: Vec<Vec<Use>>, v: core.OpId) -> bool {
+    let todo: Vec<core.OpId> = [v]
+    let looked: Vec<core.OpId> = []
+    let numbers = false
+    while todo.try_pop() is .Some(x) {
+        if looked.contains(x) { continue }
+        if looked.len() >= 16 { return false }
+        looked.push(x)
+        for u in uses[x.index()] {
+            if number_position(f, u) {
+                numbers = true
+                continue
+            }
+            let (from, to) = carried(f, u.user)
+            if u.k < from || u.k >= to { return false }
+            todo.push(u.user)
+        }
+    }
+    numbers
+}
+
+/// What becomes of a number in one place where it stands.
+@derive(Copy, Eq)
+enum Verdict {
+    Address
+    Number
+    /// Compared with something that is not known to be an address: kept, and said.
+    Unsure
+}
+
+priv fn judge_use(f: core.Func, uses: Vec<Vec<Use>>, based: Vec<bool>, u: Use, known: Evidence) -> Verdict {
+    // Already an address by where it stands, or for address_rule to say.
+    if u.k < address_operands(f, u.user) { return .Address }
+    if number_position(f, u) { return .Number }
+    let o = f.ops[u.user.index()]
+    if o.kind is .Compare { op } {
+        if based[o.args[1 - u.k].index()] { return .Address }
+        let equality = op == .Equal || op == .NotEqual
+        // A comparison for equality with a function or a named thing: a pointer handed in from outside.
+        if equality && (known == .Symbol || known == .Function || known == .Text) { return .Address }
+        return .Unsure
+    }
+    let (from, to) = carried(f, u.user)
+    if u.k >= from && u.k < to && only_number(f, uses, u.user) { return .Number }
+    .Address
+}
+
+priv fn warn(f: core.Func, mut said: Vec<core.Warning>, at: core.OpId, v: u64, rest: view str) {
+    if said.len() >= MOST_ADDRESS_WARNINGS { return }
+    let number = core.Bits.from_u64(v, 64).hex()
+    let text = "the number $number $rest"
+    said.push(core.Warning { at: place_in_code(f, at), text })
+}
+
+/// The phis and selects of 32 bits under v whose values are all constants, if that is what v is and one of them is
+/// a place of the program.
+priv fn widened_nodes(im: core.Image, f: core.Func, v: core.OpId) -> Option<Vec<core.OpId>> {
+    let nodes: Vec<core.OpId> = []
+    let todo: Vec<core.OpId> = [v]
+    let place = false
+    while todo.try_pop() is .Some(x) {
+        let o = f.ops[x.index()]
+        if o.bits != 32 { return .None }
+        if o.kind is .Const { value } {
+            place = place || among_data(im, value, false) || starts_function(im, value)
+            continue
+        }
+        if !(o.kind is .Phi | .Select) { return .None }
+        if nodes.contains(x) { continue }
+        if nodes.len() >= MOST_WIDENED { return .None }
+        nodes.push(x)
+        let first: u64 = if o.kind is .Select { 1 } else { 0 }
+        for k in first..o.args.len() { todo.push(o.args[k]) }
+    }
+    if place && nodes.len() > 0 { .Some(nodes) } else { .None }
+}
+
+priv fn index_of(list: Vec<core.OpId>, x: core.OpId) -> Option<u64> {
+    for i in 0..list.len() { if list[i] == x { return .Some(i) } }
+    .None
+}
+
+/// zext of a 32-bit phi or select of constants, one of them an address, is the same phi or select of 64-bit
+/// constants: processors load such addresses with 32-bit moves.
+priv fn widen(im: core.Image, mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let o = f.ops[id.index()]
+    if !(o.kind is .ZeroExtend | .SignExtend) || o.bits != 64 { return false }
+    let signed = o.kind is .SignExtend
+    let top = o.args[0]
+    let Some(nodes) = widened_nodes(im, f, top) else { return false }
+    let wide: Vec<core.OpId> = []
+    for node in nodes {
+        let kind = f.ops[node.index()].kind
+        let args = f.ops[node.index()].args.clone()
+        wide.push(s.make(mut f, node, kind, 64, args))
+    }
+    for i in 0..nodes.len() {
+        let count = f.ops[wide[i].index()].args.len()
+        let first: u64 = if f.ops[wide[i].index()].kind is .Select { 1 } else { 0 }
+        for k in first..count {
+            let a = f.ops[wide[i].index()].args[k]
+            let to = match index_of(nodes, a) {
+                .Some(j) => wide[j]
+                .None => {
+                    let value = const_of(f, a) ?? 0
+                    // All constants have the top bit clear or the extension is not of an address.
+                    let value = if signed && value >= 0x8000_0000 { value | 0xffff_ffff_0000_0000 } else { value }
+                    s.constant(mut f, a, 64, value)
+                }
+            }
+            if !s.set_arg(mut f, wide[i], k, to) { return false }
+        }
+    }
+    let Some(j) = index_of(nodes, top) else { return false }
+    s.replace(mut f, id, wide[j])
+}
+
+/// Puts Global where a constant is used as an address may be.
+priv fn name_places(im: core.Image, mut f: core.Func, mut s: State, mut said: Vec<core.Warning>) {
+    let uses = uses_in(f)
+    let based = based_values(f)
+    let accessed = accessed_places(f)
+    let candidates: Vec<core.OpId> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let o = f.ops[id.index()]
+            if o.kind is .Const { .. } && o.bits == 64 && uses[id.index()].len() > 0 { candidates.push(id) }
+        }
+    }
+    let looked: u64 = 0
+    for c in candidates {
+        let v = const_of(f, c) ?? 0
+        let inside = among_data(im, v, false)
+        let compared = false
+        for u in uses[c.index()] { compared = compared || f.ops[u.user.index()].kind is .Compare { .. } }
+        let code = !inside && starts_function(im, v)
+        if !inside && !code && !(compared && among_data(im, v, true)) { continue }
+        looked += 1
+        let known: Evidence = if looked <= MOST_NUMBERS { evidence(im, accessed, v) } else { .Weak }
+        let global: Option<core.OpId> = .None
+        for u in uses[c.index()] {
+            // Behind the end of a section it is an address only to be compared with.
+            let beyond = !inside && !code && !(f.ops[u.user.index()].kind is .Compare { .. })
+            if beyond { continue }
+            match judge_use(f, uses, based, u, known) {
+                .Number => {}
+                .Unsure => warn(f, mut said, u.user, v, "may be an address; it is compared and kept as a number")
+                .Address => {
+                    let named = match global {
+                        .Some(g) => g
+                        .None => {
+                            let g = s.make(mut f, c, .Global { at: core.Addr.at(v) }, 64, [])
+                            if known == .Weak { warn(f, mut said, u.user, v, "is taken for an address") }
+                            global = .Some(g)
+                            g
+                        }
+                    }
+                    let _ = s.set_arg(mut f, u.user, u.k, named)
+                }
+            }
+        }
+    }
+}
+
+/// A 128-bit constant that is two addresses, or an address and a number, as compilers store two pointers at once.
+priv fn split_pairs(im: core.Image, mut f: core.Func, mut s: State, mut said: Vec<core.Warning>) {
+    let uses = uses_in(f)
+    let accessed = accessed_places(f)
+    let pairs: Vec<core.OpId> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let o = f.ops[id.index()]
+            if !(o.kind is .Wide { .. }) || o.bits != 128 { continue }
+            let handed = false
+            for u in uses[id.index()] {
+                let kind = f.ops[u.user.index()].kind
+                handed = handed || (kind is .Store { .. } && u.k == 1) || kind is .Call { .. } | .Return
+            }
+            if handed { pairs.push(id) }
+        }
+    }
+    for id in pairs {
+        let Some(value) = f.constant_value(id) else { continue }
+        let halves = [value.words[0], value.words[1]]
+        let places = [false, false]
+        let strong = false
+        let all = true
+        for i in 0..2u64 {
+            let v = halves[i]
+            places[i] = among_data(im, v, false) || starts_function(im, v)
+            if places[i] {
+                let known = evidence(im, accessed, v)
+                strong = strong || known != .Weak
+                if known == .Weak { warn(f, mut said, id, v, "is taken for an address") }
+            }
+            all = all && (places[i] || v == 0)
+        }
+        if !(places[0] || places[1]) || !(all || strong) { continue }
+        let parts: Vec<core.OpId> = []
+        for i in 0..2u64 {
+            let kind: core.Kind = if places[i] { .Global { at: core.Addr.at(halves[i]) } } else { .Const { value: halves[i] } }
+            parts.push(s.make(mut f, id, kind, 64, []))
+        }
+        let _ = s.become(mut f, id, .Concat, 128, [parts[1], parts[0]])
+    }
+}
+
+/// Numbers that are addresses become Global, after everything else has been worked out. In a program that can be
+/// loaded anywhere no number is one of its addresses.
+pub fn numbers_pass(im: core.Image, mut f: core.Func, mut s: State) {
+    if im.movable || im.arch.pointer_bits != 64 { return }
+    let extensions: Vec<core.OpId> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            if f.ops[id.index()].kind is .ZeroExtend | .SignExtend { extensions.push(id) }
+        }
+    }
+    let widened = false
+    for id in extensions { widened = widen(im, mut f, mut s, id) || widened }
+    if widened { s.materialize(mut f) }
+    let said: Vec<core.Warning> = []
+    name_places(im, mut f, mut s, mut said)
+    split_pairs(im, mut f, mut s, mut said)
+    for w in said { f.warnings.push(w.clone()) }
+}
