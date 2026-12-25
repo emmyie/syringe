@@ -70,6 +70,17 @@ priv fn analyse(mut p: Program, im: core.Image, start: u64, c: Code, mut g: Grap
         let (site, b) = (g.jumps[j].0, g.jumps[j].1.to_u64())
         finish_jump(p, im, c, mut g, h, site, b, solutions[j], used)?
     }
+    // A compiler calls with the stack pointer moved, to align it, and so not where it was at the start.
+    for site in sorted_items(c.assumed) {
+        let Some(b) = g.end_of.get_view(site) else { continue }
+        if h.end(im, g.f, b.to_owned().to_u64()).0 == .Some(0i64) {
+            let why = "only padding follows it (hand-written code may run on instead)"
+            g.f.warnings.push(core.Warning {
+                at: core.Addr.at(site)
+                text: "the call at ${hex(site)} is taken never to return: $why"
+            })
+        }
+    }
     true
 }
 
@@ -102,9 +113,15 @@ priv fn sorted_items(s: std.Set<u64>) -> Vec<u64> { sorted([a for a in s.items_v
 /// other one must be a function. False if a place turned out to be none, and the code there is to be followed.
 priv fn check_handovers(p: Program, im: core.Image, c: Code, g: Graph, h: Heights, mut facts: Facts) -> bool
     needs { core.Cpu } fails { core.Refused } {
+    let settled = true
+    // Before anything is made of what follows: a call that cannot run on into the next function ends the way.
+    for site in sorted_items(c.closing) {
+        let Some(b) = g.end_of.get_view(site) else { continue }
+        if h.end(im, g.f, b.to_owned().to_u64()).0 != .Some(0i64) && facts.ends.insert(site) { settled = false }
+    }
+    if !settled { return false }
     let sites = sorted_items(c.tails)
     for a in sorted_items(c.falls) { sites.push(a) }
-    let settled = true
     for site in sites {
         let Some(i) = c.at(site) else { continue }
         let Some(b) = g.end_of.get_view(site) else { continue }

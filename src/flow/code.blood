@@ -41,6 +41,11 @@ struct Code {
     tails: std.Set<u64>
     /// Instructions that run on into another function.
     falls: std.Set<u64>
+    /// Calls that may come back and that nothing but padding follows. They do not if the stack is not level there,
+    /// as nothing runs into a function with its stack out of place.
+    closing: std.Set<u64>
+    /// Calls that are taken never to come back for no other reason than that nothing but padding follows.
+    assumed: std.Set<u64>
     /// Whether something comes back to the first instruction.
     again: bool = false
 }
@@ -48,7 +53,7 @@ struct Code {
 fn Code.new() -> Code {
     Code {
         insns: [], index: Map.new(), leaders: std.Set.new(), stops: std.Set.new(), tails: std.Set.new(),
-        falls: std.Set.new(),
+        falls: std.Set.new(), closing: std.Set.new(), assumed: std.Set.new(),
     }
 }
 
@@ -100,11 +105,21 @@ fn Code.after(mut c: Code, mut p: Program, im: core.Image, start: u64, facts: Fa
             if insn.target is .Some(t) && t.offset == next && !p.is_start(next) {
                 refuse("calls the next instruction at ${hex(site)}")?
             }
-            if facts.ends.contains(site) || p.never(im, callee_of(p, im, insn)) {
+            let callee = callee_of(p, im, insn)
+            if facts.ends.contains(site) || p.never(im, callee) {
                 c.stops.insert(site)
                 false
-            } else {
+            } else if !p.closes(im, next) {
                 true
+            } else if comes_back(im, callee) {
+                // The block ends here, so that the stack is known at this place.
+                c.closing.insert(site)
+                c.leaders.insert(next)
+                true
+            } else {
+                c.stops.insert(site)
+                c.assumed.insert(site)
+                false
             }
         }
         .Branch => {

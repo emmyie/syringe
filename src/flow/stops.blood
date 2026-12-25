@@ -3,6 +3,62 @@ namespace flow
 // Which functions never return to their caller. A function returns if some path from its start reaches a return
 // past calls that all return: the least set closed under that rule, so that functions which only call each other
 // never return. Wherever something is not known, the answer is "returns": that only makes more code be followed.
+//
+// One case is decided the other way. A call behind which there is nothing but padding, and then the next function or
+// the end of the code, does not come back: a compiler leaves out what would follow a call only if nothing gets
+// there, since a call that comes back has to be followed by the code it comes back to. Hand-written code can break
+// this, by calling and then running on into the function behind it. So the case decides only about calls of which
+// nothing else is known: through a value, or to an import that the library table does not describe. A function of
+// the program shows by its own code whether it returns, and a described import by the table.
+// Where the stack is as at the start at such a call, which compiled code never has at a call, the function gets a
+// warning that it may be such hand-written code.
+
+/// Padding between functions is shorter than this many instructions.
+priv const MOST_PADDING: u64 = 64
+
+/// Whether the instruction does nothing at all, or only stops the program: what is put between functions. A
+/// breakpoint is one byte, takes nothing and is no instruction with a meaning.
+priv fn pads(im: core.Image, insn: core.Insn) -> bool needs { core.Cpu } {
+    if insn.flow == .Stop { return true }
+    if insn.flow == .System { return insn.length == 1 && insn.operands.is_empty() }
+    if insn.flow != .Next || (insn.operands.any { o => o.use.write || o.use.maybe_write }) { return false }
+    let f = core.Func.new(insn.at)
+    let b = f.add_block(.None)
+    core.Cpu.lift(im, insn, mut f, b) == .Next && f.blocks[0].ops.is_empty()
+}
+
+/// Whether there is nothing but padding from here, just behind a call, to where the file says other code begins or
+/// to the end of the code.
+fn Program.closes(p: Program, im: core.Image, from: u64) -> bool needs { core.Cpu } {
+    // Where the section of the call ends.
+    let end = std.u64.MAX
+    for s in im.sections {
+        if s.access.execute && from > 0 && s.range.holds(core.Addr.at(from - 1)) {
+            end = s.range.start.offset.saturating_add(s.range.size)
+        }
+    }
+    let a = from
+    for _ in 0..MOST_PADDING {
+        if a >= end || !im.executable(core.Addr.at(a)) || holds(p.listed, a) { return true }
+        let Some(insn) = fetch(im, a) else { return false }
+        if !pads(im, insn) { return false }
+        a = a.wrapping_add(insn.length.to_u64())
+    }
+    false
+}
+
+/// Whether something besides the code behind the call says that the callee can come back. callee is one that has
+/// not been found never to return.
+fn comes_back(im: core.Image, callee: core.Callee) -> bool {
+    match callee {
+        .Function { .. } => true
+        .Value => false
+        .Import { index } => {
+            let n = index.to_u64()
+            n < im.imports.len() && core.library(im.imports[n].name) is .Some(_)
+        }
+    }
+}
 
 /// A function that reaches more instructions than this is taken to return.
 priv const MOST_OF_ONE: u64 = 200_000
@@ -91,10 +147,13 @@ fn Search.step(mut s: Search, p: Program, im: core.Image, v: Visit) needs { core
         }
         .Jump => { s.jump(p, im, v.root, insn) }
         .Call => {
-            match callee_of(p, im, insn) {
-                .Import { index } => if !p.never_import(index) { s.work.push(Visit { root: v.root, at: next }) },
+            let callee = callee_of(p, im, insn)
+            match callee {
                 .Function { at } => { s.depend(p, at.offset, v.root, .Some(next)) }
-                .Value => { s.work.push(Visit { root: v.root, at: next }) }
+                .Import { index } => if !p.never_import(index) && (comes_back(im, callee) || !p.closes(im, next)) {
+                    s.work.push(Visit { root: v.root, at: next })
+                },
+                .Value => if !p.closes(im, next) { s.work.push(Visit { root: v.root, at: next }) }
             }
         }
         .Return => { s.returned(v.root) }

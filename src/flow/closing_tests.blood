@@ -1,0 +1,119 @@
+namespace flow
+
+// A call that only padding follows, before the next function the file lists or before the end of the code.
+
+/// What becomes of a function that is: perhaps a word pushed, a call, padding, and what is at label 1.
+struct Closing {
+    /// Moves the stack pointer before the call, as compiled code does to align it.
+    moved: bool
+    /// The file lists what follows the padding.
+    listed: bool
+    /// What is called: 0 an import's slot, 1 a slot of nobody's, 2 a function that returns.
+    to: u64
+    /// The name of the import.
+    import: str
+}
+
+struct Seen {
+    /// The function takes in what follows the padding, or ends in a jump into it.
+    runs_on: bool
+    warnings: u64
+    /// Whether the function is found never to return.
+    stops: bool
+}
+
+priv fn closing_image(c: Closing) -> core.Image {
+    let a = Asm.new()
+    if c.moved { a.op(SUBSP, [8u8]) }
+    if c.to == 2 { a.jump(CALL, [], .None, 2) } else { a.with_number(CALLM, [], DATA) }
+    a.op(NOP, [])
+    a.op(NOP, [])
+    a.label(1)
+    a.with_number(SET, [0u8], 5)
+    if c.moved { a.op(ADDSP, [8u8]) }
+    a.byte(RET)
+    a.label(2)
+    a.byte(RET)
+    let code = a.finish()
+    let im = toy_image(code, words([0u64]))
+    im.symbols = [function_symbol("f", CODE, 0), function_symbol("h", a.address(2), 1)]
+    if c.listed { im.listed_starts = [core.Addr.at(a.address(1))] }
+    if c.to == 0 {
+        im.imports.push(core.Import {
+            name: c.import.clone(), version: "", kind: .Function, slot: .Some(core.Addr.at(DATA)), stubs: []
+        })
+        im.relocations.push(core.Relocation {
+            at: core.Addr.at(DATA), bytes: 8, value: .Import { import: 0, addend: 0 }
+        })
+    }
+    im
+}
+
+priv fn what_of(c: Closing) -> Seen needs { core.Cpu, std.test.Asserts } {
+    let im = closing_image(c)
+    let after = CODE + (if c.moved { 2u64 } else { 0 }) + 5 + 2
+    let f = match try build(im, core.Addr.at(CODE), core.Known.none()) {
+        .Ok(f) => f,
+        .Err(e) => { return Seen { runs_on: true, warnings: 1000, stops: false } }
+    }
+    std.test.assert_eq("verifies", core.verify(f, im.arch).len(), 0u64)
+    let into = f.ranges.any { r => r.start.offset + r.size > after }
+    let handed = f.calls.any { k => k.to is .Function { at } && at.offset == after }
+    let never = !stops(im, [core.Addr.at(CODE)], core.Known.none()).is_empty()
+    Seen { runs_on: into || handed, warnings: f.warnings.len(), stops: never }
+}
+
+priv fn shape(moved: bool, listed: bool, to: u64, import: str) -> Closing { Closing { moved, listed, to, import: import.clone() } }
+
+priv fn expect(label: str, c: Closing, runs_on: bool, warnings: u64, stops_: bool) needs { core.Cpu, std.test.Asserts } {
+    let seen = what_of(c)
+    std.test.assert_eq("$label: runs on", seen.runs_on, runs_on)
+    std.test.assert_eq("$label: warnings", seen.warnings, warnings)
+    std.test.assert_eq("$label: never returns", seen.stops, stops_)
+}
+
+test "a call of which nothing is known ends the function if only padding follows" {
+    provide { Toy } {
+        expect("through a value", shape(true, true, 1, ""), false, 0, true)
+        expect("to an import of no table", shape(true, true, 0, "die_of_some_library"), false, 0, true)
+        // With the stack as at the start it is no call a compiler makes: the user is told.
+        expect("stack not moved", shape(false, true, 1, ""), false, 1, true)
+        // What the file does not list may be where the call comes back to.
+        expect("not listed", shape(true, false, 1, ""), true, 0, false)
+    }
+}
+
+test "a call of what returns runs on only where the stack lets it" {
+    provide { Toy } {
+        // Nothing runs into a function with words still pushed.
+        expect("function, stack moved", shape(true, true, 2, ""), false, 0, false)
+        expect("function, stack level", shape(false, true, 2, ""), true, 0, false)
+        expect("library, stack moved", shape(true, true, 0, "puts"), false, 0, false)
+        expect("library, stack level", shape(false, true, 0, "puts"), true, 0, false)
+    }
+}
+
+test "a call at the end of a section of code ends the function" {
+    provide { Toy } {
+        let a = Asm.new()
+        a.op(SUBSP, [8u8])
+        a.with_number(CALLM, [], DATA)
+        a.label(1)
+        a.with_number(SET, [0u8], 5)
+        a.byte(RET)
+        let code = a.finish()
+        let im = toy_image(code, words([0u64]))
+        let rx = core.Access { read: true, execute: true }
+        im.sections = [
+            core.Section {
+                name: ".text", range: core.Range { start: core.Addr.at(CODE), size: a.address(1) - CODE }, access: rx
+            },
+            core.Section {
+                name: ".more", range: core.Range { start: core.Addr.at(a.address(1)), size: 7 }, access: rx
+            }
+        ]
+        let f = build(im, core.Addr.at(CODE), core.Known.none())?
+        std.test.assert_eq("ends at the call", f.ranges[0].size, a.address(1) - CODE)
+        std.test.assert_eq("no warning", f.warnings.len(), 0u64)
+    }
+}
