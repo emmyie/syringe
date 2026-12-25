@@ -1,0 +1,53 @@
+/// The same decompiling for other programs: a request as JSON from a file, one answer for each function as JSON on
+/// standard output. gate/README.md describes both.
+namespace syringe
+
+@derive(std.Json)
+priv struct Request { protocol: u64, program: str, functions: Vec<str> }
+
+priv fn quoted(s: str) -> str { std.json.encode(s) }
+
+priv fn list(parts: Vec<str>) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(", ") }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn one_answer(address: str, outcome: core.Outcome) -> str {
+    match outcome {
+        .Code { code } => {
+            let refs = list(["${quoted(r.name)}: ${quoted(mcp_server.show_addr(r.at))}" for r in code.refs])
+            let warnings = list([quoted("${mcp_server.show_addr(w.at)}: ${w.text}") for w in code.warnings])
+            "{\"address\": ${quoted(address)}, \"status\": \"ok\", \"name\": ${quoted(code.name)}, \"code\": ${quoted(code.text())}, \"refs\": {$refs}, \"warnings\": [$warnings]}"
+        }
+        .Refused { reason } => "{\"address\": ${quoted(address)}, \"status\": \"refused\", \"reason\": ${quoted(reason)}}",
+    }
+}
+
+priv fn answer_request(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, core.Cpu } fails { Stop } {
+    let text = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => fail Stop { why: "cannot read the request" },
+        std.Malformed { .. } => fail Stop { why: "the request is not text" },
+    }
+    let request: Request = try { std.json.decode(text)? } catch {
+        std.json.Bad { .. } => fail Stop { why: "the request is not what it should be" },
+    }
+    if request.protocol != 1 { fail Stop { why: "the request has another version" } }
+    let program = load(request.program)?
+    out("{\"protocol\": 1, \"results\": [")?
+    for i in 0..request.functions.len() {
+        let outcome: core.Outcome = match mcp_server.read_addr(request.functions[i]) {
+            .Some(at) => match program.index.find(at) {
+                .Some(f) => answer_for(mut program, f)?,
+                .None => .Refused { reason: "no function was found there" },
+            },
+            .None => .Refused { reason: "that is no address" },
+        }
+        out("${if i > 0 { "," } else { "" }}\n  ${one_answer(request.functions[i], outcome)}")?
+    }
+    out("\n]}\n")?
+    0
+}

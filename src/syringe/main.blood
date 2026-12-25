@@ -7,6 +7,10 @@ priv const HELP: str = "usage:
       Refusals and warnings go to standard error.
   syringe functions FILE
       One line for each function: address, size, function or import, name (tabs between).
+  syringe answer REQUEST
+      Answer a request in JSON, as gate/README.md describes it.
+  syringe stage machine|ssa|simple FILE FUNCTION|ADDRESS
+      The function between two steps of its way to C, for finding faults in Syringe.
   syringe mcp --allow FOLDER [--allow FOLDER ...] [--wait SECONDS]
       Serve AI tools over MCP on standard input and output. Only programs inside an
       allowed folder can be opened. --wait: how long one call waits for an analysis (60).
@@ -35,7 +39,7 @@ priv fn note(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("syringe: $s")
 }
 
-priv fn functions(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+priv fn functions(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, core.Cpu } fails { Stop } {
     let program = load(path)?
     let text = ""
     for f in listed(program) {
@@ -61,7 +65,7 @@ priv fn chosen(all: [Entry], word: str) -> Vec<u64> {
     found
 }
 
-priv fn decompile(path: str, wanted: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+priv fn decompile(path: str, wanted: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, core.Cpu } fails { Stop } {
     let program = load(path)?
     let all = listed(program)
     let status = 0u8
@@ -86,7 +90,7 @@ priv fn decompile(path: str, wanted: [str]) -> u8 needs { std.sys.Fs, std.sys.St
         let outcome: core.Outcome = if all[i].import {
             .Refused { reason: "it is imported, so the program holds no code for it" }
         } else {
-            engine_decompile(program, all[i].at)
+            answer_for(mut program, i)?
         }
         match move outcome {
             .Code { code } => {
@@ -104,6 +108,16 @@ priv fn decompile(path: str, wanted: [str]) -> u8 needs { std.sys.Fs, std.sys.St
         }
     }
     status
+}
+
+priv fn stage(which: str, path: str, word: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, core.Cpu } fails { Stop } {
+    let until: engine.Stage = if which == "machine" { .Machine } else if which == "ssa" { .Ssa }
+        else if which == "simple" { .Simple } else { fail Stop { why: "no such stage; see syringe help" } }
+    let program = load(path)?
+    let found = chosen(listed(program), word)
+    if found.len() == 0 { fail Stop { why: "no function ${mcp_server.clean(word)}" } }
+    out(stage_for(mut program, found[0], until)?)?
+    0
 }
 
 priv fn seconds(s: str) -> Option<u64> {
@@ -147,7 +161,8 @@ priv fn mcp_command(words: [str]) -> u8 needs { std.sys.Fs, proto.Sys, std.sys.S
     }
 }
 
-priv fn run(words: [str]) -> u8 needs { std.sys.Fs, proto.Sys, std.sys.Stdio, std.sys.Poll } fails { Stop } {
+priv fn run(words: [str]) -> u8
+    needs { std.sys.Fs, proto.Sys, std.sys.Stdio, std.sys.Poll, host.Os, core.Cpu } fails { Stop } {
     if words.len() == 0 {
         std.sys.Stdio.eprintln(HELP)
         return 2
@@ -162,11 +177,18 @@ priv fn run(words: [str]) -> u8 needs { std.sys.Fs, proto.Sys, std.sys.Stdio, st
         decompile(rest[0], wanted)?
     } else if command == "functions" && rest.len() == 1 {
         functions(rest[0])?
+    } else if command == "answer" && rest.len() == 1 {
+        answer_request(rest[0])?
+    } else if command == "stage" && rest.len() == 3 {
+        stage(rest[0], rest[1], rest[2])?
     } else if command == "mcp" {
         mcp_command(rest)?
-    } else if command == "host" || command == "worker" {
-        // STAND-IN: the host's library is not part of this build yet.
-        fail Stop { why: "${command} is not built in yet" }
+    } else if command == "worker" {
+        worker(rest)
+    } else if command == "host" && rest.len() >= 1 {
+        let config = host.Config.new(rest[0])
+        config.apply(rest)
+        host.serve(move config)
     } else {
         fail Stop { why: "wrong arguments; see syringe help" }
     }
@@ -175,7 +197,7 @@ priv fn run(words: [str]) -> u8 needs { std.sys.Fs, proto.Sys, std.sys.Stdio, st
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll } {
     // The words after the program's own name.
     let words = std.os.args()
-    provide { proto.Sys } {
+    provide { std.Unsafe, proto.Sys, host.Os, x86.Zx, x86.Cpu } {
         // A host or a reader that goes away must not end this program by a signal.
         proto.Sys.ignore_signals()
         try { run(words)? } catch {

@@ -1,0 +1,167 @@
+/// From the file of a program to C: every stage after the other, for one function at a time. What a stage hands on is
+/// checked before the next one works with it, so a fault in one of them ends in a refusal and not in wrong C.
+namespace engine
+
+pub struct Program {
+    im: core.Image
+    found: Vec<flow.Found>
+    uses: flow.Uses
+    listing: flow.Listing
+    /// The functions that are more than a guess, as every stage is told of them.
+    starts: core.Known
+    /// Ready for following the code of any function. Each job works on a copy, so that the order of jobs changes nothing.
+    prepared: flow.Program
+}
+
+/// Why a file cannot be read, in words for the user.
+pub struct Unreadable { why: str }
+
+/// The name of a function that the file has none for.
+fn made_up(at: core.Addr) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out = "FUN_"
+    let begun = false
+    let shift = 64u64
+    while shift > 0 {
+        shift -= 4
+        let digit = (at.offset >> shift) & 15
+        begun = begun || digit != 0 || shift == 0
+        if begun { out.push_byte(digits[digit]) }
+    }
+    out
+}
+
+pub fn load(file: Vec<u8>) -> Program needs { core.Cpu } fails { Unreadable } {
+    let im = try { elf.load(file)? } catch { elf.Bad { reason } => fail Unreadable { why: reason.clone() } }
+    let found = flow.functions(im)
+    let uses = flow.uses(im, found)
+    let listing = flow.listing(im, found, flow.names_of(im, found))
+    let starts = core.Known {
+        functions: [core.KnownFunction { at: f.at, name: "", signature: .None } for f in found if !f.guess]
+    }
+    let prepared = flow.prepare(im, starts)
+    Program { im, found, uses, listing, starts, prepared }
+}
+
+/// What is known of the program's functions, with what the caller knows about some of them.
+fn Program.told(p: Program, known: core.Known) -> core.Known {
+    let out: Vec<core.KnownFunction> = []
+    let k: u64 = 0
+    for s in p.starts.functions {
+        while k < known.functions.len() && known.functions[k].at < s.at {
+            out.push(known.functions[k].clone())
+            k += 1
+        }
+        if k < known.functions.len() && known.functions[k].at == s.at {
+            out.push(known.functions[k].clone())
+            k += 1
+        } else {
+            out.push(s.clone())
+        }
+    }
+    while k < known.functions.len() {
+        out.push(known.functions[k].clone())
+        k += 1
+    }
+    core.Known { functions: out }
+}
+
+/// Refuse if a stage left something that breaks the rules of the intermediate form.
+fn sound(f: core.Func, arch: core.Arch, stage: view str) fails { core.Refused } {
+    let wrong = core.verify(f, arch)
+    if wrong.len() > 0 { fail core.Refused { reason: "a fault in Syringe, noticed after $stage: ${wrong[0]}" } }
+}
+
+/// The function as blocks of operations on registers and memory. known need not hold what p.starts says.
+fn Program.machine(p: Program, at: core.Addr, known: core.Known) -> core.Func needs { core.Cpu } fails { core.Refused } {
+    let own = p.prepared.duplicate()
+    own.tell(known)
+    let f = flow.build_in(mut own, p.im, at)?
+    sound(f, p.im.arch, "following its code")?
+    f
+}
+
+/// What the function takes and gives back, given what is known of those it calls. None if it cannot be told.
+pub fn Program.summarise(p: Program, at: core.Addr, known: core.Known) -> Option<core.Signature> needs { core.Cpu } {
+    let told = p.told(known)
+    try { .Some(ssa.summarise(p.im, p.machine(at, known)?, told)?) } catch { core.Refused { .. } => .None }
+}
+
+/// The function after the stages up to a certain one, for tests and for looking into a fault.
+@derive(Copy, Eq, Show)
+pub enum Stage { Machine, Ssa, Simple }
+
+pub fn Program.at_stage(p: Program, at: core.Addr, known: core.Known, stage: Stage) -> core.Func
+    needs { core.Cpu } fails { core.Refused } {
+    let told = p.told(known)
+    let f = p.machine(at, known)?
+    if stage == .Machine { return f }
+    let own: Option<core.Signature> = match told.find(at) { .Some(k) => k.signature.clone(), .None => .None }
+    ssa.convert(p.im, mut f, told, own)?
+    sound(f, p.im.arch, "finding its variables")?
+    if stage == .Ssa { return f }
+    opt.simplify(p.im, mut f, opt.Rules {})
+    sound(f, p.im.arch, "simplifying")?
+    f
+}
+
+pub fn Program.decompile(p: Program, at: core.Addr, known: core.Known) -> core.Outcome needs { core.Cpu } {
+    try {
+        let f = p.at_stage(at, known, .Simple)?
+        .Code { code: cgen.write(p.im, move f, p.told(known))? }
+    } catch {
+        core.Refused { reason } => .Refused { reason: reason.clone() }
+    }
+}
+
+/// The functions for the user, in address order. One without a name in the file gets one made from its address.
+pub fn Program.rows(p: Program) -> Vec<proto.FunctionRow> {
+    [proto.FunctionRow {
+        at: f.at, name: if f.name.is_empty() { made_up(f.at) } else { f.name.clone() }, size: f.size, from: .Inferred,
+        import: f.from.stub,
+    } for f in p.found]
+}
+
+/// The data that has a name in the file.
+pub fn Program.globals(p: Program) -> Vec<(core.Addr, str)> {
+    let out = [(s.at, s.name.clone()) for s in p.im.symbols if s.kind == .Object && !s.name.is_empty()]
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out.dedup_by { a, b => a.0 == b.0 }
+    out
+}
+
+/// Caller and callee.
+pub fn Program.calls(p: Program) -> Vec<(core.Addr, core.Addr)> { [(c.from, c.to) for c in p.uses.calls] }
+
+/// By the address that is used.
+pub fn Program.references(p: Program) -> Vec<(core.Addr, proto.Use)> {
+    [(u.to, proto.Use { at: u.at, function: u.function, name: "", how: u.how }) for u in p.uses.all]
+}
+
+pub fn Program.status(p: Program) -> proto.Status {
+    proto.Status {
+        path: "", arch: p.im.arch.name.clone(), version: 0, functions: p.found.len(), lines: p.listing.len(),
+        entry: p.im.entry, notes: p.im.notes.clone(), given_up: [],
+    }
+}
+
+pub fn Program.lines(p: Program, from: u64, count: u32) -> Vec<proto.Line> needs { core.Cpu } {
+    p.listing.lines(p.im, from, count.to_u64())
+}
+
+/// What a host is told about a program that has just been loaded.
+pub fn Program.loaded(p: Program) -> proto.Result {
+    .Loaded {
+        status: p.status(), functions: p.rows(), globals: p.globals(), calls: p.calls(), uses: p.references(),
+    }
+}
+
+/// One job of a host.
+pub fn Program.answer(p: Program, job: proto.Job) -> proto.Result needs { core.Cpu } {
+    match job {
+        .Load { .. } => .Failed { why: "loaded already" },
+        .Summarise { at, known } => .Summary { at, signature: p.summarise(at, known) },
+        .Decompile { at, known } => .Decompiled { at, outcome: p.decompile(at, known) },
+        .Lines { from, count } => .Lines { from, lines: p.lines(from, count) },
+    }
+}
