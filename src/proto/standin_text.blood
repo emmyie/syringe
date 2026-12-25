@@ -1,0 +1,162 @@
+/// Listing lines and C of the made-up program, with the user's names in them.
+namespace proto.standin
+
+/// Line number line of the listing. There are LINES for every function.
+fn listing_line(s: Store, n: u64, line: u64) -> proto.Line {
+    let i = line / LINES
+    let row = line % LINES
+    let start = BASE + i * STEP
+    let at = start + if row == 0 { 0 } else { (row - 1) * 4 }
+    let t: Vec<core.Token> = []
+    if row == 0 {
+        t.push(token(s.name_of(i), .Label, .Function { at: address(i) }, 0))
+        plain(mut t, ":", .Punctuation)
+    } else if row == 3 && callees(n, i).len() > 0 {
+        let to = callees(n, i)[0]
+        t = opening(at, "e8 2b 00 00 00", "call")
+        t.push(token(s.name_of(to), .Function, .Function { at: address(to) }, 0))
+    } else if row == 5 {
+        t = opening(at, "48 8b 05 f1 0f", "mov")
+        plain(mut t, "rax", .Register)
+        plain(mut t, ", [", .Punctuation)
+        let k = i % 16
+        let where_ = core.Addr.at(DATA + k * 8)
+        t.push(token(s.global(where_, global_name(k)), .Global, .Global { at: where_ }, 0))
+        plain(mut t, "]", .Punctuation)
+    } else if row == 7 {
+        t = opening(at, "75 f4", "jne")
+        let back = core.Addr.at(start + 8)
+        t.push(token(s.global(back, "LAB_${hex8(back.offset)}"), .Label, .Place { at: back }, 0))
+    } else if row == 9 {
+        t = opening(at, "c3", "ret")
+    } else {
+        t = opening(at, "48 89 e5", "mov")
+        plain(mut t, "rbp", .Register)
+        plain(mut t, ", ", .Punctuation)
+        plain(mut t, "rsp", .Register)
+    }
+    for c in s.comments {
+        if c.0 == at && row != 0 {
+            space(mut t)
+            plain(mut t, "; ${c.1}", .Comment)
+        }
+    }
+    proto.Line { at: core.Addr.at(at), tokens: t }
+}
+
+/// Text being written with indentation.
+struct Writer { tokens: Vec<core.Token> }
+
+fn Writer.word(mut w: Writer, text: str, kind: core.TokenKind) { plain(mut w.tokens, text, kind) }
+
+fn Writer.mark(mut w: Writer, text: str) { plain(mut w.tokens, text, .Punctuation) }
+
+fn Writer.gap(mut w: Writer) { space(mut w.tokens) }
+
+fn Writer.line(mut w: Writer) { plain(mut w.tokens, "\n", .NewLine) }
+
+fn Writer.indent(mut w: Writer, depth: u64) { plain(mut w.tokens, std.text.repeat("    ", depth), .Space) }
+
+fn Writer.name(mut w: Writer, text: str, kind: core.TokenKind, what: core.Entity, source: u32) {
+    w.tokens.push(token(text, kind, what, source))
+}
+
+fn c_code(s: Store, n: u64, i: u64) -> core.Code {
+    let at = address(i)
+    let w = Writer { tokens: [] }
+    let a1 = s.local(at, 1, "a1")
+    let a2 = s.local(at, 2, "a2")
+    let v1 = s.local(at, 3, "v1")
+    let refs: Vec<core.Ref> = []
+    w.word("uint64_t", .Type)
+    w.gap()
+    w.name(s.name_of(i), .Function, .Function { at }, 0)
+    refs.push(core.Ref { name: s.name_of(i), at })
+    w.mark("(")
+    w.word("uint64_t", .Type)
+    w.gap()
+    w.name(a1, .Local, .Local { of: at, key: 1 }, 0)
+    w.mark(", ")
+    w.word("uint32_t", .Type)
+    w.gap()
+    w.name(a2, .Local, .Local { of: at, key: 2 }, 0)
+    w.mark(")")
+    w.line()
+    w.mark("{")
+    w.line()
+    w.indent(1)
+    w.word("uint64_t", .Type)
+    w.gap()
+    w.name(v1, .Local, .Local { of: at, key: 3 }, 1)
+    w.mark(" = ")
+    w.name(a1, .Local, .Local { of: at, key: 1 }, 1)
+    w.mark(";")
+    w.line()
+    w.indent(1)
+    w.word("if", .Keyword)
+    w.mark(" (")
+    w.name(a2, .Local, .Local { of: at, key: 2 }, 2)
+    w.mark(" != ")
+    w.word("0", .Number)
+    w.mark(") {")
+    w.line()
+    let sources: Vec<Vec<core.Addr>> = [[], [address(i)], [core.Addr.at(at.offset + 4)]]
+    for to in callees(n, i) {
+        let source = sources.len().to_u32()
+        sources.push([core.Addr.at(at.offset + 8)])
+        w.indent(2)
+        w.name(v1, .Local, .Local { of: at, key: 3 }, source)
+        w.mark(" = ")
+        w.name(s.name_of(to), .Function, .Function { at: address(to) }, source)
+        refs.push(core.Ref { name: s.name_of(to), at: address(to) })
+        w.mark("(")
+        w.name(v1, .Local, .Local { of: at, key: 3 }, source)
+        w.mark(", ")
+        w.name(a2, .Local, .Local { of: at, key: 2 }, source)
+        w.mark(");")
+        w.line()
+    }
+    w.indent(1)
+    w.mark("}")
+    w.line()
+    let k = i % 16
+    let where_ = core.Addr.at(DATA + k * 8)
+    w.indent(1)
+    w.name(s.global(where_, global_name(k)), .Global, .Global { at: where_ }, 1)
+    refs.push(core.Ref { name: s.global(where_, global_name(k)), at: where_ })
+    w.mark(" = ")
+    w.name(v1, .Local, .Local { of: at, key: 3 }, 1)
+    w.mark(";")
+    w.line()
+    w.indent(1)
+    w.word("return", .Keyword)
+    w.gap()
+    w.name(v1, .Local, .Local { of: at, key: 3 }, 2)
+    w.mark(";")
+    w.line()
+    w.mark("}")
+    w.line()
+    let warnings: Vec<core.Warning> = []
+    if i % 10 == 9 {
+        warnings.push(core.Warning { at, text: "a jump table was guessed" })
+    }
+    let at64 = core.Carrier { place: .Register { loc: core.Loc { offset: 56, bits: 64 } }, bits: 64 }
+    core.Code {
+        name: s.name_of(i)
+        signature: core.Signature { params: [at64], result: .Some(at64), variadic: false, stops: false, kept: [], origin: .Inferred }
+        tokens: w.tokens
+        refs
+        warnings
+        sources
+    }
+}
+
+fn outcome(s: Store, n: u64, i: u64) -> core.Outcome {
+    if i > 0 && i <= 8 {
+        return .Refused { reason: "${original_name(i)} is in another library" }
+    }
+    if i % 100 == 57 {
+        return .Refused { reason: "not supported yet: vpgatherdd at 0x${hex8(address(i).offset)}" }
+    }
+    .Code { code: c_code(s, n, i) }
+}

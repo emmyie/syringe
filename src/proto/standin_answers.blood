@@ -1,0 +1,140 @@
+/// What the stand-in answers to each question.
+namespace proto.standin
+
+struct Fake {
+    path: str
+    n: u64
+    store: Store
+    /// Functions whose C a client has been told is being worked on, and is now ready.
+    ready: Set<u64>
+}
+
+/// What to send to the one who asked, to everyone, and which function becomes ready later.
+struct Out {
+    reply: proto.Answer
+    events: Vec<proto.Event>
+    later: Option<u64>
+}
+
+fn answer(move reply: proto.Answer) -> Out { Out { reply, events: [], later: .None } }
+
+fn refuse(why: str) -> Out { answer(.Failed { why: why.clone() }) }
+
+fn Fake.status(f: Fake) -> proto.Status {
+    proto.Status {
+        path: f.path.clone(), arch: "x86-64", version: f.store.version, functions: f.n, lines: f.n * LINES,
+        entry: .Some(address(0)), notes: ["this is the stand-in host: nothing here was analysed"], given_up: [],
+    }
+}
+
+fn Fake.functions(f: Fake, filter: str, from: u64, count: u32) -> proto.Answer {
+    let wanted = std.text.lower(filter)
+    let total: u64 = 0
+    let rows: Vec<proto.FunctionRow> = []
+    let most = std.num.min(count.to_u64(), 10000)
+    for i in 0..f.n {
+        let name = f.store.name_of(i)
+        if wanted != "" && !std.text.contains(std.text.lower(name), wanted) { continue }
+        if total >= from && rows.len() < most {
+            let user = f.store.names.contains(address(i).offset)
+            rows.push(proto.FunctionRow {
+                at: address(i), name: name.clone(), size: STEP, from: if user { core.Origin.User } else { core.Origin.Inferred },
+                import: i > 0 && i <= 8,
+            })
+        }
+        total += 1
+    }
+    .Functions { total, functions: rows }
+}
+
+fn Fake.listing(f: Fake, from: u64, count: u32) -> proto.Answer {
+    let total = f.n * LINES
+    let lines: Vec<proto.Line> = []
+    let most = std.num.min(count.to_u64(), 10000)
+    let at = from
+    while at < total && lines.len() < most {
+        lines.push(listing_line(f.store, f.n, at))
+        at += 1
+    }
+    .Listing { total, lines }
+}
+
+fn Fake.uses(f: Fake, of: core.Addr) -> proto.Answer {
+    let uses: Vec<proto.Use> = []
+    for i in 0..f.n {
+        for to in callees(f.n, i) {
+            if address(to) == of {
+                uses.push(proto.Use {
+                    at: core.Addr.at(address(i).offset + 8), function: .Some(address(i)), name: f.store.name_of(i), how: .Call,
+                })
+            }
+        }
+    }
+    .Uses { uses }
+}
+
+fn Fake.decompile(mut f: Fake, at: core.Addr) -> Out {
+    let Some(i) = index_of(f.n, at) else { return refuse("no function starts at this address") }
+    if !f.ready.contains(i) {
+        return Out { reply: .Working, events: [], later: .Some(i) }
+    }
+    let comments: Vec<(core.Addr, str)> = []
+    for c in f.store.comments {
+        if c.0 >= at.offset && c.0 < at.offset + STEP { comments.push((core.Addr.at(c.0), c.1.clone())) }
+    }
+    answer(.Decompiled { at, version: f.store.version, outcome: outcome(f.store, f.n, i), comments })
+}
+
+/// Edit, undo and redo share their answer: accepted now, on disk a little later, and a change for everyone.
+fn Fake.changed(f: Fake, group: Option<u64>, why: str) -> Out {
+    let Some(number) = group else { return refuse(why) }
+    let version = f.store.version
+    Out {
+        reply: .Accepted { group: number, version }
+        events: [.Changed { version, functions: [], everything: true }]
+        later: .None
+    }
+}
+
+fn Fake.history(f: Fake, from: u64, count: u32) -> proto.Answer {
+    let groups: Vec<proto.Group> = []
+    let most = std.num.min(count.to_u64(), 1000)
+    let at = from
+    while at < f.store.groups.len() && groups.len() < most {
+        groups.push(f.store.groups[at].group.clone())
+        at += 1
+    }
+    .History { total: f.store.groups.len(), groups }
+}
+
+fn Fake.ask(mut f: Fake, move ask: proto.Ask, who: proto.Author) -> Out {
+    match ask {
+        .Open { .. } | .Status => answer(.Status { status: f.status() }),
+        .Functions { filter, from, count } => answer(f.functions(filter, from, count)),
+        .Listing { from, count } => answer(f.listing(from, count)),
+        .At { at } => {
+            if at.offset < BASE || at.offset >= BASE + f.n * STEP { return refuse("nothing is at this address") }
+            let i = (at.offset - BASE) / STEP
+            let row = std.num.min((at.offset - BASE) % STEP / 4 + 1, LINES - 1)
+            answer(.Position { line: i * LINES + row })
+        }
+        .Decompile { at } => f.decompile(at),
+        .Uses { of } => answer(f.uses(of)),
+        .Edit { edits, seen } => {
+            match f.store.edit(edits, seen, who) {
+                .Some(group) => f.changed(.Some(group), ""),
+                .None => answer(.Outdated { version: f.store.version }),
+            }
+        }
+        .Undo { group } => {
+            let done = f.store.turn(group, who, true)
+            f.changed(done, "there is nothing to undo")
+        }
+        .Redo => {
+            let done = f.store.turn(.None, who, false)
+            f.changed(done, "there is nothing to redo")
+        }
+        .History { from, count } => answer(f.history(from, count)),
+        .Watch | .Close => answer(.Done),
+    }
+}

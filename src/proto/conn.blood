@@ -1,0 +1,111 @@
+/// One end of a connection, and the listening side of a host. Nothing here waits.
+namespace proto
+
+pub struct Conn {
+    fd: i32
+    inbox: Inbox
+    out: std.bytes.Bytes
+    sent: u64
+    /// The other end is gone or the socket failed. Values already received can still be taken.
+    closed: bool
+}
+
+priv const CHUNK: u64 = 65536
+
+pub fn Conn.new(fd: i32, most: u64) -> Conn {
+    Conn { fd, inbox: Inbox.new(most), out: std.bytes.Bytes.new(), sent: 0, closed: fd < 0 }
+}
+
+/// Take in what has arrived, at most about limit bytes, so that one peer cannot keep the caller here.
+pub fn Conn.fill(mut c: Conn, limit: u64) needs { Sys } {
+    if c.closed { return }
+    let chunk: Vec<u8> = Vec.filled(CHUNK, 0u8)
+    let total: u64 = 0
+    while total < limit {
+        let n = Sys.read(c.fd, mut chunk.slice_mut(0, CHUNK))
+        if n > 0 {
+            c.inbox.push(chunk.view_of()[0..n.to_u64()])
+            total += n.to_u64()
+        } else {
+            if n != -1 { c.closed = true }
+            break
+        }
+    }
+}
+
+pub fn Conn.take<T: bind.Pack>(mut c: Conn) -> Take<T> { c.inbox.take() }
+
+/// Queue value. False if it is too long for a frame.
+pub fn Conn.send<T: bind.Pack>(mut c: Conn, value: T) -> bool { write_frame(mut c.out, value) }
+
+/// Bytes queued and not yet written.
+pub fn Conn.pending(c: Conn) -> u64 { c.out.len() - c.sent }
+
+/// Write as much of the queue as the socket takes now.
+pub fn Conn.flush(mut c: Conn) needs { Sys } {
+    while !c.closed && c.sent < c.out.len() {
+        let n = Sys.write(c.fd, c.out.view_range(c.sent, c.out.len()))
+        if n > 0 {
+            c.sent += n.to_u64()
+        } else {
+            if n != -1 { c.closed = true }
+            break
+        }
+    }
+    if c.sent >= c.out.len() {
+        if c.out.cap() > 1048576 { c.out = std.bytes.Bytes.new() } else { c.out.clear() }
+        c.sent = 0
+    } else if c.sent >= 1048576 && c.sent >= c.out.len() / 2 {
+        let rest = std.bytes.Bytes.with_capacity(c.out.len() - c.sent)
+        rest.push_bytes(c.out.view_range(c.sent, c.out.len()))
+        c.out = rest
+        c.sent = 0
+    }
+}
+
+pub fn Conn.shut(mut c: Conn) needs { Sys } {
+    if c.fd >= 0 { Sys.close(c.fd) }
+    c.fd = -1
+    c.closed = true
+}
+
+/// The socket of a program's host, held by the one process that has its lock.
+pub struct Listener { dir: str, program: str, lock: i32, fd: i32 }
+
+pub enum Listening {
+    Ready(Listener)
+    /// Another process is the host of this program.
+    Taken
+    Failed(str)
+}
+
+/// Become the host of a program, given by its real path. A socket left by a dead host is replaced.
+pub fn listen(program: str) -> Listening needs { Sys } {
+    let Some(dir) = runtime_dir() else {
+        return .Failed("there is no runtime folder that only this user can enter")
+    }
+    let lock = Sys.lock(dir, host_file(program, ".lock"))
+    if lock == -1 { return .Taken }
+    if lock < 0 { return .Failed("the lock file in $dir cannot be opened") }
+    let fd = Sys.listen(dir, host_file(program, ".sock"))
+    if fd < 0 {
+        Sys.close(lock)
+        return .Failed("a socket cannot be made in $dir")
+    }
+    .Ready(Listener { dir: move dir, program: program.clone(), lock, fd })
+}
+
+pub fn Listener.accept(l: Listener) -> Option<i32> needs { Sys } {
+    let fd = Sys.accept(l.fd)
+    if fd >= 0 { .Some(fd) } else { .None }
+}
+
+/// Stop listening. The socket goes first and the lock last, so that a new host never loses its socket to us.
+pub fn Listener.stop(mut l: Listener) needs { Sys } {
+    if l.fd < 0 { return }
+    Sys.unlink(l.dir, host_file(l.program, ".sock"))
+    Sys.close(l.fd)
+    Sys.close(l.lock)
+    l.fd = -1
+    l.lock = -1
+}
