@@ -17,6 +17,13 @@ python3 tools/setup.py
 
 This downloads the pinned Blood compiler and the graphics library its UI needs, checks their hashes, and puts everything in `.tools/`. Nothing is installed system-wide. Build results are cached in `~/.cache/syringe`.
 
+To look for newer versions of the pinned tools, and to update and test them:
+
+```sh
+python3 tools/deps.py check
+python3 tools/deps.py update
+```
+
 ## Licence
 
 [MIT](LICENSE)
