@@ -21,6 +21,11 @@ pub struct Program {
     priv returns: Map<u64, bool>
     /// The same as the caller said it.
     priv said: Map<u64, bool>
+    /// Functions that the user says never return.
+    priv sure: std.Set<u64>
+    /// Whether a function's own body reaches a return, and whether it would return if padding said nothing.
+    priv bodies: Map<u64, bool>
+    priv trusted: Map<u64, bool>
     /// Which imports never return, by their number.
     priv stopping: Vec<bool>
     /// The size the symbol table gives a function, where it gives one.
@@ -159,6 +164,7 @@ pub fn prepare(im: core.Image, known: core.Known) -> Program {
     let named: Vec<u64> = [a for a in sorted(move named) if !inside_fragment(fragments, a, true)]
     let p = Program {
         starts, named, listed: sorted(move listed), fragments, stubs, slots, returns: Map.new(), said: Map.new(),
+        sure: std.Set.new(), bodies: Map.new(), trusted: Map.new(),
         stopping, sizes, kept: Map.new(), targets: data_targets(im),
     }
     p.tell(known)
@@ -174,6 +180,7 @@ pub fn Program.tell(mut p: Program, known: core.Known) {
         more.push(k.at.offset)
         if k.signature is .Some(s) {
             p.said.insert(k.at.offset, !s.stops)
+            if s.stops && s.origin == .User { let _ = p.sure.insert(k.at.offset) }
             if !s.kept.is_empty() { p.kept.insert(k.at.offset, s.kept.clone()) }
             else if p.kept.contains(k.at.offset) { let _ = p.kept.remove(k.at.offset) }
         }
@@ -183,6 +190,8 @@ pub fn Program.tell(mut p: Program, known: core.Known) {
     let all = sorted(move more)
     p.starts = [a for a in all if !inside_fragment(p.fragments, a, true)]
     p.returns.clear()
+    p.bodies.clear()
+    p.trusted.clear()
 }
 
 /// A copy to work with on its own: nothing done with one is seen by the other.
@@ -190,6 +199,7 @@ pub fn Program.duplicate(p: Program) -> Program {
     Program {
         starts: p.starts.clone(), named: p.named.clone(), listed: p.listed.clone(), fragments: p.fragments.clone(),
         stubs: p.stubs.clone(), slots: p.slots.clone(), returns: p.returns.clone(), said: p.said.clone(),
+        sure: p.sure.clone(), bodies: p.bodies.clone(), trusted: p.trusted.clone(),
         stopping: p.stopping.clone(),
         sizes: p.sizes.clone(), kept: p.kept.clone(), targets: p.targets.clone(),
     }
@@ -224,6 +234,14 @@ priv fn data_targets(im: core.Image) -> Vec<(u64, u64)> {
     }
     out.dedup_by { a, b => a.0 == b.0 && a.1 == b.1 }
     out
+}
+
+/// Where the function at start ends at the latest, by what the file itself says: its size in the symbol table, or
+/// else the next function that the file lists. A start that was only guessed does not count.
+fn Program.surely_ends(p: Program, start: u64) -> u64 {
+    if p.sizes.get_view(start) is .Some(size) { return start.saturating_add(size.to_owned()) }
+    let next = first_from(p.listed, start.saturating_add(1))
+    if next < p.listed.len() { p.listed[next] } else { std.u64.MAX }
 }
 
 /// Where the function at start ends at the latest: by its size if the symbol table gives one, and else where the next

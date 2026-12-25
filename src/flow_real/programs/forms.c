@@ -250,7 +250,7 @@ WAY void s19(long x) {
 
 // Read from memory in one of several places, checked once behind all of them, and used up by the dispatch.
 volatile int mode_a = 1, mode_b = 3, mode_c = 4;
-WAY void note(long x) { noise += x; }
+__attribute__((noinline, noipa)) void note(long x) { noise += x; }
 WAY void s20(long x) {
     int k;
     if (x > 40) { note(1); k = mode_a + (int)0; } else if (x > 0) { note(2); note(3); k = mode_b; }
@@ -273,8 +273,98 @@ WAY void s21(long x) {
     }
 }
 
+// One way gives the index a smaller range, or a single number, so the check behind both bounds nothing on it.
+int hue, tone;
+WAY void s22(long x) {
+    int k = (int)x;
+    if (x & 1) k = x & 2;
+    switch (k & 7) {
+        EIGHT(2600)
+    }
+}
+
+WAY void s23(long x) {
+    int k = (int)x;
+    if (x & 1) k = 5;
+    switch (k & 7) {
+        EIGHT(2700)
+    }
+}
+
+// Cut to three bits before a loop, and every value has a case: no check anywhere.
+WAY void s24(long x) {
+    unsigned which = ((unsigned)x & 7) ^ 4;
+    for (long i = 0; i < ((x >> 3) & 3); i++) note(i);
+    switch (which) {
+        EIGHT(2800)
+    }
+}
+
+// The same with the switch in the loop.
+WAY void s25(long x) {
+    unsigned which = ((unsigned)x & 7) ^ 4;
+    for (long i = 0; i < ((x >> 3) & 3) + 1; i++) {
+        switch (which) {
+            EIGHT(2900)
+        }
+        note(i);
+    }
+}
+
+// Two copies of the index: the check reads one, the table is read with the other.
+void s26(long x);
+__asm__(
+    ".text\n"
+    ".globl s26\n"
+    ".type s26, @function\n"
+    "s26:\n"
+    "    push %rbx\n"
+    "    push %r12\n"
+    "    push %r13\n"
+    "    mov %edi, %ebx\n"
+    "    and $7, %ebx\n"
+    "    mov %ebx, %r12d\n"
+    "    mov $2, %r13d\n"
+    "1:  mov %ebx, %edx\n"
+    "    cmp $5, %edx\n"
+    "    ja 8f\n"
+    "    lea 9f(%rip), %rax\n"
+    "    movslq (%rax,%r12,4), %rdx\n"
+    "    add %rax, %rdx\n"
+    "    jmp *%rdx\n"
+    "2:  mov $3000, %edi\n"
+    "    call h0\n"
+    "    jmp 8f\n"
+    "3:  mov $3001, %edi\n"
+    "    call h1\n"
+    "    jmp 8f\n"
+    "4:  mov $3002, %edi\n"
+    "    call h2\n"
+    "    jmp 8f\n"
+    "5:  mov $3003, %edi\n"
+    "    call h3\n"
+    "    jmp 8f\n"
+    "6:  mov $3004, %edi\n"
+    "    call h0\n"
+    "    jmp 8f\n"
+    "7:  mov $3005, %edi\n"
+    "    call h1\n"
+    "8:  dec %r13d\n"
+    "    jne 1b\n"
+    "    mov $3010, %edi\n"
+    "    call h0\n"
+    "    pop %r13\n"
+    "    pop %r12\n"
+    "    pop %rbx\n"
+    "    ret\n"
+    ".size s26, . - s26\n"
+    ".section .rodata\n"
+    ".align 4\n"
+    "9:  .long 2b - 9b, 3b - 9b, 4b - 9b, 5b - 9b, 6b - 9b, 7b - 9b\n"
+    ".text\n");
+
 typedef void (*switching)(long);
-static const switching all[] = {s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19, s20, s21};
+static const switching all[] = {s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19, s20, s21, s22, s23, s24, s25, s26};
 
 int main(void) {
     static const long values[] = {

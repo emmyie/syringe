@@ -43,7 +43,7 @@ priv fn analyse(mut p: Program, im: core.Image, start: u64, c: Code, mut g: Grap
             if h.end(im, g.f, b).1 { refuse("writes over its own return address")? }
         }
     }
-    if !check_handovers(p, im, c, g, h, mut facts)? { return false }
+    if !check_handovers(mut p, im, c, g, h, mut facts)? { return false }
     if !name_calls(mut p, im, mut g, h, mut facts) { return false }
     if !calls_that_give_up(p, im, g, h, mut facts) { return false }
     let solver = Solver { layout: Layout.new(im.arch), start }
@@ -70,18 +70,39 @@ priv fn analyse(mut p: Program, im: core.Image, start: u64, c: Code, mut g: Grap
         let (site, b) = (g.jumps[j].0, g.jumps[j].1.to_u64())
         finish_jump(p, im, c, mut g, h, site, b, solutions[j], used)?
     }
-    // A compiler calls with the stack pointer moved, to align it, and so not where it was at the start.
-    for site in sorted_items(c.assumed) {
-        let Some(b) = g.end_of.get_view(site) else { continue }
-        if h.end(im, g.f, b.to_owned().to_u64()).0 == .Some(0i64) {
-            let why = "only padding follows it (hand-written code may run on instead)"
-            g.f.warnings.push(core.Warning {
+    warn_of_assumptions(mut p, im, c, mut g.f, facts)
+    true
+}
+
+/// Say which calls are taken never to return for no other reason than the padding behind them, here or in the
+/// function that is called.
+priv fn warn_of_assumptions(mut p: Program, im: core.Image, c: Code, mut f: core.Func, facts: Facts)
+    needs { core.Cpu } {
+    let here: std.Set<u64> = std.Set.new()
+    for site in sorted_items(c.assumed) { let _ = here.insert(site) }
+    for site in sorted_items(facts.doubted) { let _ = here.insert(site) }
+    for site in sorted_items(here) {
+        let why = "only padding follows it (hand-written code may run on instead)"
+        f.warnings.push(core.Warning {
+            at: core.Addr.at(site)
+            text: "the call at ${hex(site)} is taken never to return: $why"
+        })
+    }
+    for b in 0..f.blocks.len() {
+        for k in 1..std.num.max(f.blocks[b].ops.len(), 1) {
+            let call = f.ops[f.blocks[b].ops[k - 1].index()]
+            if !(f.ops[f.blocks[b].ops[k].index()].kind == .Stop) { continue }
+            let index = match call.kind { .Call { index } => index.to_u64(), _ => continue }
+            let at = match f.calls[index].to { .Function { at } => at, _ => continue }
+            if f.sources[call.source.raw.to_u64()].is_empty() { continue }
+            let site = f.sources[call.source.raw.to_u64()][0].offset
+            if here.contains(site) || at.space != core.MEMORY || !p.doubtful(im, at.offset) { continue }
+            f.warnings.push(core.Warning {
                 at: core.Addr.at(site)
-                text: "the call at ${hex(site)} is taken never to return: $why"
+                text: "what follows the call at ${hex(site)} is left out: the function at ${hex(at.offset)} is taken never to return only because of the padding behind a call in it or below it"
             })
         }
     }
-    true
 }
 
 /// Note what a jump turned out to do, for the next round. True if that is what this round was built on.
@@ -111,13 +132,20 @@ priv fn sorted_items(s: std.Set<u64>) -> Vec<u64> { sorted([a for a in s.items_v
 
 /// Every place where the function hands over to another one must have the stack as it was at the start, and the
 /// other one must be a function. False if a place turned out to be none, and the code there is to be followed.
-priv fn check_handovers(p: Program, im: core.Image, c: Code, g: Graph, h: Heights, mut facts: Facts) -> bool
+priv fn check_handovers(mut p: Program, im: core.Image, c: Code, g: Graph, h: Heights, mut facts: Facts) -> bool
     needs { core.Cpu } fails { core.Refused } {
     let settled = true
-    // Before anything is made of what follows: a call that cannot run on into the next function ends the way.
+    // Before anything is made of what follows: a call that cannot run on into the next function ends the way,
+    // unless the callee is known to come back. Then nothing explains the code, and it is refused below.
     for site in sorted_items(c.closing) {
         let Some(b) = g.end_of.get_view(site) else { continue }
-        if h.end(im, g.f, b.to_owned().to_u64()).0 != .Some(0i64) && facts.ends.insert(site) { settled = false }
+        let Some(i) = c.at(site) else { continue }
+        if h.end(im, g.f, b.to_owned().to_u64()).0 == .Some(0i64) || facts.ends.contains(site) { continue }
+        let callee = callee_of(p, im, c.insns[i])
+        if p.known_to_return(im, callee) { continue }
+        let _ = facts.ends.insert(site)
+        let _ = facts.doubted.insert(site)
+        settled = false
     }
     if !settled { return false }
     let sites = sorted_items(c.tails)
@@ -250,6 +278,13 @@ priv fn name_calls(mut p: Program, im: core.Image, mut g: Graph, h: Heights, mut
     settled
 }
 
+/// Whether the program refers to the variable that lets error_at_line() come back: while it is set, a second report
+/// of one line returns at once, whatever the status.
+priv fn says_one_per_line(im: core.Image) -> bool {
+    (im.imports.any { i => i.name == "error_one_per_line" })
+        || (im.symbols.any { s => std.text.starts_with(s.name, "error_one_per_line") })
+}
+
 /// The C library's error() and error_at_line() end the program if the status they are given is not 0, as their
 /// documentation says. Only the GNU library's are meant: another library may use the name for something that comes
 /// back. False if a call with another fixed status was found that the code was taken to go on after.
@@ -263,8 +298,9 @@ priv fn calls_that_give_up(p: Program, im: core.Image, g: Graph, h: Heights, mut
             let id = g.f.blocks[b].ops[k]
             let index = match g.f.ops[id.index()].kind { .Call { index } => index.to_u64(), _ => continue }
             let n = match g.f.calls[index].to { .Import { index: n } => n.to_u64(), _ => continue }
-            if n >= im.imports.len() || !(im.imports[n].name == "error" || im.imports[n].name == "error_at_line")
-                || !std.text.starts_with(im.imports[n].version, "GLIBC_") {
+            if n >= im.imports.len() || !ends_by_status(im.imports[n].name)
+                || !std.text.starts_with(im.imports[n].version, "GLIBC_")
+                || (im.imports[n].name == "error_at_line" && says_one_per_line(im)) {
                 continue
             }
             let stops_there = k + 1 < g.f.blocks[b].ops.len()
@@ -355,7 +391,7 @@ priv fn finish_jump(p: Program, im: core.Image, c: Code, mut g: Graph, h: Height
                 let target = g.f.ops[jump.index()].args[0]
                 remove_op(mut g.f, b, jump)
                 leave_through(mut g.f, p, im, block, target, source)
-            } else if level && !jumps_within(p, g.f, used) {
+            } else if level && !jumps_within(p, im, g.f, used) {
                 let target = g.f.ops[jump.index()].args[0]
                 remove_op(mut g.f, b, jump)
                 call_and_return(mut g.f, p, im, block, .Value, .Some(target), source)
@@ -384,21 +420,25 @@ priv fn unknown_jump(mut f: core.Func, site: u64, why: view str) {
 
 /// Whether the function or the data holds the address of a place inside the function: a sign of jumps to computed
 /// places. used are the places of the data that are entries of this function's tables.
-priv fn jumps_within(p: Program, f: core.Func, used: Vec<u64>) -> bool {
+priv fn jumps_within(p: Program, im: core.Image, f: core.Func, used: Vec<u64>) -> bool {
     let entry = f.entry.offset
     // Places only such a jump reaches are not followed, so the whole stretch that the function can take up counts.
     if p.pointed_into(entry, p.extent(entry), entry, used) { return true }
     for r in f.ranges {
         if p.pointed_into(r.start.offset, r.start.offset + r.size, entry, used) { return true }
     }
+    // Labels that only such a jump reaches lie behind the code that was followed, before the next function that the
+    // file knows of.
+    let end = p.surely_ends(entry)
     for i in 0..f.ops.len() {
         let value: u64 = match f.ops[i].kind {
-            .Const { value } => if f.ops[i].bits == 64 { value } else { continue },
+            .Const { value } => if f.ops[i].bits == 64 || (!im.movable && f.ops[i].bits == 32) { value } else { continue },
             .Global { at } => at.offset
             _ => continue
         }
         let a = core.Addr.at(value)
-        if a != f.entry && (f.ranges.any { r => r.holds(a) }) { return true }
+        let behind = value > entry && value < end && im.executable(a)
+        if a != f.entry && (behind || (f.ranges.any { r => r.holds(a) })) { return true }
     }
     false
 }
