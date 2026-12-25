@@ -240,6 +240,15 @@ priv fn test_ex(mut m: Maker, when: core.Test, negated: bool) -> u32 fails { cor
     stack[0]
 }
 
+/// Whether a type has this number of w bits, read with a sign or without.
+priv fn is_in(t: Ty, value: u64, w: u16, sign: bool) -> bool {
+    let .Int { bits, signed: s } = t else { return false }
+    let v = signed_value(value, w)
+    if sign && v < 0 { return s && (bits >= 64 || v >= -(1i64 << (bits - 1).to_i64())) }
+    let room = if s { bits - 1 } else { bits }
+    room >= 64 || value >> room.to_u64() == 0
+}
+
 priv fn a_switch(mut m: Maker, mut t: Vec<Statement>, block: core.BlockId, cases: Vec<core.Case>, made: Vec<u32>) -> u32 fails { core.Refused } {
     let last = last_op(m.f, block)
     m.source = m.f.ops[last.index()].source.raw
@@ -253,6 +262,10 @@ priv fn a_switch(mut m: Maker, mut t: Vec<Statement>, block: core.BlockId, cases
     let sign = !reads_unsigned(n, w) && reads_signed(n, w)
     let e = if sign { n } else { as_unsigned(mut m, n, w) }
     let values = m.f.switches[index.to_u64()].clone()
+    // C turns each case into the type of the value: in 32 bits 0x100000005 becomes 5, and that would be another case.
+    let fits = true
+    for a in values { fits = fits && is_in(promoted(e.ty), a, w, sign) }
+    if !fits { e = cast(mut m, e, .Int { bits: container(w), signed: sign }) }
     let arms: Vec<Vec<u32>> = []
     let kids: Vec<u32> = []
     for c in cases {

@@ -230,3 +230,92 @@ b0:
     assert has(c, ["hello"]) == ""
     assert lacks(c, ["refused", "extern uint8_t"]) == ""
 }
+
+/// Copies $size bytes of the constants with memcpy.
+fn copies(size: u64) -> str {
+    "func 0x401000 ssa
+  signature (rdi:64)
+b0:
+  v0:64 = param 0
+  v1:64 = global 0x610000
+  v2:64 = const $size
+  v3 = call import 0 (rdi:64, rsi:64, rdx:64) -> rax:64 [v0 v1 v2]
+  return
+"
+}
+
+test "a call that is told how much it reads says how far the constants go" {
+    let c = told(image(), copies(24), [0])
+    assert has(c, ["[24] = {"]) == ""
+    assert lacks(c, ["WARNING"]) == ""
+    assert has(told(image(), copies(6), [0]), ["\"hello\\n\", 6"]) == ""
+    assert has(told(image(), copies(7), [0]), ["\"hello\\n\", 7"]) == ""
+    // Zeros behind the text count.
+    assert has(told(image(), copies(8), [0]), ["[8] = "]) == ""
+    // Fewer than the text has.
+    assert has(told(image(), copies(3), [0]), ["[3] = "]) == ""
+}
+
+/// Hands on entry rdi of a table at 0x610040 that holds the addresses of texts, and returns what $what says.
+fn picks(what: str) -> str {
+    "func 0x401000 ssa
+  signature (rdi:1, rsi:64) -> rax:64
+b0:
+  v0:1 = param 0
+  v1:64 = param 1
+  v2:64 = zext v0
+  v3:64 = const 8
+  v4:64 = mul v2 v3
+  v5:64 = global 0x610040
+  v6:64 = add v4 v5
+  v7:64 = load v6
+$what"
+}
+
+/// The image with two texts at 0x610020 and 0x610024, and their addresses at 0x610040 as numbers or for the loader.
+fn with_texts(movable: bool) -> core.Image {
+    let im = image()
+    im.movable = movable
+    let texts: [u8] = "red\0blue\0"
+    for n in 0..texts.len() { im.segments[3].bytes[0x20 + n] = texts[n] }
+    for n in 0..16u64 {
+        let to: u64 = 0x61_0020 + 4 * (n / 8)
+        im.segments[3].bytes[0x40 + n] = if movable { 0 } else { (to >> (8 * (n % 8))).to_u8() }
+    }
+    if movable { for n in 0..2u64 {
+        im.relocations.push(core.Relocation { at: core.Addr.at(0x61_0040 + 8 * n), bytes: 8, value: .Inside { to: core.Addr.at(0x61_0020 + 4 * n) } })
+    } }
+    im
+}
+
+test "a table of texts is printed with its texts" {
+    for movable in [false, true] {
+        let im = with_texts(movable)
+        let c = told(im, picks("  return v7\n"), [0x20, 0x24, 0x29, 0x40])
+        assert has(c, ["static const char *const ", "[2] = {\"red\", \"blue\"};", "return (uint64_t)"]) == ""
+        assert has(c, ["WARNING ", "zeros follow one of its texts"]) == ""
+        im.segments[3].bytes[0x29] = 7
+        assert lacks(told(im, picks("  return v7\n"), [0x20, 0x24, 0x29, 0x40]), ["zeros follow"]) == ""
+        // What is compared with an address from elsewhere has to be the program's own.
+        let c = told(im, picks("  v8:1 = eq v7 v1\n  v9:64 = zext v8\n  return v9\n"), [0x20, 0x24, 0x29, 0x40])
+        assert has(c, ["refused: ", "used as numbers"]) == ""
+        // The second one is no text.
+        im.segments[3].bytes[0x24] = 1
+        assert has(told(im, picks("  return v7\n"), [0x20, 0x24, 0x29, 0x40]), ["refused: ", "with addresses in them"]) == ""
+    }
+}
+
+test "the empty text and short ones with a control character are texts" {
+    let im = image()
+    // "a", whose end is the empty text, "\\n", and something else.
+    let bytes: [u8] = [0x61, 0, 0x0a, 0, 9]
+    for n in 0..bytes.len() { im.segments[3].bytes[n] = bytes[n] }
+    let c = told(im, HANDED.replace("0x610000", "0x610001"), [0, 1, 2, 4])
+    assert has(c, ["(\"\")"]) == ""
+    assert lacks(c, ["WARNING", "static"]) == ""
+    let c = told(im, HANDED.replace("0x610000", "0x610002"), [0, 1, 2, 4])
+    assert has(c, ["(\"\\n\")"]) == ""
+    assert lacks(c, ["WARNING", "static"]) == ""
+    // A zero of which nobody knows how much belongs to it.
+    assert has(told(im, HANDED.replace("0x610000", "0x610001"), [0, 1, 4]), ["WARNING"]) == ""
+}

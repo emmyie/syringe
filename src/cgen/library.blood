@@ -7,6 +7,24 @@ namespace cgen
 /// A pointer to something that has no name here. No other type is equal to it, so its uses all get a cast.
 priv const ODD: Elem = Elem { bits: 1, signed: true, loose: true, kept: false }
 
+/// A FILE * out of stdin, stdout or stderr. No other type is equal to it either.
+priv const STREAM: Elem = Elem { bits: 1, signed: true, loose: false, kept: false }
+
+/// The type of a variable that the program shares with the C library, if it is one of those known here.
+priv fn shared_word(im: core.Image, y: core.Symbol) -> str {
+    let one: Vec<Spot> = [Spot { at: y.at.offset, start: y.at.offset, size: 0, symbol: NONE }]
+    if is_shared(shared_in(im, one), y) { core.library_variable(y.name) ?? "" } else { "" }
+}
+
+/// What a value of this type is here. Pointers to pointers are only good for a cast.
+priv fn type_of_shared(word: view str) -> Ty {
+    match word {
+        "FILE *" => .Pointer { to: STREAM }
+        "char *" => .Pointer { to: TEXT }
+        _ => type_of_word(word) ?? unsigned(64)
+    }
+}
+
 /// Integer types beyond those of the language, with what they are on Linux.
 priv const INTEGERS: [(str, str, u16, bool); 24] = [
     ("size_t", "", 64, false), ("wchar_t", "__WCHAR_TYPE__", 32, true), ("wint_t", "unsigned int", 32, false),
@@ -116,9 +134,19 @@ priv fn find_texts(im: core.Image, places: core.Places, mut m: Maker) {
         for id in m.f.blocks[b.to_u64()].ops.clone() {
             let i = id.index()
             let .Global { at } = m.f.ops[i].kind else { continue }
-            if !m.p.needed[i] || m.text_of[i] != NONE || !(extent_of_address(m.f, m.k, id.raw) is .Passed) || !is_nameless(im, at) { continue }
-            let Some(end) = section_end(im, at) else { continue }
-            if !stretch_from(im, places, at.offset, end).literal { continue }
+            if !m.p.needed[i] || m.text_of[i] != NONE || !is_nameless(im, at) { continue }
+            match extent_of_address(m.f, m.k, m.reads, id.raw) {
+                .Passed => {
+                    let Some(end) = section_end(im, at) else { continue }
+                    if !stretch_from(im, places, at.offset, end).literal { continue }
+                }
+                // The whole text and not more, with its 0 or without.
+                .Bytes { count } => {
+                    let size = text_size(im, at.offset) ?? 0
+                    if size < 2 || (count != size && count + 1 != size) { continue }
+                }
+                _ => continue
+            }
             let Some(bytes) = text_at(im, at) else { continue }
             m.texts.push(bytes)
             m.text_of[i] = (m.texts.len() - 1).to_u32()
@@ -161,8 +189,10 @@ priv fn in_name(b: u8) -> bool { (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 
 /// Say what the types in the library's declarations are, as far as the language does not. Of structs only that they are some.
 priv fn library_types(mut p: Page, m: Maker) {
     let done: Set<str> = Set.new()
-    for x in m.externs {
-        for word in x.proto.words {
+    let lists: Vec<Vec<str>> = [x.proto.words.clone() for x in m.externs]
+    lists.push([o.word.clone() for o in m.objects])
+    for words in lists {
+        for word in words {
             let bytes: [u8] = word
             let i: u64 = 0
             let tag = false
