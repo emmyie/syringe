@@ -210,9 +210,7 @@ b0:
     }
 }
 
-test "a translated format asks for the same as the original" {
-    let im = image_with("%d %s")
-    let g = must_convert(im, read_func(r#"func 0x1000 machine
+const TRANSLATED: str = r#"func 0x1000 machine
 b0:
   v0:64 = get rsp
   v1:64 = const 24
@@ -234,9 +232,28 @@ b0:
   call import 0 keeps(rbx, rsp, rbp, r12, r13, r14, r15)
   put rsp v0
   return
-"#), core.Known.none())
+"#
+
+test "a translated format asks for the same as the original" {
+    let im = image_with("%d %s")
+    let g = must_convert(im, read_func(TRANSLATED), core.Known.none())
     assert g.warnings.len() == 0
     assert g.calls[1].extra == 2
+}
+
+test "a function of the program between a format and its use counts if everything fits" {
+    let known = core.Known.none()
+    let pointer = core.Carrier { place: .Register { loc: reg("rdi") }, bits: 64 }
+    let second = core.Carrier { place: .Register { loc: reg("rsi") }, bits: 64 }
+    known.functions.push(core.KnownFunction { at: core.Addr.at(0x9000), name: "translate", signature: .Some(core.Signature {
+        params: [pointer, second], result: .Some(core.Carrier { place: .Register { loc: reg("rax") }, bits: 64 }), variadic: false, stops: false, kept: [], origin: .Inferred }) })
+    let text = TRANSLATED.replace("call import 5", "call 0x9000")
+    let g = must_convert(image_with("%d %s"), read_func(text), known)
+    assert g.warnings.len() == 0
+    assert g.calls[1].extra == 2
+    // One more is set than the string asks for: then it may be another string.
+    let h = must_convert(image_with("%d"), read_func(text), known)
+    assert h.warnings.len() == 1
 }
 
 /// What GCC makes of "int f(int a, const char *b, ...)": the rest of the registers goes to an area of six places, and
@@ -283,7 +300,8 @@ test "a function that saves the rest of the argument registers takes any number 
     let s = try { ssa.summarise(im, read_func(SAVES), core.Known.none())? } catch { core.Refused { reason } => { assert reason == ""; return } }
     assert s.variadic
     assert s.params.len() == 2
+    // It saves too little to be sure of the rest, so its body is refused.
     let f = read_func(SAVES)
     let reason = try { ssa.convert(im, mut f, core.Known.none(), .None)?; "" } catch { core.Refused { reason } => reason }
-    assert reason == "the function takes a variable number of arguments"
+    assert reason.contains("variable number of arguments")
 }

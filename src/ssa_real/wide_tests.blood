@@ -16,6 +16,45 @@ fn several_guesses(f: core.Func) -> bool {
     false
 }
 
+/// The function with its lists of variable arguments prepared as x86-64 has them, for the interpreter. The registers are
+/// saved below everything else in the frame: nobody but the callees looks there, and those are not run.
+fn written_out(im: core.Image, g: core.Func) -> core.Func {
+    let f = g.clone()
+    let Some(s) = g.signature else { return f }
+    let integers = s.params.filter({ p => im.abi.integer_args.any({ l => p.place == (core.Place.Register { loc: l }) }) }).len()
+    let low: i64 = 0
+    for x in g.slots { low = std.num.min(low, x.offset) }
+    let fields = [
+        (0u64, core.Kind.Const { value: 8 * integers }, 32u16), (4u64, core.Kind.Const { value: 48 + 16 * (s.params.len() - integers) }, 32u16),
+        (8u64, core.Kind.Frame { offset: 8 }, 64u16), (16u64, core.Kind.Frame { offset: low - 256 }, 64u16),
+    ]
+    for b in 0..f.blocks.len() {
+        let old = f.blocks[b].ops.clone()
+        let out: Vec<core.OpId> = []
+        for id in old {
+            let start = if f.ops[id.index()].kind is .Intrinsic { index } { f.intrinsics[index.to_u64()].name == ssa.START_LIST } else { false }
+            if !start {
+                out.push(id)
+                continue
+            }
+            let list = f.ops[id.index()].args[0]
+            for (at, kind, bits) in fields {
+                let first = f.ops.len()
+                let parts = [(core.Kind.Const { value: at }, 64u16), (core.Kind.Binary { op: .Add }, 64u16), (kind, bits), (core.Kind.Store { space: 0 }, 0u16)]
+                for k in 0..4u64 {
+                    let args: Vec<core.OpId> = if k == 1 { [list, core.OpId.of(first)] } else if k == 3 { [core.OpId.of(first + 1), core.OpId.of(first + 2)] } else { [] }
+                    f.ops.push(core.Op { kind: parts[k].0, bits: parts[k].1, args, block: core.BlockId.of(b), source: core.NO_SOURCE })
+                    out.push(core.OpId.of(first + k))
+                }
+            }
+            f.ops[id.index()].kind = .Dead
+            f.ops[id.index()].args.clear()
+        }
+        f.blocks[b].ops = move out
+    }
+    f
+}
+
 fn look_at(path: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, core.Cpu } {
     let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return 0 }
     let im = try { elf.load(bytes)? } catch { _ => return 0 }
@@ -32,7 +71,7 @@ fn look_at(path: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, core.Cpu } {
             let after = before.clone()
             ssa.convert(im, mut after, known, .None)?
             let bad = core.verify(after, im.arch)
-            let c = core.compare(before, after, im.arch, 12, x.at.offset)
+            let c = core.compare(before, written_out(im, after), im.arch, 12, x.at.offset)
             for w in after.warnings { std.sys.Stdio.eprintln("  warns ${w.text}") }
             if bad.len() > 0 { "BAD ${bad[0]}" } else if c.difference != "" {
                 // Before, the run goes on behind a call that never returns, because nothing tells it so.

@@ -1,0 +1,193 @@
+namespace ssa
+
+/// The function with its va_start written out as it is on x86-64, so that the interpreter can run it: the registers are
+/// saved at the start, at the same place as in the original, and the four fields are stored. area is the offset of the
+/// saved registers.
+fn written_out(im: core.Image, g: core.Func, area: i64) -> core.Func {
+    let f = g.clone()
+    let Some(s) = g.signature else { return f }
+    let integers = s.params.filter({ p => im.abi.integer_args.any({ l => p.place == (core.Place.Register { loc: l }) }) }).len()
+    let floats = s.params.len() - integers
+    let count = im.abi.integer_args.len()
+    let saved: Vec<core.OpId> = []
+    let entry = core.BlockId { raw: 0 }
+    for k in integers..count {
+        saved.push(loose(mut f, entry, core.NO_SOURCE, .Frame { offset: area + 8 * k.to_i64() }, 64, []))
+        saved.push(loose(mut f, entry, core.NO_SOURCE, .Entry { loc: im.abi.integer_args[k] }, 64, []))
+        saved.push(loose(mut f, entry, core.NO_SOURCE, .Store { space: 0 }, 0, [saved[saved.len() - 2], saved[saved.len() - 1]]))
+    }
+    for b in 0..f.blocks.len() {
+        let old = f.blocks[b].ops.clone()
+        let out: Vec<core.OpId> = if b == 0 { saved.clone() } else { [] }
+        for id in old {
+            if !(f.ops[id.index()].kind is .Intrinsic { .. }) {
+                out.push(id)
+                continue
+            }
+            let list = f.ops[id.index()].args[0]
+            let block = core.BlockId.of(b)
+            for (at, kind, bits) in [
+                (0i64, core.Kind.Const { value: 8 * integers }, 32u16), (4i64, core.Kind.Const { value: 48 + 16 * floats }, 32u16),
+                (LIST_STACK, core.Kind.Frame { offset: 8 }, 64u16), (LIST_AREA, core.Kind.Frame { offset: area }, 64u16),
+            ] {
+                let away = loose(mut f, block, core.NO_SOURCE, .Const { value: at.to_u64() }, 64, [])
+                let place = loose(mut f, block, core.NO_SOURCE, .Binary { op: .Add }, 64, [list, away])
+                let v = loose(mut f, block, core.NO_SOURCE, kind, bits, [])
+                let store = loose(mut f, block, core.NO_SOURCE, .Store { space: 0 }, 0, [place, v])
+                for x in [away, place, v, store] { out.push(x) }
+            }
+            kill(mut f, id)
+        }
+        f.blocks[b].ops = move out
+    }
+    f
+}
+
+/// What GCC and Clang make of "int f(FIXED, ...) { va_list l; va_start(l, last); return vfprintf(..., l); }".
+const HANDS_ON: str = r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const -216
+  v2:64 = add v0 v1
+  put rsp v2
+  v4:64 = const 48
+  v5:64 = add v2 v4
+  v6:64 = get rdx
+  store v5 v6
+  v8:64 = const 56
+  v9:64 = add v2 v8
+  v10:64 = get rcx
+  store v9 v10
+  v12:64 = const 64
+  v13:64 = add v2 v12
+  v14:64 = get r8
+  store v13 v14
+  v16:64 = const 72
+  v17:64 = add v2 v16
+  v18:64 = get r9
+  store v17 v18
+  v20:8 = get al
+  v21:8 = const 0
+  v22:1 = eq v20 v21
+  branch v22 b2 b1
+b1:
+  v24:64 = const 80
+  v25:64 = add v2 v24
+  v26:128 = get xmm0
+  store v25 v26
+  v28:64 = const 96
+  v29:64 = add v2 v28
+  v30:128 = get xmm1
+  store v29 v30
+  jump b2
+b2: preds b0 b1
+  v33:64 = const 8
+  v34:64 = add v0 v33
+  v35:64 = add v2 v33
+FIELDS
+  v60:64 = get rdi
+  v61:64 = get rsi
+  put rdi v61
+  put rsi v35
+  put rdx v60
+  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)
+  put rsp v0
+  return
+"#
+
+const APART: str = r#"  v36:32 = const 16
+  store v35 v36
+  v38:64 = const 12
+  v39:64 = add v2 v38
+  v40:32 = const 48
+  store v39 v40
+  v42:64 = const 16
+  v43:64 = add v2 v42
+  store v43 v34
+  v45:64 = const 24
+  v46:64 = add v2 v45
+  v47:64 = const 32
+  v48:64 = add v2 v47
+  store v46 v48"#
+
+/// Two numbers in one store, and both addresses in another.
+const TOGETHER: str = r#"  v36:64 = const 0x3000000010
+  store v35 v36
+  v42:64 = const 16
+  v43:64 = add v2 v42
+  v47:64 = const 32
+  v48:64 = add v2 v47
+  v49:128 = concat v48 v34
+  store v43 v49"#
+
+/// Knows a function that takes three addresses or numbers and gives one back.
+fn takes_three() -> core.Known {
+    let known = core.Known.none()
+    known.functions.push(core.KnownFunction { at: core.Addr.at(0x9000), name: "prints", signature: .Some(core.Signature {
+        params: [core.Carrier { place: .Register { loc: reg(r) }, bits: 64 } for r in ["rdi", "rsi", "rdx"]],
+        result: .Some(core.Carrier { place: .Register { loc: reg("rax") }, bits: 32 }), variadic: false, stops: false, kept: [], origin: .Inferred }) })
+    known
+}
+
+fn reason_of(text: str) -> str {
+    match converted(test_image(), read_func(text), takes_three()) { .Ok(_) => "", .Err(e) => e }
+}
+
+test "a list that is only handed on is prepared by one operation" {
+    let im = test_image()
+    for fields in [APART, TOGETHER] {
+        let f = read_func(HANDS_ON.replace("FIELDS", fields))
+        let g = must_convert(im, f, takes_three())
+        let Some(s) = g.signature else { std.test.fail_msg("no signature"); return }
+        assert s.variadic && s.params.len() == 2
+        assert g.slots == [core.Slot { offset: -208, size: 24 }]
+        for w in g.warnings { std.test.fail_msg(w.text) }
+        assert g.intrinsics.len() == 1 && g.intrinsics[0].name == START_LIST
+        let left = g.blocks.any({ b => b.ops.any({ id => g.ops[id.index()].kind is .Entry { .. } | .Store { .. } }) })
+        assert !left
+        let bad = trouble_between(im, f, written_out(im, g, -184), [(-208, 24)], 30, 25)
+        assert bad == ""
+    }
+}
+
+test "a function that looks into its list is refused" {
+    let good = HANDS_ON.replace("FIELDS", APART)
+    assert reason_of(good) == ""
+    let changes = [
+        // It reads the next argument on the stack from the list, or a saved register.
+        ("  v60:64 = get rdi\n", "  v70:64 = load v43\n  v60:64 = add v70 v0\n"),
+        ("  v60:64 = get rdi\n", "  v60:64 = load v17\n"),
+        ("  v60:64 = get rdi\n", "  v60:64 = load v34\n"),
+        // The list begins to be used before it is there.
+        ("  store v43 v34\n", "  store v43 v34\n  put rdi v35\n  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n"),
+        // The numbers do not fit the registers that are saved.
+        ("v36:32 = const 16", "v36:32 = const 24"),
+        ("v40:32 = const 48", "v40:32 = const 64"),
+        // Not the address of the first argument on the stack.
+        ("v33:64 = const 8", "v33:64 = const 24"),
+        // Only a part of the list.
+        ("  store v43 v34\n", ""),
+        // The address of something in the list.
+        ("  put rsi v35\n", "  put rsi v39\n"),
+    ]
+    for (old, new) in changes {
+        assert good.contains(old)
+        let why = reason_of(good.replace(old, new))
+        if !why.contains("variable") { std.test.fail_msg("$new: \"$why\"") }
+    }
+}
+
+test "a buffer next to the list is another variable" {
+    let im = test_image()
+    // The area lies 160 bytes higher, and the callee gets the address right behind the list too.
+    let text = HANDS_ON.replace("FIELDS", APART).replace("const -216", "const -376").replace("  put rdi v61\n", "  v70:64 = const 32\n  v71:64 = add v2 v70\n  put rdi v71\n")
+    for (old, new) in [("v4:64 = const 48", "v4:64 = const 208"), ("v8:64 = const 56", "v8:64 = const 216"), ("const 64", "const 224"), ("const 72", "const 232"),
+        ("const 80", "const 240"), ("const 96", "const 256"), ("v47:64 = const 32", "v47:64 = const 192")] {
+        assert text.contains(old)
+        text = text.replace(old, new)
+    }
+    let f = read_func(text)
+    let g = must_convert(im, f, takes_three())
+    assert g.slots.len() == 2 && g.slots[0] == (core.Slot { offset: -368, size: 24 }) && g.slots[1].offset == -344
+    assert trouble_between(im, f, written_out(im, g, -184), [(-368, 24), (-344, 160)], 30, 25) == ""
+}

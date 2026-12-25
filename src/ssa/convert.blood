@@ -3,17 +3,14 @@ namespace ssa
 /// Take a function from stage Machine to stage Ssa. own is its signature if it is known better than its code tells.
 pub fn convert(im: core.Image, mut f: core.Func, known: core.Known, own: Option<core.Signature>) -> () fails { core.Refused } {
     let work = f.clone()
-    analyse(im, mut work, known, own)?
-    if work.signature is .Some(s) {
-        if s.variadic && own.is_none() { fail core.Refused { reason: "the function takes a variable number of arguments" } }
-    }
+    analyse(im, mut work, known, own, false)?
     f = move work
 }
 
 /// What a function takes and gives back, as its code tells. Give it the signatures of the functions that it calls.
 pub fn summarise(im: core.Image, f: core.Func, known: core.Known) -> core.Signature fails { core.Refused } {
     let work = f.clone()
-    analyse(im, mut work, known, .None)?
+    analyse(im, mut work, known, .None, true)?
     let Some(s) = std.mem.take(mut work.signature) else { fail core.Refused { reason: "the function has no signature" } }
     s
 }
@@ -38,8 +35,10 @@ pub fn bits_looked_at(f: core.Func) -> Vec<u16> {
     out
 }
 
-priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, own: Option<core.Signature>) -> () fails { core.Refused } {
+/// brief: only the signature is wanted. Then a function with a variable number of arguments gets it and stays as it is.
+priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Option<core.Signature>, brief: bool) -> () fails { core.Refused } {
     check_shape(f)?
+    let own = given.clone()
     let plans = plan_calls(im, mut f, known, own)
     trim(mut f, plans)
     let written = written_bytes(im, f)
@@ -56,7 +55,15 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, own: Option
     tidy(im, mut f, tree)
     narrow(im, mut f, tree)
     fetches.retain { id => f.ops[id.index()].kind != core.Kind.Dead }
-    if own.is_none() && variadic_signature(im, mut f, plans, offered, ends, frame, kept)? { return }
+    let variadic = false
+    if given.is_none() { variadic = variadic_signature(im, mut f, plans, offered, ends, frame, kept)? } else if given is .Some(s) { variadic = s.variadic }
+    if variadic && brief { return }
+    if variadic {
+        if given.is_none() { own = f.signature.clone() }
+        if own is .Some(s) { take_lists(im, mut f, s)? }
+        tidy(im, mut f, tree)
+        narrow(im, mut f, tree)
+    }
     memory_to_values(im, mut f, mut frame, fetches)?
 
     check_preserved(im, mut f, ends)
@@ -64,7 +71,7 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, own: Option
     let place: Option<u64> = .None
     if own is .Some(s) {
         result = s.result
-        if s.result.is_some() { place = ends.integer }
+        if s.result is .Some(c) { if c.place is .Register { loc } { place = ends.reads.find_index({ l => l.offset == loc.offset }) } }
     } else if decide_result(im, mut f, plans, offered, ends, frame.unwritten) is .Some((k, bits)) {
         place = .Some(k)
         result = .Some(core.Carrier { place: .Register { loc: ends.reads[k] }, bits })
@@ -89,6 +96,7 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, own: Option
     finish_results(im, mut f, plans, signature)
     report_doubts(im, mut f, frame)
     name_owners(im, mut f, mut frame)
+    if variadic { check_lists(im, f, frame.slots)? }
     f.slots = std.mem.take(mut frame.slots)
     f.signature = .Some(move signature)
     f.stage = .Ssa
@@ -107,12 +115,27 @@ priv fn variadic_signature(im: core.Image, mut f: core.Func, plans: Vec<Plan>, o
     if decide_result(im, mut f, plans, offered, ends, frame.unwritten) is .Some((k, bits)) {
         result = .Some(core.Carrier { place: .Register { loc: ends.reads[k] }, bits })
     }
+    let params = only_fixed(im, decide_params(im, f, need, frame.spilled), fixed)
+    // If the lists cannot be read, the function is refused when it is its turn. Its callers can still use what is known.
+    let starts = try { starts_of(im, f, fixed)? } catch { core.Refused { .. } => [] }
+    if starts.len() > 0 { params = all_fixed(im, f, params, fixed, starts)? }
     f.signature = .Some(core.Signature {
-        params: only_fixed(im, decide_params(im, f, need, frame.spilled), fixed), result, variadic: true,
+        params, result, variadic: true,
         stops: !f.blocks.any({ b => f.ops[b.ops[b.ops.len() - 1].index()].kind == core.Kind.Return }),
         origin: .Inferred, kept: kept.clone(),
     })
     true
+}
+
+/// Read what the function does with its variable arguments, which are those that come after the ones in the signature.
+priv fn take_lists(im: core.Image, mut f: core.Func, signature: core.Signature) -> () fails { core.Refused } {
+    let Some(fixed) = fixed_arguments(im, f, calculates_count(im, f)) else {
+        fail core.Refused { reason: "the function takes a variable number of arguments, and which are fixed is not clear" }
+    }
+    let starts = starts_of(im, f, fixed)?
+    let params = all_fixed(im, f, signature.params.clone(), fixed, starts)?
+    if params.len() != signature.params.len() { fail core.Refused { reason: "the function takes a variable number of arguments, and the first do not fit its signature" } }
+    start_lists(im, mut f, fixed, starts)?
 }
 
 /// Whether the function looks at the count of vector registers that only variadic functions get.
