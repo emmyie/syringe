@@ -1,0 +1,1122 @@
+namespace core
+
+// Functions of the C library and of POSIX that are known by name: their C types, written from the C standard, POSIX
+// and the documentation of the GNU library. The sizes of types are those of 64-bit Linux (LP64).
+//
+// src/core/tests/library_against_headers.py holds every declaration against the headers of the PC it runs on.
+
+/// What a known function takes and gives back.
+pub struct LibraryFunction {
+    name: str
+    /// The header that declares it, such as "stdio.h". Empty for functions that only compilers call.
+    header: str
+    /// A C type, "void" if there is no result.
+    result: str
+    /// One C type for each parameter, not counting what "..." stands for.
+    params: Vec<str>
+    variadic: bool
+    /// It never returns to its caller.
+    stops: bool
+}
+
+/// The function of this name. A version after "@" does not matter, and the names under which the GNU library offers
+/// scanf and strtol and their like in newer C standards stand for the plain ones.
+pub fn library(name: view str) -> Option<LibraryFunction> {
+    let bytes: [u8] = name
+    let end: u64 = 0
+    while end < bytes.len() && bytes[end] != 64u8 { end += 1 }
+    let plain: view str = name[0..end]
+    for prefix in ["__isoc99_", "__isoc23_"] {
+        if std.text.starts_with(plain, prefix) { return find_declared(name[prefix.len..end]) }
+    }
+    find_declared(plain)
+}
+
+fn find_declared(name: view str) -> Option<LibraryFunction> {
+    if name.len == 0 { return .None }
+    let header: str = ""
+    let list: str = DECLARATIONS.clone()
+    for line in std.text.lines_views(list) {
+        if line.len == 0 { continue }
+        if std.text.starts_with(line, "#") {
+            header = line[1..line.len].clone()
+            continue
+        }
+        if !std.text.contains(line, name) { continue }
+        if read_declaration(line) is .Some(d) {
+            if d.name == name {
+                let out = move d
+                out.header = header
+                return .Some(out)
+            }
+        }
+    }
+    .None
+}
+
+/// Every name in the list, once, in the order of the list.
+pub fn library_names() -> Vec<str> {
+    let out: Vec<str> = []
+    let list: str = DECLARATIONS.clone()
+    for line in std.text.lines_views(list) {
+        if line.len == 0 || std.text.starts_with(line, "#") { continue }
+        if read_declaration(line) is .Some(d) { out.push(d.name.clone()) }
+    }
+    out
+}
+
+fn is_name_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+fn trimmed(s: view str) -> str {
+    let bytes: [u8] = s
+    let from: u64 = 0
+    let to = bytes.len()
+    while from < to && bytes[from] == 32u8 { from += 1 }
+    while to > from && bytes[to - 1] == 32u8 { to -= 1 }
+    s[from..to].clone()
+}
+
+/// One line of the list: "[noreturn ]RESULT NAME(PARAM, ...)", as C writes a prototype.
+fn read_declaration(line: view str) -> Option<LibraryFunction> {
+    let bytes: [u8] = line
+    let n = bytes.len()
+    // The parameter list is the last group in parentheses; a parameter may hold more of them.
+    if n < 2 || bytes[n - 1] != 41u8 { return .None }
+    let open = n - 1
+    let depth: u64 = 0
+    while open > 0 {
+        if bytes[open] == 41u8 { depth += 1 }
+        if bytes[open] == 40u8 { depth -= 1 }
+        if depth == 0 { break }
+        open -= 1
+    }
+    let start = open
+    while start > 0 && is_name_byte(bytes[start - 1]) { start -= 1 }
+    if start == open || start == 0 { return .None }
+    let params: Vec<str> = []
+    let variadic = false
+    let from = open + 1
+    let inner: u64 = 0
+    for i in open + 1..n {
+        let b = bytes[i]
+        if b == 40u8 { inner += 1 }
+        if b == 41u8 && inner > 0 { inner -= 1 }
+        else if i == n - 1 || (b == 44u8 && inner == 0) {
+            let part = trimmed(line[from..i])
+            if part == "..." { variadic = true }
+            else if part != "" && part != "void" { params.push(part) }
+            from = i + 1
+        }
+    }
+    let stops = std.text.starts_with(line, "noreturn ")
+    let first: u64 = if stops { 9 } else { 0 }
+    .Some(LibraryFunction {
+        name: line[start..open].clone(), header: "", result: trimmed(line[first..start]), params, variadic, stops,
+    })
+}
+
+/// How a value of a C type is passed.
+@derive(Copy, Eq, Show)
+pub enum Passing {
+    Nothing
+    /// In the places of whole numbers and pointers.
+    Integer { bits: u16 }
+    Float { bits: u16 }
+    /// Not as one carrier: long double and structures that take two registers.
+    Other
+}
+
+const POINTER_TYPES: [str; 6] = ["sighandler_t", "jmp_buf", "sigjmp_buf", "va_list", "locale_t", "iconv_t"]
+const POINTER_TYPES_MORE: [str; 4] = ["nl_catd", "wctrans_t", "timer_t", "posix_spawn_file_actions_t"]
+const BYTE_TYPES: [str; 4] = ["char", "signed char", "unsigned char", "_Bool"]
+const SHORT_TYPES: [str; 4] = ["short", "unsigned short", "uint16_t", "in_port_t"]
+const INT_TYPES: [str; 27] = [
+    "int", "unsigned", "unsigned int", "int32_t", "uint32_t", "pid_t", "uid_t", "gid_t", "mode_t", "wchar_t",
+    "wint_t", "clockid_t", "socklen_t", "key_t", "id_t", "speed_t", "useconds_t", "in_addr_t", "pthread_key_t",
+    "nl_item", "idtype_t", "clock_id_t", "struct in_addr", "mqd_t", "posix_spawnattr_flags_t", "pthread_spinlock_t",
+    "thrd_start_result_t",
+]
+const LONG_TYPES: [str; 27] = [
+    "long", "unsigned long", "long long", "unsigned long long", "size_t", "ssize_t", "off_t", "off64_t", "time_t",
+    "clock_t", "ptrdiff_t", "intptr_t", "uintptr_t", "intmax_t", "uintmax_t", "int64_t", "uint64_t", "dev_t",
+    "nfds_t", "pthread_t", "wctype_t", "suseconds_t", "rlim_t", "eventfd_t", "thrd_t", "div_t", "fsblkcnt_t",
+]
+
+/// How a value of the type with this name, as written in the list, is passed.
+pub fn passing(c_type: view str) -> Passing {
+    if c_type == "void" { return .Nothing }
+    if std.text.contains(c_type, "*") { return .Integer { bits: 64 } }
+    if c_type == "float" { return .Float { bits: 32 } }
+    if c_type == "double" { return .Float { bits: 64 } }
+    for t in POINTER_TYPES { if t == c_type { return .Integer { bits: 64 } } }
+    for t in POINTER_TYPES_MORE { if t == c_type { return .Integer { bits: 64 } } }
+    for t in BYTE_TYPES { if t == c_type { return .Integer { bits: 8 } } }
+    for t in SHORT_TYPES { if t == c_type { return .Integer { bits: 16 } } }
+    for t in INT_TYPES { if t == c_type { return .Integer { bits: 32 } } }
+    for t in LONG_TYPES { if t == c_type { return .Integer { bits: 64 } } }
+    .Other
+}
+
+struct Placing {
+    integers: u64 = 0
+    floats: u64 = 0
+    stacked: u32 = 0
+}
+
+fn Placing.next(mut p: Placing, abi: Abi, float: bool) -> Place {
+    let count = if abi.args_share_places { p.integers + p.floats } else if float { p.floats } else { p.integers }
+    if float { p.floats += 1 } else { p.integers += 1 }
+    let places = if float { abi.float_args.len() } else { abi.integer_args.len() }
+    if count < places {
+        return .Register { loc: if float { abi.float_args[count] } else { abi.integer_args[count] } }
+    }
+    p.stacked += 1
+    .Stack { offset: abi.stack_args_at + (p.stacked - 1) * abi.stack_arg_step }
+}
+
+/// Where the arguments and the result of the function lie under this convention. .None if one of them cannot be said
+/// with one carrier each (long double, structures in two registers) or the convention has no place for it.
+pub fn LibraryFunction.signature(f: LibraryFunction, abi: Abi) -> Option<Signature> {
+    let placing = Placing {}
+    let params: Vec<Carrier> = []
+    for t in f.params {
+        match passing(t) {
+            .Integer { bits } => params.push(Carrier { place: placing.next(abi, false), bits }),
+            .Float { bits } => params.push(Carrier { place: placing.next(abi, true), bits }),
+            .Nothing | .Other => return .None,
+        }
+    }
+    let result: Option<Carrier> = match passing(f.result) {
+        .Nothing => .None,
+        .Integer { bits } => {
+            if abi.integer_results.is_empty() { return .None }
+            .Some(Carrier { place: .Register { loc: abi.integer_results[0] }, bits })
+        },
+        .Float { bits } => {
+            if abi.float_results.is_empty() { return .None }
+            .Some(Carrier { place: .Register { loc: abi.float_results[0] }, bits })
+        },
+        .Other => return .None,
+    }
+    .Some(Signature {
+        params, result, variadic: f.variadic, stops: f.stops, origin: .Library, kept: [],
+    })
+}
+
+/// A line "#header" and then what that header declares.
+const DECLARATIONS: str = r#"
+#stdio.h
+int printf(const char *, ...)
+int fprintf(FILE *, const char *, ...)
+int dprintf(int, const char *, ...)
+int sprintf(char *, const char *, ...)
+int snprintf(char *, size_t, const char *, ...)
+int asprintf(char **, const char *, ...)
+int vprintf(const char *, va_list)
+int vfprintf(FILE *, const char *, va_list)
+int vdprintf(int, const char *, va_list)
+int vsprintf(char *, const char *, va_list)
+int vsnprintf(char *, size_t, const char *, va_list)
+int vasprintf(char **, const char *, va_list)
+int scanf(const char *, ...)
+int fscanf(FILE *, const char *, ...)
+int sscanf(const char *, const char *, ...)
+int vscanf(const char *, va_list)
+int vfscanf(FILE *, const char *, va_list)
+int vsscanf(const char *, const char *, va_list)
+FILE *fopen(const char *, const char *)
+FILE *fopen64(const char *, const char *)
+FILE *freopen(const char *, const char *, FILE *)
+FILE *fdopen(int, const char *)
+FILE *fmemopen(void *, size_t, const char *)
+FILE *open_memstream(char **, size_t *)
+FILE *popen(const char *, const char *)
+int pclose(FILE *)
+int fclose(FILE *)
+int fflush(FILE *)
+int fileno(FILE *)
+int fgetc(FILE *)
+char *fgets(char *, int, FILE *)
+int fputc(int, FILE *)
+int fputs(const char *, FILE *)
+int getc(FILE *)
+int getchar()
+int getc_unlocked(FILE *)
+int getchar_unlocked()
+int putc(int, FILE *)
+int putchar(int)
+int putc_unlocked(int, FILE *)
+int putchar_unlocked(int)
+int puts(const char *)
+int ungetc(int, FILE *)
+size_t fread(void *, size_t, size_t, FILE *)
+size_t fwrite(const void *, size_t, size_t, FILE *)
+size_t fread_unlocked(void *, size_t, size_t, FILE *)
+size_t fwrite_unlocked(const void *, size_t, size_t, FILE *)
+ssize_t getline(char **, size_t *, FILE *)
+ssize_t getdelim(char **, size_t *, int, FILE *)
+int fseek(FILE *, long, int)
+int fseeko(FILE *, off_t, int)
+long ftell(FILE *)
+off_t ftello(FILE *)
+void rewind(FILE *)
+int fgetpos(FILE *, fpos_t *)
+int fsetpos(FILE *, const fpos_t *)
+void clearerr(FILE *)
+int feof(FILE *)
+int ferror(FILE *)
+void perror(const char *)
+int remove(const char *)
+int rename(const char *, const char *)
+int renameat(int, const char *, int, const char *)
+FILE *tmpfile()
+char *tmpnam(char *)
+void setbuf(FILE *, char *)
+void setbuffer(FILE *, char *, size_t)
+void setlinebuf(FILE *)
+int setvbuf(FILE *, char *, int, size_t)
+void flockfile(FILE *)
+void funlockfile(FILE *)
+int ftrylockfile(FILE *)
+int fileno_unlocked(FILE *)
+int fflush_unlocked(FILE *)
+int fputs_unlocked(const char *, FILE *)
+
+#stdlib.h
+void *malloc(size_t)
+void *calloc(size_t, size_t)
+void *realloc(void *, size_t)
+void *reallocarray(void *, size_t, size_t)
+void free(void *)
+void *aligned_alloc(size_t, size_t)
+int posix_memalign(void **, size_t, size_t)
+void *valloc(size_t)
+noreturn void abort()
+noreturn void exit(int)
+noreturn void _Exit(int)
+noreturn void quick_exit(int)
+int atexit(void (*)(void))
+int at_quick_exit(void (*)(void))
+int on_exit(void (*)(int, void *), void *)
+int atoi(const char *)
+long atol(const char *)
+long long atoll(const char *)
+double atof(const char *)
+long strtol(const char *, char **, int)
+long long strtoll(const char *, char **, int)
+unsigned long strtoul(const char *, char **, int)
+unsigned long long strtoull(const char *, char **, int)
+double strtod(const char *, char **)
+float strtof(const char *, char **)
+long double strtold(const char *, char **)
+char *getenv(const char *)
+char *secure_getenv(const char *)
+int setenv(const char *, const char *, int)
+int unsetenv(const char *)
+int putenv(char *)
+int clearenv()
+int system(const char *)
+int rand()
+void srand(unsigned int)
+int rand_r(unsigned int *)
+long random()
+void srandom(unsigned int)
+double drand48()
+long lrand48()
+void srand48(long)
+uint32_t arc4random()
+uint32_t arc4random_uniform(uint32_t)
+void arc4random_buf(void *, size_t)
+void qsort(void *, size_t, size_t, int (*)(const void *, const void *))
+void qsort_r(void *, size_t, size_t, int (*)(const void *, const void *, void *), void *)
+void *bsearch(const void *, const void *, size_t, size_t, int (*)(const void *, const void *))
+int abs(int)
+long labs(long)
+long long llabs(long long)
+div_t div(int, int)
+ldiv_t ldiv(long, long)
+lldiv_t lldiv(long long, long long)
+int mblen(const char *, size_t)
+int mbtowc(wchar_t *, const char *, size_t)
+int wctomb(char *, wchar_t)
+size_t mbstowcs(wchar_t *, const char *, size_t)
+size_t wcstombs(char *, const wchar_t *, size_t)
+char *realpath(const char *, char *)
+char *canonicalize_file_name(const char *)
+int mkstemp(char *)
+int mkstemps(char *, int)
+int mkostemp(char *, int)
+char *mkdtemp(char *)
+int getsubopt(char **, char *const *, char **)
+int posix_openpt(int)
+int grantpt(int)
+int unlockpt(int)
+char *ptsname(int)
+
+#string.h
+void *memcpy(void *, const void *, size_t)
+void *mempcpy(void *, const void *, size_t)
+void *memmove(void *, const void *, size_t)
+void *memset(void *, int, size_t)
+int memcmp(const void *, const void *, size_t)
+void *memchr(const void *, int, size_t)
+void *memrchr(const void *, int, size_t)
+void *rawmemchr(const void *, int)
+void *memccpy(void *, const void *, int, size_t)
+void *memmem(const void *, size_t, const void *, size_t)
+void explicit_bzero(void *, size_t)
+size_t strlen(const char *)
+size_t strnlen(const char *, size_t)
+char *strcpy(char *, const char *)
+char *stpcpy(char *, const char *)
+char *strncpy(char *, const char *, size_t)
+char *stpncpy(char *, const char *, size_t)
+size_t strlcpy(char *, const char *, size_t)
+size_t strlcat(char *, const char *, size_t)
+char *strcat(char *, const char *)
+char *strncat(char *, const char *, size_t)
+int strcmp(const char *, const char *)
+int strncmp(const char *, const char *, size_t)
+int strcoll(const char *, const char *)
+size_t strxfrm(char *, const char *, size_t)
+char *strchr(const char *, int)
+char *strrchr(const char *, int)
+char *strchrnul(const char *, int)
+char *strstr(const char *, const char *)
+char *strcasestr(const char *, const char *)
+char *strpbrk(const char *, const char *)
+size_t strspn(const char *, const char *)
+size_t strcspn(const char *, const char *)
+char *strtok(char *, const char *)
+char *strtok_r(char *, const char *, char **)
+char *strsep(char **, const char *)
+char *strdup(const char *)
+char *strndup(const char *, size_t)
+char *strerror(int)
+char *strerror_r(int, char *, size_t)
+char *strsignal(int)
+int strverscmp(const char *, const char *)
+
+#strings.h
+int strcasecmp(const char *, const char *)
+int strncasecmp(const char *, const char *, size_t)
+int bcmp(const void *, const void *, size_t)
+void bcopy(const void *, void *, size_t)
+void bzero(void *, size_t)
+int ffs(int)
+char *index(const char *, int)
+char *rindex(const char *, int)
+
+#ctype.h
+int isalnum(int)
+int isalpha(int)
+int isascii(int)
+int isblank(int)
+int iscntrl(int)
+int isdigit(int)
+int isgraph(int)
+int islower(int)
+int isprint(int)
+int ispunct(int)
+int isspace(int)
+int isupper(int)
+int isxdigit(int)
+int toascii(int)
+int tolower(int)
+int toupper(int)
+const unsigned short **__ctype_b_loc()
+const int32_t **__ctype_tolower_loc()
+const int32_t **__ctype_toupper_loc()
+
+#errno.h
+int *__errno_location()
+
+#unistd.h
+ssize_t read(int, void *, size_t)
+ssize_t write(int, const void *, size_t)
+ssize_t pread(int, void *, size_t, off_t)
+ssize_t pwrite(int, const void *, size_t, off_t)
+int close(int)
+off_t lseek(int, off_t, int)
+int dup(int)
+int dup2(int, int)
+int dup3(int, int, int)
+int pipe(int *)
+int pipe2(int *, int)
+int fsync(int)
+int fdatasync(int)
+void sync()
+int ftruncate(int, off_t)
+int truncate(const char *, off_t)
+int access(const char *, int)
+int faccessat(int, const char *, int, int)
+int unlink(const char *)
+int unlinkat(int, const char *, int)
+int rmdir(const char *)
+int chdir(const char *)
+int fchdir(int)
+char *getcwd(char *, size_t)
+int chroot(const char *)
+int chown(const char *, uid_t, gid_t)
+int fchown(int, uid_t, gid_t)
+int lchown(const char *, uid_t, gid_t)
+int fchownat(int, const char *, uid_t, gid_t, int)
+int link(const char *, const char *)
+int linkat(int, const char *, int, const char *, int)
+int symlink(const char *, const char *)
+int symlinkat(const char *, int, const char *)
+ssize_t readlink(const char *, char *, size_t)
+ssize_t readlinkat(int, const char *, char *, size_t)
+int isatty(int)
+char *ttyname(int)
+int ttyname_r(int, char *, size_t)
+pid_t fork()
+pid_t vfork()
+noreturn void _exit(int)
+int execv(const char *, char *const *)
+int execve(const char *, char *const *, char *const *)
+int execvp(const char *, char *const *)
+int execvpe(const char *, char *const *, char *const *)
+int fexecve(int, char *const *, char *const *)
+int execl(const char *, const char *, ...)
+int execlp(const char *, const char *, ...)
+int execle(const char *, const char *, ...)
+pid_t getpid()
+pid_t getppid()
+pid_t getpgrp()
+pid_t getpgid(pid_t)
+int setpgid(pid_t, pid_t)
+pid_t setsid()
+pid_t getsid(pid_t)
+pid_t gettid()
+uid_t getuid()
+uid_t geteuid()
+gid_t getgid()
+gid_t getegid()
+int setuid(uid_t)
+int seteuid(uid_t)
+int setgid(gid_t)
+int setegid(gid_t)
+int setreuid(uid_t, uid_t)
+int setregid(gid_t, gid_t)
+int getgroups(int, gid_t *)
+unsigned int sleep(unsigned int)
+int usleep(useconds_t)
+unsigned int alarm(unsigned int)
+int pause()
+long sysconf(int)
+long pathconf(const char *, int)
+long fpathconf(int, int)
+size_t confstr(int, char *, size_t)
+int gethostname(char *, size_t)
+int sethostname(const char *, size_t)
+char *getlogin()
+int getlogin_r(char *, size_t)
+int getpagesize()
+int getdtablesize()
+int nice(int)
+void *sbrk(intptr_t)
+int brk(void *)
+long syscall(long, ...)
+int daemon(int, int)
+int lockf(int, int, off_t)
+
+#getopt.h
+int getopt(int, char *const *, const char *)
+int getopt_long(int, char *const *, const char *, const struct option *, int *)
+int getopt_long_only(int, char *const *, const char *, const struct option *, int *)
+
+#fcntl.h
+int open(const char *, int, ...)
+int open64(const char *, int, ...)
+int openat(int, const char *, int, ...)
+int creat(const char *, mode_t)
+int fcntl(int, int, ...)
+int posix_fadvise(int, off_t, off_t, int)
+int posix_fallocate(int, off_t, off_t)
+
+#sys/stat.h
+int stat(const char *, struct stat *)
+int fstat(int, struct stat *)
+int lstat(const char *, struct stat *)
+int fstatat(int, const char *, struct stat *, int)
+int chmod(const char *, mode_t)
+int fchmod(int, mode_t)
+int fchmodat(int, const char *, mode_t, int)
+int mkdir(const char *, mode_t)
+int mkdirat(int, const char *, mode_t)
+int mkfifo(const char *, mode_t)
+int mknod(const char *, mode_t, dev_t)
+mode_t umask(mode_t)
+int utimensat(int, const char *, const struct timespec *, int)
+int futimens(int, const struct timespec *)
+
+#sys/ioctl.h
+int ioctl(int, unsigned long, ...)
+
+#sys/file.h
+int flock(int, int)
+
+#sys/mman.h
+void *mmap(void *, size_t, int, int, int, off_t)
+void *mmap64(void *, size_t, int, int, int, off_t)
+int munmap(void *, size_t)
+int mprotect(void *, size_t, int)
+int msync(void *, size_t, int)
+int madvise(void *, size_t, int)
+int mlock(const void *, size_t)
+int munlock(const void *, size_t)
+int mlockall(int)
+int munlockall()
+int shm_open(const char *, int, mode_t)
+int shm_unlink(const char *)
+int memfd_create(const char *, unsigned int)
+void *mremap(void *, size_t, size_t, int, ...)
+
+#sys/wait.h
+pid_t wait(int *)
+pid_t waitpid(pid_t, int *, int)
+int waitid(idtype_t, id_t, siginfo_t *, int)
+pid_t wait3(int *, int, struct rusage *)
+pid_t wait4(pid_t, int *, int, struct rusage *)
+
+#signal.h
+sighandler_t signal(int, sighandler_t)
+int sigaction(int, const struct sigaction *, struct sigaction *)
+int sigprocmask(int, const sigset_t *, sigset_t *)
+int pthread_sigmask(int, const sigset_t *, sigset_t *)
+int sigemptyset(sigset_t *)
+int sigfillset(sigset_t *)
+int sigaddset(sigset_t *, int)
+int sigdelset(sigset_t *, int)
+int sigismember(const sigset_t *, int)
+int sigpending(sigset_t *)
+int sigsuspend(const sigset_t *)
+int sigwait(const sigset_t *, int *)
+int kill(pid_t, int)
+int killpg(pid_t, int)
+int raise(int)
+int pthread_kill(pthread_t, int)
+int sigaltstack(const stack_t *, stack_t *)
+int siginterrupt(int, int)
+void psignal(int, const char *)
+
+#setjmp.h
+int setjmp(jmp_buf)
+int _setjmp(jmp_buf)
+int __sigsetjmp(jmp_buf, int)
+noreturn void longjmp(jmp_buf, int)
+noreturn void _longjmp(jmp_buf, int)
+noreturn void siglongjmp(sigjmp_buf, int)
+
+#threads.h
+noreturn void thrd_exit(int)
+
+#time.h
+time_t time(time_t *)
+clock_t clock()
+double difftime(time_t, time_t)
+time_t mktime(struct tm *)
+time_t timegm(struct tm *)
+time_t timelocal(struct tm *)
+struct tm *gmtime(const time_t *)
+struct tm *gmtime_r(const time_t *, struct tm *)
+struct tm *localtime(const time_t *)
+struct tm *localtime_r(const time_t *, struct tm *)
+char *asctime(const struct tm *)
+char *asctime_r(const struct tm *, char *)
+char *ctime(const time_t *)
+char *ctime_r(const time_t *, char *)
+size_t strftime(char *, size_t, const char *, const struct tm *)
+char *strptime(const char *, const char *, struct tm *)
+int nanosleep(const struct timespec *, struct timespec *)
+int clock_gettime(clockid_t, struct timespec *)
+int clock_settime(clockid_t, const struct timespec *)
+int clock_getres(clockid_t, struct timespec *)
+int clock_nanosleep(clockid_t, int, const struct timespec *, struct timespec *)
+int timer_create(clockid_t, struct sigevent *, timer_t *)
+int timer_delete(timer_t)
+int timer_settime(timer_t, int, const struct itimerspec *, struct itimerspec *)
+int timer_gettime(timer_t, struct itimerspec *)
+void tzset()
+
+#sys/time.h
+int gettimeofday(struct timeval *, void *)
+int settimeofday(const struct timeval *, const struct timezone *)
+int setitimer(int, const struct itimerval *, struct itimerval *)
+int getitimer(int, struct itimerval *)
+int utimes(const char *, const struct timeval *)
+
+#utime.h
+int utime(const char *, const struct utimbuf *)
+
+#sys/times.h
+clock_t times(struct tms *)
+
+#sys/resource.h
+int getrlimit(int, struct rlimit *)
+int setrlimit(int, const struct rlimit *)
+int getrusage(int, struct rusage *)
+int getpriority(int, id_t)
+int setpriority(int, id_t, int)
+
+#sys/utsname.h
+int uname(struct utsname *)
+
+#sys/uio.h
+ssize_t readv(int, const struct iovec *, int)
+ssize_t writev(int, const struct iovec *, int)
+
+#sys/sendfile.h
+ssize_t sendfile(int, int, off_t *, size_t)
+
+#sys/random.h
+ssize_t getrandom(void *, size_t, unsigned int)
+int getentropy(void *, size_t)
+
+#sys/eventfd.h
+int eventfd(unsigned int, int)
+
+#poll.h
+int poll(struct pollfd *, nfds_t, int)
+int ppoll(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *)
+
+#sys/select.h
+int select(int, fd_set *, fd_set *, fd_set *, struct timeval *)
+int pselect(int, fd_set *, fd_set *, fd_set *, const struct timespec *, const sigset_t *)
+
+#sys/epoll.h
+int epoll_create(int)
+int epoll_create1(int)
+int epoll_ctl(int, int, int, struct epoll_event *)
+int epoll_wait(int, struct epoll_event *, int, int)
+
+#sys/socket.h
+int socket(int, int, int)
+int socketpair(int, int, int, int *)
+int bind(int, const struct sockaddr *, socklen_t)
+int connect(int, const struct sockaddr *, socklen_t)
+int listen(int, int)
+int accept(int, struct sockaddr *, socklen_t *)
+int accept4(int, struct sockaddr *, socklen_t *, int)
+ssize_t send(int, const void *, size_t, int)
+ssize_t recv(int, void *, size_t, int)
+ssize_t sendto(int, const void *, size_t, int, const struct sockaddr *, socklen_t)
+ssize_t recvfrom(int, void *, size_t, int, struct sockaddr *, socklen_t *)
+ssize_t sendmsg(int, const struct msghdr *, int)
+ssize_t recvmsg(int, struct msghdr *, int)
+int shutdown(int, int)
+int getsockopt(int, int, int, void *, socklen_t *)
+int setsockopt(int, int, int, const void *, socklen_t)
+int getsockname(int, struct sockaddr *, socklen_t *)
+int getpeername(int, struct sockaddr *, socklen_t *)
+
+#arpa/inet.h
+uint32_t htonl(uint32_t)
+uint16_t htons(uint16_t)
+uint32_t ntohl(uint32_t)
+uint16_t ntohs(uint16_t)
+in_addr_t inet_addr(const char *)
+int inet_aton(const char *, struct in_addr *)
+char *inet_ntoa(struct in_addr)
+const char *inet_ntop(int, const void *, char *, socklen_t)
+int inet_pton(int, const char *, void *)
+
+#netdb.h
+int getaddrinfo(const char *, const char *, const struct addrinfo *, struct addrinfo **)
+void freeaddrinfo(struct addrinfo *)
+const char *gai_strerror(int)
+int getnameinfo(const struct sockaddr *, socklen_t, char *, socklen_t, char *, socklen_t, int)
+struct hostent *gethostbyname(const char *)
+struct hostent *gethostbyaddr(const void *, socklen_t, int)
+struct servent *getservbyname(const char *, const char *)
+struct servent *getservbyport(int, const char *)
+struct protoent *getprotobyname(const char *)
+const char *hstrerror(int)
+
+#dirent.h
+DIR *opendir(const char *)
+DIR *fdopendir(int)
+struct dirent *readdir(DIR *)
+struct dirent64 *readdir64(DIR *)
+int closedir(DIR *)
+void rewinddir(DIR *)
+void seekdir(DIR *, long)
+long telldir(DIR *)
+int dirfd(DIR *)
+int scandir(const char *, struct dirent ***, int (*)(const struct dirent *), int (*)(const struct dirent **, const struct dirent **))
+int alphasort(const struct dirent **, const struct dirent **)
+
+#pthread.h
+int pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *)
+int pthread_join(pthread_t, void **)
+int pthread_detach(pthread_t)
+noreturn void pthread_exit(void *)
+pthread_t pthread_self()
+int pthread_equal(pthread_t, pthread_t)
+int pthread_cancel(pthread_t)
+int pthread_setcancelstate(int, int *)
+int pthread_setcanceltype(int, int *)
+void pthread_testcancel()
+int pthread_once(pthread_once_t *, void (*)(void))
+int pthread_atfork(void (*)(void), void (*)(void), void (*)(void))
+int pthread_key_create(pthread_key_t *, void (*)(void *))
+int pthread_key_delete(pthread_key_t)
+void *pthread_getspecific(pthread_key_t)
+int pthread_setspecific(pthread_key_t, const void *)
+int pthread_attr_init(pthread_attr_t *)
+int pthread_attr_destroy(pthread_attr_t *)
+int pthread_attr_setdetachstate(pthread_attr_t *, int)
+int pthread_attr_setstacksize(pthread_attr_t *, size_t)
+int pthread_attr_getstacksize(const pthread_attr_t *, size_t *)
+int pthread_mutex_init(pthread_mutex_t *, const pthread_mutexattr_t *)
+int pthread_mutex_destroy(pthread_mutex_t *)
+int pthread_mutex_lock(pthread_mutex_t *)
+int pthread_mutex_trylock(pthread_mutex_t *)
+int pthread_mutex_unlock(pthread_mutex_t *)
+int pthread_mutex_timedlock(pthread_mutex_t *, const struct timespec *)
+int pthread_mutexattr_init(pthread_mutexattr_t *)
+int pthread_mutexattr_destroy(pthread_mutexattr_t *)
+int pthread_mutexattr_settype(pthread_mutexattr_t *, int)
+int pthread_cond_init(pthread_cond_t *, const pthread_condattr_t *)
+int pthread_cond_destroy(pthread_cond_t *)
+int pthread_cond_wait(pthread_cond_t *, pthread_mutex_t *)
+int pthread_cond_timedwait(pthread_cond_t *, pthread_mutex_t *, const struct timespec *)
+int pthread_cond_signal(pthread_cond_t *)
+int pthread_cond_broadcast(pthread_cond_t *)
+int pthread_condattr_init(pthread_condattr_t *)
+int pthread_condattr_destroy(pthread_condattr_t *)
+int pthread_condattr_setclock(pthread_condattr_t *, clockid_t)
+int pthread_rwlock_init(pthread_rwlock_t *, const pthread_rwlockattr_t *)
+int pthread_rwlock_destroy(pthread_rwlock_t *)
+int pthread_rwlock_rdlock(pthread_rwlock_t *)
+int pthread_rwlock_wrlock(pthread_rwlock_t *)
+int pthread_rwlock_unlock(pthread_rwlock_t *)
+int pthread_spin_init(pthread_spinlock_t *, int)
+int pthread_spin_lock(pthread_spinlock_t *)
+int pthread_spin_unlock(pthread_spinlock_t *)
+int pthread_spin_destroy(pthread_spinlock_t *)
+int pthread_barrier_init(pthread_barrier_t *, const pthread_barrierattr_t *, unsigned int)
+int pthread_barrier_wait(pthread_barrier_t *)
+int pthread_barrier_destroy(pthread_barrier_t *)
+int pthread_setname_np(pthread_t, const char *)
+
+#sched.h
+int sched_yield()
+int sched_getcpu()
+
+#semaphore.h
+int sem_init(sem_t *, int, unsigned int)
+int sem_destroy(sem_t *)
+int sem_wait(sem_t *)
+int sem_trywait(sem_t *)
+int sem_timedwait(sem_t *, const struct timespec *)
+int sem_post(sem_t *)
+int sem_getvalue(sem_t *, int *)
+sem_t *sem_open(const char *, int, ...)
+int sem_close(sem_t *)
+int sem_unlink(const char *)
+
+#dlfcn.h
+void *dlopen(const char *, int)
+void *dlsym(void *, const char *)
+void *dlvsym(void *, const char *, const char *)
+int dlclose(void *)
+char *dlerror()
+int dladdr(const void *, Dl_info *)
+
+#locale.h
+char *setlocale(int, const char *)
+struct lconv *localeconv()
+locale_t newlocale(int, const char *, locale_t)
+void freelocale(locale_t)
+locale_t uselocale(locale_t)
+
+#langinfo.h
+char *nl_langinfo(nl_item)
+
+#libintl.h
+char *gettext(const char *)
+char *dgettext(const char *, const char *)
+char *dcgettext(const char *, const char *, int)
+char *ngettext(const char *, const char *, unsigned long)
+char *dngettext(const char *, const char *, const char *, unsigned long)
+char *textdomain(const char *)
+char *bindtextdomain(const char *, const char *)
+char *bind_textdomain_codeset(const char *, const char *)
+
+#iconv.h
+iconv_t iconv_open(const char *, const char *)
+size_t iconv(iconv_t, char **, size_t *, char **, size_t *)
+int iconv_close(iconv_t)
+
+#wchar.h
+size_t wcslen(const wchar_t *)
+wchar_t *wcscpy(wchar_t *, const wchar_t *)
+wchar_t *wcsncpy(wchar_t *, const wchar_t *, size_t)
+wchar_t *wcscat(wchar_t *, const wchar_t *)
+int wcscmp(const wchar_t *, const wchar_t *)
+int wcsncmp(const wchar_t *, const wchar_t *, size_t)
+wchar_t *wcschr(const wchar_t *, wchar_t)
+wchar_t *wcsrchr(const wchar_t *, wchar_t)
+wchar_t *wcsstr(const wchar_t *, const wchar_t *)
+wchar_t *wcsdup(const wchar_t *)
+wchar_t *wmemcpy(wchar_t *, const wchar_t *, size_t)
+wchar_t *wmemmove(wchar_t *, const wchar_t *, size_t)
+wchar_t *wmemset(wchar_t *, wchar_t, size_t)
+int wmemcmp(const wchar_t *, const wchar_t *, size_t)
+wchar_t *wmemchr(const wchar_t *, wchar_t, size_t)
+size_t mbrtowc(wchar_t *, const char *, size_t, mbstate_t *)
+size_t wcrtomb(char *, wchar_t, mbstate_t *)
+size_t mbrlen(const char *, size_t, mbstate_t *)
+int mbsinit(const mbstate_t *)
+size_t mbsrtowcs(wchar_t *, const char **, size_t, mbstate_t *)
+size_t wcsrtombs(char *, const wchar_t **, size_t, mbstate_t *)
+wint_t btowc(int)
+int wctob(wint_t)
+int wcwidth(wchar_t)
+int wcswidth(const wchar_t *, size_t)
+long wcstol(const wchar_t *, wchar_t **, int)
+unsigned long wcstoul(const wchar_t *, wchar_t **, int)
+double wcstod(const wchar_t *, wchar_t **)
+int wprintf(const wchar_t *, ...)
+int fwprintf(FILE *, const wchar_t *, ...)
+int swprintf(wchar_t *, size_t, const wchar_t *, ...)
+wint_t fgetwc(FILE *)
+wint_t getwc(FILE *)
+wint_t getwchar()
+wint_t fputwc(wchar_t, FILE *)
+wint_t putwc(wchar_t, FILE *)
+wint_t putwchar(wchar_t)
+wchar_t *fgetws(wchar_t *, int, FILE *)
+int fputws(const wchar_t *, FILE *)
+wint_t ungetwc(wint_t, FILE *)
+
+#wctype.h
+int iswalnum(wint_t)
+int iswalpha(wint_t)
+int iswcntrl(wint_t)
+int iswdigit(wint_t)
+int iswlower(wint_t)
+int iswprint(wint_t)
+int iswpunct(wint_t)
+int iswspace(wint_t)
+int iswupper(wint_t)
+int iswxdigit(wint_t)
+wint_t towlower(wint_t)
+wint_t towupper(wint_t)
+wctype_t wctype(const char *)
+int iswctype(wint_t, wctype_t)
+
+#math.h
+double sin(double)
+double cos(double)
+double tan(double)
+double asin(double)
+double acos(double)
+double atan(double)
+double atan2(double, double)
+double sinh(double)
+double cosh(double)
+double tanh(double)
+double exp(double)
+double exp2(double)
+double expm1(double)
+double log(double)
+double log2(double)
+double log10(double)
+double log1p(double)
+double pow(double, double)
+double sqrt(double)
+double cbrt(double)
+double hypot(double, double)
+double fabs(double)
+double floor(double)
+double ceil(double)
+double round(double)
+double trunc(double)
+double rint(double)
+double nearbyint(double)
+long lround(double)
+long lrint(double)
+long long llround(double)
+long long llrint(double)
+double fmod(double, double)
+double remainder(double, double)
+double modf(double, double *)
+double frexp(double, int *)
+double ldexp(double, int)
+double scalbn(double, int)
+int ilogb(double)
+double logb(double)
+double copysign(double, double)
+double nextafter(double, double)
+double fmin(double, double)
+double fmax(double, double)
+double fma(double, double, double)
+double erf(double)
+double erfc(double)
+double tgamma(double)
+double lgamma(double)
+void sincos(double, double *, double *)
+float sinf(float)
+float cosf(float)
+float tanf(float)
+float atan2f(float, float)
+float expf(float)
+float logf(float)
+float log2f(float)
+float log10f(float)
+float powf(float, float)
+float sqrtf(float)
+float fabsf(float)
+float floorf(float)
+float ceilf(float)
+float roundf(float)
+float truncf(float)
+float fmodf(float, float)
+float fminf(float, float)
+float fmaxf(float, float)
+int __isnan(double)
+int __isinf(double)
+int __finite(double)
+int __fpclassify(double)
+int __signbit(double)
+
+#syslog.h
+void openlog(const char *, int, int)
+void syslog(int, const char *, ...)
+void vsyslog(int, const char *, va_list)
+void closelog()
+int setlogmask(int)
+
+#pwd.h
+struct passwd *getpwnam(const char *)
+struct passwd *getpwuid(uid_t)
+int getpwnam_r(const char *, struct passwd *, char *, size_t, struct passwd **)
+int getpwuid_r(uid_t, struct passwd *, char *, size_t, struct passwd **)
+struct passwd *getpwent()
+void setpwent()
+void endpwent()
+
+#grp.h
+struct group *getgrnam(const char *)
+struct group *getgrgid(gid_t)
+int getgrnam_r(const char *, struct group *, char *, size_t, struct group **)
+int getgrgid_r(gid_t, struct group *, char *, size_t, struct group **)
+struct group *getgrent()
+void setgrent()
+void endgrent()
+int initgroups(const char *, gid_t)
+int setgroups(size_t, const gid_t *)
+
+#glob.h
+int glob(const char *, int, int (*)(const char *, int), glob_t *)
+void globfree(glob_t *)
+
+#fnmatch.h
+int fnmatch(const char *, const char *, int)
+
+#regex.h
+int regcomp(regex_t *, const char *, int)
+int regexec(const regex_t *, const char *, size_t, regmatch_t *, int)
+size_t regerror(int, const regex_t *, char *, size_t)
+void regfree(regex_t *)
+
+#libgen.h
+char *dirname(char *)
+
+#termios.h
+int tcgetattr(int, struct termios *)
+int tcsetattr(int, int, const struct termios *)
+int tcflush(int, int)
+int tcdrain(int)
+int tcflow(int, int)
+int tcsendbreak(int, int)
+speed_t cfgetispeed(const struct termios *)
+speed_t cfgetospeed(const struct termios *)
+int cfsetispeed(struct termios *, speed_t)
+int cfsetospeed(struct termios *, speed_t)
+void cfmakeraw(struct termios *)
+
+#err.h
+void warn(const char *, ...)
+void warnx(const char *, ...)
+void vwarn(const char *, va_list)
+void vwarnx(const char *, va_list)
+noreturn void err(int, const char *, ...)
+noreturn void errx(int, const char *, ...)
+noreturn void verr(int, const char *, va_list)
+noreturn void verrx(int, const char *, va_list)
+
+#error.h
+void error(int, int, const char *, ...)
+
+#sys/statvfs.h
+int statvfs(const char *, struct statvfs *)
+int fstatvfs(int, struct statvfs *)
+
+#spawn.h
+int posix_spawn(pid_t *, const char *, const posix_spawn_file_actions_t *, const posix_spawnattr_t *, char *const *, char *const *)
+int posix_spawnp(pid_t *, const char *, const posix_spawn_file_actions_t *, const posix_spawnattr_t *, char *const *, char *const *)
+
+#sys/auxv.h
+unsigned long getauxval(unsigned long)
+
+#sys/prctl.h
+int prctl(int, ...)
+
+#assert.h
+noreturn void __assert_fail(const char *, const char *, unsigned int, const char *)
+noreturn void __assert_perror_fail(int, const char *, unsigned int, const char *)
+
+#
+noreturn void __stack_chk_fail()
+noreturn void __chk_fail()
+noreturn void __longjmp_chk(jmp_buf, int)
+int __xpg_strerror_r(int, char *, size_t)
+noreturn void __fortify_fail(const char *)
+noreturn void __cxa_throw(void *, void *, void (*)(void *))
+noreturn void __cxa_rethrow()
+noreturn void __cxa_bad_cast()
+noreturn void __cxa_bad_typeid()
+noreturn void _Unwind_Resume(void *)
+noreturn void __libc_start_main(int (*)(int, char **, char **), int, char **, void (*)(void), void (*)(void), void (*)(void), void *)
+int __cxa_atexit(void (*)(void *), void *, void *)
+void __cxa_finalize(void *)
+void __gmon_start__()
+int __printf_chk(int, const char *, ...)
+int __fprintf_chk(FILE *, int, const char *, ...)
+int __dprintf_chk(int, int, const char *, ...)
+int __sprintf_chk(char *, int, size_t, const char *, ...)
+int __snprintf_chk(char *, size_t, int, size_t, const char *, ...)
+int __asprintf_chk(char **, int, const char *, ...)
+int __vprintf_chk(int, const char *, va_list)
+int __vfprintf_chk(FILE *, int, const char *, va_list)
+int __vsprintf_chk(char *, int, size_t, const char *, va_list)
+int __vsnprintf_chk(char *, size_t, int, size_t, const char *, va_list)
+void __syslog_chk(int, int, const char *, ...)
+void *__memcpy_chk(void *, const void *, size_t, size_t)
+void *__memmove_chk(void *, const void *, size_t, size_t)
+void *__memset_chk(void *, int, size_t, size_t)
+void *__mempcpy_chk(void *, const void *, size_t, size_t)
+char *__strcpy_chk(char *, const char *, size_t)
+char *__stpcpy_chk(char *, const char *, size_t)
+char *__strncpy_chk(char *, const char *, size_t, size_t)
+char *__strcat_chk(char *, const char *, size_t)
+char *__strncat_chk(char *, const char *, size_t, size_t)
+ssize_t __read_chk(int, void *, size_t, size_t)
+size_t __fread_chk(void *, size_t, size_t, size_t, FILE *)
+char *__fgets_chk(char *, size_t, int, FILE *)
+char *__realpath_chk(const char *, char *, size_t)
+char *__getcwd_chk(char *, size_t, size_t)
+ssize_t __readlink_chk(const char *, char *, size_t, size_t)
+int __open_2(const char *, int)
+int __openat_2(int, const char *, int)
+long __fdelt_chk(long)
+int __xstat(int, const char *, struct stat *)
+int __fxstat(int, int, struct stat *)
+int __lxstat(int, const char *, struct stat *)
+"#

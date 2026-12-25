@@ -188,6 +188,9 @@ pub struct Machine {
     priv block: u64
     priv index: u64
     priv running: Running
+    priv pointer_bits: u16
+    /// How many elements the FillMemory or CopyMemory that is running has dealt with.
+    priv done: u64
     /// For block b and its n-th successor, which of that block's preds b is.
     priv slots: Vec<Vec<u64>>
     /// Empty if the function is fit to run.
@@ -214,6 +217,7 @@ pub fn Machine.new(f: Func, arch: Arch) -> Machine {
         registers: Vec.filled(arch.register_bytes.to_u64(), 0u8),
         memory: Memory { regions: [], index: Map.new(), pages: [], keys: [] },
         seed: 0, steps: 0, place, values: Vec.filled(words, 0u64), block: 0, index: 0, running: .AtStart,
+        pointer_bits: arch.pointer_bits, done: 0,
         slots, problem, moving: [],
     }
     let _ = m.map(MEMORY, frame - FRAME_BELOW, FRAME_BELOW + FRAME_ABOVE, true, .Seeded)
@@ -267,6 +271,7 @@ pub fn Machine.reset(mut m: Machine, seed: u64) {
     m.block = 0
     m.index = 0
     m.running = .AtStart
+    m.done = 0
 }
 
 /// What a call may do to the registers: everything that is not in kept, except the stack pointer, now holds
@@ -546,6 +551,28 @@ fn Machine.step(mut m: Machine, f: Func, id: OpId) -> Option<Stop> {
             let value = m.operand(f, f.ops[i].args[1])
             if !m.put_bytes(at, value, true) { return .Some(.Fault { op: id, fault: .Store { at } }) }
         },
+        .FillMemory | .CopyMemory { .. } => return m.move_block(f, id),
+        .Atomic { space, op } => {
+            let at = Addr { space, offset: m.word(f.ops[i].args[0]) }
+            let count = bits.to_u64() / 8
+            let .Some(old) = m.read(at, count) else { return .Some(.Fault { op: id, fault: .Load { at } }) }
+            let new = eval_atomic(op, old.low(), m.word(f.ops[i].args[1]), bits)
+            if !m.put_bytes(at, Bits.from_u64(new, bits), true) {
+                return .Some(.Fault { op: id, fault: .Store { at } })
+            }
+            m.keep(f, i, old)
+        },
+        .CompareExchange { space } => {
+            let at = Addr { space, offset: m.word(f.ops[i].args[0]) }
+            let count = bits.to_u64() / 8
+            let .Some(old) = m.read(at, count) else { return .Some(.Fault { op: id, fault: .Load { at } }) }
+            // Written in either case, as processors do.
+            let new = if old.low() == m.word(f.ops[i].args[1]) { m.word(f.ops[i].args[2]) } else { old.low() }
+            if !m.put_bytes(at, Bits.from_u64(new, bits), true) {
+                return .Some(.Fault { op: id, fault: .Store { at } })
+            }
+            m.keep(f, i, old)
+        },
         .Call { index } => {
             let first: u64 = if f.calls[index.to_u64()].to is .Value { 1 } else { 0 }
             let target: Option<u64> = if first == 1 { .Some(m.word(f.ops[i].args[0])) } else { .None }
@@ -586,6 +613,66 @@ fn Machine.step(mut m: Machine, f: Func, id: OpId) -> Option<Stop> {
     }
     m.index += 1
     .None
+}
+
+/// One step of a FillMemory or CopyMemory: the element number m.done. The operation is run again for the next one,
+/// so that fuel counts every step.
+fn Machine.move_block(mut m: Machine, f: Func, id: OpId) -> Option<Stop> {
+    let i = id.index()
+    let count = m.word(f.ops[i].args[2])
+    if m.done >= count {
+        m.done = 0
+        m.index += 1
+        return .None
+    }
+    let width: u16 = if f.ops[i].kind is .CopyMemory { bits } { bits } else { f.ops[f.ops[i].args[1].index()].bits }
+    let size = width.to_u64() / 8
+    let step = if m.word(f.ops[i].args[3]) == 0 { size } else { 0u64.wrapping_sub(size) }
+    let mask = low_mask(m.pointer_bits)
+    let moved = step.wrapping_mul(m.done)
+    let value = if f.ops[i].kind is .CopyMemory { .. } {
+        let from = m.word(f.ops[i].args[1]).wrapping_add(moved) & mask
+        match m.read_around(from, size, mask) {
+            .Some(v) => v,
+            .None => return .Some(.Fault { op: id, fault: .Load { at: Addr.at(from) } }),
+        }
+    } else {
+        m.word(f.ops[i].args[1])
+    }
+    let to = m.word(f.ops[i].args[0]).wrapping_add(moved) & mask
+    if !m.write_around(to, value, size, mask) {
+        return .Some(.Fault { op: id, fault: .Store { at: Addr.at(to) } })
+    }
+    m.done += 1
+    .None
+}
+
+/// size bytes of ordinary memory from at on, where the address after mask is 0.
+fn Machine.read_around(m: Machine, at: u64, size: u64, mask: u64) -> Option<u64> {
+    if at <= mask - (size - 1) {
+        return match m.read(Addr.at(at), size) { .Some(v) => .Some(v.low()), .None => .None }
+    }
+    let out: u64 = 0
+    for k in 0..size {
+        let .Some(byte) = m.read(Addr.at(at.wrapping_add(k) & mask), 1) else { return .None }
+        let place = if m.big_endian { size - 1 - k } else { k }
+        out = out | (byte.low() << (8 * place))
+    }
+    .Some(out)
+}
+
+/// Nothing is written unless all of it can be.
+fn Machine.write_around(mut m: Machine, at: u64, value: u64, size: u64, mask: u64) -> bool {
+    let bits = (8 * size).to_u16()
+    if at <= mask - (size - 1) { return m.put_bytes(Addr.at(at), Bits.from_u64(value, bits), true) }
+    for k in 0..size {
+        if !m.memory.reaches(MEMORY, at.wrapping_add(k) & mask, 1, true) { return false }
+    }
+    for k in 0..size {
+        let place = if m.big_endian { size - 1 - k } else { k }
+        m.memory.set_byte(MEMORY, at.wrapping_add(k) & mask, (value >> (8 * place)).to_u8())
+    }
+    true
 }
 
 /// An operation that only computes. Values of up to 64 bits, which are nearly all, are not put into Bits.

@@ -18,6 +18,8 @@ pub struct RandomOptions {
     depth: u64 = 3
     calls: bool = true
     memory: bool = true
+    /// FillMemory, CopyMemory, Atomic and CompareExchange, if memory is on.
+    bulk: bool = true
     switches: bool = true
     loops: bool = true
     /// 128-bit values and more, and double-width division.
@@ -68,7 +70,8 @@ pub fn random_func(seed: u64, options: RandomOptions) -> Func {
     let entry = Addr.at(0x40_1000)
     let m = Maker {
         f: Func.new(entry), rng: std.rand.seeded(seed), o: options, arch: x86_64(), abi: sysv_x86_64(),
-        block: BlockId.of(0), pool: [], used: [], varies: [], pointers: [], callees: [], loops: [], budget: 40 + options.items * 30,
+        block: BlockId.of(0), pool: [], used: [], varies: [], pointers: [], callees: [], loops: [],
+        budget: 40 + options.items * 30,
     }
     m.f.stage = .Ssa
     m.block = m.f.add_block(.Some(entry))
@@ -438,6 +441,10 @@ fn Maker.indexed(mut m: Maker, base: OpId, most: u64) -> OpId {
 }
 
 fn memory_step(mut m: Maker) {
+    if m.o.bulk && m.chance(22) {
+        if m.chance(50) { bulk_step(mut m) } else { atomic_step(mut m) }
+        return
+    }
     let sizes = [1u64, 2, 4, 4, 8, 8]
     let count = sizes[m.roll(sizes.len())]
     let count = if m.o.wide && m.chance(5) { 16 } else if m.o.odd_widths && m.chance(3) { 3 } else { count }
@@ -449,6 +456,88 @@ fn memory_step(mut m: Maker) {
         let value = m.value(bits)
         let at = m.address(count, true)
         let _ = m.emit(.Store { space: MEMORY }, 0, [at, value])
+    }
+}
+
+/// The most elements a fill or copy of a random function has.
+const MOST_ELEMENTS: u64 = 7
+
+/// A number of elements: often a constant, else a computed one.
+fn Maker.count(mut m: Maker) -> OpId {
+    if m.chance(40) { return m.number_op(m.rng.below(MOST_ELEMENTS + 1), 64) }
+    let any = m.value(64)
+    let mask = m.number_op(MOST_ELEMENTS, 64)
+    m.emit(.Binary { op: .And }, 64, [any, mask])
+}
+
+/// Where a fill or copy begins: with room for MOST_ELEMENTS of 8 bytes both ways, in DATA or in a large slot.
+/// Two of them often overlap.
+fn Maker.stretch(mut m: Maker, backwards: bool) -> OpId {
+    let reach = 8 * (MOST_ELEMENTS - 1)
+    let large = [s for s in m.f.slots if s.size >= 32]
+    if !large.is_empty() && m.chance(25) {
+        // Count times 4 bytes fit: the elements are at most that wide here.
+        let slot = large[m.roll(large.len())]
+        let at: i64 = if backwards { slot.offset + (slot.size - 4).to_i64() } else { slot.offset }
+        return m.emit(.Frame { offset: at }, 64, [])
+    }
+    // Near each other, to a byte, so that stretches overlap.
+    let near = if m.chance(60) { m.rng.below(12) } else { 8 * m.rng.below(24) }
+    m.emit(.Global { at: Addr.at(DATA_MIDDLE + reach + near) }, 64, [])
+}
+
+const DATA_MIDDLE: u64 = RANDOM_DATA + 0x600
+
+fn bulk_step(mut m: Maker) {
+    let widths = [8u16, 16, 32, 64]
+    let count = m.count()
+    let backwards = m.chance(40)
+    let flag = m.number_op(if backwards { 1 } else { 0 }, 1)
+    // (A slot of 32 bytes holds seven elements of 4 bytes, so no wider ones are used there.)
+    // Sometimes a direction that is computed, over a stretch that has room on both sides.
+    let either = m.chance(15)
+    let flag = if either { m.value(1) } else { flag }
+    let to = if either {
+        m.emit(.Global { at: Addr.at(DATA_MIDDLE + 8 * m.rng.below(8)) }, 64, [])
+    } else {
+        m.stretch(backwards)
+    }
+    let in_slot = m.f.ops[to.index()].kind is .Frame { .. }
+    let width = if in_slot { widths[m.roll(3)] } else { widths[m.roll(4)] }
+    if m.chance(45) {
+        let value = m.value(width)
+        let _ = m.emit(.FillMemory, 0, [to, value, count, flag])
+    } else {
+        let from = if either {
+            m.emit(.Global { at: Addr.at(DATA_MIDDLE + m.rng.below(16)) }, 64, [])
+        } else {
+            m.stretch(backwards)
+        }
+        let width = if m.f.ops[from.index()].kind is .Frame { .. } && width == 64 { 32u16 } else { width }
+        let _ = m.emit(.CopyMemory { bits: width }, 0, [to, from, count, flag])
+    }
+}
+
+fn atomic_step(mut m: Maker) {
+    let widths = [8u16, 16, 32, 32, 64, 64]
+    let bits = widths[m.roll(widths.len())]
+    let count = (bits / 8).to_u64()
+    // At a multiple of the size: C asks for that.
+    let at = if !m.f.slots.is_empty() && m.chance(30) {
+        let slot = m.f.slots[m.roll(m.f.slots.len())]
+        let k = m.roll(slot.size / count) * count
+        m.emit(.Frame { offset: slot.offset + k.to_i64() }, 64, [])
+    } else {
+        m.emit(.Global { at: Addr.at(RANDOM_DATA + 8 * m.rng.below(16)) }, 64, [])
+    }
+    let value = m.value(bits)
+    if m.chance(40) {
+        // Often what is there, so that the exchange happens.
+        let expected = if m.chance(60) { m.emit(.Load { space: MEMORY }, bits, [at]) } else { m.value(bits) }
+        let _ = m.emit(.CompareExchange { space: MEMORY }, bits, [at, expected, value])
+    } else {
+        let op = all_atomics()[m.roll(6)]
+        let _ = m.emit(.Atomic { space: MEMORY, op }, bits, [at, value])
     }
 }
 

@@ -49,6 +49,9 @@ namespace core
 //   eq|ne|lessu|lessequ|lesss|lesseqs|uaddo|saddo|ssubo|umulo|smulo vA vB
 //   zext vA        sext vA        extract vA FROM        concat vHIGH vLOW        select vC vA vB
 //   load[.SPACE] vADDR            store[.SPACE] vADDR vVALUE          SPACE is fs, gs or s5
+//   fillmemory vTO vVALUE vCOUNT vBACKWARDS                           copymemory.BITS vTO vFROM vCOUNT vBACKWARDS
+//   atomicOP[.SPACE] vADDR vVALUE                                     OP is exchange, add, sub, and, or, xor
+//   cmpxchg[.SPACE] vADDR vEXPECTED vNEW
 //   phi vA vB...                  one for each pred, in order
 //   call TARGET [SIG] [[vA... [; vEXTRA...]]] [keeps(LOC...)]         TARGET is ADDR, import N, or vN (a value)
 //   after vCALL LOC
@@ -65,6 +68,9 @@ namespace core
 // "call#3" names one.
 
 const UNARY_NAMES: [str; 6] = ["not", "neg", "popcount", "clz", "ctz", "bswap"]
+const ATOMIC_NAMES: [str; 6] = [
+    "atomicexchange", "atomicadd", "atomicsub", "atomicand", "atomicor", "atomicxor",
+]
 const BINARY_NAMES: [str; 15] = [
     "add", "sub", "mul", "divu", "divs", "remu", "rems", "and", "or", "xor", "shl", "shr", "sar", "rol", "ror",
 ]
@@ -90,6 +96,14 @@ pub fn all_compare() -> [Compare; 11] {
 
 pub fn all_wide_divisions() -> [WideDivision; 4] {
     [.QuotientUnsigned, .QuotientSigned, .RemainderUnsigned, .RemainderSigned]
+}
+
+pub fn all_atomics() -> [AtomicOp; 6] { [.Exchange, .Add, .Subtract, .And, .Or, .Xor] }
+
+pub fn atomic_name(op: AtomicOp) -> str {
+    let all = all_atomics()
+    for i in 0..6u64 { if all[i] == op { return ATOMIC_NAMES[i].clone() } }
+    "?"
 }
 
 pub fn unary_name(op: Unary) -> str {
@@ -386,7 +400,8 @@ pub fn ends_block(kind: Kind) -> bool {
         .Dead | .Undefined | .Const { .. } | .Wide { .. } | .Global { .. } | .Frame { .. } | .Param { .. }
         | .Entry { .. } | .Get { .. } | .Put { .. } | .Unary { .. } | .Binary { .. } | .DivideWide { .. }
         | .Compare { .. } | .ZeroExtend | .SignExtend | .Extract { .. } | .Concat | .Select | .Load { .. }
-        | .Store { .. } | .Phi | .Call { .. } | .After { .. } | .Intrinsic { .. } => false,
+        | .Store { .. } | .FillMemory | .CopyMemory { .. } | .Atomic { .. } | .CompareExchange { .. } | .Phi
+        | .Call { .. } | .After { .. } | .Intrinsic { .. } => false,
     }
 }
 
@@ -472,6 +487,16 @@ fn show_kind(mut out: str, f: Func, arch: Arch, names: Naming, b: u64, i: u64) {
         },
         .Store { space } => {
             out.push("store")
+            push_space_suffix(mut out, space)
+        },
+        .FillMemory => out.push("fillmemory"),
+        .CopyMemory { bits } => out.push("copymemory.$bits"),
+        .Atomic { space, op: o } => {
+            out.push(atomic_name(o))
+            push_space_suffix(mut out, space)
+        },
+        .CompareExchange { space } => {
+            out.push("cmpxchg")
             push_space_suffix(mut out, space)
         },
         .Phi => out.push("phi"),
