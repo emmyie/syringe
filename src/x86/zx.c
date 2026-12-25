@@ -147,29 +147,6 @@ uint32_t zx_decode(uint32_t mode, const uint8_t *code, size_t len, uint64_t addr
     return out->status = ZX_OK;
 }
 
-size_t zx_decode_batch(uint32_t mode, const uint8_t *code, size_t len, uint64_t address,
-                       zx_insn *out, size_t cap, uint64_t *consumed)
-{
-    size_t at = 0, n = 0;
-    while (at < len && n < cap) {
-        uint32_t status = zx_decode(mode, code + at, len - at, address + at, &out[n]);
-        if (status == ZX_BAD_ARGUMENT) break;
-        at += status == ZX_OK ? out[n].length : 1;
-        n++;
-    }
-    *consumed = at;
-    return n;
-}
-
-size_t zx_op_name(uint32_t op, uint8_t *out, size_t cap)
-{
-    if (op >= sizeof zx_names / sizeof zx_names[0]) return 0;
-    size_t n = strlen(zx_names[op]);
-    if (n > cap) n = cap;
-    if (n) memcpy(out, zx_names[op], n);
-    return n;
-}
-
 /* Every field, in the order both test sides number them. */
 #define HEADER_FIELDS(F) F(address) F(target) F(flags_read) F(flags_written) F(flags_zero) \
     F(flags_one) F(flags_undefined) F(op) F(length) F(status) F(flow) F(noperands) \

@@ -65,12 +65,6 @@ ZX_AT(zx_insn, operands, 48);
 /* Decode one instruction at code[0]. Returns the status, which is also in out->status.
  * On failure out->length is 0. */
 uint32_t zx_decode(uint32_t mode, const uint8_t *code, size_t len, uint64_t address, zx_insn *out);
-/* Linear sweep: fill at most cap records, stepping one byte over anything that does not
- * decode. Returns the number of records; *consumed is the number of bytes covered. */
-size_t zx_decode_batch(uint32_t mode, const uint8_t *code, size_t len, uint64_t address,
-                       zx_insn *out, size_t cap, uint64_t *consumed);
-/* Copies the operation's name, without a terminator. Returns its length. */
-size_t zx_op_name(uint32_t op, uint8_t *out, size_t cap);
 uint64_t zx_hash(const zx_insn *insn);
 /* For the binding tests: give every field of every record a value derived from seed,
  * or return 1 + the number of the first field that does not hold it. */

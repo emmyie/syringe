@@ -1,0 +1,132 @@
+namespace x86
+
+// The lines are what objdump -M intel prints for these bytes, with the differences that text.blood says it makes:
+// lower case, sizes only where needed, addresses added up.
+
+fn line(at: u64, hex: view str) -> str needs { Zx } {
+    let code = of_hex(hex)
+    let size = code.len()
+    let im = image(at, move code, size)
+    match decode(im, core.Addr.at(at)) {
+        .Ok(i) => {
+            let s = ""
+            for t in text(i) { s.push(t.text) }
+            s
+        }
+        .Err(e) => "$e",
+    }
+}
+
+struct Line { code: str, want: str }
+
+fn l(code: view str, want: view str) -> Line { Line { code: code.to_owned(), want: want.to_owned() } }
+
+fn lines(wanted: [Line]) needs { Zx, std.test.Asserts } {
+    let wrong = ""
+    for w in wanted {
+        let got = line(4096, w.code)
+        if got != w.want { wrong.push("\n${w.code}\n    got  $got\n    want ${w.want}") }
+    }
+    if wrong.len() != 0 { std.test.fail_msg(wrong) }
+}
+
+test "text of operands" {
+    provide { std.Unsafe, Zx } {
+        lines([
+            l("55", "push rbp"),
+            l("48 89 e5", "mov rbp, rsp"),
+            l("88 fc", "mov ah, bh"),
+            l("89 45 fc", "mov [rbp-0x4], eax"),
+            l("c7 45 fc 00 00 00 00", "mov dword ptr [rbp-0x4], 0x0"),
+            l("0f b6 00", "movzx eax, byte ptr [rax]"),
+            l("48 63 04 8a", "movsxd rax, dword ptr [rdx+rcx*4]"),
+            l("8b 44 08 10", "mov eax, [rax+rcx+0x10]"),
+            l("8b 04 0d 00 00 00 00", "mov eax, [rcx*1]"),
+            l("48 8b 05 10 00 00 00", "mov rax, [0x1017]"),
+            l("8b 04 25 00 20 40 00", "mov eax, [0x402000]"),
+            l("64 48 8b 04 25 28 00 00 00", "mov rax, fs:[0x28]"),
+            l("65 8b 00", "mov eax, gs:[rax]"),
+            l("48 8d 3c c5 f8 ff ff ff", "lea rdi, [rax*8-0x8]"),
+            l("48 b8 00 00 00 00 00 00 00 80", "mov rax, 0x8000000000000000"),
+            l("48 83 c4 80", "add rsp, 0xffffffffffffff80"),
+            l("83 c0 ff", "add eax, 0xffffffff"),
+            l("c6 00 ff", "mov byte ptr [rax], 0xff"),
+            l("66 c7 00 34 12", "mov word ptr [rax], 0x1234"),
+            l("d1 e8", "shr eax, 0x1"),
+            l("d3 20", "shl dword ptr [rax], cl"),
+            l("d2 20", "shl byte ptr [rax], cl"),
+            l("e8 fb 0f 00 00", "call 0x2000"),
+            l("74 fe", "je 0x1000"),
+            l("0f 87 00 00 00 00", "ja 0x1006"),
+            l("ff 25 02 00 00 00", "jmp qword ptr [0x1008]"),
+            l("ff d0", "call rax"),
+            l("0f 44 c1", "cmove eax, ecx"),
+            l("0f 95 c0", "setne al"),
+            l("0f 1f 44 00 00", "nop dword ptr [rax+rax]"),
+            l("f3 0f 1e fa", "endbr64"),
+            l("c3", "ret"),
+            l("c2 08 00", "ret 0x8"),
+        ])
+    }
+}
+
+test "text of prefixes and strings" {
+    provide { std.Unsafe, Zx } {
+        lines([
+            l("f0 0f b1 0f", "lock cmpxchg [rdi], ecx"),
+            l("f3 48 ab", "rep stosq"),
+            l("f3 a6", "repe cmpsb"),
+            l("f2 ae", "repne scasb"),
+            l("64 f3 a4", "fs rep movsb"),
+            l("67 aa", "addr32 stosb"),
+            l("d7", "xlat"),
+            l("48 f7 e1", "mul rcx"),
+            l("ee", "out dx, al"),
+        ])
+    }
+}
+
+test "text of registers core does not list, and of what EVEX adds" {
+    provide { std.Unsafe, Zx } {
+        lines([
+            l("8c e0", "mov eax, fs"),
+            l("d9 c3", "fld st(3)"),
+            l("d8 c1", "fadd st(0), st(1)"),
+            l("dd 00", "fld qword ptr [rax]"),
+            l("db 28", "fld tbyte ptr [rax]"),
+            l("0f 6f 00", "movq mm0, [rax]"),
+            l("0f 20 d8", "mov rax, cr3"),
+            l("c5 f8 92 d0", "kmovw k2, eax"),
+            l("f2 0f 2a 00", "cvtsi2sd xmm0, dword ptr [rax]"),
+            l("f3 0f 6f 07", "movdqu xmm0, [rdi]"),
+            l("66 0f 38 14 c1", "blendvps xmm0, xmm1, xmm0"),
+            l("62 f1 74 48 58 c2", "vaddps zmm0, zmm1, zmm2"),
+            l("62 f1 74 c9 58 c2", "vaddps zmm0{k1}{z}, zmm1, zmm2"),
+            l("62 f1 74 58 58 00", "vaddps zmm0, zmm1, dword ptr [rax]{1to16}"),
+            l("62 f1 74 78 58 c2", "vaddps zmm0, zmm1, zmm2, {rz-sae}"),
+            l("62 f1 74 18 5f c2", "vmaxps zmm0, zmm1, zmm2, {sae}"),
+            l("c4 e2 6d 90 04 88", "vpgatherdd ymm0, dword ptr [rax+ymm1*4], ymm2"),
+            l("0f ae 38", "clflush byte ptr [rax]"),
+        ])
+    }
+}
+
+test "addresses in the text carry their place" {
+    provide { std.Unsafe, Zx } {
+        for hex in ["e8 fb 0f 00 00", "48 8b 05 f9 0f 00 00", "8b 04 25 00 20 00 00"] {
+            let code = of_hex(hex)
+            let size = code.len()
+            let im = image(4096, move code, size)
+            let Result.Ok(i) = decode(im, core.Addr.at(4096)) else { std.test.fail_msg(hex); return }
+            let places: u64 = 0
+            for t in text(i) {
+                if t.what is .Place { at } {
+                    assert at == core.Addr.at(8192)
+                    assert t.kind == core.TokenKind.Address && t.text == "0x2000"
+                    places += 1
+                }
+            }
+            assert places == 1
+        }
+    }
+}

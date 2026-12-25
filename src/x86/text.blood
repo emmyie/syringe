@@ -1,0 +1,276 @@
+namespace x86
+
+// Intel syntax, close to what objdump -M intel and IDA show. Numbers are hexadecimal. The size of a memory
+// operand is written unless a register operand of the same size already says it. Addresses written in the
+// instruction carry their place; an operand relative to the instruction pointer is shown as the address it means.
+
+const GPR64_NAMES: [str; 16] = [
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+]
+const GPR32_NAMES: [str; 16] = [
+    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d",
+]
+const GPR16_NAMES: [str; 16] = [
+    "ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w",
+]
+const GPR8_NAMES: [str; 16] = [
+    "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b",
+]
+const HIGH8_NAMES: [str; 4] = ["ah", "ch", "dh", "bh"]
+const SEGMENT_NAMES: [str; 6] = ["es", "cs", "ss", "ds", "fs", "gs"]
+const TABLE_NAMES: [str; 4] = ["gdtr", "ldtr", "idtr", "tr"]
+const FLAGS_NAMES: [str; 3] = ["flags", "eflags", "rflags"]
+const IP_NAMES: [str; 3] = ["ip", "eip", "rip"]
+const SPECIAL_NAMES: [str; 6] = ["bndcfg", "bndstatus", "mxcsr", "pkru", "xcr0", "uif"]
+const BROADCAST_NAMES: [str; 6] = ["1to2", "1to4", "1to8", "1to16", "1to32", "1to64"]
+const ROUNDING_NAMES: [str; 4] = ["rn-sae", "rd-sae", "ru-sae", "rz-sae"]
+
+/// The name of a place in core.x86_64() that an instruction can name.
+fn register_name(l: core.Loc) -> str {
+    if l.offset >= 256 {
+        let n = (l.offset - 256) / 64
+        let kind = if l.bits == 512 { "zmm" } else if l.bits == 256 { "ymm" } else { "xmm" }
+        return "$kind$n"
+    }
+    let n = (l.offset / 8).to_u64()
+    if n >= 16 { return "?" }
+    if l.bits == 64 { GPR64_NAMES[n].clone() }
+    else if l.bits == 32 { GPR32_NAMES[n].clone() }
+    else if l.bits == 16 { GPR16_NAMES[n].clone() }
+    else if l.offset % 8 == 1 && n < 4 { HIGH8_NAMES[n].clone() }
+    else { GPR8_NAMES[n].clone() }
+}
+
+/// The name of a register code of x86.code.
+fn code_register(code: u16) -> str {
+    let class = code & 0xff00
+    let n = (code & 0xff).to_u64()
+    if class == x86.code.X87 { "st($n)" }
+    else if class == x86.code.MMX { "mm$n" }
+    else if class == x86.code.TMM { "tmm$n" }
+    else if class == x86.code.FLAGS && n < 3 { FLAGS_NAMES[n].clone() }
+    else if class == x86.code.IP && n < 3 { IP_NAMES[n].clone() }
+    else if class == x86.code.SEGMENT && n < 6 { SEGMENT_NAMES[n].clone() }
+    else if class == x86.code.TABLE && n < 4 { TABLE_NAMES[n].clone() }
+    else if class == x86.code.TEST { "tr$n" }
+    else if class == x86.code.CONTROL { "cr$n" }
+    else if class == x86.code.DEBUG { "dr$n" }
+    else if class == x86.code.MASK { "k$n" }
+    else if class == x86.code.BOUND { "bnd$n" }
+    else if class == x86.code.SPECIAL && n < 6 { SPECIAL_NAMES[n].clone() }
+    else { "?" }
+}
+
+/// The condition of a jcc, cmovcc or setcc as objdump and compilers write it.
+fn condition(suffix: view str) -> str {
+    if suffix == "z" { "e" }
+    else if suffix == "nz" { "ne" }
+    else if suffix == "nbe" { "a" }
+    else if suffix == "nb" { "ae" }
+    else if suffix == "nle" { "g" }
+    else if suffix == "nl" { "ge" }
+    else { suffix.to_owned() }
+}
+
+fn mnemonic(op: u16) -> str {
+    let name = x86.op.name(op)
+    if name.starts_with("cmov") { return "cmov${condition(name[4..name.len()])}" }
+    if name.starts_with("set") { return "set${condition(name[3..name.len()])}" }
+    if name.starts_with("j") { return "j${condition(name[1..name.len()])}" }
+    name
+}
+
+fn token(mut out: Vec<core.Token>, text: view str, kind: core.TokenKind) {
+    out.push(core.Token { text: text.to_owned(), kind, what: .None, source: 0 })
+}
+
+fn hex_digits(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let shift: u64 = 60
+    while shift > 0 && (v >> shift) == 0 { shift -= 4 }
+    let s = "0x"
+    loop (at: u64 = shift) {
+        let d = (v >> at) & 15
+        s.push(digits[d..d + 1])
+        if at == 0 { break }
+        continue(at - 4)
+    }
+    s
+}
+
+fn number(mut out: Vec<core.Token>, v: u64) {
+    token(mut out, hex_digits(v), .Number)
+}
+
+fn address(mut out: Vec<core.Token>, to: core.Addr) {
+    out.push(core.Token { text: hex_digits(to.offset), kind: .Address, what: .Place { at: to }, source: 0 })
+}
+
+fn size_word(bits: u16) -> str {
+    if bits == 8 { "byte" }
+    else if bits == 16 { "word" }
+    else if bits == 32 { "dword" }
+    else if bits == 48 { "fword" }
+    else if bits == 64 { "qword" }
+    else if bits == 80 { "tbyte" }
+    else if bits == 128 { "xmmword" }
+    else if bits == 256 { "ymmword" }
+    else if bits == 512 { "zmmword" }
+    else { "" }
+}
+
+fn counts_by_cl(op: u16) -> bool {
+    op == x86.op.SHL || op == x86.op.SHR || op == x86.op.SAR || op == x86.op.ROL || op == x86.op.ROR
+        || op == x86.op.RCL || op == x86.op.RCR || op == x86.op.SHLD || op == x86.op.SHRD
+}
+
+/// True if this operand's size says the size of a memory operand beside it.
+fn says_size(insn: core.Insn, o: core.Operand) -> bool {
+    match o.value {
+        // cl as a shift count says nothing about what is shifted.
+        .Register { loc } => !(counts_by_cl(insn.op) && loc == core.Loc { offset: 8, bits: 8 }),
+        .Other { code } => (code & 0xff00) == x86.code.MMX || (code & 0xff00) == x86.code.SEGMENT,
+        .Immediate { .. } | .Relative { .. } | .Memory { .. } => false,
+    }
+}
+
+/// The size to write before a memory operand, or nothing.
+fn size_of_memory(insn: core.Insn, o: core.Operand) -> str {
+    // These are listed with the size of the cache line they stand for.
+    if insn.op == x86.op.CLFLUSH || insn.op == x86.op.CLFLUSHOPT || insn.op == x86.op.CLWB { return "byte" }
+    for other in insn.operands {
+        if !other.hidden && other.bits == o.bits && says_size(insn, other) { return "" }
+    }
+    size_word(o.bits)
+}
+
+fn memory(mut out: Vec<core.Token>, insn: core.Insn, o: core.Operand, m: core.MemoryOperand) {
+    if !m.address_only {
+        let size = size_of_memory(insn, o)
+        if size.len() != 0 {
+            token(mut out, size, .Keyword)
+            token(mut out, " ", .Space)
+            token(mut out, "ptr", .Keyword)
+            token(mut out, " ", .Space)
+        }
+    }
+    if m.space == core.FS || m.space == core.GS {
+        token(mut out, if m.space == core.FS { "fs" } else { "gs" }, .Register)
+        token(mut out, ":", .Punctuation)
+    }
+    token(mut out, "[", .Punctuation)
+    let some = false
+    if m.base is .Some(base) {
+        token(mut out, register_name(base), .Register)
+        some = true
+    }
+    if m.index is .Some(index) {
+        if some { token(mut out, "+", .Punctuation) }
+        token(mut out, register_name(index), .Register)
+        // Without a base the 1 is what tells the index from a base.
+        if m.scale != 1 || !some {
+            token(mut out, "*", .Punctuation)
+            token(mut out, "${m.scale}", .Number)
+        }
+        some = true
+    }
+    if !some {
+        // A whole address. In fs and gs it is an offset from a base that is not known: no place to name.
+        if m.space == core.MEMORY { address(mut out, core.Addr.at(m.displacement)) } else { number(mut out, m.displacement) }
+    } else if m.displacement != 0 {
+        let negative = (m.displacement >> 63) != 0
+        token(mut out, if negative { "-" } else { "+" }, .Punctuation)
+        number(mut out, if negative { (std.u64.MAX - m.displacement) + 1 } else { m.displacement })
+    }
+    token(mut out, "]", .Punctuation)
+}
+
+/// What stands in braces behind the operand before it, or nothing if this is an operand of its own.
+fn suffix(o: core.Operand) -> str {
+    let .Other { code } = o.value else { return "" }
+    let class = code & 0xff00
+    let n = (code & 0xff).to_u64()
+    if class == x86.code.WRITE_MASK { "k$n" }
+    else if class == x86.code.ZEROING { "z" }
+    else if class == x86.code.BROADCAST && n >= 1 && n <= 6 { BROADCAST_NAMES[n - 1].clone() }
+    else { "" }
+}
+
+fn other(mut out: Vec<core.Token>, code: u16) {
+    let class = code & 0xff00
+    let n = (code & 0xff).to_u64()
+    let braces: str = if class == x86.code.SAE { "sae" }
+        else if class == x86.code.ROUNDING && n >= 1 && n <= 4 { ROUNDING_NAMES[n - 1].clone() }
+        else { "" }
+    if braces.len() == 0 {
+        token(mut out, code_register(code), .Register)
+        return
+    }
+    token(mut out, "{", .Punctuation)
+    token(mut out, braces, .Keyword)
+    token(mut out, "}", .Punctuation)
+}
+
+fn operand(mut out: Vec<core.Token>, insn: core.Insn, o: core.Operand) {
+    match o.value {
+        .Register { loc } => token(mut out, register_name(loc), .Register),
+        .Immediate { value } => number(mut out, value),
+        .Relative { to } => address(mut out, to),
+        .Memory { address: m } => memory(mut out, insn, o, m),
+        .Other { code } => other(mut out, code),
+    }
+}
+
+/// Prefixes, and for an instruction that shows no memory operand, what the prefixes do to its hidden one.
+fn prefixes(mut out: Vec<core.Token>, insn: core.Insn) {
+    let names: Vec<str> = []
+    let written = insn.operands.any { o => !o.hidden && o.value is .Memory { .. } }
+    let segment = ""
+    let short = false
+    for o in insn.operands {
+        if written { break }
+        if o.value is .Memory { address: m } {
+            // A string operation with a segment override or 32-bit addresses.
+            if m.space == core.FS { segment = "fs" }
+            if m.space == core.GS { segment = "gs" }
+            if m.base is .Some(b) && b.bits == 32 { short = true }
+        }
+    }
+    if segment.len() != 0 { names.push(segment) }
+    if short { names.push("addr32") }
+    if insn.prefixes.lock { names.push("lock") }
+    if insn.prefixes.rep { names.push("rep") }
+    if insn.prefixes.repe { names.push("repe") }
+    if insn.prefixes.repne { names.push("repne") }
+    for n in names {
+        token(mut out, n, .Mnemonic)
+        token(mut out, " ", .Space)
+    }
+}
+
+/// The instruction as assembly text, without its address and bytes.
+pub fn text(insn: core.Insn) -> Vec<core.Token> {
+    let out: Vec<core.Token> = []
+    prefixes(mut out, insn)
+    token(mut out, mnemonic(insn.op), .Mnemonic)
+    let first = true
+    for o in insn.operands {
+        if o.hidden { continue }
+        let braces = suffix(o)
+        if braces.len() != 0 {
+            token(mut out, "{", .Punctuation)
+            token(mut out, braces, .Keyword)
+            token(mut out, "}", .Punctuation)
+            continue
+        }
+        if first {
+            token(mut out, " ", .Space)
+            first = false
+        } else {
+            token(mut out, ",", .Punctuation)
+            token(mut out, " ", .Space)
+        }
+        operand(mut out, insn, o)
+    }
+    out
+}
