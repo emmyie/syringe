@@ -16,7 +16,8 @@
 # Environment: SYRINGE_BLOOD_REPO names another place to fetch Blood from (a mirror).
 set -eu
 
-FILES="LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt pkg/ui pkg/abi"
+# pkg/verify is only used by the tests of ui, but `blood check` refuses the workspace without it.
+FILES="LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt pkg/ui pkg/abi pkg/verify"
 # Nested packages of ui that we do not use. Left in, the workspace would want their
 # dependencies too.
 UNUSED="android desktop examples inbox terminal web"
