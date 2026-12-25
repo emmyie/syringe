@@ -1,0 +1,217 @@
+/// Which bits of a value are surely 0 and which are surely 1.
+///
+/// Only the low 64 bits are described. Every case below holds for all inputs that fit what is known about the
+/// operands, so that knowledge can be built up in one pass over the function, in any order: an operand that has
+/// not been looked at yet counts as unknown.
+namespace opt
+
+@derive(Copy, Eq, Show)
+pub struct Bits {
+    zero: u64
+    one: u64
+}
+
+pub fn Bits.unknown() -> Bits { Bits { zero: 0, one: 0 } }
+
+/// Add what is known about the same value from somewhere else.
+pub fn Bits.learn(mut k: Bits, more: Bits) {
+    let zero = k.zero | more.zero
+    let one = k.one | more.one
+    // Both are true statements about one value, so they cannot contradict each other where code can be reached.
+    // In code that cannot, keep what was there.
+    if zero & one == 0 {
+        k.zero = zero
+        k.one = one
+    }
+}
+
+/// The largest and the smallest unsigned value that fits, for a width up to 64.
+pub fn Bits.largest(k: Bits, width: u16) -> u64 { core.low_mask(width) & ~k.zero }
+pub fn Bits.smallest(k: Bits) -> u64 { k.one }
+
+/// How many bits are needed for the largest value that fits.
+pub fn Bits.significant(k: Bits, width: u16) -> u16 {
+    (64 - k.largest(width).leading_zeros()).to_u16()
+}
+
+fn low_ones(x: u64) -> u64 { (~x).trailing_zeros() }
+
+fn first_bits(n: u64) -> u64 { if n >= 64 { 0xffff_ffff_ffff_ffff } else { (1u64 << n) - 1 } }
+
+/// What is known about the value of one operation, from what is known about its operands.
+@overflow(wrap)
+pub fn transfer(f: core.Func, known: Vec<Bits>, id: core.OpId) -> Bits {
+    let o = f.ops[id.index()]
+    let w = o.bits
+    if w == 0 { return Bits.unknown() }
+    let m = core.low_mask(w)
+    if w > 64 {
+        return match o.kind {
+            .ZeroExtend => {
+                let a = o.args[0]
+                let aw = f.ops[a.index()].bits
+                if aw > 64 { return known[a.index()] }
+                let k = known[a.index()]
+                Bits { zero: k.zero | ~core.low_mask(aw), one: k.one }
+            }
+            _ => Bits.unknown()
+        }
+    }
+    let n = o.args.len()
+    let a = if n > 0 { known[o.args[0].index()] } else { Bits.unknown() }
+    let b = if n > 1 { known[o.args[1].index()] } else { Bits.unknown() }
+    let aw = if n > 0 { f.ops[o.args[0].index()].bits } else { 0u16 }
+    let k = match o.kind {
+        .Const { value } => Bits { zero: ~value, one: value }
+        .Unary { op } => match op {
+            .Not => Bits { zero: a.one, one: a.zero }
+            .Negate => Bits { zero: first_bits(low_ones(a.zero)), one: 0 }
+            .CountOnes | .LeadingZeros | .TrailingZeros => {
+                let used = 64 - w.to_u64().leading_zeros()
+                Bits { zero: ~first_bits(used), one: 0 }
+            }
+            .ReverseBytes => if w % 8 == 0 {
+                let shift = 64 - w.to_u64()
+                Bits { zero: (a.zero & m).swap_bytes() >> shift, one: (a.one & m).swap_bytes() >> shift }
+            } else {
+                Bits.unknown()
+            }
+        }
+        .Binary { op } => transfer_binary(f, o, op, a, b)
+        .ZeroExtend => Bits { zero: a.zero | ~core.low_mask(aw), one: a.one }
+        .SignExtend => {
+            let s = sign_bit(aw)
+            let above = ~core.low_mask(aw)
+            if a.zero & s != 0 {
+                Bits { zero: a.zero | above, one: a.one }
+            } else if a.one & s != 0 {
+                Bits { zero: a.zero, one: a.one | above }
+            } else {
+                a
+            }
+        }
+        .Extract { from } => if aw <= 64 || from == 0 {
+            let at = from.to_u64()
+            // Above bit 63 of a wide operand nothing is known.
+            Bits { zero: a.zero >> at, one: a.one >> at }
+        } else {
+            Bits.unknown()
+        }
+        .Concat => {
+            let low = f.ops[o.args[1].index()].bits
+            if low >= 64 {
+                b
+            } else {
+                let s = low.to_u64()
+                Bits { zero: (b.zero & core.low_mask(low)) | (a.zero << s), one: (b.one & core.low_mask(low)) | (a.one << s) }
+            }
+        }
+        .Select => {
+            let c = known[o.args[2].index()]
+            Bits { zero: b.zero & c.zero, one: b.one & c.one }
+        }
+        .Phi => {
+            let zero = m
+            let one = m
+            let seen = false
+            for v in o.args {
+                if v == id { continue }
+                seen = true
+                zero = zero & known[v.index()].zero
+                one = one & known[v.index()].one
+            }
+            if seen { Bits { zero, one } } else { Bits.unknown() }
+        }
+        _ => Bits.unknown()
+    }
+    Bits { zero: k.zero & m, one: k.one & m }
+}
+
+/// The low bits of a sum depend only on the low bits of what is added.
+@overflow(wrap)
+fn known_low(a: Bits, b: Bits) -> u64 { low_ones((a.zero | a.one) & (b.zero | b.one)) }
+
+@overflow(wrap)
+fn transfer_binary(f: core.Func, o: view core.Op, op: core.Binary, a: Bits, b: Bits) -> Bits {
+    let w = o.bits
+    let m = core.low_mask(w)
+    let amount = const_of(f, o.args[1])
+    match op {
+        .And => Bits { zero: a.zero | b.zero, one: a.one & b.one }
+        .Or => Bits { zero: a.zero & b.zero, one: a.one | b.one }
+        .Xor => {
+            let both = (a.zero | a.one) & (b.zero | b.one)
+            let value = a.one ^ b.one
+            Bits { zero: both & ~value, one: both & value }
+        }
+        .Add | .Subtract => {
+            let subtract = op == .Subtract
+            let low = first_bits(known_low(a, b))
+            let value = if subtract { a.one - b.one } else { a.one + b.one }
+            let k = Bits { zero: ~value & low, one: value & low }
+            // A sum of two small numbers has no bits far above them.
+            let x = a.largest(w)
+            let y = b.largest(w)
+            let top = x + y
+            if !subtract && top >= x && top <= m {
+                k.zero = k.zero | ~first_bits(64 - top.leading_zeros())
+            }
+            k
+        }
+        .Multiply => {
+            let low = first_bits(low_ones(a.zero) + low_ones(b.zero))
+            let k = Bits { zero: low, one: 0 }
+            let x = a.largest(w)
+            let y = b.largest(w)
+            let top = x.mul_wide(y)
+            if top.hi == 0 && top.lo <= m {
+                k.zero = k.zero | ~first_bits(64 - top.lo.leading_zeros())
+            }
+            k
+        }
+        .ShiftLeft => match amount {
+            .Some(c) => if c >= w.to_u64() {
+                Bits { zero: m, one: 0 }
+            } else {
+                Bits { zero: (a.zero << c) | first_bits(c), one: a.one << c }
+            }
+            .None => Bits { zero: first_bits(low_ones(a.zero)), one: 0 }
+        }
+        .ShiftRight => match amount {
+            .Some(c) => if c >= w.to_u64() {
+                Bits { zero: m, one: 0 }
+            } else {
+                Bits { zero: ((a.zero & m) >> c) | ~(m >> c), one: (a.one & m) >> c }
+            }
+            .None => Bits { zero: ~first_bits(64 - a.largest(w).leading_zeros()), one: 0 }
+        }
+        .ShiftRightSigned => match amount {
+            .Some(c) => {
+                let by = std.num.min(c, w.to_u64() - 1)
+                let filled = m ^ (m >> by)
+                let s = sign_bit(w)
+                let zero = (a.zero & m) >> by
+                let one = (a.one & m) >> by
+                if a.zero & s != 0 {
+                    Bits { zero: zero | filled, one }
+                } else if a.one & s != 0 {
+                    Bits { zero, one: one | filled }
+                } else {
+                    Bits { zero, one }
+                }
+            }
+            .None => Bits.unknown()
+        }
+        .DivideUnsigned => {
+            let least = std.num.max(b.smallest(), 1u64)
+            let top = a.largest(w) / least
+            Bits { zero: ~first_bits(64 - top.leading_zeros()), one: 0 }
+        }
+        .RemainderUnsigned => {
+            let most = b.largest(w)
+            let top = if most == 0 { a.largest(w) } else { std.num.min(most - 1, a.largest(w)) }
+            Bits { zero: ~first_bits(64 - top.leading_zeros()), one: 0 }
+        }
+        .DivideSigned | .RemainderSigned | .RotateLeft | .RotateRight => Bits.unknown()
+    }
+}

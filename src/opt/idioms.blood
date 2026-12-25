@@ -1,0 +1,361 @@
+/// Rotations, extensions from shift pairs, byte swaps, absolute value, minimum and maximum.
+namespace opt
+
+/// v without the zero extensions around it, which change no value.
+priv fn unextended(f: core.Func, v: core.OpId) -> core.OpId {
+    if kind(f, v) == core.Kind.ZeroExtend { arg(f, v, 0) } else { v }
+}
+
+/// s if v is s mod n, for n a power of two.
+priv fn masked(f: core.Func, v: core.OpId, n: u64) -> Option<core.OpId> {
+    let (x, c) = with_const(f, unextended(f, v), .And)?
+    if c != n - 1 { return .None }
+    .Some(x)
+}
+
+/// s if v is -s mod n.
+priv fn negated_amount(f: core.Func, v: core.OpId, n: u64) -> Option<core.OpId> {
+    let x = masked(f, v, n)?
+    if unary(f, x, .Negate) is .Some(s) { return .Some(s) }
+    let (c, s) = operands(f, x, .Subtract)?
+    let k = const_of(f, c)?
+    if k % n != 0 { return .None }
+    .Some(s)
+}
+
+/// The two shift amounts name the same value, maybe cut or extended differently: both say what it is modulo n.
+priv fn same_amount(f: core.Func, a: core.OpId, b: core.OpId) -> bool {
+    same(f, unextended(f, a), unextended(f, b))
+}
+
+priv fn to_rotate(mut f: core.Func, mut s: State, id: core.OpId, op: core.Binary, x: core.OpId, amount: core.OpId) -> bool {
+    let w = width(f, id)
+    let have = width(f, amount)
+    let by = if have == w {
+        amount
+    } else if have < w {
+        s.make(mut f, id, .ZeroExtend, w, [amount])
+    } else {
+        s.low(mut f, id, amount, w)
+    }
+    to_binary(mut f, mut s, id, op, x, by)
+}
+
+/// (x << left) op (x >> right) as a rotation.
+priv fn rotate_of(mut f: core.Func, mut s: State, id: core.OpId, up: core.OpId, down: core.OpId, or: bool) -> bool {
+    let Some((x, left)) = operands(f, up, .ShiftLeft) else { return false }
+    let Some((y, right)) = operands(f, down, .ShiftRight) else { return false }
+    if !same(f, x, y) { return false }
+    let n = width(f, id).to_u64()
+    if n > 64 { return false }
+    if const_of(f, left) is .Some(k) {
+        // With amounts that add to the width the two halves do not overlap, so or, add and xor agree.
+        if const_of(f, right) is .Some(j) && k > 0 && k < n && j == n - k {
+            return to_binary(mut f, mut s, id, .RotateLeft, x, left)
+        }
+        return false
+    }
+    // With a variable amount both halves are x when it is 0 modulo n: only or gives x back then.
+    if !or || n & (n - 1) != 0 || n < 2 { return false }
+    if masked(f, left, n) is .Some(a) && negated_amount(f, right, n) is .Some(b) && same_amount(f, a, b) {
+        return to_rotate(mut f, mut s, id, .RotateLeft, x, a)
+    }
+    if masked(f, right, n) is .Some(a) && negated_amount(f, left, n) is .Some(b) && same_amount(f, a, b) {
+        return to_rotate(mut f, mut s, id, .RotateRight, x, a)
+    }
+    false
+}
+
+pub fn rotate_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let n = width(f, id)
+    if n > 64 { return false }
+    if binary(f, id) is .Some((op, a, b)) && (op == .Or || op == .Add || op == .Xor) {
+        return rotate_of(mut f, mut s, id, a, b, op == .Or) || rotate_of(mut f, mut s, id, b, a, op == .Or)
+    }
+    // The upper part of x moved down below the lower part moved up.
+    if kind(f, id) == core.Kind.Concat {
+        let h = f.ops[arg(f, id, 0).index()]
+        let l = f.ops[arg(f, id, 1).index()]
+        if h.kind is .Extract { from: low } && l.kind is .Extract { from: high } && low == 0
+            && same(f, h.args[0], l.args[0]) && width(f, h.args[0]) == n && high == h.bits && h.bits + l.bits == n {
+            let x = h.args[0]
+            let by = s.constant(mut f, id, n, l.bits.to_u64())
+            return to_binary(mut f, mut s, id, .RotateLeft, x, by)
+        }
+    }
+    false
+}
+
+/// Widths that C has types for.
+priv fn plain_width(bits: u16) -> bool { bits == 8 || bits == 16 || bits == 32 || bits == 64 }
+
+/// x shifted up and down again keeps its low bits and fills the rest with zeros or with the new top bit.
+pub fn extension_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let Some((op, a, b)) = binary(f, id) else { return false }
+    if op != .ShiftRight && op != .ShiftRightSigned { return false }
+    let w = width(f, id)
+    if w > 64 { return false }
+    let Some(k) = const_of(f, b) else { return false }
+    let Some((x, j)) = with_const(f, a, .ShiftLeft) else { return false }
+    if j != k || k == 0 || k >= w.to_u64() { return false }
+    let kept = w - k.to_u16()
+    if !plain_width(kept) {
+        if op == .ShiftRightSigned { return false }
+        return to_binary_const(mut f, mut s, id, .And, x, core.low_mask(kept))
+    }
+    let low = s.low(mut f, id, x, kept)
+    let how: core.Kind = if op == .ShiftRight { .ZeroExtend } else { .SignExtend }
+    to_cast(mut f, mut s, id, how, w, low)
+}
+
+/// Where a byte of a value comes from: byte at of the value of, or 0 if zero is set.
+@derive(Copy)
+struct Byte {
+    zero: bool
+    of: core.OpId
+    at: u32
+}
+
+/// The bytes of v, lowest first. Looks through at most visits operations; beyond that, a value is its own source.
+priv fn bytes_of(f: core.Func, v: core.OpId, depth: u32, mut visits: u32) -> Vec<Byte> {
+    let w = width(f, v).to_u64() / 8
+    let own = [Byte { zero: false, of: v, at: i.to_u32() } for i in 0..w]
+    if depth == 0 || visits == 0 { return own }
+    visits -= 1
+    let o = f.ops[v.index()]
+    let none = Byte { zero: true, of: v, at: 0 }
+    let d = depth - 1
+    match o.kind {
+        .Const { value } => if value == 0 { Vec.filled(w, none) } else { own }
+        .Binary { op } => match op {
+            .Or | .Xor | .Add => {
+                let a = bytes_of(f, o.args[0], d, mut visits)
+                let b = bytes_of(f, o.args[1], d, mut visits)
+                if a.len() != w || b.len() != w { return own }
+                let out: Vec<Byte> = []
+                for i in 0..w {
+                    // Where one side is 0 there is nothing to carry.
+                    if a[i].zero { out.push(b[i]) } else if b[i].zero { out.push(a[i]) } else { return own }
+                }
+                out
+            }
+            .And => {
+                let Some(c) = const_of(f, o.args[1]) else { return own }
+                let a = bytes_of(f, o.args[0], d, mut visits)
+                if a.len() != w { return own }
+                let out: Vec<Byte> = []
+                for i in 0..w {
+                    let part = (c >> (8 * i)) & 0xff
+                    if part == 0 { out.push(none) } else if part == 0xff { out.push(a[i]) } else { return own }
+                }
+                out
+            }
+            .ShiftLeft | .ShiftRight => {
+                let Some(c) = const_of(f, o.args[1]) else { return own }
+                if c % 8 != 0 { return own }
+                let by = c / 8
+                let a = bytes_of(f, o.args[0], d, mut visits)
+                if a.len() != w { return own }
+                let out: Vec<Byte> = []
+                for i in 0..w {
+                    if op == .ShiftLeft {
+                        out.push(if i >= by { a[i - by] } else { none })
+                    } else {
+                        out.push(if by < w && i < w - by { a[i + by] } else { none })
+                    }
+                }
+                out
+            }
+            .Subtract | .Multiply | .DivideUnsigned | .DivideSigned | .RemainderUnsigned | .RemainderSigned
+                | .ShiftRightSigned | .RotateLeft | .RotateRight => own
+        }
+        .ZeroExtend => {
+            if width(f, o.args[0]) % 8 != 0 { return own }
+            let a = bytes_of(f, o.args[0], d, mut visits)
+            while a.len() < w { a.push(none) }
+            a
+        }
+        .Extract { from } => {
+            let aw = width(f, o.args[0])
+            if from % 8 != 0 || aw % 8 != 0 || aw > 64 { return own }
+            let a = bytes_of(f, o.args[0], d, mut visits)
+            let first = from.to_u64() / 8
+            if first + w > a.len() { return own }
+            [a[first + i] for i in 0..w]
+        }
+        .Concat => {
+            if width(f, o.args[1]) % 8 != 0 || width(f, o.args[0]) % 8 != 0 { return own }
+            let low = bytes_of(f, o.args[1], d, mut visits)
+            let high = bytes_of(f, o.args[0], d, mut visits)
+            low.append_copy(high)
+            if low.len() == w { low } else { own }
+        }
+        .Unary { op } => {
+            if op != .ReverseBytes { return own }
+            let a = bytes_of(f, o.args[0], d, mut visits)
+            if a.len() != w { return own }
+            [a[w - 1 - i] for i in 0..w]
+        }
+        _ => own
+    }
+}
+
+/// If every byte of the value is the opposite byte of one other value, it is that value with its bytes reversed.
+pub fn byte_swap_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let w = width(f, id)
+    if w != 16 && w != 32 && w != 64 { return false }
+    let joins = match kind(f, id) {
+        .Binary { op } => op == .Or || op == .Add || op == .Xor
+            || (w == 16 && (op == .RotateLeft || op == .RotateRight) && is_const(f, arg(f, id, 1), 8))
+        .Concat => true
+        _ => false
+    }
+    if !joins { return false }
+    let bytes: Vec<Byte> = if binary(f, id) is .Some((op, a, _)) && (op == .RotateLeft || op == .RotateRight) {
+        let visits = 64u32
+        let parts = bytes_of(f, a, 8, mut visits)
+        if parts.len() != 2 { return false }
+        [parts[1], parts[0]]
+    } else {
+        let visits = 64u32
+        bytes_of(f, id, 8, mut visits)
+    }
+    let count = w.to_u64() / 8
+    if bytes.len() != count || bytes[0].zero { return false }
+    let x = bytes[0].of
+    if x == id || width(f, x) < w { return false }
+    for i in 0..count {
+        if bytes[i].zero || bytes[i].of != x || bytes[i].at.to_u64() != count - 1 - i { return false }
+    }
+    let low = s.low(mut f, id, x, w)
+    to_unary(mut f, mut s, id, .ReverseBytes, low)
+}
+
+/// (x < 0 ? -x : x), or with swapped arms -|x|.
+priv fn to_absolute(mut f: core.Func, mut s: State, id: core.OpId, x: core.OpId, negated: bool) -> bool {
+    let w = width(f, id)
+    let zero = s.constant(mut f, id, w, 0)
+    let below = s.make(mut f, id, .Compare { op: .LessSigned }, 1, [x, zero])
+    let minus = s.make(mut f, id, .Unary { op: .Negate }, w, [x])
+    let arms: Vec<core.OpId> = if negated { [below, x, minus] } else { [below, minus, x] }
+    s.become(mut f, id, .Select, w, arms)
+}
+
+/// Whether v is -x.
+priv fn is_negation(f: core.Func, v: core.OpId, x: core.OpId) -> bool {
+    if unary(f, v, .Negate) is .Some(y) { return same(f, y, x) }
+    match operands(f, v, .Subtract) {
+        .Some((zero, y)) => is_const(f, zero, 0) && same(f, y, x)
+        .None => false
+    }
+}
+
+/// A choice between x and -x that is decided by a test of either against -1, 0 or 1. Which of |x| and -|x| it
+/// is, if it is one, is found by trying the numbers next to every place where such a test can change its answer
+/// and where the sign does; the choice is the same for all numbers between two of them.
+@overflow(wrap)
+priv fn chosen_absolute(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let w = width(f, id)
+    if w > 64 || w < 3 { return false }
+    let c = arg(f, id, 0)
+    let yes = arg(f, id, 1)
+    let no = arg(f, id, 2)
+    let flipped = is_negation(f, yes, no)
+    if !flipped && !is_negation(f, no, yes) { return false }
+    let x = if flipped { no } else { yes }
+    let .Compare { op } = kind(f, c) else { return false }
+    if op != .LessSigned && op != .LessEqualSigned { return false }
+    let left = arg(f, c, 0)
+    let right = arg(f, c, 1)
+    let value_first = const_of(f, right) is .Some(_)
+    let y = if value_first { left } else { right }
+    let Some(bound) = const_of(f, if value_first { right } else { left }) else { return false }
+    let m = core.low_mask(w)
+    if bound != 0 && bound != 1 && bound != m { return false }
+    let tests_negation = is_negation(f, y, x)
+    if !tests_negation && !same(f, y, x) { return false }
+    let low = sign_bit(w)
+    let absolute = true
+    let negated = true
+    for r in [low, low + 1, m - 1, m, 0, 1, 2, low - 1] {
+        let seen = if tests_negation { (0 - r) & m } else { r }
+        let holds = if value_first {
+            core.small_compare(op, seen, bound, w)
+        } else {
+            core.small_compare(op, bound, seen, w)
+        }
+        // The arm with x itself is taken if holds differs from flipped.
+        let value = if holds != flipped { r } else { (0 - r) & m }
+        let size = if r & low != 0 { (0 - r) & m } else { r }
+        absolute = absolute && value == size
+        negated = negated && value == (0 - size) & m
+    }
+    if !absolute && !negated { return false }
+    // Nothing to do if it is written this way already.
+    let plain = op == .LessSigned && value_first && bound == 0 && !tests_negation && flipped == absolute
+    if plain { return false }
+    to_absolute(mut f, mut s, id, x, negated)
+}
+
+/// x if m is the sign mask of x.
+priv fn mask_of(f: core.Func, m: core.OpId) -> Option<core.OpId> {
+    let o = f.ops[m.index()]
+    if o.args.len() == 0 { return .None }
+    let x = match o.kind {
+        .Binary { op } => if op == .ShiftRightSigned { o.args[0] } else { return .None }
+        .SignExtend => {
+            let bit = f.ops[o.args[0].index()]
+            if bit.kind != (core.Kind.Compare { op: .LessSigned }) { return .None }
+            bit.args[0]
+        }
+        _ => return .None
+    }
+    if !is_sign_mask(f, m, x) { return .None }
+    .Some(x)
+}
+
+/// The branch-free forms. With m = x >> (width - 1), which is 0 or all ones: (x ^ m) - m and (x + m) ^ m are
+/// |x|, m - (x ^ m) is -|x|, x & m is min(x, 0) and x & ~m is max(x, 0).
+priv fn masked_choice(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let Some((op, a, b)) = binary(f, id) else { return false }
+    let w = width(f, id)
+    if w > 64 || w < 3 { return false }
+    if op == .Subtract {
+        if mask_of(f, b) is .Some(x) && is_xor_of(f, a, x, b) { return to_absolute(mut f, mut s, id, x, false) }
+        if mask_of(f, a) is .Some(x) && is_xor_of(f, b, x, a) { return to_absolute(mut f, mut s, id, x, true) }
+        return false
+    }
+    for pair in [(a, b), (b, a)] {
+        let (p, m) = pair
+        if op == .Xor && mask_of(f, m) is .Some(x) && operands(f, p, .Add) is .Some((u, v))
+            && ((same(f, u, x) && same(f, v, m)) || (same(f, v, x) && same(f, u, m))) {
+            return to_absolute(mut f, mut s, id, x, false)
+        }
+        if op == .And {
+            let inverted = unary(f, m, .Not)
+            let inner = match inverted {
+                .Some(n) => n
+                .None => m
+            }
+            if mask_of(f, inner) is .Some(x) && same(f, x, p) {
+                let zero = s.constant(mut f, id, w, 0)
+                let below = s.make(mut f, id, .Compare { op: .LessSigned }, 1, [x, zero])
+                let arms: Vec<core.OpId> = if inverted is .Some(_) { [below, zero, x] } else { [below, x, zero] }
+                return s.become(mut f, id, .Select, w, arms)
+            }
+        }
+    }
+    false
+}
+
+priv fn is_xor_of(f: core.Func, v: core.OpId, x: core.OpId, m: core.OpId) -> bool {
+    match operands(f, v, .Xor) {
+        .Some((a, b)) => (same(f, a, x) && same(f, b, m)) || (same(f, b, x) && same(f, a, m))
+        .None => false
+    }
+}
+
+pub fn abs_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    if kind(f, id) == core.Kind.Select { return chosen_absolute(mut f, mut s, id) }
+    masked_choice(mut f, mut s, id)
+}

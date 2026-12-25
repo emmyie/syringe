@@ -1,0 +1,62 @@
+/// Zero and sign extension written as a shift up and a shift down again.
+namespace opt
+
+/// One parameter, shifted left and right again by k.
+fn shifted_pair(w: u16, k: u64, down: view str) -> str {
+    let l = lines_of(w)
+    let c = l.add(w, "const $k")
+    let up = l.add(w, "shl v0 $c")
+    let back = l.add(w, "$down $up $c")
+    function_of(l, w, back)
+}
+
+fn is_plain(bits: u64) -> bool { bits == 8 || bits == 16 || bits == 32 }
+
+@timeout(ms: 600000)
+test "a shift up and down again is an extension or a mask" {
+    for w in [8u16, 16, 32, 64] {
+        let n = w.to_u64()
+        for k in 1..n {
+            // At 16 bits every input is tried, which is enough to do for a few amounts.
+            if w == 16 && k % 8 != 0 && k != 1 && k != 15 { continue }
+            for down in ["shr", "sar"] {
+                let text = shifted_pair(w, k, down)
+                let kept = n - k
+                if down == "sar" && !is_plain(kept) {
+                    // There is no name in C for this one: it stays as it is, and stays right.
+                    let _ = checked_with(text, Rules.all(), test_image(false), 300)
+                    continue
+                }
+                let out = checked(text, .Extension, 300)
+                assert count_ops(out.f) { kind => kind is .Binary { op: .ShiftLeft } } == 0
+                let id = returned(out.f)
+                let good = if down == "sar" {
+                    out.f.ops[id.index()].kind == core.Kind.SignExtend
+                } else if is_plain(kept) {
+                    out.f.ops[id.index()].kind == core.Kind.ZeroExtend
+                } else {
+                    out.f.ops[id.index()].kind == (core.Kind.Binary { op: .And })
+                }
+                let said = if good { "" } else { "shl and $down by $k at $w\n${shown(out.f)}" }
+                assert said == ""
+            }
+        }
+    }
+}
+
+@timeout(ms: 600000)
+test "different amounts are left alone" {
+    let im = test_image(false)
+    for w in [8u16, 32] {
+        for (up, down) in [(3u64, 4u64), (4, 3), (8, 0), (0, 8)] {
+            let l = lines_of(w)
+            let a = l.add(w, "const $up")
+            let b = l.add(w, "const $down")
+            let c = l.add(w, "shl v0 $a")
+            let d = l.add(w, "sar $c $b")
+            let _ = checked_with(function_of(l, w, d), Rules.all(), im, 2000)
+            let e = l.add(w, "shr $c $b")
+            let _ = checked_with(function_of(l, w, e), Rules.all(), im, 2000)
+        }
+    }
+}

@@ -1,0 +1,118 @@
+/// The order of blocks and which block dominates which. Nothing here recurses: the graph comes from outside.
+namespace opt
+
+pub struct Order {
+    /// The blocks that can be reached, each after all of its dominators (reverse postorder).
+    blocks: Vec<u64>
+    /// The nearest dominator of each block; for the first block and unreachable ones, itself.
+    idom: Vec<u64>
+    /// Numbers of a walk through the dominator tree: a dominates b if b's interval lies in a's.
+    enter: Vec<u64>
+    leave: Vec<u64>
+    reached: Vec<bool>
+}
+
+const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+
+pub fn Order.of(f: core.Func) -> Order {
+    let n = f.blocks.len()
+    let reached = Vec.filled(n, false)
+    let post: Vec<u64> = []
+    let stack: Vec<(u64, u64)> = [(0, 0)]
+    if n > 0 { reached[0] = true }
+    while stack.try_pop() is .Some(top) {
+        let (b, next) = top
+        let succs = f.blocks[b].succs.len()
+        let extra: u64 = if f.blocks[b].handler is .Some(_) { 1 } else { 0 }
+        if next >= succs + extra {
+            post.push(b)
+            continue
+        }
+        stack.push((b, next + 1))
+        let to = if next < succs {
+            f.blocks[b].succs[next].index()
+        } else {
+            match f.blocks[b].handler {
+                .Some(h) => h.index()
+                .None => b
+            }
+        }
+        if !reached[to] {
+            reached[to] = true
+            stack.push((to, 0))
+        }
+    }
+    post.reverse()
+    let number = Vec.filled(n, NOWHERE)
+    for i in 0..post.len() { number[post[i]] = i }
+    // Cooper, Harvey and Kennedy: repeat "the dominator is where the dominators of the preds meet" until it is so.
+    let idom = Vec.filled(n, NOWHERE)
+    if n > 0 { idom[0] = 0 }
+    let handled = handler_preds(f)
+    let again = true
+    while again {
+        again = false
+        for i in 1..post.len() {
+            let b = post[i]
+            let meet = NOWHERE
+            for p in f.blocks[b].preds { meet = join(idom, number, meet, p.index()) }
+            for p in handled[b] { meet = join(idom, number, meet, p) }
+            if meet != NOWHERE && idom[b] != meet {
+                idom[b] = meet
+                again = true
+            }
+        }
+    }
+    let children: Vec<Vec<u64>> = [[] for _ in 0..n]
+    for i in 1..post.len() {
+        let b = post[i]
+        if idom[b] == NOWHERE { idom[b] = 0 }
+        children[idom[b]].push(b)
+    }
+    for b in 0..n { if idom[b] == NOWHERE { idom[b] = b } }
+    let enter = Vec.filled(n, 0u64)
+    let leave = Vec.filled(n, 0u64)
+    let clock: u64 = 0
+    let walk: Vec<(u64, u64)> = []
+    if n > 0 { walk.push((0, 0)) }
+    while walk.try_pop() is .Some(top) {
+        let (b, next) = top
+        if next == 0 {
+            clock += 1
+            enter[b] = clock
+        }
+        if next < children[b].len() {
+            walk.push((b, next + 1))
+            walk.push((children[b][next], 0))
+        } else {
+            clock += 1
+            leave[b] = clock
+        }
+    }
+    Order { blocks: move post, idom: move idom, enter: move enter, leave: move leave, reached: move reached }
+}
+
+priv fn handler_preds(f: core.Func) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [[] for _ in 0..f.blocks.len()]
+    for b in 0..f.blocks.len() {
+        if f.blocks[b].handler is .Some(h) { out[h.index()].push(b) }
+    }
+    out
+}
+
+priv fn join(idom: Vec<u64>, number: Vec<u64>, meet: u64, pred: u64) -> u64 {
+    if idom[pred] == NOWHERE { return meet }
+    if meet == NOWHERE { return pred }
+    let a = meet
+    let b = pred
+    while a != b {
+        while number[a] > number[b] { a = idom[a] }
+        while number[b] > number[a] { b = idom[b] }
+    }
+    a
+}
+
+/// Whether every path from the start to b goes through a.
+pub fn Order.dominates(o: Order, a: u64, b: u64) -> bool {
+    o.reached[a] && o.reached[b] && o.enter[a] <= o.enter[b] && o.leave[b] <= o.leave[a]
+}

@@ -1,0 +1,105 @@
+/// Unsigned numbers of 256 bits, enough to check a magic number exactly: the dividend has at most 64 bits, the
+/// multiplier at most 130, and the shift at most 190.
+namespace opt
+
+@derive(Copy)
+pub struct Big {
+    words: [u64; 4]
+}
+
+pub fn Big.of(v: u64) -> Big { Big { words: [v, 0, 0, 0] } }
+
+/// 2 to the n, for n below 256.
+pub fn Big.power(n: u64) -> Big {
+    let x = Big.of(0)
+    x.words[n / 64] = 1u64 << (n % 64)
+    x
+}
+
+pub fn Big.is_zero(x: Big) -> bool {
+    x.words[0] == 0 && x.words[1] == 0 && x.words[2] == 0 && x.words[3] == 0
+}
+
+pub fn Big.less(x: Big, y: Big) -> bool {
+    for n in 0..4u64 {
+        let i = 3 - n
+        if x.words[i] != y.words[i] { return x.words[i] < y.words[i] }
+    }
+    false
+}
+
+pub fn Big.add(x: Big, y: Big) -> Big {
+    let out = Big.of(0)
+    let carry: u64 = 0
+    for i in 0..4u64 {
+        let (sum, next) = std.u64.add_carry(x.words[i], y.words[i], carry)
+        out.words[i] = sum
+        carry = next
+    }
+    out
+}
+
+/// x - y, for y not above x.
+pub fn Big.sub(x: Big, y: Big) -> Big {
+    let out = Big.of(0)
+    let borrow: u64 = 0
+    for i in 0..4u64 {
+        let (difference, next) = std.u64.sub_borrow(x.words[i], y.words[i], borrow)
+        out.words[i] = difference
+        borrow = next
+    }
+    out
+}
+
+/// x * y. What does not fit is lost.
+@overflow(wrap)
+pub fn Big.times(x: Big, y: u64) -> Big {
+    let out = Big.of(0)
+    let carry: u64 = 0
+    for i in 0..4u64 {
+        let product = x.words[i].mul_wide(y)
+        let low = product.lo + carry
+        out.words[i] = low
+        carry = product.hi + (if low < carry { 1 } else { 0 })
+    }
+    out
+}
+
+/// How many bits the number needs.
+pub fn Big.length(x: Big) -> u64 {
+    for n in 0..4u64 {
+        let i = 3 - n
+        if x.words[i] != 0 { return 64 * i + 64 - x.words[i].leading_zeros() }
+    }
+    0
+}
+
+pub fn Big.shift_right(x: Big, n: u64) -> Big {
+    let out = Big.of(0)
+    for i in 0..4u64 {
+        let from = i + n / 64
+        if from >= 4 { continue }
+        let v = x.words[from] >> (n % 64)
+        if n % 64 != 0 && from + 1 < 4 { v = v | (x.words[from + 1] << (64 - n % 64)) }
+        out.words[i] = v
+    }
+    out
+}
+
+/// Quotient and remainder, for a divisor other than 0 and below 2 to the 255.
+pub fn Big.divide(x: Big, y: Big) -> (Big, Big) {
+    let quotient = Big.of(0)
+    let rest = Big.of(0)
+    let n = x.length()
+    while n > 0 {
+        n -= 1
+        rest = rest.add(rest)
+        if x.shift_right(n).words[0] & 1 != 0 { rest = rest.add(Big.of(1)) }
+        quotient = quotient.add(quotient)
+        if !rest.less(y) {
+            rest = rest.sub(y)
+            quotient = quotient.add(Big.of(1))
+        }
+    }
+    (quotient, rest)
+}

@@ -1,0 +1,343 @@
+/// The function being simplified, with what is needed to change it: who uses what, what is still to be looked at,
+/// and how much work has been done.
+///
+/// Rules change operations in three ways. become gives an operation a new definition with the same value, so
+/// that its users need not be touched. replace makes all users of one value use another. make adds an operation
+/// in front of an existing one. New operations are kept aside and put into their blocks by materialize, so that
+/// a long block does not cost a search for every insertion.
+namespace opt
+
+/// The longest list of instruction addresses that joining sources builds. Without a limit a long chain of
+/// additions would keep one growing list per step.
+const SOURCE_LIMIT: u64 = 64
+/// How many earlier definitions of a value are remembered to notice rules that undo each other.
+const PAST_LIMIT: u64 = 12
+
+pub struct State {
+    /// For each value the operations that may use it. Entries can be out of date.
+    users: Vec<Vec<core.OpId>>
+    /// For each value how many operands name it. Exact.
+    uses: Vec<u32>
+    /// Operations to put in front of one, in the order they were made.
+    before: Vec<Vec<core.OpId>>
+    queue: Vec<core.OpId>
+    queued: Vec<bool>
+    /// What is known about the bits of each value. A value never changes, so this stays true.
+    known: Vec<Bits>
+    /// Hashes of the definitions that a value had before.
+    past: Vec<Vec<u64>>
+    /// How often each rule changed something, by Rule.index.
+    fired: Vec<u64>
+    current: Rule
+    /// Operations from this number on were made by the rule that is running.
+    fresh_from: u64
+    /// Operations from this number on were made in this round over the function.
+    round_start: u64
+    steps: u64
+    budget: u64
+    changed: bool
+    /// Why simplification stopped early.
+    stopped: Option<str>
+}
+
+pub fn State.new(f: core.Func) -> State {
+    let n = f.ops.len()
+    let s = State {
+        users: [], uses: [], before: [], queue: [], queued: [], known: [], past: [],
+        fired: Vec.filled(RULE_COUNT, 0u64), current: .Dead, fresh_from: n, round_start: n, steps: 0,
+        budget: 64 * n + 10_000, changed: false, stopped: .None,
+    }
+    for _ in 0..n {
+        s.users.push([])
+        s.uses.push(0u32)
+        s.before.push([])
+        s.queued.push(false)
+        s.known.push(Bits.unknown())
+        s.past.push([])
+    }
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            for a in f.ops[id.index()].args {
+                s.users[a.index()].push(id)
+                s.uses[a.index()] += 1
+            }
+        }
+    }
+    s
+}
+
+pub fn State.push(mut s: State, f: core.Func, id: core.OpId) {
+    let i = id.index()
+    if !s.queued[i] && f.ops[i].kind != core.Kind.Dead {
+        s.queued[i] = true
+        s.queue.push(id)
+    }
+}
+
+/// Count one change against the budget. False once simplification has stopped.
+pub fn State.spend(mut s: State) -> bool {
+    if s.stopped is .Some(_) { return false }
+    s.steps += 1
+    if s.steps > s.budget {
+        s.stopped = .Some("simplification stopped: its budget of changes is used up")
+        return false
+    }
+    true
+}
+
+pub fn State.note(mut s: State) {
+    s.fired[s.current.index()] += 1
+    s.changed = true
+}
+
+/// A number for a definition: two definitions with the same number compute the same in the same way. Constants
+/// count by their value, everything else by which operation it is.
+@overflow(wrap)
+fn shape(f: core.Func, kind: core.Kind, bits: u16, args: [core.OpId]) -> u64 {
+    let h = kind_code(kind)
+    h = (h ^ bits.to_u64()) * 0x100000001b3
+    for a in args {
+        let v = match f.ops[a.index()].kind {
+            .Const { value } => value ^ 0x9e3779b97f4a7c15
+            _ => a.index()
+        }
+        h = (h ^ v) * 0x100000001b3
+    }
+    h
+}
+
+/// Gives a value a new definition that computes the same. Does nothing if that is how it is already defined.
+pub fn State.become(mut s: State, mut f: core.Func, id: core.OpId, kind: core.Kind, bits: u16, move args: Vec<core.OpId>) -> bool {
+    let i = id.index()
+    let old_args = f.ops[i].args.clone()
+    let old_shape = shape(f, f.ops[i].kind, f.ops[i].bits, old_args)
+    let new_shape = shape(f, kind, bits, args)
+    if old_shape == new_shape { return false }
+    for h in s.past[i] {
+        if h == new_shape {
+            s.stopped = .Some("simplification stopped: two rules undo each other")
+            return false
+        }
+    }
+    if !s.spend() { return false }
+    if s.past[i].len() >= PAST_LIMIT { let _ = s.past[i].remove(0) ?? 0 }
+    s.past[i].push(old_shape)
+    for a in args {
+        s.users[a.index()].push(id)
+        s.uses[a.index()] += 1
+    }
+    for a in old_args {
+        s.uses[a.index()] -= 1
+        s.push(f, a)
+    }
+    f.ops[i].kind = kind
+    f.ops[i].bits = bits
+    f.ops[i].args = move args
+    s.join_dead(mut f, id, old_args)
+    s.known[i].learn(transfer(f, s.known, id))
+    s.push(f, id)
+    s.wake_users(f, id)
+    s.note()
+    true
+}
+
+/// Finds out anew what is known about the bits of every value, dominators first.
+pub fn State.learn_all(mut s: State, f: core.Func) {
+    for i in 0..s.known.len() { s.known[i] = Bits.unknown() }
+    let order = Order.of(f)
+    for b in order.blocks {
+        for id in f.blocks[b].ops {
+            let k = transfer(f, s.known, id)
+            s.known[id.index()] = k
+        }
+    }
+}
+
+pub fn State.wake_users(mut s: State, f: core.Func, id: core.OpId) {
+    for k in 0..s.users[id.index()].len() {
+        let u = s.users[id.index()][k]
+        s.push(f, u)
+    }
+}
+
+/// The addresses of operations that only fed this one and now feed nothing become part of its own.
+fn State.join_dead(mut s: State, mut f: core.Func, id: core.OpId, old_args: [core.OpId]) {
+    let todo: Vec<core.OpId> = []
+    for a in old_args { todo.push(a) }
+    let looked = 0u32
+    while todo.try_pop() is .Some(a) {
+        if looked >= 16 { break }
+        looked += 1
+        if s.uses[a.index()] != 0 || a == id { continue }
+        join_source(mut f, id, f.ops[a.index()].source)
+        for b in f.ops[a.index()].args { todo.push(b) }
+    }
+}
+
+fn join_source(mut f: core.Func, id: core.OpId, other: core.SourceId) {
+    let mine = f.ops[id.index()].source
+    if mine == other || other == core.NO_SOURCE { return }
+    if mine == core.NO_SOURCE {
+        f.ops[id.index()].source = other
+        return
+    }
+    let joined: Vec<core.Addr> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    let a = mine.index()
+    let b = other.index()
+    while (i < f.sources[a].len() || j < f.sources[b].len()) && joined.len() < SOURCE_LIMIT {
+        let take_first = j >= f.sources[b].len() || (i < f.sources[a].len() && f.sources[a][i] <= f.sources[b][j])
+        let next = if take_first { f.sources[a][i] } else { f.sources[b][j] }
+        if take_first { i += 1 } else { j += 1 }
+        if joined.len() == 0 || joined[joined.len() - 1] != next { joined.push(next) }
+    }
+    if joined.len() == f.sources[a].len() { return }
+    if joined.len() == f.sources[b].len() {
+        f.ops[id.index()].source = other
+        return
+    }
+    f.sources.push(move joined)
+    f.ops[id.index()].source = core.SourceId.of(f.sources.len() - 1)
+}
+
+/// A new operation in front of at, from the same instructions as at.
+pub fn State.make(mut s: State, mut f: core.Func, at: core.OpId, kind: core.Kind, bits: u16, move args: Vec<core.OpId>) -> core.OpId {
+    let id = core.OpId.of(f.ops.len())
+    let block = f.ops[at.index()].block
+    let source = f.ops[at.index()].source
+    for a in args {
+        s.users[a.index()].push(id)
+        s.uses[a.index()] += 1
+    }
+    f.ops.push(core.Op { kind, bits, args: move args, block, source })
+    s.users.push([])
+    s.uses.push(0u32)
+    s.before.push([])
+    s.queued.push(false)
+    s.known.push(Bits.unknown())
+    s.past.push([])
+    s.known[id.index()] = transfer(f, s.known, id)
+    s.before[at.index()].push(id)
+    s.push(f, id)
+    id
+}
+
+/// A new constant of up to 64 bits in front of at.
+pub fn State.constant(mut s: State, mut f: core.Func, at: core.OpId, bits: u16, value: u64) -> core.OpId {
+    s.make(mut f, at, .Const { value: value & core.low_mask(bits) }, bits, [])
+}
+
+/// A new operation on two values, of the width of the first.
+pub fn State.make_binary(mut s: State, mut f: core.Func, at: core.OpId, op: core.Binary, a: core.OpId, b: core.OpId) -> core.OpId {
+    let bits = f.ops[a.index()].bits
+    s.make(mut f, at, .Binary { op }, bits, [a, b])
+}
+
+/// The low bits bits of v: v itself if it is that wide already.
+pub fn State.low(mut s: State, mut f: core.Func, at: core.OpId, v: core.OpId, bits: u16) -> core.OpId {
+    if f.ops[v.index()].bits == bits { return v }
+    s.make(mut f, at, .Extract { from: 0 }, bits, [v])
+}
+
+/// Makes every user of old use new instead, and removes old. new has the same value and is computed before
+/// every one of those uses.
+pub fn State.replace(mut s: State, mut f: core.Func, old: core.OpId, new: core.OpId) -> bool {
+    if old == new { return false }
+    let o = old.index()
+    let n = new.index()
+    if n >= s.fresh_from {
+        let mine = shape(f, f.ops[n].kind, f.ops[n].bits, f.ops[n].args)
+        let was = shape(f, f.ops[o].kind, f.ops[o].bits, f.ops[o].args)
+        for h in s.past[o] {
+            if h == mine {
+                s.stopped = .Some("simplification stopped: two rules undo each other")
+                return false
+            }
+        }
+        s.past[n] = s.past[o].clone()
+        s.past[n].push(was)
+        if s.past[n].len() > PAST_LIMIT { let _ = s.past[n].remove(0) ?? 0 }
+    }
+    if !s.spend() { return false }
+    let users = std.mem.take(mut s.users[o])
+    for u in users {
+        if f.ops[u.index()].kind == core.Kind.Dead { continue }
+        for k in 0..f.ops[u.index()].args.len() {
+            if f.ops[u.index()].args[k] == old {
+                f.ops[u.index()].args[k] = new
+                s.users[n].push(u)
+                s.uses[n] += 1
+                s.uses[o] -= 1
+                s.push(f, u)
+            }
+        }
+    }
+    s.known[n].learn(s.known[o])
+    if n >= s.fresh_from { join_source(mut f, new, f.ops[o].source) }
+    let old_args = f.ops[o].args.clone()
+    s.kill(mut f, old)
+    if n >= s.fresh_from { s.join_dead(mut f, new, old_args) }
+    s.note()
+    true
+}
+
+/// Changes one operand to a value that is the same.
+pub fn State.set_arg(mut s: State, mut f: core.Func, id: core.OpId, k: u64, value: core.OpId) -> bool {
+    let old = f.ops[id.index()].args[k]
+    if old == value || !s.spend() { return false }
+    s.uses[old.index()] -= 1
+    s.push(f, old)
+    f.ops[id.index()].args[k] = value
+    s.users[value.index()].push(id)
+    s.uses[value.index()] += 1
+    s.push(f, id)
+    s.note()
+    true
+}
+
+/// Removes an operation that nothing uses. The caller knows that it may go.
+pub fn State.kill(mut s: State, mut f: core.Func, id: core.OpId) {
+    let i = id.index()
+    if f.ops[i].kind == core.Kind.Dead { return }
+    let args = std.mem.take(mut f.ops[i].args)
+    for a in args {
+        s.uses[a.index()] -= 1
+        s.push(f, a)
+    }
+    f.ops[i].kind = .Dead
+    f.ops[i].bits = 0
+    s.users[i] = []
+}
+
+/// Puts new operations into their blocks, takes removed ones out, and keeps the phis at the start.
+pub fn State.materialize(mut s: State, mut f: core.Func) {
+    let stack: Vec<(core.OpId, bool)> = []
+    for b in 0..f.blocks.len() {
+        let old = std.mem.take(mut f.blocks[b].ops)
+        let phis: Vec<core.OpId> = []
+        let rest: Vec<core.OpId> = []
+        for first in old {
+            stack.push((first, false))
+            while stack.try_pop() is .Some(entry) {
+                let (id, expanded) = entry
+                let i = id.index()
+                if !expanded {
+                    stack.push((id, true))
+                    let k = s.before[i].len()
+                    while k > 0 {
+                        k -= 1
+                        stack.push((s.before[i][k], false))
+                    }
+                    s.before[i] = []
+                } else if f.ops[i].kind == core.Kind.Phi {
+                    phis.push(id)
+                } else if f.ops[i].kind != core.Kind.Dead {
+                    rest.push(id)
+                }
+            }
+        }
+        phis.append_copy(rest)
+        f.blocks[b].ops = move phis
+    }
+}

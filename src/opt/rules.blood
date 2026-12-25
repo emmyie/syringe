@@ -1,0 +1,163 @@
+/// Rules that make the intermediate form simpler without changing what it does, so that readable C comes out.
+/// They work on stage Ssa only.
+namespace opt
+
+/// One rule, or one family of rules that are switched together.
+@derive(Copy, Eq, Show)
+pub enum Rule {
+    /// Removes what nobody uses.
+    Dead
+    /// Computes operations on constants.
+    Fold
+    /// Phis that have only one value.
+    Trivial
+    /// x + 0, x ^ x and the like.
+    Algebra
+    /// Collects constants: (x + 1) + 2.
+    Constants
+    /// Uses which bits are surely 0 or 1.
+    KnownBits
+    /// Extract, ZeroExtend, SignExtend and Concat that go away.
+    Casts
+    /// Computes at a smaller width what nobody looks at beyond that.
+    Narrow
+    /// Multiplication by a constant from shifts and additions.
+    Multiply
+    /// Division and remainder by a constant.
+    Divide
+    /// A double-width division of an extended value becomes a plain one.
+    WideDivide
+    /// Absolute value, minimum and maximum without branches.
+    Abs
+    Rotate
+    /// Zero and sign extension from pairs of shifts.
+    Extension
+    ByteSwap
+    /// The flag code of compilers becomes one Compare.
+    Flags
+    Compare
+    /// Not of a Compare becomes the opposite Compare.
+    Negation
+    Select
+    /// Where a block can only be reached through one side of a branch, the condition is known.
+    BranchCondition
+    /// Loads from memory that nothing can change.
+    ConstantLoad
+    /// A load after a store or load of the same address.
+    Forward
+    DeadStore
+    /// Constants used as addresses become Global; constant offsets move into Global and Frame.
+    Address
+    Subexpression
+    /// Branches and switches on constants.
+    Branch
+    /// Empty blocks and blocks with one predecessor.
+    Blocks
+    Unreachable
+}
+
+/// Which rules run. A rule is on unless it has not been shown to be right yet, or somebody switches it off.
+@derive(Copy, Eq, Show)
+pub struct Rules {
+    dead: bool = true
+    fold: bool = true
+    trivial: bool = true
+    algebra: bool = true
+    constants: bool = true
+    known_bits: bool = true
+    casts: bool = true
+    narrow: bool = true
+    multiply: bool = true
+    divide: bool = true
+    wide_divide: bool = true
+    // Off until it has tests of its own.
+    abs: bool = false
+    // Off until it has tests of its own.
+    rotate: bool = false
+    extension: bool = true
+    // Off until it has tests of its own.
+    byte_swap: bool = false
+    flags: bool = true
+    compare: bool = true
+    negation: bool = true
+    select: bool = true
+    branch_condition: bool = true
+    constant_load: bool = true
+    forward: bool = true
+    dead_store: bool = true
+    address: bool = true
+    subexpression: bool = true
+    branch: bool = true
+    blocks: bool = true
+    unreachable: bool = true
+}
+
+pub const RULE_COUNT: u64 = 28
+
+/// Every rule, in the order of the enum.
+pub fn all_rules() -> Vec<Rule> {
+    [
+        .Dead, .Fold, .Trivial, .Algebra, .Constants, .KnownBits, .Casts, .Narrow, .Multiply, .Divide, .WideDivide,
+        .Abs, .Rotate, .Extension, .ByteSwap, .Flags, .Compare, .Negation, .Select, .BranchCondition, .ConstantLoad,
+        .Forward, .DeadStore, .Address, .Subexpression, .Branch, .Blocks, .Unreachable,
+    ]
+}
+
+pub fn Rule.index(r: Rule) -> u64 {
+    match r {
+        .Dead => 0, .Fold => 1, .Trivial => 2, .Algebra => 3, .Constants => 4, .KnownBits => 5, .Casts => 6,
+        .Narrow => 7, .Multiply => 8, .Divide => 9, .WideDivide => 10, .Abs => 11, .Rotate => 12, .Extension => 13,
+        .ByteSwap => 14, .Flags => 15, .Compare => 16, .Negation => 17, .Select => 18, .BranchCondition => 19,
+        .ConstantLoad => 20, .Forward => 21, .DeadStore => 22, .Address => 23, .Subexpression => 24,
+        .Branch => 25, .Blocks => 26, .Unreachable => 27,
+    }
+}
+
+pub fn Rules.on(r: Rules, rule: Rule) -> bool {
+    match rule {
+        .Dead => r.dead, .Fold => r.fold, .Trivial => r.trivial, .Algebra => r.algebra, .Constants => r.constants,
+        .KnownBits => r.known_bits, .Casts => r.casts, .Narrow => r.narrow, .Multiply => r.multiply,
+        .Divide => r.divide, .WideDivide => r.wide_divide, .Abs => r.abs, .Rotate => r.rotate,
+        .Extension => r.extension, .ByteSwap => r.byte_swap, .Flags => r.flags, .Compare => r.compare,
+        .Negation => r.negation, .Select => r.select, .BranchCondition => r.branch_condition,
+        .ConstantLoad => r.constant_load, .Forward => r.forward, .DeadStore => r.dead_store, .Address => r.address,
+        .Subexpression => r.subexpression, .Branch => r.branch, .Blocks => r.blocks, .Unreachable => r.unreachable,
+    }
+}
+
+pub fn Rules.set(mut r: Rules, rule: Rule, on: bool) {
+    match rule {
+        .Dead => { r.dead = on }, .Fold => { r.fold = on }, .Trivial => { r.trivial = on },
+        .Algebra => { r.algebra = on }, .Constants => { r.constants = on }, .KnownBits => { r.known_bits = on },
+        .Casts => { r.casts = on }, .Narrow => { r.narrow = on }, .Multiply => { r.multiply = on },
+        .Divide => { r.divide = on }, .WideDivide => { r.wide_divide = on }, .Abs => { r.abs = on },
+        .Rotate => { r.rotate = on }, .Extension => { r.extension = on }, .ByteSwap => { r.byte_swap = on },
+        .Flags => { r.flags = on }, .Compare => { r.compare = on }, .Negation => { r.negation = on },
+        .Select => { r.select = on }, .BranchCondition => { r.branch_condition = on },
+        .ConstantLoad => { r.constant_load = on }, .Forward => { r.forward = on },
+        .DeadStore => { r.dead_store = on }, .Address => { r.address = on },
+        .Subexpression => { r.subexpression = on }, .Branch => { r.branch = on }, .Blocks => { r.blocks = on },
+        .Unreachable => { r.unreachable = on },
+    }
+}
+
+/// Every rule, also those that are off by default.
+pub fn Rules.all() -> Rules {
+    let r = Rules {}
+    for rule in all_rules() { r.set(rule, true) }
+    r
+}
+
+/// No rule at all.
+pub fn Rules.none() -> Rules {
+    let r = Rules {}
+    for rule in all_rules() { r.set(rule, false) }
+    r
+}
+
+/// Only these rules.
+pub fn Rules.only(rules: [Rule]) -> Rules {
+    let r = Rules.none()
+    for rule in rules { r.set(rule, true) }
+    r
+}

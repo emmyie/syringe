@@ -1,0 +1,246 @@
+/// Computes values at a smaller width when nobody looks at more than their low bits.
+///
+/// First it is found how many low bits of each value anybody looks at. A value that can be computed at a smaller
+/// width, so that those bits stay as they were, is. Where an operation still expects the old width of an operand,
+/// an extension or truncation is put in between; the rules for casts take most of them away again.
+namespace opt
+
+/// How many low bits of operand k an operation looks at, if d of its own bits are looked at.
+priv fn looked_at(f: core.Func, id: core.OpId, k: u64, d: u16) -> u16 {
+    let o = id.index()
+    let a = f.ops[o].args[k]
+    let w = width(f, a)
+    let part: u16 = match f.ops[o].kind {
+        .Binary { op } => match op {
+            .And | .Or | .Xor | .Add | .Subtract | .Multiply => d
+            .ShiftLeft => match const_of(f, f.ops[o].args[1]) {
+                .Some(c) => if k == 1 { w } else if c < d.to_u64() { d - c.to_u16() } else { 0 }
+                .None => w
+            }
+            .ShiftRight | .ShiftRightSigned => match const_of(f, f.ops[o].args[1]) {
+                .Some(c) => if k == 1 || c >= w.to_u64() { w } else { c.to_u16() + d }
+                .None => w
+            }
+            .DivideUnsigned | .DivideSigned | .RemainderUnsigned | .RemainderSigned | .RotateLeft
+                | .RotateRight => w
+        }
+        .Unary { op } => if op == .Not || op == .Negate { d } else { w }
+        .ZeroExtend => d
+        .SignExtend => if d > w { w } else { d }
+        .Extract { from } => from + d
+        .Concat => {
+            let low = width(f, f.ops[o].args[1])
+            if k == 1 { d } else if d > low { d - low } else { 0 }
+        }
+        .Select => if k == 0 { 1 } else { d }
+        .Phi => d
+        _ => w
+    }
+    std.num.min(part, w)
+}
+
+/// For each value how many of its low bits are looked at, 0 if none.
+priv fn demands(f: core.Func, s: State) -> Vec<u16> {
+    let d = Vec.filled(f.ops.len(), 0u16)
+    let todo: Vec<core.OpId> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            if removable(f, s, id) { continue }
+            // What it does is seen, so it needs all of every operand.
+            for a in f.ops[id.index()].args {
+                let w = width(f, a)
+                if w > d[a.index()] {
+                    d[a.index()] = w
+                    todo.push(a)
+                }
+            }
+        }
+    }
+    while todo.try_pop() is .Some(id) {
+        let mine = d[id.index()]
+        for k in 0..f.ops[id.index()].args.len() {
+            let a = f.ops[id.index()].args[k]
+            let more = looked_at(f, id, k, mine)
+            if more > d[a.index()] {
+                d[a.index()] = more
+                todo.push(a)
+            }
+        }
+    }
+    d
+}
+
+/// The width that a value could be computed at, if its low d bits are all that is looked at; its own width if it
+/// cannot be narrowed.
+priv fn narrower(f: core.Func, id: core.OpId, d: u16) -> u16 {
+    let i = id.index()
+    let w = f.ops[i].bits
+    if d == 0 || w <= 1 { return w }
+    // Whether it is also an operation on single bits.
+    let boolean = false
+    let need: u16 = match f.ops[i].kind {
+        .Binary { op } => match op {
+            .And | .Or | .Xor => {
+                boolean = true
+                d
+            }
+            .Add | .Subtract | .Multiply => d
+            .ShiftLeft => match const_of(f, f.ops[i].args[1]) {
+                .Some(c) => if c < 64 { std.num.max(d, c.to_u16() + 1) } else { return w }
+                .None => return w
+            }
+            .ShiftRight | .ShiftRightSigned => match const_of(f, f.ops[i].args[1]) {
+                .Some(c) => if c < w.to_u64() { c.to_u16() + d } else { return w }
+                .None => return w
+            }
+            .DivideUnsigned | .DivideSigned | .RemainderUnsigned | .RemainderSigned | .RotateLeft
+                | .RotateRight => return w
+        }
+        .Unary { op } => {
+            if op != .Not && op != .Negate { return w }
+            boolean = op == .Not
+            d
+        }
+        .Select | .Phi | .Extract { .. } => {
+            boolean = true
+            d
+        }
+        .ZeroExtend | .SignExtend => d
+        .Concat => if d <= width(f, f.ops[i].args[1]) { d } else { return w }
+        _ => return w
+    }
+    let n: u16 = if need <= 1 && boolean {
+        1
+    } else if need <= 8 {
+        8
+    } else if need <= 16 {
+        16
+    } else if need <= 32 {
+        32
+    } else if need <= 64 {
+        64
+    } else {
+        return w
+    }
+    std.num.min(n, w)
+}
+
+/// Whether user u can use its operand k at width n as it is, or cut further.
+priv fn takes(f: core.Func, u: core.OpId, n: u16, was: Vec<u16>, new_width: Vec<u16>) -> bool {
+    let i = u.index()
+    if f.ops[i].kind is .Extract { from } { return from + new_width[i] <= n }
+    new_width[i] < was[i]
+}
+
+/// Takes back the narrowing of values that no user would use narrower: it would only put an extension behind them,
+/// which other rules could undo again. Returns whether any is left.
+priv fn drop_useless(f: core.Func, was: Vec<u16>, mut new_width: Vec<u16>) -> bool {
+    loop {
+        let useful = Vec.filled(f.ops.len(), false)
+        for b in 0..f.blocks.len() {
+            for u in f.blocks[b].ops {
+                for a in f.ops[u.index()].args {
+                    if a != u && takes(f, u, new_width[a.index()], was, new_width) { useful[a.index()] = true }
+                }
+            }
+        }
+        let dropped = false
+        let left = false
+        for i in 0..new_width.len() {
+            if new_width[i] == was[i] { continue }
+            if useful[i] {
+                left = true
+            } else {
+                new_width[i] = was[i]
+                dropped = true
+            }
+        }
+        if !dropped { return left }
+    }
+}
+
+/// Gives the operation its new width. The operands are put right afterwards.
+priv fn shrink(mut f: core.Func, mut s: State, id: core.OpId, n: u16, new_width: Vec<u16>) {
+    let i = id.index()
+    let kind = f.ops[i].kind
+    let args = f.ops[i].args.clone()
+    let truncate: core.Kind = .Extract { from: 0 }
+    match kind {
+        .ZeroExtend | .SignExtend => {
+            let from = new_width[args[0].index()]
+            let how = if from < n { kind } else { truncate }
+            let _ = s.become(mut f, id, how, n, [args[0]])
+        }
+        .Concat => { let _ = s.become(mut f, id, truncate, n, [args[1]]) }
+        _ => { let _ = s.become(mut f, id, kind, n, move args) }
+    }
+}
+
+/// The width that operand k has to have, or nothing if any that the operation can read will do.
+priv fn expected(f: core.Func, id: core.OpId, k: u64, was: Vec<u16>) -> Option<u16> {
+    let i = id.index()
+    let w = f.ops[i].bits
+    let a = f.ops[i].args[k]
+    match f.ops[i].kind {
+        .Binary { .. } | .Unary { .. } | .Phi => .Some(w)
+        .Select => .Some(if k == 0 { 1 } else { w })
+        .ZeroExtend | .SignExtend => .None
+        .Extract { from } => if width(f, a) >= from + w { .None } else { .Some(was[a.index()]) }
+        _ => .Some(was[a.index()])
+    }
+}
+
+priv fn adapt(mut f: core.Func, mut s: State, at: core.OpId, a: core.OpId, bits: u16) -> core.OpId {
+    let how: core.Kind = if width(f, a) > bits { .Extract { from: 0 } } else { .ZeroExtend }
+    s.make(mut f, at, how, bits, [a])
+}
+
+/// Puts an extension or truncation in front of every operand whose width no longer fits.
+priv fn fit_operands(mut f: core.Func, mut s: State, was: Vec<u16>) {
+    for b in 0..f.blocks.len() {
+        for j in 0..f.blocks[b].ops.len() {
+            let id = f.blocks[b].ops[j]
+            let i = id.index()
+            for k in 0..f.ops[i].args.len() {
+                let a = f.ops[i].args[k]
+                let Some(bits) = expected(f, id, k, was) else { continue }
+                if width(f, a) == bits { continue }
+                // A phi takes its operand at the end of the block it comes from.
+                let at = if f.ops[i].kind == core.Kind.Phi {
+                    let p = f.blocks[b].preds[k].index()
+                    f.blocks[p].ops[f.blocks[p].ops.len() - 1]
+                } else {
+                    id
+                }
+                let fitted = adapt(mut f, mut s, at, a, bits)
+                let _ = s.set_arg(mut f, id, k, fitted)
+            }
+        }
+    }
+}
+
+/// Narrows every value that can be. Returns whether any was, after which what is known about bits has to be
+/// found anew.
+pub fn narrow_pass(mut f: core.Func, mut s: State) -> bool {
+    let d = demands(f, s)
+    let was = [f.ops[i].bits for i in 0..f.ops.len()]
+    let new_width = was.clone()
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let n = narrower(f, id, d[id.index()])
+            if n < was[id.index()] { new_width[id.index()] = n }
+        }
+    }
+    // Constants are cut where they are used; the rules for constants see to that.
+    if !drop_useless(f, was, mut new_width) { return false }
+    // What was known speaks of the old values.
+    for i in 0..s.known.len() { s.known[i] = Bits.unknown() }
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let n = new_width[id.index()]
+            if n < was[id.index()] { shrink(mut f, mut s, id, n, new_width) }
+        }
+    }
+    fit_operands(mut f, mut s, was)
+    true
+}

@@ -1,0 +1,267 @@
+/// Removing what nobody uses, and computing only once what was computed twice.
+namespace opt
+
+fn is_division(kind: core.Kind) -> bool {
+    match kind {
+        .Binary { op } => op == .DivideUnsigned || op == .DivideSigned || op == .RemainderUnsigned
+            || op == .RemainderSigned
+        .DivideWide { .. } => true
+        _ => false
+    }
+}
+
+/// Whether a division may fault, as far as is known.
+fn may_fault(f: core.Func, s: State, id: core.OpId) -> bool {
+    let i = id.index()
+    let a = f.ops[i].args[0]
+    let b = f.ops[i].args[1]
+    let bits = f.ops[i].bits
+    match f.ops[i].kind {
+        .Binary { op } => {
+            if bits > 64 { return true }
+            let divisor = s.known[b.index()]
+            if divisor.one == 0 { return true }
+            if op == .DivideUnsigned || op == .RemainderUnsigned { return false }
+            let dividend = s.known[a.index()]
+            let low = sign_bit(bits)
+            // Not -1, or not the smallest number.
+            !(divisor.zero & core.low_mask(bits) != 0 || dividend.zero & low != 0 || dividend.one & (low - 1) != 0)
+        }
+        .DivideWide { op } => {
+            if op != .QuotientUnsigned && op != .RemainderUnsigned { return true }
+            if bits > 32 { return true }
+            // The quotient fits if the upper half of the dividend is below the divisor.
+            let top = s.known[a.index()].largest(bits * 2) >> bits.to_u64()
+            top >= s.known[b.index()].smallest()
+        }
+        _ => true
+    }
+}
+
+/// Operations without an effect: what nobody uses of these can go. A load can fault, and one whose value nobody
+/// uses is removed all the same: a program that reads and ignores does not mean to crash, and keeping every such
+/// load would fill the C with reads of flags and spilled registers that nothing wants.
+fn removable(f: core.Func, s: State, id: core.OpId) -> bool {
+    let kind = f.ops[id.index()].kind
+    match kind {
+        .Undefined | .Const { .. } | .Wide { .. } | .Global { .. } | .Frame { .. } | .Param { .. }
+            | .Entry { .. } | .Get { .. } | .Unary { .. } | .Compare { .. } | .ZeroExtend | .SignExtend
+            | .Extract { .. } | .Concat | .Select | .Load { .. } | .Phi | .After { .. } => true
+        .Binary { .. } => !is_division(kind) || !may_fault(f, s, id)
+        .DivideWide { .. } => !may_fault(f, s, id)
+        .Dead | .Put { .. } | .Store { .. } | .Call { .. } | .Intrinsic { .. } | .Jump | .Branch | .Switch { .. }
+            | .JumpTo | .Return | .Stop | .FillMemory | .CopyMemory { .. } | .Atomic { .. }
+            | .CompareExchange { .. } => false
+    }
+}
+
+/// Two divisions that fault for exactly the same operands.
+priv fn faults_alike(f: core.Func, a: core.OpId, b: core.OpId) -> bool {
+    let i = a.index()
+    let j = b.index()
+    let x = f.ops[i].kind
+    let y = f.ops[j].kind
+    if f.ops[i].bits != f.ops[j].bits || !is_division(x) || !is_division(y) { return false }
+    let signed_like = match x {
+        .Binary { op: p } => if y is .Binary { op: q } {
+            (p == .DivideSigned || p == .RemainderSigned) == (q == .DivideSigned || q == .RemainderSigned)
+        } else {
+            false
+        }
+        .DivideWide { op: p } => if y is .DivideWide { op: q } {
+            (p == .QuotientSigned || p == .RemainderSigned) == (q == .QuotientSigned || q == .RemainderSigned)
+        } else {
+            false
+        }
+        _ => false
+    }
+    signed_like && same(f, f.ops[i].args[0], f.ops[j].args[0]) && same(f, f.ops[i].args[1], f.ops[j].args[1])
+}
+
+/// How many earlier divisions, and how many following operations, are looked at.
+const MOST_DIVISIONS: u32 = 64
+const MOST_BEHIND: u64 = 16
+
+/// Whether the same fault happens without the division: in one that has run on every way here, or in one that
+/// follows with nothing in between that could be seen.
+priv fn covered(f: core.Func, s: State, order: Order, seen: Vec<core.OpId>, b: u64, k: u64) -> bool {
+    let id = f.blocks[b].ops[k]
+    let n = seen.len()
+    let looked = 0u32
+    while n > 0 && looked < MOST_DIVISIONS {
+        n -= 1
+        looked += 1
+        let other = seen[n]
+        if faults_alike(f, id, other) && order.dominates(f.ops[other.index()].block.index(), b) { return true }
+    }
+    let next = k + 1
+    while next < f.blocks[b].ops.len() && next <= k + MOST_BEHIND {
+        let after = f.blocks[b].ops[next]
+        next += 1
+        if kind(f, after) == core.Kind.Dead { continue }
+        if faults_alike(f, id, after) { return true }
+        // Loads and other divisions could fault first, and everything else that stays can be seen.
+        if !removable(f, s, after) || kind(f, after) is .Load { .. } { return false }
+    }
+    false
+}
+
+/// Unused divisions that may fault can still go where another one with the same operands faults in their place.
+priv fn covered_divisions(mut f: core.Func, mut s: State) {
+    let order = Order.of(f)
+    // The divisions that stay, in an order in which dominators come first.
+    let seen: Vec<core.OpId> = []
+    for b in order.blocks {
+        for k in 0..f.blocks[b].ops.len() {
+            let id = f.blocks[b].ops[k]
+            if !is_division(kind(f, id)) { continue }
+            if s.uses[id.index()] == 0 && may_fault(f, s, id) && covered(f, s, order, seen, b, k) && s.spend() {
+                s.kill(mut f, id)
+                s.note()
+                continue
+            }
+            seen.push(id)
+        }
+    }
+}
+
+/// Removes every operation whose value reaches nothing that has an effect.
+pub fn dead_pass(mut f: core.Func, mut s: State) {
+    covered_divisions(mut f, mut s)
+    let needed = Vec.filled(f.ops.len(), false)
+    let todo: Vec<core.OpId> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            if kind(f, id) != core.Kind.Dead && !removable(f, s, id) {
+                needed[id.index()] = true
+                todo.push(id)
+            }
+        }
+    }
+    while todo.try_pop() is .Some(id) {
+        for a in f.ops[id.index()].args {
+            if !needed[a.index()] {
+                needed[a.index()] = true
+                todo.push(a)
+            }
+        }
+    }
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            if !needed[id.index()] && kind(f, id) != core.Kind.Dead {
+                // Removing what a rule made and did not use changes nothing.
+                if id.index() >= s.round_start {
+                    s.kill(mut f, id)
+                    continue
+                }
+                if !s.spend() { return }
+                s.kill(mut f, id)
+                s.note()
+            }
+        }
+    }
+}
+
+/// Whether two equal operations of this kind make one value. Loads can see different memory, undefined values can
+/// differ, and divisions are left where they are.
+priv fn repeatable(kind: core.Kind) -> bool {
+    match kind {
+        .Const { .. } | .Wide { .. } | .Global { .. } | .Frame { .. } | .Param { .. } | .Entry { .. }
+            | .Unary { .. } | .Compare { .. } | .ZeroExtend | .SignExtend | .Extract { .. } | .Concat
+            | .Select | .Phi => true
+        .Binary { .. } => !is_division(kind)
+        .Dead | .Undefined | .Get { .. } | .Put { .. } | .DivideWide { .. } | .Load { .. } | .Store { .. }
+            | .Call { .. } | .After { .. } | .Intrinsic { .. } | .Jump | .Branch | .Switch { .. } | .JumpTo
+            | .Return | .Stop | .FillMemory | .CopyMemory { .. } | .Atomic { .. } | .CompareExchange { .. } => false
+    }
+}
+
+priv fn either_way(kind: core.Kind) -> bool {
+    match kind {
+        .Binary { op } => op == .Add || op == .Multiply || op == .And || op == .Or || op == .Xor
+        .Compare { op } => op == .Equal || op == .NotEqual || op == .AddOverflowsUnsigned
+            || op == .AddOverflowsSigned || op == .MultiplyOverflowsUnsigned || op == .MultiplyOverflowsSigned
+        _ => false
+    }
+}
+
+/// What makes two operations compute the same. The words of a wide constant stand for its index.
+priv fn key(f: core.Func, id: core.OpId) -> Vec<u64> {
+    let i = id.index()
+    let kind = f.ops[i].kind
+    let out: Vec<u64> = []
+    if kind is .Wide { index } {
+        out.push(0)
+        for w in f.wide[index.to_u64()] { out.push(w) }
+    } else {
+        out.push(kind_code(kind))
+    }
+    out.push(f.ops[i].bits.to_u64())
+    // A phi is about the block it stands in.
+    if kind == core.Kind.Phi { out.push(f.ops[i].block.index()) }
+    for a in f.ops[i].args { out.push(a.index()) }
+    let n = out.len()
+    if either_way(kind) && out[n - 2] > out[n - 1] {
+        let first = out[n - 2]
+        out[n - 2] = out[n - 1]
+        out[n - 1] = first
+    }
+    out
+}
+
+/// A wide constant and an operation of another kind can have the same words.
+priv fn equal_kinds(f: core.Func, a: core.OpId, b: core.OpId) -> bool {
+    let x = kind(f, a)
+    let y = kind(f, b)
+    if x is .Wide { .. } { return y is .Wide { .. } }
+    x == y
+}
+
+priv fn hash_of(words: Vec<u64>) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for w in words { h = std.rand.splitmix_mix(h ^ w) }
+    h
+}
+
+/// How many earlier operations with the same number are compared before giving up.
+const MOST_ALIKE: u32 = 32
+
+/// Gives operations that compute the same, where one dominates the other, the value of the first.
+pub fn subexpression_pass(mut f: core.Func, mut s: State) {
+    let order = Order.of(f)
+    // The newest operation with each number, and before each one an earlier one with the same number.
+    let newest: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    let made: Vec<(core.OpId, Option<u64>)> = []
+    for b in order.blocks {
+        for k in 0..f.blocks[b].ops.len() {
+            let id = f.blocks[b].ops[k]
+            if !repeatable(kind(f, id)) { continue }
+            let mine = key(f, id)
+            let hash = hash_of(mine)
+            let at = newest.get_cloned(hash)
+            let found = false
+            let looked = 0u32
+            while at is .Some(i) && looked < MOST_ALIKE {
+                looked += 1
+                let (other, earlier) = made[i]
+                at = earlier
+                if !order.dominates(f.ops[other.index()].block.index(), b) || !equal_kinds(f, other, id) { continue }
+                let theirs = key(f, other)
+                if theirs.len() == mine.len() && all_equal(theirs, mine) {
+                    found = s.replace(mut f, id, other)
+                    break
+                }
+            }
+            if !found {
+                let previous = newest.get_cloned(hash)
+                made.push((id, previous))
+                newest.insert(hash, made.len() - 1)
+            }
+        }
+    }
+}
+
+priv fn all_equal(a: Vec<u64>, b: Vec<u64>) -> bool {
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}

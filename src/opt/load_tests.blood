@@ -1,0 +1,76 @@
+/// Loads from memory that nothing can change.
+namespace opt
+
+/// A function without parameters that returns what it loads from the address.
+fn loading(w: u16, address: view str) -> str {
+    let out = if w == 8 { "al" } else if w == 16 { "ax" } else if w == 32 { "eax" } else { "rax" }
+    "func 0x10 ssa\n  signature () -> $out:$w\nb0:\n  v0:64 = $address\n  v1:$w = load v0\n  return v1\n"
+}
+
+/// What lies in the read-only memory of the test image at this offset.
+fn constant_at(offset: u64, w: u16) -> u64 {
+    let v: u64 = 0
+    for i in 0..w.to_u64() / 8 { v = v | ((((offset + i) * 37 + 11) % 256) << (8 * i)) }
+    v
+}
+
+@timeout(ms: 600000)
+test "a load from constant memory is its value" {
+    for w in [8u16, 16, 32, 64] {
+        for offset in [0u64, 1, 7, 8, 40, DATA_SIZE - 8, DATA_SIZE - w.to_u64() / 8] {
+            let at = CONSTANTS + offset
+            for address in ["global $at", "const $at"] {
+                let out = checked(loading(w, address), .ConstantLoad, 3)
+                let id = returned(out.f)
+                assert const_of(out.f, id) is .Some(v) && v == constant_at(offset, w)
+            }
+        }
+    }
+}
+
+fn keeps_load(text: view str, im: core.Image) -> u64 {
+    let out = checked_with(text, Rules.all(), im, 3)
+    count_ops(out.f) { kind => kind is .Load { .. } }
+}
+
+@timeout(ms: 600000)
+test "what can change stays a load" {
+    for w in [8u16, 32, 64] {
+        assert keeps_load(loading(w, "global $GLOBALS"), test_image(false)) == 1
+    }
+    // Not all of it is in the segment. The run faults on both sides.
+    let past = CONSTANTS + DATA_SIZE - 4
+    assert keeps_load(loading(64, "global $past"), test_image(false)) == 1
+    // In a program that can be loaded anywhere a number is not one of its addresses.
+    assert keeps_load(loading(32, "const $CONSTANTS"), test_image(true)) == 1
+    assert keeps_load(loading(32, "global $CONSTANTS"), test_image(true)) == 0
+}
+
+/// An image whose read-only memory holds, at offset 8, a pointer to offset 24 that the loader fills in.
+fn image_with_pointer() -> core.Image {
+    let im = test_image(true)
+    let target = CONSTANTS + 24
+    for i in 0..8u64 { im.segments[0].bytes[8 + i] = ((target >> (8 * i)) & 0xff).to_u8() }
+    im.relocations = [core.Relocation { at: core.Addr.at(CONSTANTS + 8), bytes: 8, value: .Inside { to: core.Addr.at(target) } }]
+    im
+}
+
+@timeout(ms: 600000)
+test "a pointer that the loader writes is an address, and part of one is not a number" {
+    let at = CONSTANTS + 8
+    let out = checked_with(loading(64, "global $at"), Rules.all(), image_with_pointer(), 3)
+    let id = returned(out.f)
+    assert out.f.ops[id.index()].kind == (core.Kind.Global { at: core.Addr.at(CONSTANTS + 24) })
+    for text in [loading(32, "global $at"), loading(8, "global $at"), loading(64, "global ${at + 4}")] {
+        assert keeps_load(text, image_with_pointer()) == 1
+    }
+}
+
+@timeout(ms: 600000)
+test "through the pointer to the constant behind it" {
+    let at = CONSTANTS + 8
+    let text = "func 0x10 ssa\n  signature () -> eax:32\nb0:\n  v0:64 = global $at\n  v1:64 = load v0\n  v2:32 = load v1\n  return v2\n"
+    let out = checked_with(text, Rules.all(), image_with_pointer(), 3)
+    let id = returned(out.f)
+    assert const_of(out.f, id) is .Some(v) && v == constant_at(24, 32)
+}

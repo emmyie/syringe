@@ -1,0 +1,144 @@
+/// The flag code of compilers: what a compare, an addition or a test leaves in the flags, and the conditions of
+/// x86's conditional jumps made from them.
+namespace opt
+
+/// The flags after comparing v0 with v1: zero, sign, carry, overflow are v4, v5, v6, v7.
+fn after_compare(w: u16, sign_from_bit: bool) -> str {
+    let top = w - 1
+    let sign = if sign_from_bit { "extract v2 $top" } else { "lesss v2 v3" }
+    "  v2:$w = sub v0 v1\n  v3:$w = const 0\n  v4:1 = eq v2 v3\n  v5:1 = $sign\n  v6:1 = lessu v0 v1\n  v7:1 = ssubo v0 v1\n"
+}
+
+/// The sixteen conditions of the processor, without parity, built on those names.
+fn condition(name: view str) -> str {
+    if name == "o" { return "  v9:1 = or v7 v7\n" }
+    if name == "no" { return "  v9:1 = not v7\n" }
+    if name == "b" { return "  v9:1 = or v6 v6\n" }
+    if name == "ae" { return "  v9:1 = not v6\n" }
+    if name == "e" { return "  v9:1 = or v4 v4\n" }
+    if name == "ne" { return "  v9:1 = not v4\n" }
+    if name == "be" { return "  v9:1 = or v6 v4\n" }
+    if name == "a" { return "  v10:1 = not v6\n  v11:1 = not v4\n  v9:1 = and v10 v11\n" }
+    if name == "s" { return "  v9:1 = or v5 v5\n" }
+    if name == "ns" { return "  v9:1 = not v5\n" }
+    if name == "l" { return "  v9:1 = xor v5 v7\n" }
+    if name == "ge" { return "  v9:1 = eq v5 v7\n" }
+    if name == "le" { return "  v10:1 = xor v5 v7\n  v9:1 = or v4 v10\n" }
+    "  v10:1 = not v4\n  v11:1 = eq v5 v7\n  v9:1 = and v10 v11\n"
+}
+
+/// (name, the comparison it must become, whether with swapped operands)
+fn relations() -> Vec<(str, core.Compare, bool)> {
+    [
+        ("b", .LessUnsigned, false), ("ae", .LessEqualUnsigned, true), ("e", .Equal, false),
+        ("ne", .NotEqual, false), ("be", .LessEqualUnsigned, false), ("a", .LessUnsigned, true),
+        ("l", .LessSigned, false), ("ge", .LessEqualSigned, true), ("le", .LessEqualSigned, false),
+        ("g", .LessSigned, true),
+    ]
+}
+
+/// The returned value is this comparison of the two parameters.
+fn is_comparison(f: core.Func, op: core.Compare, swapped: bool) -> bool {
+    let r = returned(f)
+    if f.ops[r.index()].kind != (core.Kind.Compare { op }) { return false }
+    let a = f.ops[r.index()].args[0]
+    let b = f.ops[r.index()].args[1]
+    let straight = f.ops[a.index()].kind == (core.Kind.Param { index: 0 })
+        && f.ops[b.index()].kind == (core.Kind.Param { index: 1 })
+    let turned = f.ops[a.index()].kind == (core.Kind.Param { index: 1 })
+        && f.ops[b.index()].kind == (core.Kind.Param { index: 0 })
+    // Equality may be written either way round.
+    if op == .Equal || op == .NotEqual { return straight || turned }
+    if swapped { turned } else { straight }
+}
+
+@timeout(ms: 600000)
+test "every relation after a compare becomes one comparison of the operands" {
+    let runs: u64 = 0
+    for w in [8u16, 16, 32, 64] {
+        for sign_from_bit in [false, true] {
+            for r in relations() {
+                let (name, op, swapped) = (r.0.clone(), r.1, r.2)
+                let text = two_params(w, 1, "${after_compare(w, sign_from_bit)}${condition(name)}", "v9")
+                let out = checked(text, .Flags, 3000)
+                runs += out.runs
+                let good = if is_comparison(out.f, op, swapped) { "" } else { "not ${op}: $name at $w\n${shown(out.f)}" }
+                assert good == ""
+            }
+        }
+    }
+    assert runs > 900_000
+}
+
+@timeout(ms: 600000)
+test "overflow and sign after a compare stay right" {
+    for w in [8u16, 32] {
+        for name in ["o", "no", "s", "ns"] {
+            let text = two_params(w, 1, "${after_compare(w, true)}${condition(name)}", "v9")
+            // These are not relations between the operands, so only the runs are checked.
+            let _ = checked_with(text, Rules.only([.Flags]), test_image(false), 3000)
+            let _ = checked_with(text, Rules.all(), test_image(false), 3000)
+        }
+    }
+}
+
+/// One parameter against a constant.
+fn against_constant(w: u16, k: u64, name: view str) -> str {
+    let reg = if w == 8 { "dil" } else if w == 32 { "edi" } else { "rdi" }
+    let flags = "  v1:$w = const $k\n  v2:$w = sub v0 v1\n  v3:$w = const 0\n  v4:1 = eq v2 v3\n  v5:1 = lesss v2 v3\n  v6:1 = lessu v0 v1\n  v7:1 = ssubo v0 v1\n"
+    "func 0x10 ssa\n  signature ($reg:$w) -> zf:1\nb0:\n  v0:$w = param 0\n$flags${condition(name)}  return v9\n"
+}
+
+@timeout(ms: 600000)
+test "conditions after a compare with a constant" {
+    let im = test_image(false)
+    for w in [8u16, 32, 64] {
+        for k in [0u64, 1, 2, 5, 100, 126, 127, 128, 129, 254, 255] {
+            for r in relations() {
+                let name = r.0.clone()
+                let text = against_constant(w, k, name)
+                let out = checked_with(text, Rules.all(), im, 2000)
+                // At the edges it may be a constant; otherwise one comparison is left.
+                let left = count_ops(out.f) { kind => kind is .Compare { .. } }
+                let work = count_ops(out.f) { kind => kind is .Binary { .. } | .Unary { .. } }
+                let good = if left <= 1 && work == 0 { "" } else { "$name $k at $w\n${shown(out.f)}" }
+                assert good == ""
+            }
+        }
+    }
+}
+
+@timeout(ms: 600000)
+test "after an addition, a test and a decrement" {
+    let im = test_image(false)
+    let zero_flags = "  v3:8 = const 0\n  v4:1 = eq v2 v3\n  v5:1 = lesss v2 v3\n"
+    let sources = [
+        "  v2:8 = add v0 v1\n${zero_flags}  v6:1 = uaddo v0 v1\n  v7:1 = saddo v0 v1\n",
+        "  v2:8 = and v0 v1\n${zero_flags}  v6:1 = const 0\n  v7:1 = const 0\n",
+        "  v2:8 = and v0 v0\n${zero_flags}  v6:1 = const 0\n  v7:1 = const 0\n",
+        "  v12:8 = const 1\n  v2:8 = sub v0 v12\n${zero_flags}  v6:1 = lessu v0 v12\n  v7:1 = ssubo v0 v12\n",
+        "  v12:8 = const 1\n  v2:8 = add v0 v12\n${zero_flags}  v6:1 = uaddo v0 v12\n  v7:1 = saddo v0 v12\n",
+        "  v12:8 = const 0\n  v2:8 = sub v12 v0\n${zero_flags}  v6:1 = lessu v12 v0\n  v7:1 = ssubo v12 v0\n",
+        "  v2:8 = xor v0 v1\n${zero_flags}  v6:1 = const 0\n  v7:1 = const 0\n",
+    ]
+    let names = ["o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "l", "ge", "le", "g"]
+    for lines in sources {
+        for name in names {
+            let text = two_params(8, 1, "$lines${condition(name)}", "v9")
+            let _ = checked_with(text, Rules.only([.Flags]), im, 0)
+            let _ = checked_with(text, Rules.all(), im, 0)
+        }
+    }
+}
+
+@timeout(ms: 600000)
+test "a test of a value with itself compares it with zero" {
+    let im = test_image(false)
+    for r in [("e", core.Compare.Equal), ("s", core.Compare.LessSigned), ("le", core.Compare.LessEqualSigned)] {
+        let lines = "  v2:32 = and v0 v0\n  v3:32 = const 0\n  v4:1 = eq v2 v3\n  v5:1 = lesss v2 v3\n  v6:1 = const 0\n  v7:1 = const 0\n"
+        let out = checked_with(two_params(32, 1, "$lines${condition(r.0.clone())}", "v9"), Rules.all(), im, 3000)
+        let id = returned(out.f)
+        assert out.f.ops[id.index()].kind == (core.Kind.Compare { op: r.1 })
+        assert count_ops(out.f) { kind => kind is .Binary { .. } } == 0
+    }
+}

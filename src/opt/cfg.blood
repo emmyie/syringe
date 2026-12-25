@@ -1,0 +1,363 @@
+/// Branches that go one way, blocks that do nothing, blocks that cannot be reached, and conditions that are known
+/// because of where one is.
+namespace opt
+
+fn has_handlers(f: core.Func) -> bool {
+    for b in 0..f.blocks.len() {
+        if f.blocks[b].handler is .Some(_) { return true }
+    }
+    false
+}
+
+/// Which of the preds of its target successor k of b is: the n-th time a target stands among the succs belongs
+/// to the n-th time b stands among its preds.
+priv fn pred_slot(f: core.Func, b: u64, k: u64) -> Option<u64> {
+    let to = f.blocks[b].succs[k]
+    let n: u64 = 0
+    for i in 0..k { if f.blocks[b].succs[i] == to { n += 1 } }
+    let t = to.index()
+    for i in 0..f.blocks[t].preds.len() {
+        if f.blocks[t].preds[i].index() != b { continue }
+        if n == 0 { return .Some(i) }
+        n -= 1
+    }
+    .None
+}
+
+/// Takes the pred at position slot away from a block, with the operands of its phis.
+priv fn remove_pred(mut f: core.Func, mut s: State, t: u64, slot: u64) {
+    let _ = f.blocks[t].preds.remove(slot) ?? core.BlockId.of(0)
+    for k in 0..f.blocks[t].ops.len() {
+        let id = f.blocks[t].ops[k]
+        let i = id.index()
+        if f.ops[i].kind != core.Kind.Phi || slot >= f.ops[i].args.len() { continue }
+        let a = f.ops[i].args[slot]
+        let _ = f.ops[i].args.remove(slot) ?? a
+        s.uses[a.index()] -= 1
+        s.push(f, a)
+        s.push(f, id)
+    }
+}
+
+/// Keeps only successor keep of the block, which then ends in a jump.
+priv fn only(mut f: core.Func, mut s: State, b: u64, end: core.OpId, keep: u64) -> bool {
+    if !s.become(mut f, end, .Jump, 0, []) { return false }
+    let k = f.blocks[b].succs.len()
+    while k > 0 {
+        k -= 1
+        if k == keep { continue }
+        if pred_slot(f, b, k) is .Some(slot) { remove_pred(mut f, mut s, f.blocks[b].succs[k].index(), slot) }
+    }
+    let to = f.blocks[b].succs[keep]
+    f.blocks[b].succs = [to]
+    true
+}
+
+/// Whether the phis of a block get the same from both of these preds.
+priv fn same_phi_values(f: core.Func, t: u64, p: u64, q: u64) -> bool {
+    for id in f.blocks[t].ops {
+        let i = id.index()
+        if f.ops[i].kind != core.Kind.Phi { continue }
+        if !same(f, f.ops[i].args[p], f.ops[i].args[q]) { return false }
+    }
+    true
+}
+
+/// Branches and switches whose way is known.
+pub fn branch_pass(mut f: core.Func, mut s: State) {
+    if has_handlers(f) { return }
+    for b in 0..f.blocks.len() {
+        if f.blocks[b].ops.len() == 0 { continue }
+        let end = f.blocks[b].ops[f.blocks[b].ops.len() - 1]
+        match kind(f, end) {
+            .Branch => {
+                let c = arg(f, end, 0)
+                if const_of(f, c) is .Some(v) {
+                    let _ = only(mut f, mut s, b, end, if v != 0 { 0 } else { 1 })
+                } else if f.blocks[b].succs[0] == f.blocks[b].succs[1] {
+                    let t = f.blocks[b].succs[0].index()
+                    if pred_slot(f, b, 0) is .Some(p) && pred_slot(f, b, 1) is .Some(q) && same_phi_values(f, t, p, q) {
+                        let _ = only(mut f, mut s, b, end, 0)
+                    }
+                } else if unary(f, c, .Not) is .Some(inner) {
+                    if s.set_arg(mut f, end, 0, inner) {
+                        let first = f.blocks[b].succs[0]
+                        let second = f.blocks[b].succs[1]
+                        f.blocks[b].succs = [second, first]
+                    }
+                }
+            }
+            .Switch { index } => {
+                let value = arg(f, end, 0)
+                if const_of(f, value) is .Some(v) {
+                    let cases = index.to_u64()
+                    let n: u64 = 0
+                    while n < f.switches[cases].len() && f.switches[cases][n] != v { n += 1 }
+                    let _ = only(mut f, mut s, b, end, n)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Removes the blocks that nothing reaches and numbers the others anew.
+pub fn unreachable_pass(mut f: core.Func, mut s: State) {
+    let order = Order.of(f)
+    let n = f.blocks.len()
+    let number = Vec.filled(n, 0u64)
+    let count: u64 = 0
+    for b in 0..n {
+        if order.reached[b] {
+            number[b] = count
+            count += 1
+        }
+    }
+    if count == n || !s.spend() { return }
+    // First the edges from the removed blocks into the others, then everything inside them.
+    for b in 0..n {
+        if order.reached[b] { continue }
+        for k in 0..f.blocks[b].succs.len() {
+            let t = f.blocks[b].succs[k].index()
+            if !order.reached[t] { continue }
+            for slot in 0..f.blocks[t].preds.len() {
+                if f.blocks[t].preds[slot].index() == b {
+                    remove_pred(mut f, mut s, t, slot)
+                    break
+                }
+            }
+        }
+    }
+    for b in 0..n {
+        if order.reached[b] { continue }
+        for id in f.blocks[b].ops { s.kill(mut f, id) }
+    }
+    let kept: Vec<core.Block> = []
+    for b in 0..n {
+        if !order.reached[b] { continue }
+        let empty = core.Block { ops: [], preds: [], succs: [], handler: .None, start: .None }
+        let block = std.mem.replace(mut f.blocks[b], empty)
+        for k in 0..block.preds.len() { block.preds[k] = core.BlockId.of(number[block.preds[k].index()]) }
+        for k in 0..block.succs.len() { block.succs[k] = core.BlockId.of(number[block.succs[k].index()]) }
+        if block.handler is .Some(h) { block.handler = .Some(core.BlockId.of(number[h.index()])) }
+        for id in block.ops { f.ops[id.index()].block = core.BlockId.of(kept.len()) }
+        kept.push(move block)
+    }
+    f.blocks = move kept
+    s.note()
+}
+
+priv fn has_phis(f: core.Func, b: u64) -> bool {
+    f.blocks[b].ops.len() > 0 && kind(f, f.blocks[b].ops[0]) == core.Kind.Phi
+}
+
+priv fn is_pred(f: core.Func, p: core.BlockId, t: u64) -> bool {
+    for q in f.blocks[t].preds { if q == p { return true } }
+    false
+}
+
+/// A block that only jumps on: whoever comes to it can go there directly.
+priv fn skip_empty(mut f: core.Func, mut s: State, e: u64) -> bool {
+    if e == 0 || f.blocks[e].ops.len() != 1 || f.blocks[e].preds.len() == 0 { return false }
+    let jump = f.blocks[e].ops[0]
+    if kind(f, jump) != core.Kind.Jump { return false }
+    let target = f.blocks[e].succs[0]
+    let t = target.index()
+    if t == e { return false }
+    if has_phis(f, t) {
+        // Two ways from one block would then have to be told apart by their order.
+        for p in f.blocks[e].preds { if is_pred(f, p, t) { return false } }
+    }
+    let slot: u64 = 0
+    while slot < f.blocks[t].preds.len() && f.blocks[t].preds[slot].index() != e { slot += 1 }
+    if slot == f.blocks[t].preds.len() || !s.spend() { return false }
+    let preds = std.mem.take(mut f.blocks[e].preds)
+    for p in preds {
+        let from = p.index()
+        for k in 0..f.blocks[from].succs.len() {
+            if f.blocks[from].succs[k].index() == e {
+                f.blocks[from].succs[k] = target
+                break
+            }
+        }
+    }
+    let merged: Vec<core.BlockId> = []
+    for k in 0..f.blocks[t].preds.len() {
+        if k == slot { for p in preds { merged.push(p) } } else { merged.push(f.blocks[t].preds[k]) }
+    }
+    f.blocks[t].preds = move merged
+    for k in 0..f.blocks[t].ops.len() {
+        let id = f.blocks[t].ops[k]
+        let i = id.index()
+        if f.ops[i].kind != core.Kind.Phi { continue }
+        let value = f.ops[i].args[slot]
+        let args: Vec<core.OpId> = []
+        for j in 0..f.ops[i].args.len() {
+            if j == slot {
+                for _ in 0..preds.len() { args.push(value) }
+            } else {
+                args.push(f.ops[i].args[j])
+            }
+        }
+        for _ in 1..preds.len() {
+            s.uses[value.index()] += 1
+            s.users[value.index()].push(id)
+        }
+        f.ops[i].args = move args
+    }
+    f.blocks[e].succs = []
+    s.note()
+    true
+}
+
+/// A block whose only way out leads to a block that has no other way in: they are one.
+priv fn merge_next(mut f: core.Func, mut s: State, b: u64) -> bool {
+    if f.blocks[b].succs.len() != 1 || f.blocks[b].ops.len() == 0 { return false }
+    let t = f.blocks[b].succs[0].index()
+    let end = f.blocks[b].ops[f.blocks[b].ops.len() - 1]
+    if t == b || t == 0 || kind(f, end) != core.Kind.Jump || f.blocks[t].preds.len() != 1 || !s.spend() {
+        return false
+    }
+    let ops = std.mem.take(mut f.blocks[t].ops)
+    let _ = f.blocks[b].ops.try_pop()
+    s.kill(mut f, end)
+    for id in ops {
+        let i = id.index()
+        if f.ops[i].kind == core.Kind.Phi {
+            // With one way in, a phi is its one operand.
+            let value = f.ops[i].args[0]
+            let _ = s.replace(mut f, id, value)
+            continue
+        }
+        f.ops[i].block = core.BlockId.of(b)
+        f.blocks[b].ops.push(id)
+    }
+    let succs = std.mem.take(mut f.blocks[t].succs)
+    for to in succs {
+        let u = to.index()
+        for k in 0..f.blocks[u].preds.len() {
+            if f.blocks[u].preds[k].index() == t { f.blocks[u].preds[k] = core.BlockId.of(b) }
+        }
+    }
+    f.blocks[b].succs = move succs
+    f.blocks[t].preds = []
+    s.note()
+    true
+}
+
+/// Skips blocks that do nothing and joins blocks that follow each other. The blocks that are left over cannot be
+/// reached and are removed here too.
+pub fn block_pass(mut f: core.Func, mut s: State) {
+    if has_handlers(f) { return }
+    let changed = false
+    for b in 0..f.blocks.len() {
+        if skip_empty(mut f, mut s, b) { changed = true }
+    }
+    for b in 0..f.blocks.len() {
+        while merge_next(mut f, mut s, b) { changed = true }
+    }
+    if changed { unreachable_pass(mut f, mut s) }
+}
+
+/// What is known where one is: the value of a one-bit operation.
+@derive(Copy)
+struct Fact {
+    value: core.OpId
+    bit: u64
+}
+
+/// Whether the comparison b holds exactly when a does not.
+priv fn opposite_of(f: core.Func, a: core.OpId, b: core.OpId) -> bool {
+    let .Compare { op } = kind(f, a) else { return false }
+    let .Compare { op: other } = kind(f, b) else { return false }
+    let x = arg(f, a, 0)
+    let y = arg(f, a, 1)
+    let p = arg(f, b, 0)
+    let q = arg(f, b, 1)
+    let straight = same(f, x, p) && same(f, y, q)
+    let swapped = same(f, x, q) && same(f, y, p)
+    match op {
+        .Equal => other == .NotEqual && (straight || swapped)
+        .NotEqual => other == .Equal && (straight || swapped)
+        .LessUnsigned => other == .LessEqualUnsigned && swapped
+        .LessEqualUnsigned => other == .LessUnsigned && swapped
+        .LessSigned => other == .LessEqualSigned && swapped
+        .LessEqualSigned => other == .LessSigned && swapped
+        .AddOverflowsUnsigned | .AddOverflowsSigned | .SubtractOverflowsSigned | .MultiplyOverflowsUnsigned
+            | .MultiplyOverflowsSigned => false
+    }
+}
+
+/// How many dominators are asked for what they know.
+const MOST_FACTS: u32 = 32
+
+/// The value of v in a block, if a branch on the way there settles it.
+priv fn settled(f: core.Func, order: Order, facts: Vec<Vec<Fact>>, block: u64, v: core.OpId) -> Option<u64> {
+    let at = block
+    // Facts hang on the block where they start to hold, so those of all dominators apply.
+    for _ in 0..MOST_FACTS {
+        for fact in facts[at] {
+            if fact.value == v || same(f, fact.value, v) { return .Some(fact.bit) }
+            if opposite_of(f, fact.value, v) { return .Some(1 - fact.bit) }
+        }
+        if order.idom[at] == at { break }
+        at = order.idom[at]
+    }
+    .None
+}
+
+/// Uses the constant bit instead of operand k of id. The constant is made in front of at.
+priv fn set_bit(mut f: core.Func, mut s: State, id: core.OpId, k: u64, at: core.OpId, bit: u64) {
+    let c = s.constant(mut f, at, 1, bit)
+    let _ = s.set_arg(mut f, id, k, c)
+}
+
+/// A block that only one side of a branch leads to, and everything it dominates, is only run when the condition
+/// had that side's value. A value is computed once before all of them, so it still has that value there.
+pub fn branch_condition_pass(mut f: core.Func, mut s: State) {
+    if has_handlers(f) { return }
+    let order = Order.of(f)
+    let facts: Vec<Vec<Fact>> = [[] for _ in 0..f.blocks.len()]
+    let any = false
+    for b in 0..f.blocks.len() {
+        if f.blocks[b].ops.len() == 0 || f.blocks[b].succs.len() != 2 { continue }
+        let end = f.blocks[b].ops[f.blocks[b].ops.len() - 1]
+        if kind(f, end) != core.Kind.Branch { continue }
+        let c = arg(f, end, 0)
+        if const_of(f, c) is .Some(_) || f.blocks[b].succs[0] == f.blocks[b].succs[1] { continue }
+        for k in 0..2u64 {
+            let t = f.blocks[b].succs[k].index()
+            if t != 0 && f.blocks[t].preds.len() == 1 {
+                facts[t].push(Fact { value: c, bit: 1 - k })
+                any = true
+            }
+        }
+    }
+    if !any { return }
+    for b in order.blocks {
+        for at in 0..f.blocks[b].ops.len() {
+            let id = f.blocks[b].ops[at]
+            let i = id.index()
+            if f.ops[i].bits == 1 && const_of(f, id) is .None && settled(f, order, facts, b, id) is .Some(bit) {
+                // The same condition computed once more.
+                let _ = s.become(mut f, id, .Const { value: bit }, 1, [])
+                continue
+            }
+            for k in 0..f.ops[i].args.len() {
+                let a = f.ops[i].args[k]
+                if f.ops[a.index()].bits != 1 || const_of(f, a) is .Some(_) { continue }
+                if f.ops[i].kind == core.Kind.Phi {
+                    // A phi takes its operand at the end of the block that it comes from.
+                    if k >= f.blocks[b].preds.len() { continue }
+                    let p = f.blocks[b].preds[k].index()
+                    if f.blocks[p].ops.len() > 0 && settled(f, order, facts, p, a) is .Some(bit) {
+                        let last = f.blocks[p].ops[f.blocks[p].ops.len() - 1]
+                        set_bit(mut f, mut s, id, k, last, bit)
+                    }
+                } else if settled(f, order, facts, b, a) is .Some(bit) {
+                    set_bit(mut f, mut s, id, k, id, bit)
+                }
+            }
+        }
+    }
+}

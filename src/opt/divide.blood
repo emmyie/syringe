@@ -1,0 +1,639 @@
+/// Division and remainder by a constant, written by a compiler as multiplication and shifts.
+///
+/// A chain of operations is read as one exact number: floor(X * M / 2^k), where X is the dividend, M a
+/// multiplier of either sign and k a shift. That is possible only while every step keeps its whole value, which
+/// is checked from the widths. Whether such a number is X / d is then decided exactly, not by comparing M with
+/// the value that compilers would pick.
+///
+/// The check. Let d be the rounded-up 2^k / M and e = M * d - 2^k. For X = q * d + r with 0 <= r < d,
+/// X * M / 2^k = q + (r + X * e / 2^k) / d, so floor(X * M / 2^k) = q exactly when X * e < (d - r) * 2^k. The
+/// left side minus the right one grows with r and with q, so over 0 <= X <= top it is largest at top or at the
+/// largest X <= top with r = d - 1: two points decide it for all X. For negative dividends -y the value to check
+/// is floor(-y * M / 2^k) + 1 = -(y / d), which is y * e <= (d - r) * 2^k with e > 0, decided at the same two
+/// points.
+namespace opt
+
+/// The number floor(X * M / 2^k), where X is the value of x.
+@derive(Copy)
+struct Scaled {
+    x: core.OpId
+    /// For an unsigned dividend how many bits it can have, for a signed one its width.
+    n: u16
+    signed: bool
+    /// Whether M is below 0.
+    negative: bool
+    /// The size of M.
+    m: Big
+    k: u32
+}
+
+/// Larger shifts than this do not occur and would not fit the arithmetic of the check.
+const MOST_SHIFT: u32 = 190
+const MOST_DEPTH: u32 = 10
+
+/// The largest size the value can have.
+fn Scaled.reach(v: Scaled) -> Big {
+    let top: u64 = if v.signed { 1u64 << (v.n.to_u64() - 1) } else { core.low_mask(v.n) }
+    v.m.times(top).shift_right(v.k.to_u64())
+}
+
+/// Whether width bits hold every value: as a signed number if the value can be negative.
+fn Scaled.fits(v: Scaled, width: u16) -> bool {
+    if width == 0 { return false }
+    let w = std.num.min(width.to_u64(), 250)
+    if v.signed || v.negative { return v.reach().add(Big.of(1)).less(Big.power(w - 1)) }
+    v.reach().less(Big.power(w))
+}
+
+/// The dividend that a factor of a product stands for: (value, bits, signed).
+priv fn factor(f: core.Func, s: State, p: core.OpId) -> Option<(core.OpId, u16, bool)> {
+    let o = f.ops[p.index()]
+    if o.kind == core.Kind.ZeroExtend || o.kind == core.Kind.SignExtend {
+        let y = o.args[0]
+        let w = width(f, y)
+        if w > 64 || w < 2 { return .None }
+        if o.kind == core.Kind.SignExtend { return .Some((y, w, true)) }
+        let n = s.known[y.index()].significant(w)
+        return if n < 2 { .None } else { .Some((y, n, false)) }
+    }
+    if o.bits > 64 { return .None }
+    let n = s.known[p.index()].significant(o.bits)
+    if n < 2 || n >= o.bits { return .None }
+    .Some((p, n, false))
+}
+
+/// Whether the value of v is the dividend itself.
+fn is_dividend(f: core.Func, v: core.OpId, of: Scaled) -> bool {
+    if same(f, v, of.x) { return true }
+    let o = f.ops[v.index()]
+    match o.kind {
+        .ZeroExtend => !of.signed && same(f, o.args[0], of.x)
+        .SignExtend => of.signed && same(f, o.args[0], of.x)
+        .Extract { from } => from == 0 && !of.signed && of.n <= o.bits && same(f, o.args[0], of.x)
+        _ => false
+    }
+}
+
+/// M + 2^k, or M - 2^k.
+priv fn offset_multiplier(v: Scaled, subtract: bool) -> Scaled {
+    let one = Big.power(v.k.to_u64())
+    let out = v
+    if v.negative == subtract {
+        out.m = v.m.add(one)
+    } else if v.m.less(one) {
+        out.m = one.sub(v.m)
+        out.negative = subtract
+    } else {
+        out.m = v.m.sub(one)
+    }
+    out
+}
+
+/// The value of a constant amount to shift by, also where it is written wider than 64 bits.
+priv fn amount_of(f: core.Func, v: core.OpId) -> Option<u64> {
+    let value = f.constant_value(v)?
+    for i in 1..8u64 { if value.words[i] != 0 { return .None } }
+    .Some(value.words[0])
+}
+
+/// v as floor(X * M / 2^k), if v is that exactly.
+fn scaled(f: core.Func, s: State, v: core.OpId, depth: u32) -> Option<Scaled> {
+    if depth == 0 { return .None }
+    let o = f.ops[v.index()]
+    let w = o.bits
+    if w == 0 { return .None }
+    let d = depth - 1
+    match o.kind {
+        .Binary { op } => scaled_binary(f, s, v, op, d)
+        .ZeroExtend => {
+            let inner = scaled(f, s, o.args[0], d)?
+            if inner.signed || inner.negative { return .None }
+            .Some(inner)
+        }
+        .SignExtend => {
+            let inner = scaled(f, s, o.args[0], d)?
+            if !inner.signed && !inner.fits(width(f, o.args[0]) - 1) { return .None }
+            .Some(inner)
+        }
+        .Extract { from } => {
+            let u = o.args[0]
+            let from = from.to_u32()
+            let shifted = f.ops[u.index()]
+            let through = match shifted.kind {
+                .Binary { op } => op == .ShiftRight || op == .ShiftRightSigned
+                _ => false
+            }
+            if through && amount_of(f, shifted.args[1]) is .Some(c)
+                && c < 512 && from.to_u64() + c + w.to_u64() <= shifted.bits.to_u64() {
+                let inner = scaled(f, s, shifted.args[0], d)?
+                return keep(inner, from + c.to_u32(), w)
+            }
+            let inner = scaled(f, s, u, d)?
+            keep(inner, from, w)
+        }
+        _ => .None
+    }
+}
+
+/// The value with more bits shifted out, if width bits still hold it.
+priv fn keep(v: Scaled, more: u32, width: u16) -> Option<Scaled> {
+    let out = v
+    out.k = v.k + more
+    if out.k > MOST_SHIFT || !out.fits(width) { return .None }
+    .Some(out)
+}
+
+priv fn scaled_binary(f: core.Func, s: State, v: core.OpId, op: core.Binary, d: u32) -> Option<Scaled> {
+    let a = arg(f, v, 0)
+    let b = arg(f, v, 1)
+    let w = width(f, v)
+    match op {
+        .Multiply => {
+            let (p, c) = if f.constant_value(b) is .Some(_) { (a, b) } else { (b, a) }
+            let value = f.constant_value(c)?
+            let (x, n, signed) = factor(f, s, p)?
+            // Read with a sign where the dividend has one, so that the product is exact in that reading.
+            let negative = signed && value.sign()
+            let size = if negative { core.eval_unary(.Negate, value) } else { value }
+            for i in 4..8u64 { if size.words[i] != 0 { return .None } }
+            let m = Big { words: [size.words[0], size.words[1], size.words[2], size.words[3]] }
+            // A power of two is a shift and not a magic number.
+            if m.less(Big.of(3)) || m.length() > 130 || !Big.power(m.length() - 1).less(m) { return .None }
+            let out = Scaled { x, n, signed, negative, m, k: 0 }
+            if !out.fits(w) { return .None }
+            .Some(out)
+        }
+        .ShiftRight | .ShiftRightSigned => {
+            let c = amount_of(f, b)?
+            let inner = scaled(f, s, a, d)?
+            let nonnegative = !inner.signed && !inner.negative
+            if op == .ShiftRight {
+                if !nonnegative || c >= w.to_u64() { return .None }
+            } else if nonnegative && !inner.fits(w - 1) {
+                return .None
+            }
+            keep(inner, std.num.min(c, w.to_u64() - 1).to_u32(), w)
+        }
+        .Add => {
+            for pair in [(a, b), (b, a)] {
+                let (t, x) = pair
+                if scaled(f, s, t, d) is .Some(inner) && is_dividend(f, x, inner) {
+                    // t + X is floor(X * (M + 2^k) / 2^k).
+                    let out = offset_multiplier(inner, false)
+                    if out.fits(w) { return .Some(out) }
+                }
+                if halved_difference(f, s, x, t, d) is .Some(out) { return .Some(out) }
+            }
+            .None
+        }
+        .Subtract => {
+            let inner = scaled(f, s, a, d)?
+            if !inner.signed || !is_dividend(f, b, inner) { return .None }
+            let out = offset_multiplier(inner, true)
+            if !out.fits(w) { return .None }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+/// half + t, where half is (X - t) >> 1: the way to multiply by 2^k + M, one bit more than a register holds.
+/// With t = floor(X * M / 2^k) and M < 2^k, t is not above X, and floor((X - t) / 2) + t = floor((X + t) / 2),
+/// which is floor(X * (2^k + M) / 2^(k + 1)).
+priv fn halved_difference(f: core.Func, s: State, half: core.OpId, t: core.OpId, depth: u32) -> Option<Scaled> {
+    let (difference, one) = operands(f, half, .ShiftRight)?
+    if !is_const(f, one, 1) { return .None }
+    let (x, t2) = operands(f, difference, .Subtract)?
+    if !same(f, t, t2) { return .None }
+    let inner = scaled(f, s, t, depth)?
+    if inner.signed || inner.negative || !inner.m.less(Big.power(inner.k.to_u64())) || !is_dividend(f, x, inner) {
+        return .None
+    }
+    let out = offset_multiplier(inner, false)
+    out.k = inner.k + 1
+    .Some(out)
+}
+
+/// The divisor d for M and k, with e = M * d - 2^k.
+priv fn divisor(v: Scaled) -> Option<(u64, Big)> {
+    if v.k == 0 || v.k > MOST_SHIFT { return .None }
+    let power = Big.power(v.k.to_u64())
+    let (quotient, rest) = power.divide(v.m)
+    if quotient.words[1] != 0 || quotient.words[2] != 0 || quotient.words[3] != 0 { return .None }
+    let d = quotient.words[0]
+    if !rest.is_zero() {
+        if d == 0xffff_ffff_ffff_ffff { return .None }
+        d += 1
+    }
+    .Some((d, v.m.times(d).sub(power)))
+}
+
+/// Whether x * e is below (d - x mod d) * 2^k, or not above it, for every x from 0 to top.
+priv fn holds_to(top: u64, d: u64, e: Big, k: u32, strict: bool) -> bool {
+    let points: [u64; 2] = [top, if top >= d - 1 { (top - (d - 1)) / d * d + (d - 1) } else { top }]
+    for x in points {
+        let left = e.times(x)
+        let right = Big.power(k.to_u64()).times(d - x % d)
+        let good = if strict { left.less(right) } else { !right.less(left) }
+        if !good { return false }
+    }
+    true
+}
+
+/// d such that the number is X / d for every unsigned dividend.
+priv fn unsigned_divisor(v: Scaled) -> Option<u64> {
+    if v.signed || v.negative { return .None }
+    let (d, e) = divisor(v)?
+    let top = core.low_mask(v.n)
+    if d < 2 || d > top || !holds_to(top, d, e, v.k, true) { return .None }
+    .Some(d)
+}
+
+/// d such that the number, rounded towards zero instead of down, is X / d with M above 0 and -(X / d) with M
+/// below 0, for every signed dividend.
+priv fn signed_divisor(v: Scaled) -> Option<u64> {
+    if !v.signed || v.n < 3 { return .None }
+    let (d, e) = divisor(v)?
+    let half = 1u64 << (v.n.to_u64() - 1)
+    if d < 2 || d >= half || e.is_zero() { return .None }
+    // With M above 0, positive dividends must round down exactly and negative ones up; below 0 the other way.
+    let (strict_top, loose_top) = if v.negative { (half, half - 1) } else { (half - 1, half) }
+    if !holds_to(strict_top, d, e, v.k, true) || !holds_to(loose_top, d, e, v.k, false) { return .None }
+    .Some(d)
+}
+
+/// Whose sign a correction looks at.
+@derive(Copy, Eq)
+enum Sign {
+    Dividend
+    Product
+}
+
+/// u is below 0 exactly if what is returned is.
+priv fn negative_like(f: core.Func, s: State, u: core.OpId, v: Scaled) -> Option<Sign> {
+    if v.signed && is_dividend(f, u, v) { return .Some(.Dividend) }
+    let other = scaled(f, s, u, MOST_DEPTH)?
+    // floor keeps the sign, whatever the size of the multiplier and the shift.
+    if other.signed && other.negative == v.negative && same(f, other.x, v.x) { return .Some(.Product) }
+    .None
+}
+
+/// u, if the bit b is the top bit of u.
+priv fn top_bit_of(f: core.Func, b: core.OpId) -> Option<core.OpId> {
+    let o = f.ops[b.index()]
+    match o.kind {
+        .Compare { op } => if op == .LessSigned && is_const(f, o.args[1], 0) { .Some(o.args[0]) } else { .None }
+        .Extract { from } => if o.bits == 1 && from + 1 == width(f, o.args[0]) { .Some(o.args[0]) } else { .None }
+        _ => .None
+    }
+}
+
+/// v is 1 if something is below 0 and 0 if not, or, with all, all ones and 0. Says what the something is.
+priv fn sign_test(f: core.Func, s: State, v: core.OpId, of: Scaled, all: bool, depth: u32) -> Option<Sign> {
+    if depth == 0 { return .None }
+    let o = f.ops[v.index()]
+    match o.kind {
+        .Binary { op } => {
+            let shift: core.Binary = if all { .ShiftRightSigned } else { .ShiftRight }
+            if op != shift { return .None }
+            let c = const_of(f, o.args[1])?
+            let w = o.bits.to_u64()
+            if c != w - 1 && !(all && c >= w) { return .None }
+            negative_like(f, s, o.args[0], of)
+        }
+        .ZeroExtend | .SignExtend => {
+            let wanted: core.Kind = if all { .SignExtend } else { .ZeroExtend }
+            let inner = o.args[0]
+            if o.kind != wanted { return .None }
+            if width(f, inner) == 1 { return negative_like(f, s, top_bit_of(f, inner)?, of) }
+            sign_test(f, s, inner, of, all, depth - 1)
+        }
+        // Cutting off bits leaves 0, 1 and all ones what they are.
+        .Extract { from } => if from == 0 { sign_test(f, s, o.args[0], of, all, depth - 1) } else { .None }
+        _ => .None
+    }
+}
+
+/// id becomes x divided by d, at whatever width id is.
+priv fn to_division(mut f: core.Func, mut s: State, id: core.OpId, op: core.Binary, x: core.OpId, d: u64) -> bool {
+    let w = width(f, id)
+    let wx = width(f, x)
+    let c = s.constant(mut f, id, wx, d)
+    if w == wx { return to_binary(mut f, mut s, id, op, x, c) }
+    let quotient = s.make_binary(mut f, id, op, x, c)
+    let signed = op == .DivideSigned || op == .RemainderSigned
+    let kind: core.Kind = if w < wx { .Extract { from: 0 } } else if signed { .SignExtend } else { .ZeroExtend }
+    s.become(mut f, id, kind, w, [quotient])
+}
+
+/// q + (1 if below 0) rounds towards zero: it is X / d with M above 0 and X / -d with M below 0.
+priv fn rounded_up(mut f: core.Func, mut s: State, id: core.OpId, q: core.OpId, correction: core.OpId, all: bool) -> bool {
+    let Some(v) = scaled(f, s, q, MOST_DEPTH) else { return false }
+    if !v.signed { return false }
+    let Some(sign) = sign_test(f, s, correction, v, all, 4) else { return false }
+    // With M below 0 the dividend has the opposite sign of the product.
+    if sign == .Dividend && v.negative { return false }
+    let Some(d) = signed_divisor(v) else { return false }
+    let by = if v.negative { negate_at(d, v.n) } else { d }
+    to_division(mut f, mut s, id, .DivideSigned, v.x, by)
+}
+
+/// (-1 if below 0) - q is -(q + (1 if below 0)), the opposite quotient.
+priv fn rounded_up_negated(mut f: core.Func, mut s: State, id: core.OpId, all_ones: core.OpId, q: core.OpId) -> bool {
+    let Some(v) = scaled(f, s, q, MOST_DEPTH) else { return false }
+    if !v.signed { return false }
+    let Some(sign) = sign_test(f, s, all_ones, v, true, 4) else { return false }
+    if sign == .Dividend && v.negative { return false }
+    let Some(d) = signed_divisor(v) else { return false }
+    let by = if v.negative { d } else { negate_at(d, v.n) }
+    to_division(mut f, mut s, id, .DivideSigned, v.x, by)
+}
+
+priv fn magic(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    if binary(f, id) is .Some((op, a, b)) {
+        if op == .Add {
+            if rounded_up(mut f, mut s, id, a, b, false) || rounded_up(mut f, mut s, id, b, a, false) { return true }
+        }
+        if op == .Subtract {
+            if rounded_up(mut f, mut s, id, a, b, true) || rounded_up_negated(mut f, mut s, id, a, b) { return true }
+        }
+    }
+    let Some(v) = scaled(f, s, id, MOST_DEPTH) else { return false }
+    let Some(d) = unsigned_divisor(v) else { return false }
+    to_division(mut f, mut s, id, .DivideUnsigned, v.x, d)
+}
+
+/// x / a / b is x / (a * b) without a sign, and a shift right is a division.
+priv fn merge_divisions(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let Some((op, a, b)) = binary(f, id) else { return false }
+    let w = width(f, id)
+    if w > 64 { return false }
+    let Some(c) = const_of(f, b) else { return false }
+    let x = a
+    let first: u64 = 0
+    let second: u64 = 0
+    if op == .ShiftRight && c < w.to_u64() && with_const(f, a, .DivideUnsigned) is .Some((y, d)) && d != 0 {
+        x = y
+        first = d
+        second = 1u64 << c
+    } else if op == .DivideUnsigned && c != 0 && with_const(f, a, .ShiftRight) is .Some((y, by)) && by < w.to_u64() {
+        x = y
+        first = 1u64 << by
+        second = c
+    } else if op == .DivideUnsigned && c != 0 && with_const(f, a, .DivideUnsigned) is .Some((y, d)) && d != 0 {
+        x = y
+        first = d
+        second = c
+    } else {
+        return false
+    }
+    let product = first.mul_wide(second)
+    if product.hi != 0 || product.lo > core.low_mask(w) { return to_constant(mut f, mut s, id, 0) }
+    to_binary_const(mut f, mut s, id, .DivideUnsigned, x, product.lo)
+}
+
+/// -(x / d) is x / -d, for d other than 0, 1, -1 and the smallest number.
+priv fn negated_division(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let Some(q) = unary(f, id, .Negate) else { return false }
+    let Some((x, d)) = with_const(f, q, .DivideSigned) else { return false }
+    let w = width(f, id)
+    if d == 0 || d == 1 || d == core.low_mask(w) || d == sign_bit(w) { return false }
+    to_binary_const(mut f, mut s, id, .DivideSigned, x, negate_at(d, w))
+}
+
+/// m is all ones if x is below 0 and 0 if not, at the width of x.
+fn is_sign_mask(f: core.Func, m: core.OpId, x: core.OpId) -> bool {
+    let o = f.ops[m.index()]
+    if o.bits != width(f, x) { return false }
+    match o.kind {
+        .Binary { op } => op == .ShiftRightSigned && same(f, o.args[0], x)
+            && const_of(f, o.args[1]) is .Some(by) && by >= o.bits.to_u64() - 1
+        .SignExtend => width(f, o.args[0]) == 1 && top_bit_of(f, o.args[0]) is .Some(u) && same(f, u, x)
+        _ => false
+    }
+}
+
+/// b is 2^s - 1 if x is below 0 and 0 if not: what is added to make a shift round towards zero.
+priv fn is_bias(f: core.Func, b: core.OpId, x: core.OpId, s: u64) -> bool {
+    let o = f.ops[b.index()]
+    let w = width(f, x).to_u64()
+    if o.bits.to_u64() != w || w > 64 || s < 1 || s >= w { return false }
+    let low = (1u64 << s) - 1
+    match o.kind {
+        .Binary { op } => match op {
+            .ShiftRight => {
+                if !is_const(f, o.args[1], w - s) { return false }
+                let m = o.args[0]
+                // The top s bits of x >> c are all its sign from c = s - 1 on.
+                (s == 1 && same(f, m, x)) || is_sign_mask(f, m, x)
+                    || (with_const(f, m, .ShiftRightSigned) is .Some((y, c)) && c + 1 >= s && same(f, y, x))
+            }
+            .And => is_const(f, o.args[1], low) && is_sign_mask(f, o.args[0], x)
+            .Add | .Subtract | .Multiply | .DivideUnsigned | .DivideSigned | .RemainderUnsigned
+                | .RemainderSigned | .Or | .Xor | .ShiftLeft | .ShiftRightSigned | .RotateLeft
+                | .RotateRight => false
+        }
+        .Select => is_const(f, o.args[1], low) && is_const(f, o.args[2], 0)
+            && top_bit_of(f, o.args[0]) is .Some(u) && same(f, u, x)
+        _ => false
+    }
+}
+
+/// The dividend x of x + bias.
+priv fn biased(f: core.Func, v: core.OpId, s: u64) -> Option<core.OpId> {
+    if kind(f, v) == core.Kind.Select { return selected_bias(f, v, s) }
+    let (a, b) = operands(f, v, .Add)?
+    if is_bias(f, b, a, s) { return .Some(a) }
+    if is_bias(f, a, b, s) { return .Some(b) }
+    .None
+}
+
+/// The same written with a choice: x < 0 ? x + 2^s - 1 : x, in either direction.
+@overflow(wrap)
+priv fn selected_bias(f: core.Func, v: core.OpId, s: u64) -> Option<core.OpId> {
+    let c = arg(f, v, 0)
+    let .Compare { op } = kind(f, c) else { return .None }
+    let left = arg(f, c, 0)
+    let right = arg(f, c, 1)
+    let x_first = const_of(f, right) is .Some(_)
+    let x = if x_first { left } else { right }
+    let bound = const_of(f, if x_first { right } else { left })?
+    let w = width(f, x)
+    if w != width(f, v) || w > 64 || w < 3 || s >= w.to_u64() { return .None }
+    let m = core.low_mask(w)
+    // Only tests against -1, 0 and 1 change their answer close to where the sign does.
+    if bound != 0 && bound != 1 && bound != m { return .None }
+    let low = sign_bit(w)
+    let adds: [u64; 2] = [0, 0]
+    for k in 0..2u64 {
+        let arm = arg(f, v, k + 1)
+        if same(f, arm, x) { continue }
+        let (base, add) = with_const(f, arm, .Add)?
+        if !same(f, base, x) { return .None }
+        adds[k] = add
+    }
+    for r in [low, low + 1, m - 1, m, 0, 1, 2, low - 1] {
+        let holds = if x_first { core.small_compare(op, r, bound, w) } else { core.small_compare(op, bound, r, w) }
+        let got = (r + adds[if holds { 0 } else { 1 }]) & m
+        let want = (r + (if r & low != 0 { (1u64 << s) - 1 } else { 0 })) & m
+        if got != want { return .None }
+    }
+    .Some(x)
+}
+
+/// (x + bias) >> s is x / 2^s rounded towards zero: for x below 0, adding 2^s - 1 before rounding down rounds up.
+priv fn power_of_two(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let Some((v, by)) = with_const(f, id, .ShiftRightSigned) else { return false }
+    let w = width(f, id).to_u64()
+    if w > 64 || by < 1 || by + 1 >= w { return false }
+    let Some(x) = biased(f, v, by) else { return false }
+    to_binary_const(mut f, mut s, id, .DivideSigned, x, 1u64 << by)
+}
+
+/// If q is x divided by something, the matching remainder and the divisor.
+priv fn quotient_of(f: core.Func, q: core.OpId, x: core.OpId) -> Option<(core.Binary, core.OpId)> {
+    let (op, a, d) = binary(f, q)?
+    if !same(f, a, x) { return .None }
+    if op == .DivideUnsigned { return .Some((.RemainderUnsigned, d)) }
+    if op == .DivideSigned { return .Some((.RemainderSigned, d)) }
+    .None
+}
+
+/// x - (x / d) * d is x % d, with or without a sign, for every d for which the division goes through.
+priv fn product_of_quotient(f: core.Func, x: core.OpId, product: core.OpId) -> Option<(core.Binary, core.OpId)> {
+    let (op, a, b) = binary(f, product)?
+    let w = width(f, product)
+    if op == .Multiply {
+        for pair in [(a, b), (b, a)] {
+            let (q, d) = pair
+            if quotient_of(f, q, x) is .Some((rem, by)) && same(f, by, d) { return .Some((rem, by)) }
+        }
+    }
+    if op == .ShiftLeft && const_of(f, b) is .Some(c) && c < w.to_u64() && c < 64
+        && quotient_of(f, a, x) is .Some((rem, by)) && is_const(f, by, 1u64 << c) {
+        return .Some((rem, by))
+    }
+    .None
+}
+
+priv fn remainder(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let Some((op, a, b)) = binary(f, id) else { return false }
+    let w = width(f, id)
+    if w > 64 || w < 3 { return false }
+    let m = core.low_mask(w)
+    if op == .Add {
+        // x + (x / d) * -d
+        for pair in [(a, b), (b, a)] {
+            let (x, p) = pair
+            // With d all ones -d is 1, and the multiplication is gone.
+            if quotient_of(f, p, x) is .Some((rem, d)) && const_of(f, d) is .Some(k) && k == m {
+                return to_binary(mut f, mut s, id, rem, x, d)
+            }
+            if with_const(f, p, .Multiply) is .Some((q, minus)) && quotient_of(f, q, x) is .Some((rem, d))
+                && const_of(f, d) is .Some(k) && k == negate_at(minus, w) {
+                return to_binary(mut f, mut s, id, rem, x, d)
+            }
+        }
+        return false
+    }
+    if op != .Subtract { return false }
+    if product_of_quotient(f, a, b) is .Some((rem, d)) { return to_binary(mut f, mut s, id, rem, a, d) }
+    // x - ((x + bias) & -2^s)
+    if with_const(f, b, .And) is .Some((v, mask)) {
+        let size = negate_at(mask, w)
+        if size > 1 && size & (size - 1) == 0 && size < sign_bit(w)
+            && biased(f, v, size.trailing_zeros()) is .Some(x) && same(f, x, a) {
+            return to_binary_const(mut f, mut s, id, .RemainderSigned, a, size)
+        }
+    }
+    // ((x + bias) & (2^s - 1)) - bias
+    if with_const(f, a, .And) is .Some((v, low)) && low > 0 && low < sign_bit(w) - 1 && low & (low + 1) == 0
+        && operands(f, v, .Add) is .Some((p, q)) {
+        let size = low + 1
+        for pair in [(p, q), (q, p)] {
+            let (x, bias) = pair
+            if same(f, bias, b) && is_bias(f, bias, x, size.trailing_zeros()) {
+                return to_binary_const(mut f, mut s, id, .RemainderSigned, x, size)
+            }
+        }
+    }
+    false
+}
+
+pub fn divide_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let w = width(f, id)
+    if w == 0 || w > 64 { return false }
+    if kind(f, id) is .Const { .. } { return false }
+    remainder(mut f, mut s, id) || power_of_two(mut f, mut s, id) || merge_divisions(mut f, mut s, id)
+        || negated_division(mut f, mut s, id) || magic(mut f, mut s, id)
+}
+
+/// The value of bits bits that a double-width value is an extension of, if it is one.
+priv fn narrowed(mut f: core.Func, mut s: State, id: core.OpId, a: core.OpId, bits: u16, signed: bool) -> Option<core.OpId> {
+    let o = seen(f, a)
+    if o.kind == core.Kind.ZeroExtend || o.kind == core.Kind.SignExtend {
+        let y = o.args[0]
+        let w = width(f, y)
+        // A sign extension is not a small unsigned number, and a zero extension from the full width is not a
+        // signed one.
+        if o.kind == core.Kind.SignExtend && !signed { return .None }
+        if w > bits || (o.kind == core.Kind.ZeroExtend && signed && w == bits) { return .None }
+        if w == bits { return .Some(y) }
+        return .Some(s.make(mut f, id, o.kind, bits, [y]))
+    }
+    if o.kind == core.Kind.Concat && width(f, o.args[1]) == bits {
+        let high = o.args[0]
+        let low = o.args[1]
+        if signed { return if is_sign_of(f, high, low) { .Some(low) } else { .None } }
+        if f.constant_value(high) is .Some(v) && v.is_zero() { return .Some(low) }
+        return .None
+    }
+    if !signed && o.bits <= 64 && s.known[a.index()].largest(o.bits) <= core.low_mask(bits) {
+        return .Some(s.low(mut f, id, a, bits))
+    }
+    .None
+}
+
+/// A double-width division of a value that was only widened is a plain division, with the same faults.
+pub fn wide_divide_rule(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let o = seen(f, id)
+    if o.kind is .DivideWide { op } {
+        let (plain, signed): (core.Binary, bool) = match op {
+            .QuotientUnsigned => (.DivideUnsigned, false)
+            .QuotientSigned => (.DivideSigned, true)
+            .RemainderUnsigned => (.RemainderUnsigned, false)
+            .RemainderSigned => (.RemainderSigned, true)
+        }
+        let bits = o.bits
+        let b = o.args[1]
+        let Some(x) = narrowed(mut f, mut s, id, o.args[0], bits, signed) else { return false }
+        return to_binary(mut f, mut s, id, plain, x, b)
+    }
+    widened_divide(mut f, mut s, id)
+}
+
+/// An ordinary division at twice the width or more of two extended values.
+priv fn widened_divide(mut f: core.Func, mut s: State, id: core.OpId) -> bool {
+    let Some((op, a, b)) = binary(f, id) else { return false }
+    let signed = op == .DivideSigned || op == .RemainderSigned
+    if !signed && op != .DivideUnsigned && op != .RemainderUnsigned { return false }
+    let extension: core.Kind = if signed { .SignExtend } else { .ZeroExtend }
+    if kind(f, a) != extension { return false }
+    let x = arg(f, a, 0)
+    let bits = width(f, x)
+    let w = width(f, id)
+    if bits.to_u32() * 2 > w.to_u32() || bits < 2 { return false }
+    let y = if kind(f, b) == extension && width(f, arg(f, b, 0)) == bits {
+        let inner = arg(f, b, 0)
+        // At twice the width the smallest number by -1 goes through, at the narrow one it faults: the divisor
+        // must have a 0 bit, so that it is not -1.
+        if signed && (bits > 64 || s.known[inner.index()].zero & core.low_mask(bits) == 0) { return false }
+        inner
+    } else {
+        let Some(c) = const_of(f, b) else { return false }
+        if bits > 64 || c > (core.low_mask(bits) >> 1) { return false }
+        s.constant(mut f, id, bits, c)
+    }
+    let narrow = s.make_binary(mut f, id, op, x, y)
+    s.become(mut f, id, extension, w, [narrow])
+}
