@@ -1,0 +1,168 @@
+namespace s7arm
+
+@repr(C) @derive(Copy)
+pub struct Operand {
+    kind: u8, reg_class: u8, reg_num: u8, reg2_class: u8, reg2_num: u8
+    elem: u8, lanes: u8, elem2: u8, lanes2: u8, pred: u8
+    mod_present: u8, mod_kind: u8, sub: u8, aux: u8, flags: u8, aux2: u8
+    mod_amount: i32, index: i32
+    imm: i64, imm2: i64
+    list: [u8; 4], list_class: u8, pad: [u8; 3]
+    name: [u8; 24]
+}
+
+@repr(C) @derive(Copy)
+pub struct Inst {
+    word: u32
+    status: u8, n_ops: u8, unpredictable: u8, flags_written: u8
+    flags_read: u8, float_compare: u8, branch_kind: u8, branch_conditional: u8
+    has_target: u8, pad: u8
+    encoding: u16, mnemonic_id: u16, pad2: u16, pad3: u32
+    target: u64
+    mnemonic: [u8; 24]
+    ops: [Operand; 6]
+}
+
+// Compile-time layout check: a wrong size makes the subtraction underflow, which fails the build.
+pub const OPERAND_IS_72: u64 = std.mem.size_of<Operand>() - 72u64 + (72u64 - std.mem.size_of<Operand>())
+pub const INST_IS_488: u64 = std.mem.size_of<Inst>() - 488u64 + (488u64 - std.mem.size_of<Inst>())
+
+extern service Shim {
+    fn decode(word: u32, address: u64, mut out: Inst) -> u8 = "s7_decode"
+    fn text(word: u32, address: u64, mut text: [u8]) -> u64 = "s7_text"
+    fn decode_loop(bytes: [u8]) -> u64 = "s7_decode_loop"
+    fn sentinel(mut out: Inst) = "s7_sentinel"
+    fn sizeof_inst() -> u64 = "s7_sizeof_inst"
+}
+
+priv fn zero_operand() -> Operand {
+    Operand {
+        kind: 0, reg_class: 0, reg_num: 0, reg2_class: 0, reg2_num: 0, elem: 0, lanes: 0, elem2: 0, lanes2: 0,
+        pred: 0, mod_present: 0, mod_kind: 0, sub: 0, aux: 0, flags: 0, aux2: 0, mod_amount: 0, index: 0,
+        imm: 0, imm2: 0, list: [0; 4], list_class: 0, pad: [0; 3], name: [0; 24],
+    }
+}
+
+priv fn zero_inst() -> Inst {
+    Inst {
+        word: 0, status: 0, n_ops: 0, unpredictable: 0, flags_written: 0, flags_read: 0, float_compare: 0,
+        branch_kind: 0, branch_conditional: 0, has_target: 0, pad: 0, encoding: 0, mnemonic_id: 0, pad2: 0,
+        pad3: 0, target: 0, mnemonic: [0; 24], ops: [zero_operand(); 6],
+    }
+}
+
+/// Write one operand as a line of decimal numbers, in the struct's order, then the name.
+priv fn show_operand(o: Operand, mut out: std.bytes.Bytes) {
+    let n = std.bytes.find_byte(o.name, 0, o.name.len(), 0)
+    let name = std.text.from_utf8_lossy(o.name[0..n])
+    out.push_str("|${o.kind},${o.reg_class},${o.reg_num},${o.reg2_class},${o.reg2_num},${o.elem},${o.lanes},${o.elem2},${o.lanes2},${o.pred},")
+    out.push_str("${o.mod_present},${o.mod_kind},${o.sub},${o.aux},${o.flags},${o.aux2},${o.mod_amount},${o.index},${o.imm},${o.imm2},")
+    out.push_str("${o.list[0]},${o.list[1]},${o.list[2]},${o.list[3]},${o.list_class},$name")
+}
+
+priv fn show_inst(r: Inst, mut out: std.bytes.Bytes) {
+    let n = std.bytes.find_byte(r.mnemonic, 0, r.mnemonic.len(), 0)
+    let m = std.text.from_utf8_lossy(r.mnemonic[0..n])
+    out.push_str("${r.word},${r.status},${r.unpredictable},${r.flags_written},${r.flags_read},${r.float_compare},")
+    out.push_str("${r.branch_kind},${r.branch_conditional},${r.has_target},${r.encoding},${r.mnemonic_id},${r.target},$m")
+    let count: u64 = r.n_ops.to_u64()
+    for i in 0..count { show_operand(r.ops[i], mut out) }
+}
+
+priv fn layout() -> bool needs { Shim } {
+    // The two constants are zero. Using them is what makes Blood evaluate them: an unused one is never checked.
+    if Shim.sizeof_inst() != std.mem.size_of<Inst>() + OPERAND_IS_72 + INST_IS_488 { return false }
+    let r = zero_inst()
+    Shim.sentinel(mut r)
+    let ok = r.word == 0x01020304 && r.status == 5 && r.n_ops == 6 && r.unpredictable == 7 && r.flags_written == 8 && r.flags_read == 9 && r.float_compare == 10 && r.branch_kind == 11 && r.branch_conditional == 12 && r.has_target == 13 && r.encoding == 1400 && r.mnemonic_id == 1500 && r.target == 0x1122334455667788u64 && r.mnemonic[0] == 16 && r.mnemonic[23] == 17
+    for i in 0..6u64 {
+        let o = r.ops[i]
+        let b: u8 = (20u64 + 32u64 * i).to_u8()
+        let n: i32 = i.to_i32()
+        let w: i64 = i.to_i64()
+        ok = ok && o.kind == b && o.reg_class == b + 1 && o.reg_num == b + 2 && o.reg2_class == b + 3 && o.reg2_num == b + 4
+        ok = ok && o.elem == b + 5 && o.lanes == b + 6 && o.elem2 == b + 7 && o.lanes2 == b + 8 && o.pred == b + 9
+        ok = ok && o.mod_present == b + 10 && o.mod_kind == b + 11 && o.sub == b + 12 && o.aux == b + 13 && o.flags == b + 14
+        ok = ok && o.aux2 == b + 15 && o.mod_amount == -100 - n && o.index == -200 - n && o.imm == -300 - w && o.imm2 == 400 + w
+        ok = ok && o.list[0] == b + 16 && o.list[1] == b + 17 && o.list[2] == b + 18 && o.list[3] == b + 19
+        ok = ok && o.list_class == b + 20 && o.name[0] == b + 21 && o.name[23] == b + 22
+    }
+    ok
+}
+
+priv fn word_at(data: [u8], i: u64) -> u32 {
+    let a: u32 = data[i * 4].to_u32()
+    let b: u32 = data[i * 4 + 1].to_u32()
+    let c: u32 = data[i * 4 + 2].to_u32()
+    let d: u32 = data[i * 4 + 3].to_u32()
+    a | (b << 8) | (c << 16) | (d << 24)
+}
+
+/// For every word: the record, a tab, exarmo's own text.
+priv fn dump(data: [u8]) needs { Shim, std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let r = zero_inst()
+    let text: [u8; 256] = [0; 256]
+    let words = data.len() / 4
+    for i in 0..words {
+        let w = word_at(data, i)
+        let _ = Shim.decode(w, 0, mut r)
+        show_inst(r, mut out)
+        let n = Shim.text(w, 0, mut text)
+        out.push_byte(9)
+        for k in 0..n { out.push_byte(if text[k] == 9 { 32 } else { text[k] }) }
+        out.push_byte(10)
+        if out.len() > 1_000_000 {
+            std.sys.Stdio.write_out(out.view_of())?
+            out = std.bytes.Bytes.new()
+        }
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+/// Instructions per second on one thread: bare exarmo, then record filling, then text.
+priv fn bench(data: [u8], rounds: u64) needs { Shim, std.sys.Stdio } fails { std.sys.IoError } {
+    let words = data.len() / 4
+    let total = words * rounds
+    let sink: u64 = 0
+    let t0 = std.perf.now_ns()
+    for _ in 0..rounds { sink = sink.wrapping_add(Shim.decode_loop(data)) }
+    let t1 = std.perf.now_ns()
+    let r = zero_inst()
+    for _ in 0..rounds {
+        for i in 0..words {
+            let _ = Shim.decode(word_at(data, i), 0, mut r)
+            sink = sink.wrapping_add(r.n_ops.to_u64())
+        }
+    }
+    let t2 = std.perf.now_ns()
+    let text: [u8; 256] = [0; 256]
+    for _ in 0..rounds {
+        for i in 0..words { sink = sink.wrapping_add(Shim.text(word_at(data, i), 0, mut text)) }
+    }
+    let t3 = std.perf.now_ns()
+    let out = std.bytes.Bytes.new()
+    out.push_str("bench words=$words rounds=$rounds bare_per_s=${total * 1_000_000_000 / (t1 - t0)} record_per_s=${total * 1_000_000_000 / (t2 - t1)} decode_text_per_s=${total * 1_000_000_000 / (t3 - t2)} sink=$sink\n")
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let mode = std.sys.Env.arg(0) ?? ""
+    let path = std.sys.Env.arg(1) ?? ""
+    let code: u8 = 0
+    provide { Shim } {
+        if mode == "layout" {
+            let ok = layout()
+            std.sys.Stdio.eprintln(if ok { "layout ok" } else { "layout WRONG" })
+            code = if ok { 0 } else { 1 }
+        } else {
+            try {
+                let data = std.sys.Fs.read(path)?
+                if mode == "dump" { dump(data.view_of())? } else if mode == "bench" { bench(data.view_of(), 20)? } else { code = 2 }
+            } catch {
+                e => { std.sys.Stdio.eprintln("s7arm: io error: $e"); code = 2 }
+            }
+        }
+    }
+    code
+}

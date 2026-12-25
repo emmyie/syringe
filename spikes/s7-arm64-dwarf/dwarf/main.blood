@@ -1,0 +1,80 @@
+namespace s7dw
+
+@repr(C) @derive(Copy)
+pub struct Rec {
+    kind: u32, tag: u32, depth: u32, flags: u32
+    a: u64, b: u64, c: u64
+    name: u32, file: u32
+}
+
+// Zero; using it is what makes Blood evaluate it, and a wrong size underflows at compile time.
+pub const REC_IS_48: u64 = std.mem.size_of<Rec>() - 48u64 + (48u64 - std.mem.size_of<Rec>())
+
+extern service Shim {
+    fn open(path: [u8], dwp: [u8]) -> u64 = "s7dw_open"
+    fn count(f: u64) -> u64 = "s7dw_count"
+    fn record(f: u64, index: u64, mut out: Rec) -> u8 = "s7dw_record"
+    fn string(f: u64, offset: u32, mut out: [u8]) -> u64 = "s7dw_string"
+    fn close(f: u64) = "s7dw_close"
+    fn sentinel(mut out: Rec) = "s7dw_sentinel"
+}
+
+priv fn zero_rec() -> Rec { Rec { kind: 0, tag: 0, depth: 0, flags: 0, a: 0, b: 0, c: 0, name: 0, file: 0 } }
+
+priv fn layout() -> bool needs { Shim } {
+    let r = zero_rec()
+    Shim.sentinel(mut r)
+    std.mem.size_of<Rec>() == 48u64 + REC_IS_48 && r.kind == 11 && r.tag == 12 && r.depth == 13 && r.flags == 14 && r.a == 0x1516 && r.b == 0x1718 && r.c == 0x191a && r.name == 21 && r.file == 22
+}
+
+priv fn push_string(f: u64, offset: u32, mut buf: [u8], mut out: std.bytes.Bytes) needs { Shim } {
+    let n = Shim.string(f, offset, mut buf)
+    for i in 0..n {
+        let c = buf[i]
+        out.push_byte(if c == 9 || c == 10 { 32 } else { c })
+    }
+}
+
+priv fn dump(path: str, dwp: str) needs { Shim, std.sys.Stdio } fails { std.sys.IoError } {
+    let p = std.bytes.of_str(path)
+    let d = std.bytes.of_str(dwp)
+    let f = Shim.open(p.view_of(), d.view_of())
+    let out = std.bytes.Bytes.new()
+    let r = zero_rec()
+    let buf: [u8; 4096] = [0; 4096]
+    let n = Shim.count(f)
+    for i in 0..n {
+        if Shim.record(f, i, mut r) == 0 { break }
+        out.push_str("${r.kind} ${r.tag} ${r.depth} ${r.flags} ${r.a} ${r.b} ${r.c}")
+        out.push_byte(9)
+        push_string(f, r.name, mut buf, mut out)
+        out.push_byte(9)
+        push_string(f, r.file, mut buf, mut out)
+        out.push_byte(10)
+        if out.len() > 1_000_000 {
+            std.sys.Stdio.write_out(out.view_of())?
+            out = std.bytes.Bytes.new()
+        }
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+    Shim.close(f)
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let mode = std.sys.Env.arg(0) ?? ""
+    let path = std.sys.Env.arg(1) ?? ""
+    let dwp = std.sys.Env.arg(2) ?? ""
+    let code: u8 = 0
+    provide { Shim } {
+        if mode == "layout" {
+            let ok = layout()
+            std.sys.Stdio.eprintln(if ok { "layout ok" } else { "layout WRONG" })
+            code = if ok { 0 } else { 1 }
+        } else {
+            try { dump(path, dwp)? } catch {
+                e => { std.sys.Stdio.eprintln("s7dw: io error: $e"); code = 2 }
+            }
+        }
+    }
+    code
+}
