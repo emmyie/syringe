@@ -1,0 +1,240 @@
+namespace ssa
+
+// Runs a function before and after its conversion side by side. core.compare looks at what a caller sees. The runs here
+// look at the stack too: a callee writes through every pointer that it can find, whether or not the converted function
+// thinks that there is a variable, and at each call the slots that are left must hold what the frame held.
+
+/// Memory that both the function and its callees may use.
+const SHARED: u64 = 0x60_0000
+const SHARED_SIZE: u64 = 256
+
+fn test_image() -> core.Image {
+    core.Image {
+        arch: core.x86_64(), abi: core.sysv_x86_64(), moved_by: 0, movable: false, entry: .None,
+        segments: [], sections: [], symbols: [], imports: [], relocations: [], listed_starts: [], notes: [],
+    }
+}
+
+fn read_func(text: view str) -> core.Func {
+    try { core.parse(text, core.x86_64())? } catch {
+        e => {
+            let message = "line ${e.line}: ${e.message}"
+            assert message == ""
+            core.Func.new(core.Addr.at(0))
+        }
+    }
+}
+
+fn first_problem(f: core.Func) -> str {
+    let list = core.verify(f, core.x86_64())
+    if list.is_empty() { "" } else { list[0].clone() }
+}
+
+/// The converted function, or why there is none.
+fn converted(im: core.Image, f: core.Func, known: core.Known) -> Result<core.Func, str> {
+    let g = f.clone()
+    let refused = try {
+        convert(im, mut g, known, .None)?
+        ""
+    } catch { e => "refused: ${e.reason}" }
+    if refused != "" { return .Err(refused) }
+    let bad = first_problem(g)
+    if bad != "" { return .Err("the result does not pass verify: $bad\n${core.show(g, core.x86_64())}") }
+    .Ok(g)
+}
+
+/// objects are the variables and arrays in the frame, as (start, size), if the test knows them.
+struct Pair { a: core.Machine, b: core.Machine, seed: u64, calls: u64, objects: Vec<(i64, i64)> }
+
+/// What an argument is in the machine that runs lifted code.
+fn argument_in(m: core.Machine, im: core.Image, c: core.Carrier) -> Option<core.Bits> {
+    match c.place {
+        .Register { loc } => .Some(m.register(loc).resize(c.bits))
+        .Stack { offset } => {
+            let sp = m.register(im.arch.stack).low() - im.arch.call_pushes.to_u64()
+            m.read(core.Addr.at(sp + offset.to_u64()), (c.bits / 8).to_u64())
+        }
+    }
+}
+
+/// The frame's memory that the converted function still has must hold the same, from address least on. What is pushed only
+/// to make room can lie in a slot and means nothing, so if the test knows the objects, only they count.
+fn same_slots(p: Pair, g: core.Func, least: u64) -> str {
+    for s in g.slots {
+        for k in 0..s.size {
+            let at = core.Addr.at(p.a.entry_stack().wrapping_add(s.offset.to_u64()) + k)
+            let place = s.offset + k.to_i64()
+            if p.objects.len() > 0 && !p.objects.any({ x => place >= x.0 && place < x.0 + x.1 }) { continue }
+            if at.offset >= least && p.a.read(at, 1) != p.b.read(at, 1) { return "stack memory at $place differs" }
+        }
+    }
+    ""
+}
+
+/// Do in both machines what some callee could do: spoil registers, return something, and write through every
+/// pointer it can find, all over the object that it leads to. Says so if that held something else in one of them.
+fn act_as_callee(mut p: Pair, g: core.Func, index: u64, args: [core.Bits]) -> str {
+    p.calls += 1
+    let key = core.noise(p.seed, p.calls, 77)
+    p.a.clobber(g.calls[index].preserved)
+    p.b.clobber(g.calls[index].preserved)
+    if g.calls[index].signature is .Some(s) {
+        if s.result is .Some(c) {
+            if c.place is .Register { loc } {
+                let part = core.Loc { offset: loc.offset, bits: c.bits }
+                p.a.set_register(part, core.Bits.from_u64(key, c.bits))
+                p.b.set_register(part, core.Bits.from_u64(key, c.bits))
+            }
+        }
+    }
+    let found: Vec<u64> = []
+    for a in args { if a.width == 64 { found.push(a.low()) } }
+    for k in 0..SHARED_SIZE / 8 { if p.a.read(core.Addr.at(SHARED + 8 * k), 8) is .Some(v) { found.push(v.low()) } }
+    let top = p.a.entry_stack()
+    for n in 0..found.len() {
+        let at = found[n]
+        let ours = at < top && top - at < 0x10000
+        let shared = at >= SHARED && at < SHARED + SHARED_SIZE - 8
+        if !ours && !shared { continue }
+        let from = at
+        let size: u64 = 8
+        for x in p.objects {
+            let start = top.wrapping_add(x.0.to_u64())
+            if ours && at >= start && at < start + x.1.to_u64() {
+                from = start
+                size = x.1.to_u64()
+            }
+        }
+        // Random code writes over halves of addresses. What comes of that leads into no object, and nobody gave it away.
+        if ours && p.objects.len() > 0 && !p.objects.any({ x => top.wrapping_add(x.0.to_u64()) == from }) { continue }
+        for k in 0..size / 8 {
+            let place = core.Addr.at(from + 8 * k)
+            if p.objects.len() > 0 && p.a.read(place, 8) != p.b.read(place, 8) { return "a callee finds something else at ${from.wrapping_sub(top).to_i64()}" }
+            let v = core.Bits.from_u64(core.noise(key, n, 5 + k), 64)
+            let _ = p.a.write(place, v)
+            let _ = p.b.write(place, v)
+        }
+    }
+    ""
+}
+
+/// Run both. Empty if nobody can tell them apart, "?" if the run went on for too long.
+fn compare_run(im: core.Image, f: core.Func, g: core.Func, objects: Vec<(i64, i64)>, seed: u64, inputs: [(core.Loc, u64)]) -> str {
+    let p = Pair { a: core.Machine.new(f, im.arch), b: core.Machine.new(g, im.arch), seed, calls: 0, objects: objects.clone() }
+    let _ = p.a.map(0, SHARED, SHARED_SIZE, true, .Seeded)
+    let _ = p.b.map(0, SHARED, SHARED_SIZE, true, .Seeded)
+    p.a.reset(seed)
+    p.b.reset(seed)
+    for x in inputs {
+        p.a.set_register(x.0, core.Bits.from_u64(x.1, x.0.bits))
+        p.b.set_register(x.0, core.Bits.from_u64(x.1, x.0.bits))
+    }
+    for l in zero_registers(im) {
+        let flag = core.Loc { offset: l.to_u32(), bits: 1 }
+        p.a.set_register(flag, core.Bits.zero(1))
+        p.b.set_register(flag, core.Bits.zero(1))
+    }
+    for turn in 0..500u64 {
+        let x = p.a.step_until(f, 20000)
+        let y = p.b.step_until(g, 80000)
+        if x is .OutOfFuel { return "?" }
+        if x is .Call { index: i, target: s, .. } && y is .Call { index: j, target: t, args, .. } {
+            if i != j || s != t { return "different calls" }
+            let Some(sig) = g.calls[i.to_u64()].signature else { return "a call without signature" }
+            for k in 0..std.num.min(args.len(), sig.params.len()) {
+                let Some(want) = argument_in(p.a, im, sig.params[k]) else { return "an argument lies nowhere" }
+                if want != args[k] { return "argument $k of call $i is ${args[k]} and not $want" }
+            }
+            let bad = same_slots(p, g, p.a.register(im.arch.stack).low())
+            if bad != "" { return "at call $i $bad" }
+            let seen = act_as_callee(mut p, g, i.to_u64(), args)
+            if seen != "" { return seen }
+            continue
+        }
+        if x is .Returned { .. } && y is .Returned { value } { return compare_end(im, g, p, value) }
+        if x is .Stopped { .. } && y is .Stopped { .. } { return "" }
+        if x is .Fault { fault: s, .. } && y is .Fault { fault: t, .. } { return if s == t { "" } else { "different faults" } }
+        return "$x and $y"
+    }
+    "?"
+}
+
+/// What changed outside the function's part of the stack. Arguments on the stack belong to the function.
+fn seen_outside(m: core.Machine) -> Vec<(core.Addr, u8)> {
+    let top = m.entry_stack()
+    m.changes().filter { x => x.0.offset < top - core.FRAME_BELOW || x.0.offset >= top + core.FRAME_ABOVE }
+}
+
+fn compare_end(im: core.Image, g: core.Func, p: Pair, value: Option<core.Bits>) -> str {
+    let Some(sig) = g.signature else { return "no signature" }
+    if sig.result is .Some(c) {
+        let want = argument_in(p.a, im, c)
+        if want != value { return "the result is $value and not $want" }
+    } else if value.is_some() { return "a result where none is announced" }
+    if seen_outside(p.a) != seen_outside(p.b) { return "memory differs" }
+    ""
+}
+
+/// Convert, run with several inputs, and say what goes wrong first. least is how many inputs core.compare has to find
+/// usable.
+fn trouble(im: core.Image, f: core.Func, known: core.Known, objects: Vec<(i64, i64)>, seeds: u64, least: u64) -> str {
+    let bad = first_problem(f)
+    if bad != "" { return "the test itself: $bad" }
+    match converted(im, f, known) {
+        .Err(e) => e
+        .Ok(g) => trouble_between(im, f, g, objects, seeds, least)
+    }
+}
+
+fn trouble_between(im: core.Image, f: core.Func, g: core.Func, objects: Vec<(i64, i64)>, seeds: u64, least: u64) -> str {
+    let edges: [u64; 8] = [0, 1, 2, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x7fff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff]
+    for seed in 0..seeds {
+        let inputs: Vec<(core.Loc, u64)> = []
+        for k in 0..im.abi.integer_args.len() {
+            let r = core.noise(seed, k, 3)
+            if r % 3 == 0 { inputs.push((im.abi.integer_args[k], edges[r / 3 % 8])) }
+            if r % 3 == 1 { inputs.push((im.abi.integer_args[k], r / 3 % 40)) }
+        }
+        let what = compare_run(im, f, g, objects, seed, inputs)
+        if what != "" && what != "?" { return "seed $seed: $what" }
+    }
+    let c = core.compare(f, g, im.arch, seeds, 1)
+    if c.difference != "" { return c.difference }
+    if c.compared < least { return "only ${c.compared} of $seeds inputs say anything" }
+    ""
+}
+
+/// Convert a function written as text and check it; gives the converted one.
+fn check_text(text: view str, least: u64) -> core.Func needs { std.test.Asserts } {
+    let im = test_image()
+    let f = read_func(text)
+    let what = trouble(im, f, core.Known.none(), [], 30, least)
+    if what != "" { std.test.fail_msg(what) }
+    match converted(im, f, core.Known.none()) { .Ok(g) => g, .Err(_) => f }
+}
+
+/// The ops part of the text form, for comparing.
+fn body(f: core.Func) -> str {
+    let out = ""
+    for line in core.show(f, core.x86_64()).lines() { if line.starts_with("  v") || line.starts_with("  return") { out.push("${line.trim()}\n") } }
+    out
+}
+
+fn reg(name: view str) -> core.Loc { core.x86_64().register(name) ?? core.Loc { offset: 0, bits: 8 } }
+
+/// How many operations of the wanted sort are left.
+fn count_ops(f: core.Func, wanted: fn(core.Kind) -> bool) -> u64 {
+    let n: u64 = 0
+    for b in f.blocks { for id in b.ops { if wanted(f.ops[id.index()].kind) { n += 1 } } }
+    n
+}
+
+fn must_convert(im: core.Image, f: core.Func, known: core.Known) -> core.Func needs { std.test.Asserts } {
+    match converted(im, f, known) {
+        .Ok(g) => g
+        .Err(e) => {
+            std.test.fail_msg(e)
+            f.clone()
+        }
+    }
+}

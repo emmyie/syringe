@@ -1,0 +1,265 @@
+namespace ssa
+
+/// Where new operations go: to the end of out, which becomes the block's list.
+priv struct Spot { block: core.BlockId, source: core.SourceId, out: Vec<core.OpId> }
+
+/// Make an operation that is in no list yet.
+priv fn loose(mut f: core.Func, block: core.BlockId, source: core.SourceId, kind: core.Kind, bits: u16, move args: Vec<core.OpId>) -> core.OpId {
+    let id = core.OpId.of(f.ops.len())
+    f.ops.push(core.Op { kind, bits, args: move args, block, source })
+    id
+}
+
+priv fn make(mut f: core.Func, mut at: Spot, kind: core.Kind, bits: u16, move args: Vec<core.OpId>) -> core.OpId {
+    let id = loose(mut f, at.block, at.source, kind, bits, move args)
+    at.out.push(id)
+    id
+}
+
+priv fn constant(mut f: core.Func, mut at: Spot, value: core.Bits) -> core.OpId {
+    let kind = f.constant_kind(value)
+    make(mut f, mut at, kind, value.width, [])
+}
+
+/// The value of a constant of at most 64 bits.
+priv fn number_of(f: core.Func, id: core.OpId) -> Option<u64> {
+    match f.ops[id.index()].kind { .Const { value } => .Some(value), _ => .None }
+}
+
+/// Bits from .. from + bits of a value, all inside it, as a value. Looks through the operations that only move bits, so
+/// that reading back a part of a register gives what was written there.
+priv fn part(mut f: core.Func, mut at: Spot, value: core.OpId, from: u16, bits: u16) -> core.OpId {
+    let v = value
+    let lo = from.to_u64()
+    let n = bits.to_u64()
+    while true {
+        let kind = f.ops[v.index()].kind
+        let width = f.ops[v.index()].bits.to_u64()
+        if lo == 0 && n == width { return v }
+        match kind {
+            .Const { .. } | .Wide { .. } => {
+                let Some(known) = f.constant_value(v) else { break }
+                return constant(mut f, mut at, core.eval_extract(known, lo.to_u16(), bits))
+            }
+            .Extract { from: under } => {
+                lo += under.to_u64()
+                v = f.ops[v.index()].args[0]
+            }
+            .Concat => {
+                let high = f.ops[v.index()].args[0]
+                let low = f.ops[v.index()].args[1]
+                let split = f.ops[low.index()].bits.to_u64()
+                if lo + n <= split { v = low } else if lo >= split {
+                    v = high
+                    lo -= split
+                } else { break }
+            }
+            .ZeroExtend | .SignExtend => {
+                let inner = f.ops[v.index()].args[0]
+                let had = f.ops[inner.index()].bits.to_u64()
+                if lo + n <= had { v = inner } else if kind == core.Kind.ZeroExtend && lo >= had {
+                    return constant(mut f, mut at, core.Bits.zero(bits))
+                } else if lo == 0 {
+                    return make(mut f, mut at, kind, bits, [inner])
+                } else { break }
+            }
+            _ => break
+        }
+    }
+    make(mut f, mut at, .Extract { from: lo.to_u16() }, bits, [v])
+}
+
+/// The value with zeros above it, bits wide in all.
+priv fn widen(mut f: core.Func, mut at: Spot, value: core.OpId, bits: u16) -> core.OpId {
+    let kind = f.ops[value.index()].kind
+    if f.ops[value.index()].bits == bits { return value }
+    if f.constant_value(value) is .Some(known) { return constant(mut f, mut at, known.resize(bits)) }
+    let inner = if kind == core.Kind.ZeroExtend { f.ops[value.index()].args[0] } else { value }
+    make(mut f, mut at, .ZeroExtend, bits, [inner])
+}
+
+/// Two values side by side.
+priv fn join(mut f: core.Func, mut at: Spot, high: core.OpId, low: core.OpId) -> core.OpId {
+    let a = f.ops[high.index()].bits
+    let b = f.ops[low.index()].bits
+    let bits = a + b
+    if f.constant_value(high) is .Some(top) {
+        if top.is_zero() { return widen(mut f, mut at, low, bits) }
+        if f.constant_value(low) is .Some(bottom) { return constant(mut f, mut at, core.eval_concat(top, bottom)) }
+    }
+    // Neighbouring parts of one value are one part of it.
+    let from: u16 = 0
+    let under = low
+    if f.ops[low.index()].kind is .Extract { from: at_bit } {
+        from = at_bit
+        under = f.ops[low.index()].args[0]
+    }
+    if f.ops[high.index()].kind is .Extract { from: above } {
+        if f.ops[high.index()].args[0] == under && above == from + b { return part(mut f, mut at, under, from, bits) }
+    }
+    make(mut f, mut at, .Concat, bits, [high, low])
+}
+
+/// old with the bits from from on replaced by value.
+priv fn insert(mut f: core.Func, mut at: Spot, old: core.OpId, from: u16, value: core.OpId) -> core.OpId {
+    let whole = f.ops[old.index()].bits
+    let n = f.ops[value.index()].bits
+    let v = value
+    if from + n < whole {
+        let above = part(mut f, mut at, old, from + n, whole - from - n)
+        v = join(mut f, mut at, above, v)
+    }
+    if from > 0 {
+        let below = part(mut f, mut at, old, 0, from)
+        v = join(mut f, mut at, v, below)
+    }
+    v
+}
+
+/// Another name for the value this operation makes, if the operation is only a way of writing it: computations on
+/// constants, and those whose result does not depend on what they read. xor eax, eax reads eax, but nobody has to have
+/// set it: without this, it would look like an argument.
+priv fn simpler(mut f: core.Func, mut at: Spot, id: core.OpId) -> Option<core.OpId> {
+    let i = id.index()
+    let kind = f.ops[i].kind
+    let bits = f.ops[i].bits
+    let v = match kind {
+        .Extract { from } => {
+            let a = f.ops[i].args[0]
+            part(mut f, mut at, a, from, bits)
+        }
+        .ZeroExtend => {
+            let a = f.ops[i].args[0]
+            widen(mut f, mut at, a, bits)
+        }
+        .Concat => {
+            let a = f.ops[i].args[0]
+            let b = f.ops[i].args[1]
+            join(mut f, mut at, a, b)
+        }
+        .Unary { .. } | .Binary { .. } | .Compare { .. } | .SignExtend | .Select => {
+            if known_result(f, id) is .Some(value) { return .Some(constant(mut f, mut at, value)) }
+            if kind == (core.Kind.Binary { op: .Add }) { if closer(mut f, mut at, id) is .Some(v) { return .Some(v) } }
+            return simpler_choice(mut f, mut at, id)
+        }
+        _ => return .None
+    }
+    // The three above make the operation again if there is nothing better. Then the one there is stays.
+    let n = v.index()
+    if n + 1 == f.ops.len() && at.out.len() > 0 && at.out[at.out.len() - 1] == v && f.ops[n].kind == kind && f.ops[n].args == f.ops[i].args {
+        at.out.truncate(at.out.len() - 1)
+        f.ops.truncate(n)
+        return .None
+    }
+    .Some(v)
+}
+
+/// An address in the frame plus something plus a constant, with the constant added to the address first. That tells better
+/// which object it leads into: code reaches x[i - 1] by adding i to the address of x, and then -1.
+priv fn closer(mut f: core.Func, mut at: Spot, id: core.OpId) -> Option<core.OpId> {
+    let bits = f.ops[id.index()].bits
+    let args: [core.OpId] = f.ops[id.index()].args
+    let first = if number_of(f, args[0]).is_some() { 1 } else { 0 }
+    let away = core.small_signed(number_of(f, args[1 - first])?, bits)
+    let rest: Vec<core.OpId> = []
+    let v = args[first]
+    for _ in 0..8 {
+        if f.ops[v.index()].kind != (core.Kind.Binary { op: .Add }) { return .None }
+        let a = f.ops[v.index()].args[0]
+        let b = f.ops[v.index()].args[1]
+        for pair in [(a, b), (b, a)] {
+            let .Frame { offset } = f.ops[pair.0.index()].kind else { continue }
+            let sum = make(mut f, mut at, .Frame { offset: (try offset.checked_add(away)).ok()? }, bits, [])
+            rest.push(pair.1)
+            while rest.try_pop() is .Some(x) { sum = make(mut f, mut at, .Binary { op: .Add }, bits, [sum, x]) }
+            return .Some(sum)
+        }
+        let deeper = f.ops[a.index()].kind == (core.Kind.Binary { op: .Add })
+        rest.push(if deeper { b } else { a })
+        v = if deeper { a } else { b }
+    }
+    .None
+}
+
+/// The result of an operation all of whose operands are constants. Nothing if it would fault.
+priv fn known_result(f: core.Func, id: core.OpId) -> Option<core.Bits> {
+    let args: Vec<core.Bits> = []
+    for a in f.ops[id.index()].args {
+        let Some(v) = f.constant_value(a) else { return .None }
+        args.push(v)
+    }
+    match core.evaluate(f.ops[id.index()].kind, f.ops[id.index()].bits, args) {
+        .Some(.Ok(v)) => .Some(v)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Special { Zero, Ones, Other }
+
+/// Whether a constant has no bit set, or all of them.
+priv fn special(f: core.Func, id: core.OpId) -> Special {
+    let Some(v) = f.constant_value(id) else { return .Other }
+    if v.is_zero() { .Zero } else if core.eval_unary(.Not, v).is_zero() { .Ones } else { .Other }
+}
+
+/// Whether two values are certainly equal: the same operation, or two that make the same out of the same. Clearing a
+/// register by subtracting it from itself reads it twice, and each reading takes its own part of what is there.
+priv fn same(f: core.Func, a: core.OpId, b: core.OpId) -> bool {
+    let work = [(a, b)].to_vec()
+    // Parts of registers are never deeper than this.
+    for _ in 0..16 {
+        let Some((x, y)) = work.try_pop() else { return true }
+        if x == y { continue }
+        let i = x.index()
+        let j = y.index()
+        let plain = f.ops[i].kind is .Const { .. } | .Global { .. } | .Frame { .. } | .Extract { .. } | .ZeroExtend | .SignExtend | .Concat | .Unary { .. }
+        if !plain || f.ops[i].kind != f.ops[j].kind || f.ops[i].bits != f.ops[j].bits || f.ops[i].args.len() != f.ops[j].args.len() { return false }
+        for k in 0..f.ops[i].args.len() { work.push((f.ops[i].args[k], f.ops[j].args[k])) }
+    }
+    work.is_empty()
+}
+
+/// One of the operands, or a constant, if the result is that whatever the others are.
+priv fn simpler_choice(mut f: core.Func, mut at: Spot, id: core.OpId) -> Option<core.OpId> {
+    let bits = f.ops[id.index()].bits
+    let kind = f.ops[id.index()].kind
+    if f.ops[id.index()].args.len() < 2 { return .None }
+    let a = f.ops[id.index()].args[0]
+    let b = f.ops[id.index()].args[1]
+    if kind == core.Kind.Select {
+        let c = f.ops[id.index()].args[2]
+        if b == c { return .Some(b) }
+        return match special(f, a) { .Ones => .Some(b), .Zero => .Some(c), .Other => .None }
+    }
+    if kind is .Compare { op } {
+        // Nothing in the frame lies at address 0.
+        let nowhere = (f.ops[a.index()].kind is .Frame { .. }) && special(f, b) == Special.Zero
+        if !same(f, a, b) && !(nowhere && (op is .Equal | .NotEqual)) { return .None }
+        let answer: u64 = if nowhere { if op is .Equal { 0 } else { 1 } } else { match op {
+            .Equal | .LessEqualUnsigned | .LessEqualSigned => 1
+            .NotEqual | .LessUnsigned | .LessSigned | .SubtractOverflowsSigned => 0
+            _ => return .None
+        } }
+        return .Some(constant(mut f, mut at, core.Bits.from_u64(answer, 1)))
+    }
+    let .Binary { op } = kind else { return .None }
+    if same(f, a, b) {
+        match op {
+            .Subtract | .Xor => return .Some(constant(mut f, mut at, core.Bits.zero(bits)))
+            .And | .Or => return .Some(a)
+            _ => {}
+        }
+    }
+    match (special(f, a), special(f, b), op) {
+        (_, .Zero, .Add | .Subtract | .Or | .Xor | .ShiftLeft | .ShiftRight | .ShiftRightSigned | .RotateLeft | .RotateRight) => .Some(a)
+        (_, .Zero, .And | .Multiply) => .Some(b)
+        (_, .Ones, .And) => .Some(a)
+        (_, .Ones, .Or) => .Some(b)
+        (.Zero, _, .Add | .Or | .Xor) => .Some(b)
+        (.Zero, _, .And | .Multiply) => .Some(a)
+        (.Ones, _, .And) => .Some(b)
+        (.Ones, _, .Or) => .Some(a)
+        _ => .None
+    }
+}

@@ -1,0 +1,266 @@
+namespace ssa
+
+/// Who uses each value: the operations in the blocks that have it as an operand, for value v list[first[v]..first[v + 1]].
+pub struct Users { first: Vec<u32>, list: Vec<u32> }
+
+pub fn Users.of(f: core.Func) -> Users {
+    let first: Vec<u32> = Vec.filled(f.ops.len() + 1, 0)
+    for b in f.blocks { for id in b.ops { for a in f.ops[id.index()].args { first[a.index() + 1] += 1 } } }
+    for n in 1..first.len() { first[n] += first[n - 1] }
+    let list: Vec<u32> = Vec.filled(first[f.ops.len()].to_u64(), NONE)
+    let at = first.clone()
+    for b in f.blocks {
+        for id in b.ops {
+            for a in f.ops[id.index()].args {
+                list[at[a.index()].to_u64()] = id.raw
+                at[a.index()] += 1
+            }
+        }
+    }
+    Users { first: move first, list: move list }
+}
+
+/// Whether a division might fault, as far as the divisor alone tells.
+priv fn can_fault(f: core.Func, id: core.OpId) -> bool {
+    let signed = match f.ops[id.index()].kind {
+        .Binary { op: .DivideUnsigned | .RemainderUnsigned } => false
+        .Binary { op: .DivideSigned | .RemainderSigned } => true
+        .DivideWide { .. } => return true
+        _ => return false
+    }
+    match special(f, f.ops[id.index()].args[1]) {
+        .Zero => true
+        .Ones => signed
+        .Other => f.constant_value(f.ops[id.index()].args[1]).is_none()
+    }
+}
+
+/// Whether an operation has to stay although nobody uses its value. Loads count, as they fault where nothing is, except
+/// from the function's own stack.
+priv fn has_effect(f: core.Func, id: core.OpId) -> bool {
+    match f.ops[id.index()].kind {
+        .Store { .. } | .FillMemory | .CopyMemory { .. } | .Atomic { .. } | .CompareExchange { .. } | .Call { .. } | .Jump | .Branch | .Switch { .. } | .JumpTo | .Return | .Stop => true
+        .Intrinsic { index } => {
+            let i = f.intrinsics[index.to_u64()]
+            i.writes_memory || i.may_not_return || i.writes.len() == 0
+        }
+        .Load { .. } => !(f.ops[f.ops[id.index()].args[0].index()].kind is .Frame { .. })
+        _ => false
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Division { Signed, Unsigned, SignedWide, UnsignedWide, None }
+
+priv fn division(kind: core.Kind) -> Division {
+    match kind {
+        .Binary { op: .DivideUnsigned | .RemainderUnsigned } => .Unsigned
+        .Binary { op: .DivideSigned | .RemainderSigned } => .Signed
+        .DivideWide { op: .QuotientUnsigned | .RemainderUnsigned } => .UnsignedWide
+        .DivideWide { .. } => .SignedWide
+        _ => .None
+    }
+}
+
+/// Take out what has no effect and whose value nobody uses.
+priv fn remove_dead(mut f: core.Func) {
+    let live: Vec<bool> = Vec.filled(f.ops.len(), false)
+    let work: Vec<core.OpId> = []
+    for b in f.blocks {
+        for id in b.ops {
+            if !has_effect(f, id) { continue }
+            live[id.index()] = true
+            work.push(id)
+        }
+    }
+    spread(f, mut live, mut work)
+    // A processor's division makes a quotient and a remainder, and one of them is mostly not wanted. It may go if another
+    // division with the same operands stays right there: that one faults in the same cases.
+    for b in f.blocks {
+        for n in 0..b.ops.len() {
+            let id = b.ops[n]
+            if live[id.index()] || !can_fault(f, id) { continue }
+            let form = division(f.ops[id.index()].kind)
+            let twin = false
+            for k in (if n > 4 { n - 4 } else { 0 })..std.num.min(n + 5, b.ops.len()) {
+                let other = b.ops[k].index()
+                if live[other] && division(f.ops[other].kind) == form && f.ops[other].args == f.ops[id.index()].args { twin = true }
+            }
+            if !twin {
+                live[id.index()] = true
+                work.push(id)
+            }
+        }
+    }
+    spread(f, mut live, mut work)
+    for b in 0..f.blocks.len() {
+        let old = std.mem.take(mut f.blocks[b].ops)
+        let stay: Vec<core.OpId> = Vec.with_capacity(old.len())
+        for id in old { if live[id.index()] { stay.push(id) } }
+        f.blocks[b].ops = move stay
+    }
+    // Also those that were replaced and are in no block any more.
+    for n in 0..f.ops.len() { if !live[n] { kill(mut f, core.OpId.of(n)) } }
+}
+
+priv fn spread(f: core.Func, mut live: Vec<bool>, mut work: Vec<core.OpId>) {
+    while work.try_pop() is .Some(id) {
+        for a in f.ops[id.index()].args {
+            if !live[a.index()] {
+                live[a.index()] = true
+                work.push(a)
+            }
+        }
+    }
+}
+
+/// Phis that only ever pass on one value, alone or as a group that refers to itself, and what takes their place.
+pub struct Merger { becomes: Vec<u32>, steps: u64 }
+
+pub fn Merger.follow(mut m: Merger, id: u32) -> u32 {
+    let end = id
+    while m.becomes[end.to_u64()] != NONE { end = m.becomes[end.to_u64()] }
+    let x = id
+    while x != end {
+        let next = m.becomes[x.to_u64()]
+        m.becomes[x.to_u64()] = end
+        x = next
+    }
+    end
+}
+
+/// Remove groups of phis that have a single value from outside. From Braun et al., "Simple and efficient construction of
+/// static single assignment form" (2013), section 3.2, with a list in place of the recursion and a limit on the steps:
+/// a redundant phi that stays is not wrong, only useless.
+priv fn merge_phis(mut f: core.Func) {
+    let phis: Vec<u32> = []
+    for b in f.blocks {
+        for id in b.ops {
+            if f.ops[id.index()].kind != core.Kind.Phi { break }
+            phis.push(id.raw)
+        }
+    }
+    if phis.len() == 0 { return }
+    let limit = 1000 + 64 * f.ops.len()
+    let m = Merger { becomes: Vec.filled(f.ops.len(), NONE), steps: 0 }
+    let group: Vec<u32> = Vec.filled(f.ops.len(), 0)
+    let stamp: u32 = 1
+    for p in phis { group[p.to_u64()] = 1 }
+    let work = components(f, mut m, phis, group, 1)
+    work.reverse()
+    while work.try_pop() is .Some(set) {
+        if m.steps > limit { break }
+        stamp += 1
+        for p in set { group[p.to_u64()] = stamp }
+        let outside: u32 = NONE
+        let several = false
+        let inner: Vec<u32> = []
+        for p in set {
+            let only_inside = true
+            for k in 0..f.ops[p.to_u64()].args.len() {
+                m.steps += 1
+                let a = m.follow(f.ops[p.to_u64()].args[k].raw)
+                if group[a.to_u64()] == stamp { continue }
+                only_inside = false
+                if outside == NONE { outside = a } else if outside != a { several = true }
+            }
+            if only_inside { inner.push(p) }
+        }
+        if outside == NONE { continue }
+        if !several {
+            for p in set { m.becomes[p.to_u64()] = outside }
+        } else if inner.len() > 0 {
+            stamp += 1
+            for p in inner { group[p.to_u64()] = stamp }
+            let more = components(f, mut m, inner, group, stamp)
+            more.reverse()
+            for s in move more { work.push(move s) }
+        }
+    }
+    replace_all(mut f, mut m)
+}
+
+/// Use what the merger found in place of what it replaces.
+priv fn replace_all(mut f: core.Func, mut m: Merger) {
+    for b in 0..f.blocks.len() {
+        let old = std.mem.take(mut f.blocks[b].ops)
+        let stay: Vec<core.OpId> = Vec.with_capacity(old.len())
+        for id in old {
+            if m.becomes[id.index()] != NONE {
+                kill(mut f, id)
+                continue
+            }
+            for a in mut f.ops[id.index()].args { a = core.OpId { raw: m.follow(a.raw) } }
+            stay.push(id)
+        }
+        f.blocks[b].ops = move stay
+    }
+}
+
+/// The strongly connected components of the phis whose group is stamp, each after those it uses (Tarjan).
+priv fn components(f: core.Func, mut m: Merger, phis: Vec<u32>, group: Vec<u32>, stamp: u32) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    let index: Map<u32, u32> = Map.new<u32, u32>()
+    let low: Vec<u32> = []
+    let done: Vec<bool> = []
+    let open: Vec<u32> = []
+    let walk: Vec<(u32, u64)> = []
+    for root in phis {
+        if index.contains(root) { continue }
+        walk.push((root, 0))
+        while walk.try_pop() is .Some((p, k)) {
+            if k == 0 {
+                index.insert(p, low.len().to_u32())
+                low.push(low.len().to_u32())
+                done.push(false)
+                open.push(p)
+            }
+            let me = (index.lookup(p) ?? 0).to_u64()
+            if k > 0 {
+                // Back from the operand before this one.
+                let child = m.follow(f.ops[p.to_u64()].args[k - 1].raw)
+                if index.lookup(child) is .Some(c) {
+                    if !done[c.to_u64()] { low[me] = std.num.min(low[me], low[c.to_u64()]) }
+                }
+            }
+            let next = k
+            let deeper = false
+            while next < f.ops[p.to_u64()].args.len() {
+                m.steps += 1
+                let a = m.follow(f.ops[p.to_u64()].args[next].raw)
+                next += 1
+                if group[a.to_u64()] != stamp { continue }
+                if index.lookup(a) is .Some(c) {
+                    if !done[c.to_u64()] { low[me] = std.num.min(low[me], c) }
+                } else {
+                    walk.push((p, next))
+                    walk.push((a, 0))
+                    deeper = true
+                    break
+                }
+            }
+            if deeper || low[me] != me.to_u32() { continue }
+            let set: Vec<u32> = []
+            while open.try_pop() is .Some(q) {
+                done[(index.lookup(q) ?? 0).to_u64()] = true
+                set.push(q)
+                if q == p { break }
+            }
+            out.push(move set)
+        }
+    }
+    out
+}
+
+/// Go through all operations once more and write those shorter whose operands have become simpler.
+priv fn simplify_again(im: core.Image, mut f: core.Func, tree: Tree) {
+    let r = Renamer.new(im, true, [], [], Vec.filled(f.blocks.len() + 1, 0))
+    let _ = r.place(mut f, tree, std.u64.MAX)
+    r.run(mut f, tree)
+}
+
+priv fn tidy(im: core.Image, mut f: core.Func, tree: Tree) {
+    simplify_again(im, mut f, tree)
+    merge_phis(mut f)
+    remove_dead(mut f)
+}

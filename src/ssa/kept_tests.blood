@@ -1,0 +1,162 @@
+namespace ssa
+
+const BELOW: str = r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const -24
+  v2:64 = add v0 v1
+  v3:64 = get rsi
+  store v2 v3
+  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)
+  v6:64 = load v2
+  put rax v6
+  return
+"#
+
+test "what lies below the stack pointer is gone after a call" {
+    let g = must_convert(test_image(), read_func(BELOW), random_known())
+    assert g.slots.len() == 0
+    let texts = [w.text.clone() for w in g.warnings]
+    assert texts.contains("reads stack memory that a call may have changed")
+    // The argument is not what comes out.
+    let ends = count_ops(g, { k => k is .Param { index: 1 } })
+    assert ends == 0
+}
+
+test "a load that nobody uses stays, because it can fault" {
+    let g = check_text(r#"func 0x1000 machine
+b0:
+  v0:64 = get rdi
+  v1:32 = load v0
+  v2:64 = const 1
+  put rax v2
+  return
+"#, 30)
+    assert count_ops(g, { k => k is .Load { .. } }) == 1
+}
+
+const CALLS_ONE: str = r#"func 0x1000 machine
+b0:
+  v0:64 = const 4
+  put rcx v0
+  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)
+  v3:64 = get r9
+  put rax v3
+  return
+"#
+
+/// The function at 0x9000 takes nothing and leaves these registers alone.
+fn knows_kept(kept: Vec<core.Loc>) -> core.Known {
+    let out = core.Known.none()
+    out.functions.push(core.KnownFunction { at: core.Addr.at(0x9000), name: "f",
+        signature: .Some(core.Signature { params: [], result: .None, variadic: false, stops: false, kept: kept.clone(), origin: .Inferred }) })
+    out
+}
+
+test "registers are kept if neither the function nor what it calls touches them" {
+    let im = test_image()
+    let some = must_convert(im, read_func(CALLS_ONE), knows_kept([reg("rcx"), reg("r9"), reg("r10")]))
+    let Some(s) = some.signature else { return }
+    // It writes rcx itself.
+    assert s.kept == [reg("r9"), reg("r10")]
+    // So what the caller put into r9 is still there behind the call: an argument, and the result.
+    assert s.params.len() == 6
+    assert s.result == .Some(core.Carrier { place: .Register { loc: reg("rax") }, bits: 64 })
+    let none = must_convert(im, read_func(CALLS_ONE), knows_kept([]))
+    let Some(t) = none.signature else { return }
+    assert t.kept.len() == 0
+    assert t.params.len() == 0
+    let told = none.warnings.any { w => w.text == "uses what a call left in r9, which is not its result" }
+    assert told
+}
+
+test "a push that only makes room is no argument and no result" {
+    let g = must_convert(test_image(), read_func(r#"func 0x1000 machine
+  source 1 = 0x1000
+  source 2 = 0x1001
+  source 3 = 0x1006
+b0:
+  v0:64 = get rsp @1
+  v1:64 = const 8 @1
+  v2:64 = sub v0 v1 @1
+  v3:64 = get rdx @1
+  put rsp v2 @1
+  store v2 v3 @1
+  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15) @2
+  v7:64 = get rsp @3
+  v8:64 = load v7 @3
+  v9:64 = add v7 v1 @3
+  put rcx v8 @3
+  put rsp v9 @3
+  return
+"#), knows_kept([]))
+    let Some(s) = g.signature else { return }
+    assert s.params.len() == 0
+    assert s.result == .None
+    assert g.warnings.len() == 0
+}
+
+test "the address of a variable is not zero" {
+    let g = check_text(r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const -24
+  v2:64 = add v0 v1
+  v3:64 = const 0
+  v4:1 = eq v2 v3
+  v5:1 = ne v2 v3
+  v6:2 = concat v4 v5
+  v7:64 = zext v6
+  put rax v7
+  return
+"#, 30)
+    assert body(g).contains("const 1")
+    assert g.slots.len() == 0
+}
+
+/// A function that pushes an argument register, calls another, and pops into rax.
+fn pushes_and_pops(first: str) -> str {
+    let text = r#"func 0x1000 machine
+  source 1 = 0x1000
+  source 2 = 0x1001
+  source 3 = 0x1006
+  source 4 = 0x1007
+b0:
+  v0:64 = get rsp @1
+  v1:64 = const 8 @1
+  v2:64 = sub v0 v1 @1
+  v3:64 = get rcx @1
+  put rsp v2 @1
+  store v2 v3 @1
+OTHER
+  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15) @3
+  v20:64 = get rsp @4
+  v21:64 = load v20 @4
+  v22:64 = add v20 v1 @4
+  put rax v21 @4
+  put rsp v22 @4
+  return
+"#
+    text.replace("OTHER\n", first)
+}
+
+test "a pushed argument that is popped as the result only made room if nothing else reads it" {
+    let free = must_convert(test_image(), read_func(pushes_and_pops("")), knows_kept([]))
+    assert free.warnings.any({ w => w.text == "the function may return the argument that it pushes" })
+    if free.signature is .Some(s) { assert s.result == .None }
+    let used = must_convert(test_image(), read_func(pushes_and_pops("  v10:64 = global 0x600000 @2\n  store v10 v3 @2\n")), knows_kept([]))
+    assert body(used).contains("return v")
+    assert used.warnings.len() == 0
+}
+
+test "a pushed argument that is popped as the result is the result if the signature has one" {
+    let im = test_image()
+    let f = read_func(pushes_and_pops(""))
+    let rax = core.Carrier { place: .Register { loc: reg("rax") }, bits: 64 }
+    let rcx = core.Carrier { place: .Register { loc: reg("rcx") }, bits: 64 }
+    let own = core.Signature { params: [rcx], result: .Some(rax), variadic: false, stops: false, kept: [], origin: .Debug }
+    let g = try { let g = f.clone(); ssa.convert(im, mut g, knows_kept([]), .Some(own))?; g } catch { core.Refused { reason } => { assert reason == ""; f.clone() } }
+    assert g.warnings.len() == 0
+    assert body(g).contains("return")
+    assert count_ops(g, { k => k is .Param { .. } }) == 1
+}

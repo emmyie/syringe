@@ -1,0 +1,55 @@
+namespace ssa_real
+
+// Every function of whole programs, before and after conversion. Which programs is told from outside:
+//     SSA_FILES="/usr/bin/a /usr/bin/b" python3 tools/build.py test ssa_real -- -k "whole programs" --release --timeout 900 --show-output
+// One line for each function: its address, then what came of it, then what is said about it.
+
+/// Whether a callee that nobody knows seems to take something else at every call. The comparison looks for only one
+/// signature for each callee, so it cannot judge such a function.
+fn several_guesses(f: core.Func) -> bool {
+    for a in f.calls {
+        for b in f.calls {
+            if a.to != b.to { continue }
+            if a.signature is .Some(x) && b.signature is .Some(y) { if x.params != y.params { return true } }
+        }
+    }
+    false
+}
+
+fn look_at(path: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, core.Cpu } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return 0 }
+    let im = try { elf.load(bytes)? } catch { _ => return 0 }
+    let found = flow.functions(im)
+    let p = flow.prepare(im, core.Known.none())
+    let known = signatures(p, im, found)
+    let wrong: u64 = 0
+    for x in found {
+        // First, so that the last line tells where it stopped if it stops.
+        std.sys.Stdio.eprintln("$path ${x.at}")
+        let own = p.duplicate()
+        let what = try {
+            let before = flow.build_in(mut own, im, x.at)?
+            let after = before.clone()
+            ssa.convert(im, mut after, known, .None)?
+            let bad = core.verify(after, im.arch)
+            let c = core.compare(before, after, im.arch, 12, x.at.offset)
+            for w in after.warnings { std.sys.Stdio.eprintln("  warns ${w.text}") }
+            if bad.len() > 0 { "BAD ${bad[0]}" } else if c.difference != "" {
+                // Before, the run goes on behind a call that never returns, because nothing tells it so.
+                if c.difference.contains("after Event.Stopped") { "stops" } else if several_guesses(after) { "guesses ${c.difference}" } else { "DIFFERS ${c.difference}" }
+            } else if c.compared == 0 { "unseen" } else { "same" }
+        } catch { core.Refused { reason } => "refused $reason" }
+        if what.starts_with("BAD") || what.starts_with("DIFFERS") { wrong += 1 }
+        std.sys.Stdio.eprintln("  $what")
+    }
+    wrong
+}
+
+test "functions of whole programs do the same after conversion" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, x86.Zx, x86.Cpu } {
+        let files = std.sys.Env.var("SSA_FILES") ?? ""
+        let wrong: u64 = 0
+        for path in files.split(" ") { if path.len() > 0 { wrong += look_at(path.clone()) } }
+        assert wrong == 0
+    }
+}

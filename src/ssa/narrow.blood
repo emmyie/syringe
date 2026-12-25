@@ -1,0 +1,238 @@
+namespace ssa
+
+// Which bits of the values matter, from both ends: how many low bits anybody looks at, and above which bit there are only
+// zeros. A register that holds a 32-bit variable is 64 bits wide, and a flag is a bit in a byte: here phis get the width
+// of what they are used for, so that the variable and not the register is what the rest of the program sees.
+
+/// The next width that values are given: a flag, or a power of two from 8 on.
+priv fn rounded(bits: u16) -> u16 {
+    if bits <= 1 { return bits }
+    let w: u16 = 8
+    while w < bits { w = w * 2 }
+    w
+}
+
+/// For each value how many of its low bits are looked at, rounded up. height is what heights says.
+priv fn needs(f: core.Func, echoes: [Echo], height: Vec<u16>) -> Vec<u16> {
+    let need: Vec<u16> = Vec.filled(f.ops.len(), 0)
+    let work: Vec<core.OpId> = []
+    let echoed = Set.new<u32>()
+    for e in echoes { let _ = echoed.insert(e.call.raw) }
+    for b in f.blocks {
+        for id in b.ops {
+            if !has_effect(f, id) && !can_fault(f, id) { continue }
+            if echoed.contains(id.raw) { continue }
+            for a in f.ops[id.index()].args { look(f, mut need, mut work, a, f.ops[a.index()].bits) }
+        }
+    }
+    while work.try_pop() is .Some(id) {
+        spread_need(f, height, mut need, mut work, id)
+        // What a function hands to itself matters as much as the argument it becomes.
+        if f.ops[id.index()].kind is .Entry { loc } {
+            for e in echoes {
+                if e.offset < loc.offset || e.offset >= loc.offset + loc.bytes() { continue }
+                let from = ((e.offset - loc.offset) * 8).to_u16()
+                let n = need[id.index()]
+                if n > from { look(f, mut need, mut work, e.value, std.num.min(n - from, f.ops[e.value.index()].bits)) }
+            }
+        }
+    }
+    need
+}
+
+/// An argument that a function hands to itself: value goes to the place at this offset.
+@derive(Copy)
+priv struct Echo { call: core.OpId, offset: u32, value: core.OpId }
+
+priv fn look(f: core.Func, mut need: Vec<u16>, mut work: Vec<core.OpId>, id: core.OpId, bits: u16) {
+    let n = std.num.min(rounded(bits), f.ops[id.index()].bits)
+    if n > need[id.index()] {
+        need[id.index()] = n
+        work.push(id)
+    }
+}
+
+/// What the operands of a value have to supply if its low bits are looked at.
+priv fn spread_need(f: core.Func, height: Vec<u16>, mut need: Vec<u16>, mut work: Vec<core.OpId>, id: core.OpId) {
+    let op = id.index()
+    let n = need[op]
+    let count = f.ops[op].args.len()
+    let amount: Option<u16> = if count == 2 { (match number_of(f, f.ops[op].args[1]) {
+        .Some(v) => if v < 512 { .Some(v.to_u16()) } else { .None }
+        .None => .None
+    }) } else { .None }
+    for k in 0..count {
+        let a = f.ops[op].args[k]
+        let full = f.ops[a.index()].bits
+        let wanted: u16 = match f.ops[op].kind {
+            .Phi => n
+            .Select => if k == 0 { 1 } else { n }
+            .Extract { from } => from + n
+            .ZeroExtend => std.num.min(n, full)
+            .SignExtend => std.num.min(n, full)
+            .Concat => {
+                let low = f.ops[f.ops[op].args[1].index()].bits
+                if k == 1 { std.num.min(n, low) } else if n > low { n - low } else { 0 }
+            }
+            .Unary { op: .Not | .Negate } => n
+            // The low bits of these only depend on the low bits of the operands.
+            .Binary { op: .Add | .Subtract | .Multiply | .Or | .Xor } => n
+            .Binary { op: .And } => {
+                // Where the other side is 0, it does not matter what this one is.
+                std.num.min(n, height[f.ops[op].args[1 - k].index()])
+            }
+            .Binary { op: .ShiftLeft } if amount.is_some() => {
+                let by = amount ?? 0
+                if k == 1 { full } else if n > by { n - by } else { 0 }
+            }
+            .Binary { op: .ShiftRight | .ShiftRightSigned } if amount.is_some() => {
+                let by = amount ?? 0
+                if k == 1 { full } else { std.num.min(n + by, full) }
+            }
+            _ => full
+        }
+        if wanted > 0 { look(f, mut need, mut work, a, wanted) }
+    }
+}
+
+/// For each value a width above which its bits are 0, rounded up.
+priv fn heights(f: core.Func, tree: Tree) -> Vec<u16> {
+    let height: Vec<u16> = Vec.filled(f.ops.len(), 0)
+    let users = Users.of(f)
+    let work: Vec<core.OpId> = []
+    let queued: Vec<bool> = Vec.filled(f.ops.len(), false)
+    for b in tree.order {
+        for id in f.blocks[b.to_u64()].ops {
+            if f.ops[id.index()].bits > 0 {
+                work.push(id)
+                queued[id.index()] = true
+            }
+        }
+    }
+    work.reverse()
+    while work.try_pop() is .Some(id) {
+        queued[id.index()] = false
+        let h = std.num.min(rounded(height_of(f, height, id)), f.ops[id.index()].bits)
+        if h <= height[id.index()] { continue }
+        height[id.index()] = h
+        for n in users.first[id.index()]..users.first[id.index() + 1] {
+            let u = users.list[n.to_u64()].to_u64()
+            if f.ops[u].bits > 0 && !queued[u] {
+                queued[u] = true
+                work.push(core.OpId.of(u))
+            }
+        }
+    }
+    height
+}
+
+priv fn height_of(f: core.Func, height: Vec<u16>, id: core.OpId) -> u16 {
+    let op = id.index()
+    let all = f.ops[op].bits
+    let most: u16 = 0
+    let least: u16 = all
+    for a in f.ops[op].args {
+        most = std.num.max(most, height[a.index()])
+        least = std.num.min(least, height[a.index()])
+    }
+    match f.ops[op].kind {
+        .Const { .. } | .Wide { .. } => match f.constant_value(id) {
+            .Some(v) => v.width - core.eval_unary(.LeadingZeros, v).low().to_u16()
+            .None => all
+        }
+        .Phi | .ZeroExtend | .Binary { op: .Or | .Xor } => most
+        .Select => std.num.max(height[f.ops[op].args[1].index()], height[f.ops[op].args[2].index()])
+        .Binary { op: .And } => least
+        .Binary { op: .ShiftRight | .DivideUnsigned } => height[f.ops[op].args[0].index()]
+        .Extract { from } => {
+            let h = height[f.ops[op].args[0].index()]
+            if h > from { std.num.min(h - from, all) } else { 0 }
+        }
+        .Concat => {
+            let high = height[f.ops[op].args[0].index()]
+            let low = f.ops[op].args[1].index()
+            if high > 0 { f.ops[low].bits + high } else { height[low] }
+        }
+        _ => all
+    }
+}
+
+/// Where one side of an And has only zeros above some bit, take from the other side only what is below it. Code that puts
+/// a byte into a register whose rest was never set masks the rest away like this. Returns whether anything changed.
+priv fn mask_less(mut f: core.Func, height: Vec<u16>) -> bool {
+    let any = false
+    for b in 0..f.blocks.len() {
+        let old = std.mem.take(mut f.blocks[b].ops)
+        let at = Spot { block: core.BlockId.of(b), source: core.NO_SOURCE, out: [] }
+        for id in old {
+            if f.ops[id.index()].kind == (core.Kind.Binary { op: .And }) {
+                at.source = f.ops[id.index()].source
+                for k in 0..2u64 {
+                    let a = f.ops[id.index()].args[k]
+                    let other = f.ops[id.index()].args[1 - k].index()
+                    // What was made right here for the first side has no height.
+                    if other >= height.len() { continue }
+                    let h = height[other]
+                    // The register may be read narrower than it was put together.
+                    let whole = if f.ops[a.index()].kind == (core.Kind.Extract { from: 0 }) { f.ops[a.index()].args[0] } else { a }
+                    if f.ops[whole.index()].kind != core.Kind.Concat || h == 0 || h >= f.ops[a.index()].bits { continue }
+                    if f.ops[f.ops[whole.index()].args[1].index()].bits < h { continue }
+                    let low = part(mut f, mut at, a, 0, h)
+                    f.ops[id.index()].args[k] = widen(mut f, mut at, low, f.ops[a.index()].bits)
+                    any = true
+                }
+            }
+            at.out.push(id)
+        }
+        f.blocks[b].ops = std.mem.take(mut at.out)
+    }
+    any
+}
+
+/// Give phis the width that matters. The old ones become extensions of the new ones, which the next tidying looks through.
+priv fn narrow(im: core.Image, mut f: core.Func, tree: Tree) {
+    let height = heights(f, tree)
+    let need = needs(f, [], height)
+    let masked = mask_less(mut f, height)
+    let changed: Vec<(core.OpId, core.OpId)> = []
+    for b in 0..f.blocks.len() {
+        let any = false
+        let new: Vec<core.OpId> = []
+        for k in 0..f.blocks[b].ops.len() {
+            let id = f.blocks[b].ops[k]
+            if f.ops[id.index()].kind != core.Kind.Phi { break }
+            // A phi that nobody looks at goes by itself.
+            let w = std.num.min(need[id.index()], height[id.index()])
+            if w == 0 || w >= f.ops[id.index()].bits { continue }
+            let args = std.mem.take(mut f.ops[id.index()].args)
+            let phi = loose(mut f, core.BlockId.of(b), f.ops[id.index()].source, .Phi, w, move args)
+            f.ops[id.index()].kind = .ZeroExtend
+            f.ops[id.index()].args.push(phi)
+            new.push(phi)
+            changed.push((id, phi))
+            any = true
+        }
+        if any {
+            for id in f.blocks[b].ops { new.push(id) }
+            f.blocks[b].ops = move new
+            phis_first(mut f, b)
+        }
+    }
+    if changed.len() == 0 && !masked { return }
+    for pair in changed {
+        let phi = pair.1.index()
+        let w = f.ops[phi].bits
+        let b = f.ops[phi].block.index()
+        for k in 0..f.ops[phi].args.len() {
+            let from = f.blocks[b].preds[k]
+            let list = std.mem.take(mut f.blocks[from.index()].ops)
+            let Some(end) = list.try_pop() else { continue }
+            let at = Spot { block: from, source: core.NO_SOURCE, out: move list }
+            let a = f.ops[phi].args[k]
+            f.ops[phi].args[k] = part(mut f, mut at, a, 0, w)
+            at.out.push(end)
+            f.blocks[from.index()].ops = std.mem.take(mut at.out)
+        }
+    }
+    tidy(im, mut f, tree)
+}

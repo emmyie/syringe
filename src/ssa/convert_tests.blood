@@ -1,0 +1,279 @@
+namespace ssa
+
+/// int f(int a, int b) { int x = a + b; return x; } as compilers write it without optimisation.
+const PLAIN: str = r#"func 0x1000 machine
+  source 1 = 0x1000
+  source 2 = 0x1001
+  source 3 = 0x1004
+  source 4 = 0x1007
+b0:
+  v0:64 = get rsp @1
+  v1:64 = const 8 @1
+  v2:64 = sub v0 v1 @1
+  v3:64 = get rbp @1
+  put rsp v2 @1
+  store v2 v3 @1
+  v6:64 = get rsp @2
+  put rbp v6 @2
+  v8:64 = get rbp @3
+  v9:64 = const -20 @3
+  v10:64 = add v8 v9 @3
+  v11:32 = get edi @3
+  store v10 v11 @3
+  v13:64 = get rbp @4
+  v14:64 = const -24 @4
+  v15:64 = add v13 v14 @4
+  v16:32 = get esi @4
+  store v15 v16 @4
+  v18:32 = load v10
+  v19:32 = load v15
+  v20:32 = add v18 v19
+  v21:64 = zext v20
+  put rax v21
+  v23:64 = get rbp
+  v24:64 = const -4
+  v25:64 = add v23 v24
+  v26:32 = get eax
+  store v25 v26
+  v28:32 = load v25
+  v29:64 = zext v28
+  put rax v29
+  v31:64 = get rsp
+  v32:64 = load v31
+  v33:64 = add v31 v1
+  put rbp v32
+  put rsp v33
+  return
+"#
+
+test "an unoptimised function becomes its arithmetic" {
+    let g = check_text(PLAIN, 30)
+    let Some(s) = g.signature else { return }
+    assert s.params == [core.Carrier { place: .Register { loc: reg("rdi") }, bits: 32 }, core.Carrier { place: .Register { loc: reg("rsi") }, bits: 32 }]
+    assert s.result == .Some(core.Carrier { place: .Register { loc: reg("rax") }, bits: 64 })
+    assert g.slots.len() == 0
+    assert g.warnings.len() == 0
+    assert body(g) == "v41:32 = param 0\nv42:32 = param 1\nv20:32 = add v41 v42\nv29:64 = zext v20\nv36 = return v29\n"
+}
+
+/// A function in text whose stack pointer is wrong somehow, and what convert says.
+fn refused_text(text: view str) -> str {
+    match converted(test_image(), read_func(text), core.Known.none()) { .Ok(g) => core.show(g, core.x86_64()), .Err(e) => e }
+}
+
+test "a stack pointer that nobody can follow is refused" {
+    let lost = refused_text(r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = get rdi
+  v2:64 = sub v0 v1
+  put rsp v2
+  put rsp v0
+  return
+"#)
+    assert lost == "refused: the stack pointer moves by an amount that is not known at 0x1000"
+    let uneven = refused_text(r#"func 0x1000 machine
+b0:
+  v0:1 = get zf
+  branch v0 b1 b2
+b1:
+  v2:64 = get rsp
+  v3:64 = const 8
+  v4:64 = sub v2 v3
+  put rsp v4
+  jump b2
+b2: preds b0 b1
+  return
+"#)
+    assert uneven == "refused: the stack pointer is not back where it started at the return at 0x1000"
+    let left = refused_text(r#"func 0x1000 machine
+b0:
+  v2:64 = get rsp
+  v3:64 = const 8
+  v4:64 = sub v2 v3
+  put rsp v4
+  return
+"#)
+    assert left == "refused: the stack pointer is not back where it started at the return at 0x1000"
+}
+
+test "the return address is no variable" {
+    let text = refused_text(r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = load v0
+  put rax v1
+  return
+"#)
+    assert text == "refused: the function uses its own return address at 0x1000"
+}
+
+test "a register that is not restored is told" {
+    let g = check_text(r#"func 0x1000 machine
+b0:
+  v0:64 = get rdi
+  put rbx v0
+  put rax v0
+  return
+"#, 30)
+    assert g.warnings.len() == 1
+    assert g.warnings[0].text == "rbx does not have the caller's value again here"
+}
+
+test "a byte written over a register keeps the rest" {
+    let g = check_text(r#"func 0x1000 machine
+b0:
+  v0:64 = get rdi
+  put rax v0
+  v2:1 = get zf
+  v3:32 = get esi
+  v4:32 = const 0
+  v5:1 = eq v3 v4
+  branch v5 b1 b2
+b1:
+  v7:8 = get dl
+  put al v7
+  jump b2
+b2: preds b0 b1
+  return
+"#, 30)
+    let Some(s) = g.signature else { return }
+    let bits = [p.bits for p in s.params]
+    assert bits == [64, 32, 8]
+    assert g.warnings.len() == 0
+}
+
+test "only what is used of an argument is its width, and gaps are filled" {
+    let g = check_text(r#"func 0x1000 machine
+b0:
+  v0:8 = get cl
+  v1:32 = zext v0
+  v2:64 = zext v1
+  put rax v2
+  return
+"#, 30)
+    let Some(s) = g.signature else { return }
+    let places = [p.place for p in s.params]
+    assert places == [.Register { loc: reg("rdi") }, .Register { loc: reg("rsi") }, .Register { loc: reg("rdx") }, .Register { loc: reg("rcx") }]
+    let bits = [p.bits for p in s.params]
+    assert bits == [64, 64, 64, 8]
+}
+
+test "a register that is only passed to its saved place is no argument, and nothing is returned" {
+    let g = check_text(r#"func 0x1000 machine
+  source 1 = 0x1000
+b0:
+  v0:64 = get rsp @1
+  v1:64 = const 8 @1
+  v2:64 = sub v0 v1 @1
+  v3:64 = get rcx @1
+  put rsp v2 @1
+  store v2 v3 @1
+  v6:64 = global 0x600000
+  v7:32 = const 1
+  store v6 v7
+  v8:64 = get rsp
+  v9:64 = add v8 v1
+  put rsp v9
+  return
+"#, 30)
+    let Some(s) = g.signature else { return }
+    assert s.result == .None
+    // rcx is an argument register, so a push of it could be one; nothing reads it back, so it is not.
+    assert s.params.len() == 0
+}
+
+test "arguments on the stack come in and go out" {
+    let known = core.Known.none()
+    let params: Vec<core.Carrier> = [core.Carrier { place: .Register { loc: reg("rdi") }, bits: 64 }, core.Carrier { place: .Stack { offset: 8 }, bits: 64 }, core.Carrier { place: .Stack { offset: 16 }, bits: 32 }]
+    known.functions.push(core.KnownFunction { at: core.Addr.at(0x9000), name: "g",
+        signature: .Some(core.Signature { params, result: .None, variadic: false, stops: false, kept: [], origin: .Debug }) })
+    let f = read_func(r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const 16
+  v2:64 = const 8
+  v3:64 = add v0 v1
+  v4:32 = load v3
+  v5:64 = zext v4
+  put rax v5
+  v7:64 = sub v0 v1
+  put rsp v7
+  v9:64 = get rdx
+  store v7 v9
+  v11:64 = add v7 v2
+  v12:32 = const 77
+  store v11 v12
+  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)
+  put rsp v0
+  v16:64 = const 1
+  put rax v16
+  v18:64 = global 0x600010
+  store v18 v4
+  return
+"#)
+    let im = test_image()
+    let what = trouble(im, f, known, [], 30, 30)
+    if what != "" { std.test.fail_msg(what) }
+    let .Ok(g) = converted(im, f, known) else { return }
+    let Some(s) = g.signature else { return }
+    assert g.slots.len() == 0
+    // Six in registers, the one at 8 that nobody reads, and the one at 16.
+    assert s.params.len() == 8
+    assert s.params[7] == core.Carrier { place: .Stack { offset: 16 }, bits: 32 }
+    assert g.warnings.len() == 0
+}
+
+test "a jump to another function is a call and a return" {
+    let g = check_text(r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const 8
+  v2:64 = add v0 v1
+  put rsp v2
+  call 0x1000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)
+  v5:64 = get rsp
+  v6:64 = sub v5 v1
+  put rsp v6
+  return
+"#, 0)
+    assert g.slots.len() == 0
+    assert count_ops(g, { k => k is .Call { .. } }) == 1
+}
+
+/// Far more blocks and operations than people write, with variables on the stack that live all the way through.
+fn long_function(blocks: u64) -> core.Func {
+    let f = core.Func.new(core.Addr.at(0x1000))
+    for _ in 0..blocks { let _ = f.add_block(.None) }
+    for b in 0..blocks {
+        let at = core.BlockId.of(b)
+        let sp = f.push(at, .Get { loc: reg("rsp") }, 64, [], core.NO_SOURCE)
+        for k in 0..4u64 {
+            let d = f.push(at, .Const { value: 0u64.wrapping_sub(8 * (1 + core.noise(b, k, 1) % 40)) }, 64, [], core.NO_SOURCE)
+            let a = f.push(at, .Binary { op: .Add }, 64, [sp, d], core.NO_SOURCE)
+            let x = f.push(at, if b == 0 { .Get { loc: reg("rdi") } } else { .Load { space: 0 } }, 64, if b == 0 { [] } else { [a] }, core.NO_SOURCE)
+            let r = f.push(at, .Get { loc: reg("rsi") }, 64, [], core.NO_SOURCE)
+            let y = f.push(at, .Binary { op: .Add }, 64, [x, r], core.NO_SOURCE)
+            let _ = f.push(at, .Store { space: 0 }, 0, [a, y], core.NO_SOURCE)
+            let _ = f.push(at, .Put { loc: r64((core.noise(b, k, 2) % 3).to_u32()) }, 0, [y], core.NO_SOURCE)
+        }
+        if b == blocks - 1 {
+            let _ = f.push(at, .Return, 0, [], core.NO_SOURCE)
+            continue
+        }
+        let c = f.push(at, .Get { loc: reg("al") }, 8, [], core.NO_SOURCE)
+        let zero = f.push(at, .Const { value: 0 }, 8, [], core.NO_SOURCE)
+        let t = f.push(at, .Compare { op: .Equal }, 1, [c, zero], core.NO_SOURCE)
+        let _ = f.push(at, .Branch, 0, [t], core.NO_SOURCE)
+        f.link(at, core.BlockId.of(1 + core.noise(b, 9, 3) % (blocks - 1)))
+        f.link(at, core.BlockId.of(b + 1))
+    }
+    f
+}
+
+test "a function of 100,000 operations is converted" {
+    let f = long_function(3200)
+    assert f.ops.len() > 100_000
+    let what = match converted(test_image(), f, core.Known.none()) { .Ok(_) => "", .Err(e) => e }
+    assert what == ""
+}

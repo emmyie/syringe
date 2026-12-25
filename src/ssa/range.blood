@@ -1,0 +1,200 @@
+namespace ssa
+
+/// Signed numbers low, low + step, .. high. step is 0 exactly if there is one.
+@derive(Copy, Eq)
+pub struct Range { low: i64, high: i64, step: i64 }
+
+priv const LOWEST: i64 = std.i64.MIN
+priv const HIGHEST: i64 = std.i64.MAX
+priv const ANYTHING: Range = Range { low: LOWEST, high: HIGHEST, step: 1 }
+
+priv fn plus(a: i64, b: i64) -> Option<i64> { (try a.checked_add(b)).ok() }
+priv fn minus(a: i64, b: i64) -> Option<i64> { (try a.checked_sub(b)).ok() }
+priv fn product(a: i64, b: i64) -> Option<i64> { (try a.checked_mul(b)).ok() }
+
+priv fn exactly(v: i64) -> Range { Range { low: v, high: v, step: 0 } }
+
+/// Every value of this width, read as signed.
+priv fn any_of(bits: u16) -> Range {
+    if bits == 0 || bits >= 64 { return ANYTHING }
+    let half = 1i64 << (bits - 1).to_i64()
+    Range { low: -half, high: half - 1, step: 1 }
+}
+
+priv fn between(low: i64, high: i64, step: i64) -> Range {
+    if low == high { exactly(low) } else { Range { low, high, step: std.num.max(step, 1i64) } }
+}
+
+pub fn Range.is_any(r: Range) -> bool { r.low == LOWEST || r.high == HIGHEST }
+
+priv fn divisor(a: i64, b: i64) -> i64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x
+}
+
+/// The smallest range that holds both.
+priv fn around(a: Range, b: Range) -> Range {
+    if a.is_any() || b.is_any() { return ANYTHING }
+    let Some(apart) = minus(std.num.max(a.low, b.low), std.num.min(a.low, b.low)) else { return ANYTHING }
+    between(std.num.min(a.low, b.low), std.num.max(a.high, b.high), divisor(divisor(a.step, b.step), apart))
+}
+
+/// The range cut to low .. high, or nothing if no number is left.
+priv fn within(r: Range, low: i64, high: i64) -> Option<Range> {
+    let from = r.low
+    let to = r.high
+    let step = std.num.max(r.step, 1i64)
+    if low > from {
+        let Some(gap) = minus(low, from) else { return .Some(between(low, std.num.min(to, high), 1)) }
+        let up = (gap - 1) / step + 1
+        let Some(more) = product(up, step) else { return .None }
+        let Some(start) = plus(from, more) else { return .None }
+        from = start
+    }
+    if high < to {
+        if high < from { return .None }
+        let Some(gap) = minus(high, from) else { return .Some(between(from, high, 1)) }
+        to = from + gap / step * step
+    }
+    if from > to { .None } else { .Some(between(from, to, step)) }
+}
+
+/// What a value can be. An address is one in the function's frame, as an offset from its origin.
+@derive(Copy, Eq)
+priv enum Shape {
+    /// Nothing has reached it yet.
+    Unseen
+    Number { range: Range }
+    /// from and to are the least and greatest address that it was made from by adding numbers: whatever is added, it still
+    /// points into the same object.
+    Address { range: Range, from: i64, to: i64 }
+    /// Made from addresses in the frame between low and high in a way that does not tell where it points.
+    Mixed { low: i64, high: i64 }
+}
+
+priv const NUMBER: Shape = Shape.Number { range: ANYTHING }
+
+/// Where in the frame the addresses lie that a value was made from.
+priv fn origin(s: Shape) -> Option<(i64, i64)> {
+    match s {
+        .Address { from, to, .. } => .Some((from, to))
+        .Mixed { low, high } => .Some((low, high))
+        _ => .None
+    }
+}
+
+priv fn mix(a: Shape, b: Shape) -> Shape {
+    match (origin(a), origin(b)) {
+        (.Some((l, h)), .Some((m, k))) => .Mixed { low: std.num.min(l, m), high: std.num.max(h, k) }
+        (.Some((low, high)), .None) | (.None, .Some((low, high))) => .Mixed { low, high }
+        (.None, .None) => NUMBER
+    }
+}
+
+/// An address moved by a number: exact as long as the number is bounded, else anywhere around where it was.
+priv fn moved(address: Range, base: (i64, i64), by: Range, back: bool) -> Shape {
+    let lost = Shape.Mixed { low: base.0, high: base.1 }
+    if by.is_any() || by.low <= -FAR || by.high >= FAR { return lost }
+    let low = if back { address.low - by.high } else { address.low + by.low }
+    let high = if back { address.high - by.low } else { address.high + by.high }
+    if low <= -FAR || high >= FAR { return lost }
+    .Address { range: between(low, high, divisor(address.step, by.step)), from: base.0, to: base.1 }
+}
+
+priv fn join_shapes(a: Shape, b: Shape) -> Shape {
+    match (a, b) {
+        (.Unseen, x) | (x, .Unseen) => x
+        (.Number { range: x }, .Number { range: y }) => .Number { range: around(x, y) }
+        (.Address { range: x, from: l, to: h }, .Address { range: y, from: m, to: k }) => .Address { range: around(x, y), from: std.num.min(l, m), to: std.num.max(h, k) }
+        _ => mix(a, b)
+    }
+}
+
+/// A result that is only right if it fits the width.
+priv fn fitting(low: Option<i64>, high: Option<i64>, step: i64, bits: u16) -> Range {
+    let (Some(l), Some(h)) = (low, high) else { return any_of(bits) }
+    let all = any_of(bits)
+    if l < all.low || h > all.high { all } else { between(l, h, step) }
+}
+
+priv fn times(a: Range, by: i64, bits: u16) -> Range {
+    if a.is_any() { return any_of(bits) }
+    let x = product(a.low, by)
+    let y = product(a.high, by)
+    if by == LOWEST { return any_of(bits) }
+    let Some(step) = product(a.step, if by < 0 { -by } else { by }) else { return any_of(bits) }
+    if by < 0 { fitting(y, x, step, bits) } else { fitting(x, y, step, bits) }
+}
+
+/// The largest number with as many bits as a number that is not negative.
+priv fn filled(a: i64) -> i64 {
+    let v: i64 = 0
+    while v < a { v = v * 2 + 1 }
+    v
+}
+
+priv fn binary_range(op: core.Binary, a: Range, b: Range, bits: u16) -> Range {
+    let all = any_of(bits)
+    let one: Option<i64> = if b.low == b.high { Option.Some(b.low) } else { Option.None }
+    match op {
+        .Add => if a.is_any() || b.is_any() { all } else { fitting(plus(a.low, b.low), plus(a.high, b.high), divisor(a.step, b.step), bits) }
+        .Subtract => if a.is_any() || b.is_any() { all } else { fitting(minus(a.low, b.high), minus(a.high, b.low), divisor(a.step, b.step), bits) }
+        .Multiply => {
+            if one is .Some(k) { return times(a, k, bits) }
+            if a.low == a.high { times(b, a.low, bits) } else { all }
+        }
+        .ShiftLeft => {
+            let Some(k) = one else { return all }
+            if k < 0 || k > 40 { all } else { times(a, 1i64 << k, bits) }
+        }
+        .And => {
+            if a.low >= 0 && b.low >= 0 { between(0, std.num.min(a.high, b.high), 1) } else if b.low >= 0 { between(0, b.high, 1) } else if a.low >= 0 {
+                between(0, a.high, 1)
+            } else { all }
+        }
+        .Or | .Xor => if a.low >= 0 && b.low >= 0 && a.high < FAR && b.high < FAR { between(0, filled(std.num.max(a.high, b.high)), 1) } else { all }
+        .ShiftRight => {
+            let Some(k) = one else { return all }
+            if k <= 0 || k >= bits.to_i64() || k > 63 { return all }
+            if a.low >= 0 { between(a.low >> k, a.high >> k, 1) } else { between(0, core.low_mask(bits - k.to_u16()).to_i64(), 1) }
+        }
+        .ShiftRightSigned => {
+            let Some(k) = one else { return all }
+            if k < 0 || k > 63 { all } else { between(a.low >> k, a.high >> k, 1) }
+        }
+        .RemainderUnsigned => {
+            let Some(k) = one else { return all }
+            if k <= 0 { all } else if a.low >= 0 && a.high < k { a } else { between(0, k - 1, 1) }
+        }
+        .RemainderSigned => {
+            let Some(k) = one else { return all }
+            if k <= 0 { all } else { between(if a.low >= 0 { 0 } else { 1 - k }, if a.high <= 0 { 0 } else { k - 1 }, 1) }
+        }
+        .DivideUnsigned => {
+            let Some(k) = one else { return all }
+            if k <= 0 || a.low < 0 { all } else { between(a.low / k, a.high / k, 1) }
+        }
+        .DivideSigned => {
+            let Some(k) = one else { return all }
+            if k <= 0 { all } else { between(a.low / k, a.high / k, 1) }
+        }
+        _ => all
+    }
+}
+
+/// The range of a value of fewer bits, of which inner has all.
+priv fn cut(inner: Range, from: u16, bits: u16) -> Range {
+    let all = any_of(bits)
+    let r = inner
+    if from > 0 {
+        if inner.low < 0 || from > 62 { return all }
+        r = between(inner.low >> from.to_i64(), inner.high >> from.to_i64(), 1)
+    }
+    if r.low < all.low || r.high > all.high { all } else { r }
+}

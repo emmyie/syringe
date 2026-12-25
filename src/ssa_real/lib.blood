@@ -1,0 +1,71 @@
+namespace ssa_real
+
+// Test helpers: compile a program beside this file, load it, and find out what its functions take.
+
+fn run(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 120_000_000_000
+    try {
+        let out = std.sys.Process.run(cmd)?
+        .Some(out.stdout.clone())
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.sys.Nonzero { .. } => .None
+    }
+}
+
+/// Compile one C file. compiler is "gcc" or "clang"; clang is the one the build uses.
+fn compile(compiler: str, source: str, out: str, level: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = []
+    let program: str = if compiler == "clang" {
+        args.push(std.sys.Env.var("BLOOD_CC") ?? "clang")
+        "sh"
+    } else { "gcc" }
+    // Without inlining every function is called as it is written.
+    for f in [level.clone(), "-fno-inline", "-w", "-o", out.clone(), source.clone(), "-lm"] { args.push(f.clone()) }
+    run(program, args) is .Some(_)
+}
+
+/// What the source says about one function: the letters i and f with widths, "-" for no result.
+/// extras is how many arguments beyond the fixed ones its calls hand over, in the order of the source.
+struct Truth { name: str, params: Vec<str>, result: str, variadic: bool, extras: Vec<str> }
+
+fn truths(source: view str) -> Vec<Truth> {
+    let out: Vec<Truth> = []
+    for line in source.lines() {
+        if !line.starts_with("//! ") { continue }
+        let words: Vec<str> = [w.clone() for w in line.split(" ") if w.len() > 0]
+        let end = words.find_index({ w => w == ">" }) ?? words.len()
+        let params = [w.clone() for w in words[2..end] if w != "..."]
+        let extras: Vec<str> = if words.len() > end + 2 { words[end + 3..words.len()].to_vec() } else { [] }
+        out.push(Truth { name: words[1].clone(), variadic: words.contains("..."), params, result: words[end + 1].clone(), extras })
+    }
+    out
+}
+
+/// A carrier in the same form.
+fn carried(im: core.Image, c: core.Carrier) -> str {
+    let float = match c.place { .Register { loc } => im.abi.float_args.any({ l => l.offset == loc.offset }), .Stack { .. } => false }
+    if float { "f${c.bits}" } else { "i${c.bits}" }
+}
+
+/// The signatures of all functions, from their code alone. Each round knows what the one before it found out about the
+/// functions that are called.
+fn signatures(p: flow.Program, im: core.Image, found: Vec<flow.Found>) -> core.Known needs { core.Cpu } {
+    let known = core.Known.none()
+    for _ in 0..4 {
+        let next = core.Known.none()
+        for f in found {
+            let own = p.duplicate()
+            let signature: Option<core.Signature> = try {
+                let m = flow.build_in(mut own, im, f.at)?
+                .Some(ssa.summarise(im, m, known)?)
+            } catch { core.Refused { .. } => .None }
+            next.functions.push(core.KnownFunction { at: f.at, name: f.name.clone(), signature })
+        }
+        next.functions.sort_by_key { k => k.at }
+        known = move next
+    }
+    known
+}

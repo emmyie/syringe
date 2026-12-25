@@ -1,0 +1,153 @@
+namespace ssa
+
+/// What is known about one call while the function is being converted. After the registers have become values, the
+/// operands of a Call are: the target if it is a value, the stack pointer, and what is in the places of reads. Once its
+/// arguments are decided they are: the target, and what is in the places of takes.
+priv struct Plan {
+    /// What the callee takes and gives, if anybody knows it.
+    signature: Option<core.Signature>
+    /// The function calls itself, and its own signature is not known yet.
+    own: bool
+    /// Of an import or a function with a name, else empty.
+    name: str
+    reads: Vec<core.Loc>
+    /// How many of reads the callee certainly looks at. The others are there to be judged.
+    certain: u64
+    /// Every argument, first those of the signature, then the others.
+    takes: Vec<core.Carrier>
+    /// How many of takes are beyond the signature of a variadic function.
+    extra: u64
+    /// Some of takes is only likely.
+    guessed: bool
+    format: Format
+}
+
+/// What the operands of a Return are until the end: the stack pointer, then these places.
+priv struct Ends {
+    reads: Vec<core.Loc>
+    /// Positions in reads, if this function has something there.
+    integer: Option<u64>
+    float: Option<u64>
+    second: Option<u64>
+    /// Where the caller's registers begin that have to be as they were.
+    preserved: u64
+}
+
+priv fn hex(value: u64) -> str {
+    let out: Vec<u8> = []
+    let shift: u64 = 64
+    while shift > 0 {
+        shift -= 4
+        let d = ((value >> shift) & 15).to_u8()
+        if d != 0 || out.len() > 0 || shift == 0 { out.push(if d < 10 { 48 + d } else { 87 + d }) }
+    }
+    "0x${out.to_str() ?? ""}"
+}
+
+/// The first instruction an operation came from.
+priv fn address_of(f: core.Func, id: core.OpId) -> core.Addr {
+    let from: [core.Addr] = f.sources[f.ops[id.index()].source.index()]
+    if from.len() > 0 { from[0] } else { f.entry }
+}
+
+priv fn refusal(f: core.Func, id: core.OpId, what: str) -> core.Refused {
+    core.Refused { reason: "$what at ${hex(address_of(f, id).offset)}" }
+}
+
+priv fn warn(mut f: core.Func, id: core.OpId, move text: str) {
+    let at = address_of(f, id)
+    if !f.warnings.any({ w => w.at == at && w.text == text }) { f.warnings.push(core.Warning { at, text: move text }) }
+}
+
+priv fn kill(mut f: core.Func, id: core.OpId) {
+    f.ops[id.index()].kind = .Dead
+    f.ops[id.index()].bits = 0
+    f.ops[id.index()].args.clear()
+}
+
+/// The position in a block of the first call that never returns.
+priv fn stopping_call(f: core.Func, b: u64, plans: Vec<Plan>) -> Option<u64> {
+    for n in 0..f.blocks[b].ops.len() {
+        if f.ops[f.blocks[b].ops[n].index()].kind is .Call { index } {
+            if plans[index.to_u64()].signature is .Some(s) { if s.stops { return .Some(n) } }
+        }
+    }
+    .None
+}
+
+/// End blocks after calls that never return, and take out what nothing leads to.
+priv fn trim(mut f: core.Func, plans: Vec<Plan>) {
+    for b in 0..f.blocks.len() {
+        let Some(n) = stopping_call(f, b, plans) else { continue }
+        let count = f.blocks[b].ops.len()
+        let last = f.blocks[b].ops[count - 1]
+        if n + 2 == count && f.ops[last.index()].kind == core.Kind.Stop { continue }
+        let source = f.ops[f.blocks[b].ops[n].index()].source
+        for k in n + 1..count {
+            let id = f.blocks[b].ops[k]
+            kill(mut f, id)
+        }
+        f.blocks[b].ops.truncate(n + 1)
+        f.blocks[b].succs.clear()
+        let _ = f.push(core.BlockId.of(b), .Stop, 0, [], source)
+    }
+    let order = reverse_postorder(f)
+    let keep: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    for b in order { keep[b.to_u64()] = true }
+    let number: Vec<u32> = []
+    let count: u32 = 0
+    for k in keep {
+        number.push(count)
+        if k { count += 1 }
+    }
+    for b in 0..f.blocks.len() {
+        if keep[b] { drop_ways(mut f, b, keep) } else {
+            for id in std.mem.take(mut f.blocks[b].ops) { kill(mut f, id) }
+        }
+    }
+    let old = std.mem.take(mut f.blocks)
+    let n: u64 = 0
+    for block in move old {
+        if keep[n] {
+            for s in mut block.succs { s = core.BlockId { raw: number[s.index()] } }
+            for p in mut block.preds { p = core.BlockId { raw: number[p.index()] } }
+            // Handlers are not understood yet, and no way leads there from the graph's point of view.
+            if block.handler.is_some() {
+                block.handler = .None
+                f.warnings.push(core.Warning { at: block.start ?? f.entry, text: "what happens here if a call throws is not shown" })
+            }
+            for id in block.ops { f.ops[id.index()].block = core.BlockId.of(f.blocks.len()) }
+            f.blocks.push(move block)
+        }
+        n += 1
+    }
+}
+
+/// Forget the ways into b that are gone: from blocks that go, and from those that were cut off before their end.
+priv fn drop_ways(mut f: core.Func, b: u64, keep: Vec<bool>) {
+    let me = core.BlockId.of(b)
+    let stay: Vec<bool> = [keep[p.index()] && f.blocks[p.index()].succs.contains(me) for p in f.blocks[b].preds]
+    if stay.all({ s => s }) { return }
+    let preds: Vec<core.BlockId> = []
+    for i in 0..stay.len() { if stay[i] { preds.push(f.blocks[b].preds[i]) } }
+    f.blocks[b].preds = move preds
+    for k in 0..f.blocks[b].ops.len() {
+        let id = f.blocks[b].ops[k].index()
+        if f.ops[id].kind != core.Kind.Phi { break }
+        let args: Vec<core.OpId> = []
+        for i in 0..stay.len() { if stay[i] { args.push(f.ops[id].args[i]) } }
+        f.ops[id].args = move args
+    }
+}
+
+/// Everything that makes a function impossible to convert whatever its registers hold.
+priv fn check_shape(f: core.Func) -> () fails { core.Refused } {
+    if !(f.stage is .Machine) { fail core.Refused { reason: "the function has been converted already" } }
+    if f.blocks.len() == 0 { fail core.Refused { reason: "the function has no code" } }
+    for b in f.blocks {
+        if b.ops.len() == 0 { fail core.Refused { reason: "a block of the function is empty" } }
+        for id in b.ops {
+            if f.ops[id.index()].kind == core.Kind.JumpTo { fail refusal(f, id, "a jump whose targets are not known") }
+        }
+    }
+}

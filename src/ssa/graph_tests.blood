@@ -1,0 +1,123 @@
+namespace ssa
+
+/// A graph of n blocks with random edges. Not every block is reached, and loops need not have one entry.
+fn random_graph(seed: u64, n: u64) -> core.Func {
+    let f = core.Func.new(core.Addr.at(0))
+    for _ in 0..n { let _ = f.add_block(.None) }
+    for b in 0..n {
+        let to = core.noise(seed, b, 1)
+        for k in 0..core.noise(seed, b, 2) % 3 {
+            // Nothing goes to the first block.
+            if n > 1 { f.link(core.BlockId.of(b), core.BlockId.of(1 + (to >> (8 * k)) % (n - 1))) }
+        }
+    }
+    f
+}
+
+/// Which blocks can be reached from the first without going through one of them.
+fn reached_without(f: core.Func, gone: Option<u64>) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    if gone == .Some(0) { return out }
+    let work: Vec<u64> = [0]
+    out[0] = true
+    while work.try_pop() is .Some(b) {
+        for s in f.blocks[b].succs {
+            let t = s.index()
+            if out[t] || gone == .Some(t) { continue }
+            out[t] = true
+            work.push(t)
+        }
+    }
+    out
+}
+
+test "dominators are the blocks that no way goes around" {
+    for seed in 0..300u64 {
+        let f = random_graph(seed, 1 + seed % 14)
+        let tree = Tree.of(f)
+        let all = reached_without(f, .None)
+        for a in 0..f.blocks.len() {
+            let without = reached_without(f, .Some(a))
+            for b in 0..f.blocks.len() {
+                if !all[a] || !all[b] { continue }
+                let truth = !without[b]
+                assert tree.dominates(a.to_u32(), b.to_u32()) == truth
+            }
+        }
+    }
+}
+
+/// Where the phis of one variable belong, straight from the definition: go on adding a phi wherever different
+/// definitions arrive, until nothing changes, and leave out those that no use can see.
+fn slow_phis(f: core.Func, defines: [bool], exposed: [bool]) -> Vec<u32> {
+    let n = f.blocks.len()
+    let live_in = Vec.filled(n, false)
+    let changed = true
+    while changed {
+        changed = false
+        for b in 0..n {
+            let out = f.blocks[b].succs.any { s => live_in[s.index()] }
+            let now = exposed[b] || (out && !defines[b])
+            if now && !live_in[b] {
+                live_in[b] = true
+                changed = true
+            }
+        }
+    }
+    let reached = reached_without(f, .None)
+    let phi = Vec.filled(n, false)
+    // For each block the definition at its end: -1 not known yet, 0 the start, b + 1 that of block b, n + b + 1 its phi.
+    let again = true
+    while again {
+        again = false
+        let end: Vec<i64> = Vec.filled(n, -1)
+        end[0] = if defines[0] { 1 } else { 0 }
+        let moved = true
+        while moved {
+            moved = false
+            for b in 1..n {
+                if !reached[b] { continue }
+                let comes: Vec<i64> = []
+                for p in f.blocks[b].preds { if reached[p.index()] && end[p.index()] >= 0 && !comes.contains(end[p.index()]) { comes.push(end[p.index()]) } }
+                if comes.len() > 1 && !phi[b] {
+                    // What went on from here so far was wrong: start over.
+                    phi[b] = true
+                    again = true
+                    break
+                }
+                let at_start = if phi[b] { (n + b + 1).to_i64() } else if comes.len() > 0 { comes[0] } else { -1 }
+                let now = if defines[b] { (b + 1).to_i64() } else { at_start }
+                if now != end[b] {
+                    end[b] = now
+                    moved = true
+                }
+            }
+            if again { break }
+        }
+    }
+    [b.to_u32() for b in 0..n if phi[b] && live_in[b]]
+}
+
+test "phis stand where definitions meet and are used" {
+    let some: u64 = 0
+    for seed in 0..2000u64 {
+        let f = random_graph(seed, 2 + seed % 12)
+        let n = f.blocks.len()
+        let tree = Tree.of(f)
+        let reached = reached_without(f, .None)
+        let defines = [core.noise(seed, b, 5) % 3 == 0 && reached[b] for b in 0..n]
+        let exposed = [core.noise(seed, b, 6) % 3 == 0 && reached[b] for b in 0..n]
+        let uses: Vec<BlockUse> = []
+        for b in 0..n { if defines[b] || exposed[b] { uses.push(BlockUse { block: b.to_u32(), exposed: exposed[b], defines: defines[b] }) } }
+        let placer = Placer.new(n)
+        let fast = placer.phis(f, tree, uses)
+        let slow = slow_phis(f, defines, exposed)
+        some += slow.len()
+        if fast != slow {
+            let edges = ""
+            for b in 0..n { for t in f.blocks[b].succs { edges.push("$b>${t.raw} ") } }
+            std.test.fail_msg("graph $seed: $edges defines $defines reads $exposed gives $fast and not $slow")
+        }
+    }
+    assert some > 200
+}

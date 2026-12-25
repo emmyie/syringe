@@ -1,0 +1,246 @@
+namespace ssa
+
+// The function's own signature, read from its code.
+
+/// Which registers a call's callee gives its result in, with the width that means something.
+priv fn result_bits(im: core.Image, plan: Plan, loc: core.Loc) -> u16 {
+    if plan.signature is .Some(s) {
+        if s.result is .Some(c) { if c.place is .Register { loc: at } { if at.offset == loc.offset { return c.bits } } }
+        return 0
+    }
+    let first = im.abi.integer_results.len() > 0 && im.abi.integer_results[0].offset == loc.offset
+    let float = im.abi.float_results.len() > 0 && im.abi.float_results[0].offset == loc.offset
+    if first || float { loc.bits } else { 0 }
+}
+
+/// For each value how many of its low bits were given to it by the program, not left over from something else.
+priv fn defined_bits(im: core.Image, f: core.Func, plans: Vec<Plan>) -> Vec<u16> {
+    let known: Vec<u16> = [op.bits for op in f.ops]
+    let users = Users.of(f)
+    let work: Vec<core.OpId> = []
+    for b in f.blocks { for id in b.ops { if f.ops[id.index()].bits > 0 { work.push(id) } } }
+    work.reverse()
+    // Starts from everything and only goes down, by whole steps of rounded().
+    while work.try_pop() is .Some(id) {
+        let op = id.index()
+        let n = defined_after(im, f, plans, known, id)
+        if n >= known[op] { continue }
+        known[op] = n
+        for k in users.first[op]..users.first[op + 1] {
+            let u = users.list[k.to_u64()]
+            if f.ops[u.to_u64()].bits > 0 { work.push(core.OpId { raw: u }) }
+        }
+    }
+    known
+}
+
+/// The widest of the usual widths that is not wider than this.
+priv fn rounded_down(bits: u16) -> u16 {
+    if bits == 0 { return 0 }
+    if bits < 8 { return 1 }
+    let w: u16 = 8
+    while w * 2 <= bits { w = w * 2 }
+    w
+}
+
+priv fn defined_after(im: core.Image, f: core.Func, plans: Vec<Plan>, known: Vec<u16>, id: core.OpId) -> u16 {
+    let op = id.index()
+    let all = f.ops[op].bits
+    let least: u16 = 1024
+    let whole = true
+    for a in f.ops[op].args {
+        least = std.num.min(least, known[a.index()])
+        if known[a.index()] < f.ops[a.index()].bits { whole = false }
+    }
+    let n: u16 = match f.ops[op].kind {
+        .Undefined => 0
+        .Entry { loc } => {
+            if loc.offset >= ON_STACK || starts_at(im.abi.integer_args, loc) || starts_at(im.abi.float_args, loc) { return all }
+            0
+        }
+        .After { loc } => match f.ops[f.ops[op].args[0].index()].kind {
+            .Call { index } => {
+                if plans[index.to_u64()].own { return all }
+                let n = result_bits(im, plans[index.to_u64()], loc)
+                if n >= all { return all }
+                n
+            }
+            _ => return all
+        }
+        .Phi => if whole { return all } else { least }
+        .ZeroExtend | .SignExtend => if whole { return all } else { least }
+        .Concat => {
+            let low = f.ops[op].args[1].index()
+            if known[low] < f.ops[low].bits { known[low] } else if whole { return all } else { f.ops[low].bits + known[f.ops[op].args[0].index()] }
+        }
+        .Extract { from } => {
+            let had = known[f.ops[op].args[0].index()]
+            if had >= from + all { return all }
+            if had > from { had - from } else { 0 }
+        }
+        .Select | .Unary { op: .Not | .Negate } | .Binary { op: .Add | .Subtract | .Multiply | .And | .Or | .Xor } => if whole { return all } else {
+            if f.ops[op].kind == core.Kind.Select && known[f.ops[op].args[0].index()] == 1 {
+                std.num.min(known[f.ops[op].args[1].index()], known[f.ops[op].args[2].index()])
+            } else { least }
+        }
+        .Load { .. } | .Atomic { .. } | .CompareExchange { .. } => return all
+        _ => if whole { return all } else { 0 }
+    }
+    std.num.min(rounded_down(n), all)
+}
+
+/// What speaks for and against a function giving its caller something in one register.
+@derive(Copy)
+priv struct Evidence {
+    /// On some path a value is put there that nothing else needs. Compilers do not compute what nobody wants.
+    meant: bool = false
+    /// On some path the register holds what it held at the start, or what a call destroyed.
+    nothing: bool = false
+    /// On some path it holds something that was needed for something else too, or the result of a call.
+    perhaps: bool = false
+    /// On some path something was computed from what nobody has set.
+    murky: bool = false
+    /// The least that is defined, over the paths where anything is.
+    bits: u16 = 512
+}
+
+priv fn evidence(f: core.Func, offered: Offered, defined: Vec<u16>, unset: Set<u32>, place: u64) -> Evidence {
+    let out = Evidence {}
+    for b in f.blocks {
+        let id = b.ops[b.ops.len() - 1]
+        if f.ops[id.index()].kind != core.Kind.Return { continue }
+        let t = offer(offered, id, 1 + place)
+        let v = f.ops[id.index()].args[1 + place]
+        let bits = std.num.min(defined[v.index()], f.ops[v.index()].bits)
+        // What a pop took off the stack that nobody put there only made room.
+        if t.start || t.lost || unset.contains(v.raw) {
+            out.nothing = true
+            if unset.contains(v.raw) { continue }
+        }
+        if bits < 8 {
+            // Left alone, or computed from nothing: only the first says that there is no result.
+            if !t.start && !t.lost { out.murky = true }
+            continue
+        }
+        if t.only_here { out.meant = true } else if t.used || t.beside || t.result { out.perhaps = true }
+        out.bits = std.num.min(out.bits, bits)
+    }
+    out
+}
+
+/// Whether the function returns a value there.
+///
+/// If something is computed for that register alone, it does. If on some path the register was not touched, or was
+/// destroyed by a call, and nothing is meant for it elsewhere, it does not. What is left is a register whose last value
+/// also served for something else. Then nothing in the code tells a result from a leftover. It is reported as a result:
+/// the machine code does leave that value there, so a caller that ignores it loses nothing, while a caller that wants a
+/// value and gets none is wrong. For the same reason something computed from what nobody has set counts.
+priv fn gives(e: Evidence) -> bool { (e.bits < 512 && (e.meant || (e.perhaps && !e.nothing))) || (e.murky && !e.nothing) }
+
+/// The function's result, decided, with a warning if the code speaks for two answers. ends has the places that were
+/// looked at. The answer is a position in ends.reads and a width.
+priv fn decide_result(im: core.Image, mut f: core.Func, plans: Vec<Plan>, offered: Offered, ends: Ends, unwritten: Vec<core.OpId>) -> Option<(u64, u16)> {
+    let unset = Set.new<u32>()
+    for id in unwritten { let _ = unset.insert(id.raw) }
+    let returns = f.blocks.filter { b => f.ops[b.ops[b.ops.len() - 1].index()].kind == core.Kind.Return }
+    if returns.len() == 0 { return .None }
+    let last = returns[0].ops[returns[0].ops.len() - 1]
+    let defined = defined_bits(im, f, plans)
+    let integer = if ends.integer is .Some(k) { evidence(f, offered, defined, unset, k) } else { Evidence {} }
+    let float = if ends.float is .Some(k) { evidence(f, offered, defined, unset, k) } else { Evidence {} }
+    if ends.second is .Some(k) {
+        let e = evidence(f, offered, defined, unset, k)
+        if e.meant && !e.nothing && gives(integer) { warn(mut f, last, "the function may return more than one register") }
+    }
+    if float.meant && !float.nothing && integer.meant && !integer.nothing { warn(mut f, last, "the function may return more than one register") }
+    if gives(float) && gives(integer) && !float.meant && !integer.meant { warn(mut f, last, "the function may return a floating-point number instead") }
+    let chosen: Option<u64> = if gives(float) && (!gives(integer) || (float.meant && !integer.meant)) { ends.float } else if gives(integer) { ends.integer } else { Option.None }
+    let Some(k) = chosen else { return .None }
+    let e = if chosen == ends.float { float } else { integer }
+    if e.nothing { warn(mut f, last, "on some paths the function returns nothing that it has set") }
+    if e.murky { warn(mut f, last, "what the function returns is made from something that nothing has set") }
+    .Some((k, if e.bits < 512 { e.bits } else { std.num.min(ends.reads[k].bits, im.arch.pointer_bits) }))
+}
+
+/// The registers beyond the convention that a function and everything it calls leave alone.
+priv fn kept_registers(im: core.Image, f: core.Func, written: Vec<bool>) -> Vec<core.Loc> {
+    let changed = written.clone()
+    for b in f.blocks {
+        for id in b.ops {
+            let .Call { index } = f.ops[id.index()].kind else { continue }
+            // By induction over the depth of the calls, a call to itself changes what the rest of the function does.
+            if f.calls[index.to_u64()].to == (core.Callee.Function { at: f.entry }) { continue }
+            let safe: Vec<bool> = Vec.filled(changed.len(), false)
+            for l in f.calls[index.to_u64()].preserved { mark_bytes(mut safe, l) }
+            for n in 0..changed.len() { if !safe[n] { changed[n] = true } }
+        }
+    }
+    let out: Vec<core.Loc> = []
+    let end: u32 = 0
+    for r in im.arch.registers {
+        // The widest register at a place comes first. Flags are nothing that is kept for anybody.
+        if r.loc.bits < im.arch.pointer_bits || r.loc.offset < end { continue }
+        end = r.loc.offset + r.loc.bytes()
+        if r.loc != im.arch.stack && !touches(changed, r.loc) && !im.abi.preserved.any({ p => p.overlaps(r.loc) }) { out.push(r.loc) }
+    }
+    out
+}
+
+/// The arguments, from what is read of the places where the convention puts them. need is about f as it is now.
+///
+/// An argument in front of a used one exists even if nothing reads it, because the convention fills the places in order.
+/// How whole numbers and floating-point numbers are mixed cannot be seen: the whole numbers are listed first, which
+/// leads to the same places.
+priv fn decide_params(im: core.Image, f: core.Func, need: Vec<u16>, spilled: Vec<core.Carrier>) -> Vec<core.Carrier> {
+    let integers = Vec.filled(im.abi.integer_args.len(), 0u16)
+    let floats = Vec.filled(im.abi.float_args.len(), 0u16)
+    let stack: Vec<u16> = []
+    let step = im.abi.stack_arg_step
+    for c in spilled {
+        let .Register { loc } = c.place else { continue }
+        for k in 0..integers.len() { if im.abi.integer_args[k].offset == loc.offset { integers[k] = std.num.max(integers[k], c.bits) } }
+        for k in 0..floats.len() { if im.abi.float_args[k].offset == loc.offset { floats[k] = std.num.max(floats[k], c.bits) } }
+    }
+    for id in f.blocks[0].ops {
+        let .Entry { loc } = f.ops[id.index()].kind else { continue }
+        let n = need[id.index()]
+        if n == 0 { continue }
+        if loc.offset >= ON_STACK {
+            let k = ((loc.offset - ON_STACK - im.abi.stack_args_at) / step).to_u64()
+            while stack.len() <= k { stack.push(0) }
+            stack[k] = std.num.max(stack[k], n)
+            continue
+        }
+        for k in 0..integers.len() {
+            let p = im.abi.integer_args[k]
+            if p.covers(loc) { integers[k] = std.num.max(integers[k], ((loc.offset - p.offset) * 8).to_u16() + n) }
+        }
+        for k in 0..floats.len() {
+            let p = im.abi.float_args[k]
+            if p.overlaps(loc) { floats[k] = std.num.max(floats[k], std.num.min(n, p.bits)) }
+        }
+    }
+    let out: Vec<core.Carrier> = []
+    let last_integer: u64 = 0
+    let last_float: u64 = 0
+    for k in 0..integers.len() { if integers[k] > 0 { last_integer = k + 1 } }
+    for k in 0..floats.len() { if floats[k] > 0 { last_float = k + 1 } }
+    if stack.len() > 0 && last_float < floats.len() { last_integer = integers.len() }
+    if im.abi.args_share_places {
+        let count = if stack.len() > 0 { integers.len() } else { std.num.max(last_integer, last_float) }
+        for k in 0..count {
+            if k < floats.len() && floats[k] > 0 && integers[k] == 0 { out.push(core.Carrier { place: .Register { loc: im.abi.float_args[k] }, bits: floats[k] }) } else {
+                out.push(core.Carrier { place: .Register { loc: im.abi.integer_args[k] }, bits: or_all(integers[k], im.arch.pointer_bits) })
+            }
+        }
+    } else {
+        for k in 0..last_integer { out.push(core.Carrier { place: .Register { loc: im.abi.integer_args[k] }, bits: or_all(rounded(integers[k]), im.arch.pointer_bits) }) }
+        for k in 0..last_float { out.push(core.Carrier { place: .Register { loc: im.abi.float_args[k] }, bits: or_all(floats[k], 64) }) }
+    }
+    for k in 0..stack.len() {
+        out.push(core.Carrier { place: .Stack { offset: im.abi.stack_args_at + k.to_u32() * step }, bits: or_all(stack[k], (step * 8).to_u16()) })
+    }
+    out
+}
+
+priv fn or_all(bits: u16, all: u16) -> u16 { if bits == 0 { all } else { std.num.max(bits, 8u16) } }

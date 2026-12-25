@@ -1,0 +1,374 @@
+namespace ssa
+
+/// Take a function from stage Machine to stage Ssa. own is its signature if it is known better than its code tells.
+pub fn convert(im: core.Image, mut f: core.Func, known: core.Known, own: Option<core.Signature>) -> () fails { core.Refused } {
+    let work = f.clone()
+    analyse(im, mut work, known, own)?
+    if work.signature is .Some(s) {
+        if s.variadic && own.is_none() { fail core.Refused { reason: "the function takes a variable number of arguments" } }
+    }
+    f = move work
+}
+
+/// What a function takes and gives back, as its code tells. Give it the signatures of the functions that it calls.
+pub fn summarise(im: core.Image, f: core.Func, known: core.Known) -> core.Signature fails { core.Refused } {
+    let work = f.clone()
+    analyse(im, mut work, known, .None)?
+    let Some(s) = std.mem.take(mut work.signature) else { fail core.Refused { reason: "the function has no signature" } }
+    s
+}
+
+/// For each of the calls of a converted function, how many low bits of the result are looked at.
+pub fn bits_looked_at(f: core.Func) -> Vec<u16> {
+    let out: Vec<u16> = Vec.filled(f.calls.len(), 0)
+    let need = needs(f, [], heights(f, Tree.of(f)))
+    for b in f.blocks {
+        for id in b.ops {
+            let .After { loc } = f.ops[id.index()].kind else { continue }
+            if need[id.index()] == 0 { continue }
+            let .Call { index } = f.ops[f.ops[id.index()].args[0].index()].kind else { continue }
+            let Some(s) = f.calls[index.to_u64()].signature else { continue }
+            let Some(c) = s.result else { continue }
+            let .Register { loc: at } = c.place else { continue }
+            if !at.overlaps(loc) || loc.offset < at.offset { continue }
+            let n = ((loc.offset - at.offset) * 8).to_u16() + need[id.index()]
+            out[index.to_u64()] = std.num.max(out[index.to_u64()], n)
+        }
+    }
+    out
+}
+
+priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, own: Option<core.Signature>) -> () fails { core.Refused } {
+    check_shape(f)?
+    let plans = plan_calls(im, mut f, known, own)
+    trim(mut f, plans)
+    let written = written_bytes(im, f)
+    let kept = kept_registers(im, f, written)
+    let ends = ends_of(im, f, own)
+    let r = registers_to_values(im, mut f, plans, ends)?
+    let tree = Tree.of(f)
+    settle(mut f, tree)
+    let offered = offered_of(im, f, r, plans)
+    let frame = frame_of(im, mut f, r, plans, offered, ends, own)?
+    decide_arguments(im, mut f, mut plans, offered, frame.at_call)
+    let fetches = hand_over(im, mut f, plans, frame.at_call)
+    tidy(im, mut f, tree)
+    narrow(im, mut f, tree)
+    fetches.retain { id => f.ops[id.index()].kind != core.Kind.Dead }
+    if own.is_none() && variadic_signature(im, mut f, plans, offered, ends, frame, kept)? { return }
+    memory_to_values(im, mut f, mut frame, fetches)?
+
+    check_preserved(im, mut f, ends)
+    let result: Option<core.Carrier> = .None
+    let place: Option<u64> = .None
+    if own is .Some(s) {
+        result = s.result
+        if s.result.is_some() { place = ends.integer }
+    } else if decide_result(im, mut f, plans, offered, ends, frame.unwritten) is .Some((k, bits)) {
+        place = .Some(k)
+        result = .Some(core.Carrier { place: .Register { loc: ends.reads[k] }, bits })
+    }
+    if frame.doubtful && result.is_none() { warn_return(mut f, "the function may return the argument that it pushes") }
+    keep_result(im, mut f, place, result)
+    tidy(im, mut f, tree)
+    narrow(im, mut f, tree)
+
+    let need = needs(f, echoes_of(f, plans), heights(f, tree))
+    let signature = match own {
+        .Some(s) => s.clone()
+        .None => core.Signature {
+            params: decide_params(im, f, need, frame.spilled), result, variadic: counts_vectors(im, f, need),
+            stops: !f.blocks.any({ b => f.ops[b.ops[b.ops.len() - 1].index()].kind == core.Kind.Return }),
+            origin: .Inferred, kept: move kept,
+        }
+    }
+    finish_calls(im, mut f, mut plans, mut signature)
+    finish_params(im, mut f, need, mut signature)
+    tidy(im, mut f, tree)
+    finish_results(im, mut f, plans, signature)
+    report_doubts(im, mut f, frame)
+    f.slots = std.mem.take(mut frame.slots)
+    f.signature = .Some(move signature)
+    f.stage = .Ssa
+}
+
+/// If this function takes a variable number of arguments, give it its signature and leave the rest. What it does with
+/// the arguments cannot be said with values.
+priv fn variadic_signature(im: core.Image, mut f: core.Func, plans: Vec<Plan>, offered: Offered, ends: Ends, frame: Frame, kept: Vec<core.Loc>) -> bool fails { core.Refused } {
+    let need = needs(f, echoes_of(f, plans), heights(f, Tree.of(f)))
+    let counted = calculates_count(im, f)
+    let Some(fixed) = fixed_arguments(im, f, counted) else {
+        if counted { fail core.Refused { reason: "the function takes a variable number of arguments, and which are fixed is not clear" } }
+        return false
+    }
+    let result: Option<core.Carrier> = .None
+    if decide_result(im, mut f, plans, offered, ends, frame.unwritten) is .Some((k, bits)) {
+        result = .Some(core.Carrier { place: .Register { loc: ends.reads[k] }, bits })
+    }
+    f.signature = .Some(core.Signature {
+        params: only_fixed(im, decide_params(im, f, need, frame.spilled), fixed), result, variadic: true,
+        stops: !f.blocks.any({ b => f.ops[b.ops[b.ops.len() - 1].index()].kind == core.Kind.Return }),
+        origin: .Inferred, kept: kept.clone(),
+    })
+    true
+}
+
+/// Whether the function looks at the count of vector registers that only variadic functions get.
+priv fn counts_vectors(im: core.Image, f: core.Func, need: Vec<u16>) -> bool {
+    let Some(l) = im.abi.variadic_count else { return false }
+    for id in f.blocks[0].ops {
+        if f.ops[id.index()].kind is .Entry { loc } { if loc.offset == l.offset && need[id.index()] > 0 { return true } }
+    }
+    false
+}
+
+/// The arguments that calls of the function to itself hand over.
+priv fn echoes_of(f: core.Func, plans: Vec<Plan>) -> Vec<Echo> {
+    let out: Vec<Echo> = []
+    for b in f.blocks {
+        for id in b.ops {
+            let .Call { index } = f.ops[id.index()].kind else { continue }
+            let plan = plans[index.to_u64()]
+            if !plan.own { continue }
+            for k in 0..plan.takes.len() {
+                let offset = match plan.takes[k].place { .Register { loc } => loc.offset, .Stack { offset } => ON_STACK + offset }
+                out.push(Echo { call: id, offset, value: f.ops[id.index()].args[k] })
+            }
+        }
+    }
+    out
+}
+
+/// A register that has to be the same at the end is, if its value there is what it was at the start.
+priv fn check_preserved(im: core.Image, mut f: core.Func, ends: Ends) {
+    for b in 0..f.blocks.len() {
+        let id = f.blocks[b].ops[f.blocks[b].ops.len() - 1]
+        if f.ops[id.index()].kind != core.Kind.Return { continue }
+        for k in ends.preserved..ends.reads.len() {
+            let v = f.ops[id.index()].args[1 + k]
+            let same = match f.ops[v.index()].kind { .Entry { loc } => loc.offset == ends.reads[k].offset, _ => false }
+            if same { continue }
+            let name = im.arch.register_name(ends.reads[k]) ?? "a register"
+            warn(mut f, id, "$name does not have the caller's value again here")
+        }
+    }
+}
+
+/// Say something about what the function returns, once.
+priv fn warn_return(mut f: core.Func, text: str) {
+    for b in f.blocks {
+        let last = b.ops[b.ops.len() - 1]
+        if f.ops[last.index()].kind != core.Kind.Return { continue }
+        warn(mut f, last, text.clone())
+        return
+    }
+}
+
+/// Leave each return only the result.
+priv fn keep_result(im: core.Image, mut f: core.Func, place: Option<u64>, result: Option<core.Carrier>) {
+    for b in 0..f.blocks.len() {
+        let id = f.blocks[b].ops[f.blocks[b].ops.len() - 1]
+        if f.ops[id.index()].kind != core.Kind.Return { continue }
+        let had = std.mem.take(mut f.ops[id.index()].args)
+        let (Some(k), Some(c)) = (place, result) else { continue }
+        let _ = f.blocks[b].ops.try_pop()
+        let at = Spot { block: core.BlockId.of(b), source: f.ops[id.index()].source, out: std.mem.take(mut f.blocks[b].ops) }
+        let v = part(mut f, mut at, had[1 + k], 0, c.bits)
+        at.out.push(id)
+        f.blocks[b].ops = std.mem.take(mut at.out)
+        f.ops[id.index()].args.push(v)
+    }
+}
+
+/// Write down what each call takes. Calls of the function to itself get exactly what the function turned out to take.
+priv fn finish_calls(im: core.Image, mut f: core.Func, mut plans: Vec<Plan>, mut signature: core.Signature) {
+    for b in 0..f.blocks.len() {
+        let old = std.mem.take(mut f.blocks[b].ops)
+        let at = Spot { block: core.BlockId.of(b), source: core.NO_SOURCE, out: [] }
+        for id in old {
+            if f.ops[id.index()].kind is .Call { index } {
+                let n = index.to_u64()
+                at.source = f.ops[id.index()].source
+                if plans[n].own {
+                    let had = std.mem.take(mut f.ops[id.index()].args)
+                    let args: Vec<core.OpId> = []
+                    for c in signature.params {
+                        let from = plans[n].takes.find_index { t => same_place(t.place, c.place) }
+                        // It takes something from a place that it does not hand over: then nobody has set it.
+                        args.push(match from {
+                            .Some(k) => {
+                                let v = had[k]
+                                let bits = f.ops[v.index()].bits
+                                if c.bits <= bits { part(mut f, mut at, v, 0, c.bits) } else { widen(mut f, mut at, v, c.bits) }
+                            }
+                            .None => make(mut f, mut at, .Undefined, c.bits, [])
+                        })
+                    }
+                    f.ops[id.index()].args = move args
+                }
+                f.calls[n].extra = plans[n].extra.to_u32()
+            }
+            at.out.push(id)
+        }
+        f.blocks[b].ops = std.mem.take(mut at.out)
+    }
+}
+
+priv fn same_place(a: core.Place, b: core.Place) -> bool {
+    match (a, b) {
+        (.Register { loc: x }, .Register { loc: y }) => x.offset == y.offset
+        (.Stack { offset: x }, .Stack { offset: y }) => x == y
+        _ => false
+    }
+}
+
+/// Turn what the argument places held at the start into arguments.
+priv fn finish_params(im: core.Image, mut f: core.Func, need: Vec<u16>, mut signature: core.Signature) {
+    let old = std.mem.take(mut f.blocks[0].ops)
+    let at = Spot { block: core.BlockId { raw: 0 }, source: core.NO_SOURCE, out: [] }
+    let made: Vec<u32> = Vec.filled(signature.params.len(), NONE)
+    for id in old {
+        let op = id.index()
+        let Some((k, from)) = param_of(f, id, signature) else {
+            at.out.push(id)
+            continue
+        }
+        // Given signatures can be narrower than what the code reads: some compilers rely on the caller having extended
+        // a small argument to 32 bits.
+        let wanted = from + (if op < need.len() { need[op] } else { f.ops[op].bits })
+        let widest = match signature.params[k].place { .Register { loc } => loc.bits, .Stack { .. } => (im.abi.stack_arg_step * 8).to_u16() }
+        if made[k] == NONE {
+            if wanted > signature.params[k].bits { signature.params[k].bits = std.num.min(rounded(wanted), widest) }
+            made[k] = make(mut f, mut at, .Param { index: k.to_u32() }, signature.params[k].bits, []).raw
+        }
+        let param = core.OpId { raw: made[k] }
+        let had = f.ops[param.index()].bits
+        let bits = f.ops[op].bits
+        let v = if from >= had { make(mut f, mut at, .Undefined, bits, []) } else {
+            let piece = part(mut f, mut at, param, from, std.num.min(had - from, bits))
+            widen(mut f, mut at, piece, bits)
+        }
+        // The old operation stays as another name until the next tidying.
+        f.ops[op].kind = .ZeroExtend
+        f.ops[op].args.push(v)
+        at.out.push(id)
+    }
+    f.blocks[0].ops = std.mem.take(mut at.out)
+}
+
+/// The argument whose place an Entry reads, and from which of its bits on.
+priv fn param_of(f: core.Func, id: core.OpId, signature: core.Signature) -> Option<(u64, u16)> {
+    let .Entry { loc } = f.ops[id.index()].kind else { return .None }
+    for k in 0..signature.params.len() {
+        match signature.params[k].place {
+            .Register { loc: p } => if loc.offset < ON_STACK && p.offset <= loc.offset && loc.offset < p.offset + p.bytes() {
+                return .Some((k, ((loc.offset - p.offset) * 8).to_u16()))
+            }
+            .Stack { offset } => if loc.offset >= ON_STACK && loc.offset - ON_STACK == offset { return .Some((k, 0)) }
+        }
+    }
+    .None
+}
+
+/// Give the results of calls the width the callee supplies, and complete the signatures of the calls.
+priv fn finish_results(im: core.Image, mut f: core.Func, plans: Vec<Plan>, signature: core.Signature) {
+    let need = needs(f, [], heights(f, Tree.of(f)))
+    for n in 0..plans.len() {
+        f.calls[n].signature = .Some(if plans[n].own { signature.clone() } else if plans[n].signature is .Some(s) { s.clone() } else {
+            core.Signature { params: plans[n].takes.clone(), result: .None, variadic: false, stops: false, origin: .Inferred, kept: [] }
+        })
+    }
+    for b in 0..f.blocks.len() {
+        let afters: Vec<core.OpId> = []
+        for k in 0..f.blocks[b].ops.len() {
+            let id = f.blocks[b].ops[k]
+            let op = id.index()
+            let .After { loc } = f.ops[op].kind else { continue }
+            let call = f.ops[op].args[0]
+            let .Call { index } = f.ops[call.index()].kind else {
+                afters.push(id)
+                continue
+            }
+            let wanted = std.num.min(std.num.max(rounded(need[op]), 8u16), loc.bits)
+            let has = callee_gives(im, mut f, plans[index.to_u64()], index.to_u64(), loc, wanted)
+            let name = im.arch.register_name(loc) ?? "a register"
+            if has == 0 {
+                warn(mut f, id, "uses what a call left in $name, which is not its result")
+                f.ops[op].kind = .Undefined
+                f.ops[op].args.clear()
+                continue
+            }
+            if has < wanted { warn(mut f, id, "uses more of $name than the $has bits that the call before gives back") }
+            if has >= loc.bits {
+                afters.push(id)
+                continue
+            }
+            let new = loose(mut f, core.BlockId.of(b), f.ops[op].source, .After { loc: core.Loc { offset: loc.offset, bits: has } }, has, [call])
+            f.ops[op].kind = .ZeroExtend
+            f.ops[op].args[0] = new
+            afters.push(new)
+        }
+        if afters.len() > 0 { afters_first(mut f, b, afters) }
+    }
+}
+
+/// How many bits a call's result has in a register, 0 if that is not where its result is. What the callee of a guessed
+/// call gives back is what is looked at.
+priv fn callee_gives(im: core.Image, mut f: core.Func, plan: Plan, n: u64, loc: core.Loc, wanted: u16) -> u16 {
+    let Some(s) = f.calls[n].signature.clone() else { return 0 }
+    if s.result is .Some(c) {
+        let .Register { loc: at } = c.place else { return 0 }
+        return if at.offset == loc.offset { c.bits } else { 0 }
+    }
+    if plan.own || plan.signature.is_some() || result_bits(im, plan, loc) == 0 { return 0 }
+    f.calls[n].signature = .Some(core.Signature { result: .Some(core.Carrier { place: .Register { loc }, bits: wanted }), ..s })
+    wanted
+}
+
+/// Put every After directly behind its call again.
+priv fn afters_first(mut f: core.Func, b: u64, afters: Vec<core.OpId>) {
+    let of: Map<u32, Vec<core.OpId>> = Map.new<u32, Vec<core.OpId>>()
+    let out: Vec<core.OpId> = []
+    let old = std.mem.take(mut f.blocks[b].ops)
+    for id in afters {
+        if !(f.ops[id.index()].kind is .After { .. }) { continue }
+        let call = f.ops[id.index()].args[0].raw
+        let list = of.lookup(call) ?? []
+        list.push(id)
+        of.insert(call, move list)
+    }
+    let placed = Set.new<u32>()
+    for id in afters { let _ = placed.insert(id.raw) }
+    for id in old {
+        if placed.contains(id.raw) && f.ops[id.index()].kind is .After { .. } { continue }
+        out.push(id)
+        for a in of.lookup(id.raw) ?? [] { out.push(a) }
+    }
+    f.blocks[b].ops = move out
+}
+
+/// Warn about values that nobody gave a meaning to and that something looks at.
+priv fn report_doubts(im: core.Image, mut f: core.Func, frame: Frame) {
+    let unwritten = Set.new<u32>()
+    let lost = Set.new<u32>()
+    for id in frame.unwritten { let _ = unwritten.insert(id.raw) }
+    for id in frame.lost { let _ = lost.insert(id.raw) }
+    for b in 0..f.blocks.len() {
+        for k in 0..f.blocks[b].ops.len() {
+            let id = f.blocks[b].ops[k]
+            let phi = f.ops[id.index()].kind == core.Kind.Phi
+            for n in 0..f.ops[id.index()].args.len() {
+                let a = f.ops[id.index()].args[n]
+                if f.ops[a.index()].kind is .Entry { loc } {
+                    let name = im.arch.register_name(loc) ?? "a register"
+                    warn(mut f, id, "reads $name, which nothing has set")
+                } else if lost.contains(a.raw) {
+                    warn(mut f, id, "reads stack memory that a call may have changed")
+                } else if unwritten.contains(a.raw) && !phi {
+                    // Through a phi this is how a variable looks that is only set on some paths, which is common.
+                    warn(mut f, id, "reads stack memory that nothing has set")
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,585 @@
+namespace ssa
+
+// Random functions in stage Machine that do what compiled code does to registers and the stack: save and restore,
+// spill, keep variables of all widths in memory, index into arrays, hand out addresses, use parts of registers and
+// flags, loop, and call. They read nothing that is not set, so that every difference is a fault.
+
+/// The caller-saved registers that the code computes with, by their number: rax rcx rdx rsi rdi r8 to r11.
+const WORK: [u32; 9] = [0, 1, 2, 6, 7, 8, 9, 10, 11]
+const SAVED: [u32; 5] = [3, 12, 13, 14, 15]
+
+struct Writer {
+    f: core.Func
+    at: core.BlockId
+    seed: u64
+    n: u64
+    /// Registers that hold something, by number.
+    ready: Vec<bool>
+    /// Those that may be written.
+    free: Vec<u32>
+    sp: i64
+    /// Where rbp points, if it is a frame pointer.
+    base: Option<i64>
+    /// Offsets of 8-byte variables. The one at escaping[k] had its address given away.
+    scalars: Vec<i64>
+    arrays: Vec<(i64, i64)>
+    calls: bool
+    escapes: bool
+    /// Two variables may hold each other's address. Neither can then be converted before the other.
+    tangled: bool
+    faults: bool
+    depth: u64
+    left: i64
+    address: u64
+    source: core.SourceId
+}
+
+fn Writer.roll(mut m: Writer, below: u64) -> u64 {
+    m.n += 1
+    core.noise(m.seed, m.n, 11) % below
+}
+
+fn r64(n: u32) -> core.Loc { core.Loc { offset: 8 * n, bits: 64 } }
+
+fn Writer.instruction(mut m: Writer) {
+    m.address += 4
+    m.f.sources.push([core.Addr.at(m.address)])
+    m.source = core.SourceId.of(m.f.sources.len() - 1)
+    m.left -= 1
+}
+
+fn Writer.op(mut m: Writer, kind: core.Kind, bits: u16, move args: Vec<core.OpId>) -> core.OpId { m.f.push(m.at, kind, bits, move args, m.source) }
+
+fn Writer.number(mut m: Writer, v: u64, bits: u16) -> core.OpId { m.op(.Const { value: v & core.low_mask(bits) }, bits, []) }
+
+fn Writer.get(mut m: Writer, n: u32, bits: u16) -> core.OpId { m.op(.Get { loc: core.Loc { offset: 8 * n, bits } }, bits, []) }
+
+/// Write a register as the processor does: 32 bits clear the upper half, 8 and 16 leave the rest.
+fn Writer.set(mut m: Writer, n: u32, v: core.OpId) {
+    let bits = m.f.ops[v.index()].bits
+    let value = if bits == 32 { m.op(.ZeroExtend, 64, [v]) } else { v }
+    let _ = m.op(.Put { loc: core.Loc { offset: 8 * n, bits: if bits == 32 { 64 } else { bits } } }, 0, [value])
+    if bits >= 32 { m.ready[n.to_u64()] = true }
+}
+
+/// A register that holds something.
+fn Writer.source_register(mut m: Writer) -> u32 {
+    let list: Vec<u32> = []
+    for n in 0..16u32 { if m.ready[n.to_u64()] && n != 4 && n != 5 { list.push(n) } }
+    if list.len() == 0 {
+        let v = m.number(7, 64)
+        m.set(0, v)
+        return 0
+    }
+    list[m.roll(list.len())]
+}
+
+fn Writer.target_register(mut m: Writer) -> u32 { m.free[m.roll(m.free.len())] }
+
+/// An address in the frame, the way code writes it.
+fn Writer.local(mut m: Writer, offset: i64) -> core.OpId {
+    let from: u32 = 4
+    let delta = offset - m.sp
+    if m.base is .Some(b) { if m.roll(2) == 0 { from = 5; delta = offset - b } }
+    let r = m.get(from, 64)
+    let d = m.number(delta.to_u64(), 64)
+    m.op(.Binary { op: .Add }, 64, [r, d])
+}
+
+fn Writer.width(mut m: Writer) -> u16 { [32u16, 64, 8, 16, 32, 64][m.roll(6)] }
+
+fn Writer.flags(mut m: Writer, a: core.OpId, b: core.OpId) {
+    let kinds: [(str, core.Compare); 4] = [("cf", .LessUnsigned), ("zf", .Equal), ("sf", .LessSigned), ("of", .SubtractOverflowsSigned)]
+    for k in kinds {
+        let v = m.op(.Compare { op: k.1 }, 1, [a, b])
+        let _ = m.op(.Put { loc: reg(k.0) }, 0, [v])
+    }
+}
+
+/// A condition from the flags just set.
+fn Writer.condition(mut m: Writer) -> core.OpId {
+    let bits = m.width()
+    let n = m.source_register()
+    let a = m.get(n, bits)
+    let b = if m.roll(2) == 0 { let v = m.roll(5); m.number(v, bits) } else { let o = m.source_register(); m.get(o, bits) }
+    m.flags(a, b)
+    m.instruction()
+    let names: [str; 3] = ["cf", "zf", "sf"]
+    let one = m.op(.Get { loc: reg(names[m.roll(3)]) }, 1, [])
+    if m.roll(2) == 0 { m.op(.Unary { op: .Not }, 1, [one]) } else { one }
+}
+
+fn Writer.compute(mut m: Writer) {
+    m.instruction()
+    let bits = m.width()
+    let x = m.source_register()
+    let to = m.target_register()
+    // Writing a part needs the rest to be there.
+    if bits < 32 && !m.ready[to.to_u64()] { bits = 32 }
+    let a = m.get(x, bits)
+    let b = if m.roll(2) == 0 { let v = m.roll(300); m.number(v, bits) } else { let y = m.source_register(); m.get(y, bits) }
+    let ops: [core.Binary; 7] = [.Add, .Subtract, .And, .Or, .Xor, .Multiply, .ShiftLeft]
+    match m.roll(10) {
+        8 => {
+            let v = m.op(.Unary { op: if m.roll(2) == 0 { .Not } else { .Negate } }, bits, [a])
+            m.set(to, v)
+        }
+        9 => {
+            let by = m.number(m.roll(bits.to_u64()), bits)
+            let kind: core.Binary = if m.roll(3) == 0 { .RotateLeft } else if m.roll(2) == 0 { .ShiftRight } else { .ShiftRightSigned }
+            let v = m.op(.Binary { op: kind }, bits, [a, by])
+            m.set(to, v)
+        }
+        0 => {
+            // From and to the second byte of a register.
+            let from = m.op(.Get { loc: core.Loc { offset: 8 * [0u32, 1, 2, 3][m.roll(4)] + 1, bits: 8 } }, 8, [])
+            if m.ready[1] && m.ready[0] && m.ready[2] && m.ready[3] {
+                let _ = m.op(.Put { loc: core.Loc { offset: 8 * [0u32, 1, 2][m.roll(3)] + 1, bits: 8 } }, 0, [from])
+            } else { kill_last(mut m) }
+        }
+        1 => {
+            m.flags(a, b)
+            m.instruction()
+            let c = m.op(.Get { loc: reg("zf") }, 1, [])
+            let v = m.op(.ZeroExtend, 8, [c])
+            if m.ready[to.to_u64()] { m.set(to, v) }
+        }
+        2 => {
+            let v = m.op(if m.roll(2) == 0 { .SignExtend } else { .ZeroExtend }, 64, [if bits == 64 { m.get(x, 32) } else { a }])
+            m.set(to, v)
+        }
+        3 if m.faults => {
+            let one = m.number(m.roll(2), bits)
+            let divisor = m.op(.Binary { op: .Or }, bits, [b, one])
+            let kind: core.Binary = if m.roll(2) == 0 { .DivideUnsigned } else { .RemainderSigned }
+            let v = m.op(.Binary { op: kind }, bits, [a, divisor])
+            m.set(to, v)
+        }
+        _ => {
+            let v = m.op(.Binary { op: ops[m.roll(7)] }, bits, [a, b])
+            m.set(to, v)
+        }
+    }
+}
+
+fn kill_last(mut m: Writer) {
+    if m.f.blocks[m.at.index()].ops.try_pop() is .Some(id) { kill(mut m.f, id) }
+}
+
+/// Load or store a variable, all of it or a part.
+fn Writer.variable(mut m: Writer) {
+    m.instruction()
+    if m.scalars.len() == 0 { return }
+    let slot = m.scalars[m.roll(m.scalars.len())]
+    let whole = m.roll(4) > 0
+    let bits: u16 = if whole { 64 } else { m.width() }
+    let skip: i64 = if whole || bits == 64 { 0 } else { (m.roll(64 / bits.to_u64()) * (bits / 8).to_u64()).to_i64() }
+    let at = m.local(slot + skip)
+    if m.roll(2) == 0 {
+        let v = m.op(.Load { space: 0 }, bits, [at])
+        let to = m.target_register()
+        if bits < 32 { v = m.op(.ZeroExtend, 32, [v]) }
+        m.set(to, v)
+    } else {
+        let x = m.source_register()
+        let v = if m.roll(4) == 0 { let c = m.roll(1000); m.number(c, bits) } else { m.get(x, bits) }
+        let _ = m.op(.Store { space: 0 }, 0, [at, v])
+    }
+}
+
+/// Read or write an element of an array on the stack, or of shared memory, at an index that is kept inside.
+fn Writer.element(mut m: Writer) {
+    m.instruction()
+    let x = m.source_register()
+    let bits = m.width()
+    let step = (bits / 8).to_u64()
+    let shared = m.arrays.len() == 0 || m.roll(3) == 0
+    let array: (i64, i64) = if shared { (0, SHARED_SIZE.to_i64()) } else { m.arrays[m.roll(m.arrays.len())] }
+    let fixed = m.roll(3) == 0
+    let index = if fixed { m.number(m.roll(64), 64) } else if m.roll(2) == 0 { m.get(x, 64) } else { let low = m.get(x, 32); m.op(.ZeroExtend, 64, [low]) }
+    let mask = m.number(array.1.to_u64() / step - 1, 64)
+    let inside = m.op(.Binary { op: .And }, 64, [index, mask])
+    let scale = m.number(step, 64)
+    let away = m.op(.Binary { op: .Multiply }, 64, [inside, scale])
+    let start = if shared { m.op(.Global { at: core.Addr.at(SHARED) }, 64, []) } else { m.local(array.0) }
+    let at = m.op(.Binary { op: .Add }, 64, [start, away])
+    if m.roll(2) == 0 {
+        let v = m.op(.Load { space: 0 }, bits, [at])
+        if bits < 32 { v = m.op(.ZeroExtend, 32, [v]) }
+        let to = m.target_register()
+        m.set(to, v)
+    } else {
+        let y = m.source_register()
+        let v = m.get(y, bits)
+        let _ = m.op(.Store { space: 0 }, 0, [at, v])
+    }
+}
+
+/// Keep the address of a variable in another variable, and use it from there.
+fn Writer.through_pointer(mut m: Writer) {
+    if m.scalars.len() < 2 { return }
+    m.instruction()
+    let object = m.scalars[m.roll(m.scalars.len())]
+    let holder = m.scalars[m.roll(m.scalars.len())]
+    if object == holder { return }
+    if object > holder { m.tangled = true }
+    let address = m.local(object)
+    let r = m.target_register()
+    m.set(r, address)
+    // Addresses must not get into the arithmetic: what they are depends on where the stack lies, and is seen as such.
+    m.ready[r.to_u64()] = false
+    m.instruction()
+    let place = m.local(holder)
+    let v = m.get(r, 64)
+    let _ = m.op(.Store { space: 0 }, 0, [place, v])
+    if m.roll(2) == 0 { m.compute() }
+    m.instruction()
+    let again = m.local(holder)
+    let p = m.op(.Load { space: 0 }, 64, [again])
+    let x = m.source_register()
+    let bits = m.width()
+    let w = m.get(x, bits)
+    let _ = m.op(.Store { space: 0 }, 0, [p, w])
+    m.instruction()
+    let zero = m.number(5, 64)
+    m.set(r, zero)
+    let last = m.local(holder)
+    let five = m.number(5, 64)
+    let _ = m.op(.Store { space: 0 }, 0, [last, five])
+}
+
+/// The start of some variable or array.
+fn Writer.object(mut m: Writer) -> i64 {
+    let n = m.roll(m.scalars.len() + m.arrays.len())
+    if n < m.scalars.len() { m.scalars[n] } else { m.arrays[n - m.scalars.len()].0 }
+}
+
+/// Leave the address of a variable in shared memory, where callees find it, and perhaps write through it from there.
+fn Writer.publish(mut m: Writer) {
+    if !m.escapes || !m.calls || m.scalars.len() + m.arrays.len() == 0 { return }
+    m.instruction()
+    let object = m.local(m.object())
+    let place = m.op(.Global { at: core.Addr.at(SHARED + 8 * m.roll(SHARED_SIZE / 8)) }, 64, [])
+    let _ = m.op(.Store { space: 0 }, 0, [place, object])
+    if m.roll(2) == 0 { return }
+    m.instruction()
+    let p = m.op(.Load { space: 0 }, 64, [place])
+    let x = m.source_register()
+    let v = m.get(x, 64)
+    let _ = m.op(.Store { space: 0 }, 0, [p, v])
+}
+
+fn Writer.call(mut m: Writer) {
+    if !m.calls { return }
+    let which = m.roll(3)
+    let takes = which + 1
+    let args: [u32; 3] = [7, 6, 2]
+    for k in 0..takes {
+        m.instruction()
+        if k == 0 && m.escapes && m.scalars.len() + m.arrays.len() > 0 && m.roll(2) == 0 {
+            let object = m.object()
+            let address = m.local(object)
+            m.set(args[k], address)
+        } else {
+            let x = m.source_register()
+            let v = m.get(x, 64)
+            m.set(args[k], v)
+        }
+    }
+    m.instruction()
+    m.f.calls.push(core.Call { to: .Function { at: core.Addr.at(0x9000 + which) }, signature: .None, preserved: core.sysv_x86_64().preserved, extra: 0 })
+    let index = (m.f.calls.len() - 1).to_u32()
+    let _ = m.op(.Call { index }, 0, [])
+    for n in WORK { m.ready[n.to_u64()] = false }
+    if which != 0 { m.ready[0] = true } else {
+        let v = m.number(3, 64)
+        m.instruction()
+        m.set(0, v)
+    }
+}
+
+fn Writer.push_pop(mut m: Writer) {
+    if m.sp < -4000 { return }
+    m.instruction()
+    let x = m.source_register()
+    let v = m.get(x, 64)
+    m.push(v)
+    m.statement()
+    m.instruction()
+    let to = m.target_register()
+    let w = m.pop()
+    m.set(to, w)
+}
+
+fn Writer.push(mut m: Writer, v: core.OpId) {
+    let sp = m.get(4, 64)
+    let eight = m.number(8, 64)
+    let down = m.op(.Binary { op: .Subtract }, 64, [sp, eight])
+    let _ = m.op(.Put { loc: r64(4) }, 0, [down])
+    let _ = m.op(.Store { space: 0 }, 0, [down, v])
+    m.sp -= 8
+}
+
+fn Writer.pop(mut m: Writer) -> core.OpId {
+    let sp = m.get(4, 64)
+    let v = m.op(.Load { space: 0 }, 64, [sp])
+    let eight = m.number(8, 64)
+    let up = m.op(.Binary { op: .Add }, 64, [sp, eight])
+    let _ = m.op(.Put { loc: r64(4) }, 0, [up])
+    m.sp += 8
+    v
+}
+
+fn Writer.jump(mut m: Writer, to: core.BlockId) {
+    let _ = m.op(.Jump, 0, [])
+    m.f.link(m.at, to)
+}
+
+fn ready_in_both(a: Vec<bool>, b: Vec<bool>) -> Vec<bool> { [a[k] && b[k] for k in 0..a.len()] }
+
+fn Writer.choice(mut m: Writer) {
+    if m.depth > 3 { return }
+    m.instruction()
+    let c = m.condition()
+    let yes = m.f.add_block(.None)
+    let no = m.f.add_block(.None)
+    let end = m.f.add_block(.None)
+    let _ = m.op(.Branch, 0, [c])
+    m.f.link(m.at, yes)
+    m.f.link(m.at, no)
+    let before = m.ready.clone()
+    m.depth += 1
+    m.at = yes
+    m.statements(3)
+    m.jump(end)
+    let first = std.mem.replace(mut m.ready, before)
+    m.at = no
+    if m.roll(2) == 0 { m.statements(2) }
+    m.jump(end)
+    m.ready = ready_in_both(first, m.ready)
+    m.depth -= 1
+    m.at = end
+}
+
+/// A loop whose counter is a variable in memory, so that nothing in it can spoil it.
+fn Writer.loop_(mut m: Writer) {
+    if m.depth > 2 || m.sp < -4000 { return }
+    m.instruction()
+    let zero = m.number(0, 64)
+    m.push(zero)
+    let counter = m.sp
+    let head = m.f.add_block(.None)
+    let body = m.f.add_block(.None)
+    let end = m.f.add_block(.None)
+    m.jump(head)
+    m.at = head
+    m.instruction()
+    let at = m.local(counter)
+    let bits: u16 = [32u16, 64][m.roll(2)]
+    let n = m.op(.Load { space: 0 }, bits, [at])
+    let most = m.number(m.roll(5) + 1, bits)
+    let c = m.op(.Compare { op: .LessUnsigned }, 1, [n, most])
+    let _ = m.op(.Branch, 0, [c])
+    m.f.link(m.at, body)
+    m.f.link(m.at, end)
+    let before = m.ready.clone()
+    m.at = body
+    m.depth += 1
+    // What is not ready before the loop may be written in it, but what is ready must stay so: calls spoil registers.
+    let had = m.calls
+    m.calls = false
+    m.statements(4)
+    m.calls = had
+    m.depth -= 1
+    m.instruction()
+    let again = m.local(counter)
+    let old = m.op(.Load { space: 0 }, bits, [again])
+    let one = m.number(1, bits)
+    let new = m.op(.Binary { op: .Add }, bits, [old, one])
+    let _ = m.op(.Store { space: 0 }, 0, [again, new])
+    m.jump(head)
+    m.ready = before
+    m.at = end
+    m.instruction()
+    let _ = m.pop()
+}
+
+fn Writer.statements(mut m: Writer, count: u64) { for _ in 0..m.roll(count) + 1 { m.statement() } }
+
+fn Writer.statement(mut m: Writer) {
+    if m.left <= 0 { return }
+    match m.roll(16) {
+        0 | 1 | 2 | 3 | 4 => m.compute()
+        5 | 6 | 7 | 8 => m.variable()
+        9 | 10 => m.element()
+        11 => if m.roll(3) == 0 { m.publish() } else { m.through_pointer() }
+        12 => m.call()
+        13 => m.push_pop()
+        14 => m.choice()
+        _ => m.loop_()
+    }
+}
+
+/// The signatures of the functions that random functions call: one, two and three arguments, and a result except for
+/// the first.
+fn random_known() -> core.Known {
+    let out = core.Known.none()
+    let args: [u32; 3] = [7, 6, 2]
+    for n in 0..3u64 {
+        let params = [core.Carrier { place: .Register { loc: r64(args[k]) }, bits: 64 } for k in 0..n + 1]
+        let result: Option<core.Carrier> = if n == 0 { .None } else { .Some(core.Carrier { place: .Register { loc: r64(0) }, bits: 64 }) }
+        out.functions.push(core.KnownFunction { at: core.Addr.at(0x9000 + n), name: "f$n",
+            signature: .Some(core.Signature { params, result, variadic: false, stops: false, kept: [], origin: .Debug }) })
+    }
+    out
+}
+
+/// The objects in the frame, as (start, size).
+fn Random.objects(r: Random) -> Vec<(i64, i64)> {
+    let out = r.arrays.clone()
+    for x in r.scalars { out.push((x, 8)) }
+    out
+}
+
+/// arrays are the pieces of the frame that have to stay memory; there may be more if an address got out or two
+/// variables hold each other's.
+struct Random { f: core.Func, scalars: Vec<i64>, arrays: Vec<(i64, i64)>, escapes: bool }
+
+fn random_with(seed: u64, size: i64) -> Random {
+    let m = Writer {
+        f: core.Func.new(core.Addr.at(0x1000)), at: core.BlockId { raw: 0 }, seed, n: 0, ready: Vec.filled(16, false), free: [],
+        sp: 0, base: .None, scalars: [], arrays: [], calls: false, escapes: false, tangled: false, faults: false, depth: 0, left: size,
+        address: 0x1000, source: core.NO_SOURCE,
+    }
+    m.at = m.f.add_block(.Some(core.Addr.at(0x1000)))
+    m.instruction()
+    m.calls = m.roll(2) == 0
+    m.escapes = m.roll(2) == 0
+    m.faults = m.roll(4) == 0
+    for n in WORK { m.free.push(n) }
+    for n in [7u64, 6, 2] { m.ready[n] = true }
+    // Save registers, perhaps with a frame pointer.
+    let saved: Vec<u32> = []
+    if m.roll(2) == 0 {
+        let v = m.get(5, 64)
+        m.push(v)
+        m.instruction()
+        let sp = m.get(4, 64)
+        let _ = m.op(.Put { loc: r64(5) }, 0, [sp])
+        m.base = .Some(m.sp)
+        saved.push(5)
+    }
+    for n in SAVED {
+        if m.roll(3) != 0 { continue }
+        m.instruction()
+        let v = m.get(n, 64)
+        m.push(v)
+        saved.push(n)
+        m.free.push(n)
+    }
+    let above = m.sp
+    // Room for variables; sometimes below the stack pointer, where only functions without calls may have it.
+    let at = m.sp
+    for _ in 0..m.roll(5) {
+        at -= 8
+        m.scalars.push(at)
+    }
+    for _ in 0..m.roll(3) {
+        let bytes = [16i64, 32, 64][m.roll(3)]
+        at -= bytes
+        m.arrays.push((at, bytes))
+    }
+    m.instruction()
+    if at != m.sp {
+        let sp = m.get(4, 64)
+        let by = m.number((m.sp - at).to_u64(), 64)
+        let down = m.op(.Binary { op: .Subtract }, 64, [sp, by])
+        let _ = m.op(.Put { loc: r64(4) }, 0, [down])
+        m.sp = at
+    }
+    // Set everything, as nothing may be read before.
+    let k = at
+    while k < above {
+        m.instruction()
+        m.left += 1
+        let place = m.local(k)
+        let wide = m.roll(3) == 0 && k + 16 <= above
+        let v = if wide {
+            let low = m.number(k.to_u64(), 64)
+            let high = m.number(3, 64)
+            m.op(.Concat, 128, [high, low])
+        } else if m.roll(2) == 0 { let x = m.source_register(); m.get(x, 64) } else { let c = m.roll(9); m.number(c, 64) }
+        let _ = m.op(.Store { space: 0 }, 0, [place, v])
+        k += if wide { 16 } else { 8 }
+    }
+    while m.left > 0 { m.statement() }
+    m.instruction()
+    let x = m.source_register()
+    let result = m.get(x, if m.roll(2) == 0 { 32 } else { 64 })
+    m.set(0, result)
+    m.instruction()
+    if above != m.sp {
+        let sp = m.get(4, 64)
+        let by = m.number((above - m.sp).to_u64(), 64)
+        let up = m.op(.Binary { op: .Add }, 64, [sp, by])
+        let _ = m.op(.Put { loc: r64(4) }, 0, [up])
+        m.sp = above
+    }
+    while saved.try_pop() is .Some(n) {
+        m.instruction()
+        let v = m.pop()
+        m.set(n, v)
+    }
+    m.instruction()
+    let _ = m.op(.Return, 0, [])
+    let escapes = (m.escapes && m.calls) || m.tangled
+    let Writer { f, scalars, arrays, .. } = move m
+    Random { f, scalars, arrays, escapes }
+}
+
+/// The smallest function of this seed that shows a fault, with what became of it.
+fn report(im: core.Image, known: core.Known, seed: u64, most: i64) -> str {
+    for size in 1..most + 1 {
+        let r = random_with(seed, size)
+        let what = trouble(im, r.f, known, r.objects(), 6, 0)
+        if what == "" { continue }
+        let after = match converted(im, r.f, known) { .Ok(g) => core.show(g, im.arch), .Err(_) => "" }
+        return "function $seed of size $size: $what\n${core.show(r.f, im.arch)}\n$after"
+    }
+    "function $seed of size $most fails, but no smaller one"
+}
+
+fn try_random(from: u64, count: u64, sizes: u64) needs { std.test.Asserts } {
+    let im = test_image()
+    let known = random_known()
+    for seed in from..from + count {
+        let size = 10 + (seed % sizes).to_i64()
+        let r = random_with(seed, size)
+        if trouble(im, r.f, known, r.objects(), 6, 0) != "" { std.test.fail_msg(report(im, known, seed, size)) }
+    }
+}
+
+/// The long run takes a few minutes: SSA_FULL=1 python3 tools/build.py test ssa -- -k random --release --timeout 900
+fn full() -> bool needs { std.sys.Env } { std.sys.Env.var("SSA_FULL") is .Some(_) }
+
+test "random functions do the same after conversion" {
+    try_random(0, 400, 60)
+    provide { std.sys.SystemEnv } { if full() { try_random(10_000, 12_000, 200) } }
+}
+
+test "whatever has a fixed place in the frame becomes a value" {
+    let im = test_image()
+    let known = random_known()
+    let clean: u64 = 0
+    for seed in 0..400u64 {
+        let r = random_with(seed, 10 + (seed % 60).to_i64())
+        if r.escapes { continue }
+        let .Ok(g) = converted(im, r.f, known) else { continue }
+        for s in g.slots {
+            let inside = r.arrays.any { a => a.0 <= s.offset && s.offset + s.size.to_i64() <= a.0 + a.1 }
+            if !inside { std.test.fail_msg("function $seed keeps ${s.offset} ${s.size}, arrays ${r.arrays}\n${core.show(r.f, im.arch)}\n${core.show(g, im.arch)}") }
+        }
+        clean += 1
+    }
+    assert clean > 150
+}

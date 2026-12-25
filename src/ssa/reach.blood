@@ -1,0 +1,320 @@
+namespace ssa
+
+/// The shape of every value, found together: each starts as unseen and only grows.
+pub struct Shapes {
+    of: Vec<Shape>
+    facts: Facts
+    tree: Tree
+    /// Numbers that comparisons mention, and their neighbours, sorted. A range that keeps growing jumps to the next one.
+    marks: Vec<i64>
+    changes: Vec<u8>
+    pointer: u16
+}
+
+priv fn shapes_of(im: core.Image, f: core.Func) -> Shapes {
+    let s = Shapes { of: Vec.filled(f.ops.len(), .Unseen), facts: Facts.of(f), tree: Tree.of(f), marks: [],
+        changes: Vec.filled(f.ops.len(), 0), pointer: im.arch.pointer_bits }
+    for x in s.facts.all {
+        let at = match f.ops[x.limit.index()].kind {
+            .Const { value } => core.small_signed(value, f.ops[x.limit.index()].bits)
+            .Frame { offset } => offset
+            _ => continue
+        }
+        for near in [-1i64, 0, 1] { if plus(at, near) is .Some(v) { s.marks.push(v) } }
+    }
+    s.marks.sort()
+    s.marks.dedup()
+    let users = Users.of(f)
+    let queued: Vec<bool> = Vec.filled(f.ops.len(), false)
+    let work: Vec<core.OpId> = []
+    for b in s.tree.order {
+        for id in f.blocks[b.to_u64()].ops {
+            if f.ops[id.index()].bits == 0 { continue }
+            work.push(id)
+            queued[id.index()] = true
+        }
+    }
+    // In waves, each in the order of the blocks: that settles most values at the first look.
+    while work.len() > 0 {
+        let later: Vec<core.OpId> = []
+        for id in work {
+            queued[id.index()] = false
+            let old = s.of[id.index()]
+            let new = join_shapes(old, s.compute(f, id))
+            if f.ops[id.index()].kind == core.Kind.Phi { new = s.slow_down(id, old, new, f.ops[id.index()].bits) }
+            if new == old { continue }
+            s.of[id.index()] = new
+            for n in users.first[id.index()]..users.first[id.index() + 1] {
+                let u = users.list[n.to_u64()].to_u64()
+                if f.ops[u].bits != 0 && !queued[u] {
+                    queued[u] = true
+                    later.push(core.OpId.of(u))
+                }
+            }
+        }
+        work = move later
+    }
+    s
+}
+
+/// Make sure that a phi stops growing: after a few changes its bounds move from mark to mark, after more to the end.
+pub fn Shapes.slow_down(mut s: Shapes, id: core.OpId, old: Shape, new: Shape, bits: u16) -> Shape {
+    if new == old { return new }
+    let count = s.changes[id.index()]
+    if count < 255 { s.changes[id.index()] = count + 1 }
+    if count < 3 { return new }
+    let end = count > 24
+    match (old, new) {
+        (.Number { range: a }, .Number { range: b }) => .Number { range: s.widened(a, b, end) ?? any_of(bits) }
+        (.Address { range: a, .. }, .Address { range: b, from, to }) => {
+            if s.widened(a, b, end) is .Some(r) { if r.low > -FAR && r.high < FAR { return .Address { range: r, from, to } } }
+            .Mixed { low: from, high: to }
+        }
+        (.Mixed { .. }, .Mixed { low, high }) => if end { .Mixed { low: -FAR, high: FAR } } else { .Mixed { low, high } }
+        _ => new
+    }
+}
+
+/// b with the bounds that differ from those of a moved on to the next mark, or nothing if there is none.
+pub fn Shapes.widened(s: Shapes, a: Range, b: Range, end: bool) -> Option<Range> {
+    if end || b.is_any() { return .None }
+    let low = b.low
+    let high = b.high
+    let step = std.num.max(b.step, 1i64)
+    if b.high > a.high {
+        let n = first_at_least(s.marks, b.high)
+        if n == s.marks.len() { return .None }
+        high = b.high + minus(s.marks[n], b.high)? / step * step
+    }
+    if b.low < a.low {
+        let n = first_at_least(s.marks, b.low)
+        let mark = if n < s.marks.len() && s.marks[n] == b.low { n } else if n == 0 { return .None } else { n - 1 }
+        low = b.low - minus(b.low, s.marks[mark])? / step * step
+    }
+    .Some(between(low, high, step))
+}
+
+priv fn first_at_least(sorted: [i64], v: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if sorted[mid] < v { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The shape of a value as it can be at a place that block b dominates, given the comparisons on the way there. Looks at
+/// no more than 32 of them.
+pub fn Shapes.at(s: Shapes, f: core.Func, id: core.OpId, b: u32) -> Shape {
+    let shape = s.of[id.index()]
+    let n = s.facts.head[id.index()]
+    let left: u32 = 32
+    while n != NONE && left > 0 {
+        let fact = s.facts.all[n.to_u64()]
+        if s.tree.dominates(fact.block, b) {
+            let Some(r) = refine(f, shape, fact) else { return .Unseen }
+            shape = r
+        }
+        n = fact.next
+        left -= 1
+    }
+    shape
+}
+
+/// The shape of a phi's operand, as it comes along one way.
+priv fn Shapes.along(s: Shapes, f: core.Func, id: core.OpId, from: core.BlockId, to: core.BlockId) -> Shape {
+    let shape = s.at(f, id, from.raw)
+    // With a single way into the block the fact is known there anyway.
+    for fact in facts_of_way(f, from, to) {
+        if fact.value == id {
+            let Some(r) = refine(f, shape, fact) else { return .Unseen }
+            shape = r
+        }
+    }
+    shape
+}
+
+pub fn Shapes.compute(s: Shapes, f: core.Func, id: core.OpId) -> Shape {
+    let op = id.index()
+    let bits = f.ops[op].bits
+    let here = f.ops[op].block
+    let whole = Shape.Number { range: any_of(bits) }
+    match f.ops[op].kind {
+        .Const { value } => return .Number { range: exactly(core.small_signed(value, bits)) }
+        .Frame { offset } => return .Address { range: exactly(offset), from: offset, to: offset }
+        .Phi => {
+            let all: Shape = .Unseen
+            for n in 0..f.ops[op].args.len() { all = join_shapes(all, s.along(f, f.ops[op].args[n], f.blocks[here.index()].preds[n], here)) }
+            return all
+        }
+        .Select => return join_shapes(s.at(f, f.ops[op].args[1], here.raw), s.at(f, f.ops[op].args[2], here.raw))
+        .Binary { .. } | .Unary { .. } | .DivideWide { .. } | .ZeroExtend | .SignExtend | .Extract { .. } | .Concat => {}
+        // Loaded values and results can only be addresses of memory that has got out of sight elsewhere.
+        _ => return whole
+    }
+    let args: Vec<Shape> = []
+    let tainted = false
+    for a in f.ops[op].args {
+        let x = s.at(f, a, here.raw)
+        if x == Shape.Unseen { return .Unseen }
+        if origin(x).is_some() { tainted = true }
+        args.push(x)
+    }
+    match (f.ops[op].kind, args[0]) {
+        (.Binary { op: how }, _) => pair(how, args[0], args[1], bits, s.pointer)
+        _ if tainted => {
+            let all = args[0]
+            for x in args { all = mix(all, x) }
+            all
+        }
+        (.ZeroExtend, .Number { range }) => {
+            let had = f.ops[f.ops[op].args[0].index()].bits
+            if range.low >= 0 { args[0] } else if had < 63 { .Number { range: between(0, core.low_mask(had).to_i64(), 1) } } else { whole }
+        }
+        (.SignExtend, .Number { range }) => if bits > 64 { whole } else { .Number { range } }
+        (.Extract { from }, .Number { range }) => {
+            if f.ops[f.ops[op].args[0].index()].bits > 64 { whole } else { .Number { range: cut(range, from, bits) } }
+        }
+        (.Unary { op: .Negate }, .Number { range }) => .Number { range: binary_range(.Subtract, exactly(0), range, bits) }
+        _ => whole
+    }
+}
+
+priv fn pair(how: core.Binary, a: Shape, b: Shape, bits: u16, pointer: u16) -> Shape {
+    match (a, b) {
+        (.Number { range: x }, .Number { range: y }) => .Number { range: if bits > 64 { ANYTHING } else { binary_range(how, x, y, bits) } }
+        (.Address { range: x, from, to }, .Number { range: y }) if bits == pointer && how == core.Binary.Add => moved(x, (from, to), y, false)
+        (.Number { range: x }, .Address { range: y, from, to }) if bits == pointer && how == core.Binary.Add => moved(y, (from, to), x, false)
+        (.Address { range: x, from, to }, .Number { range: y }) if bits == pointer && how == core.Binary.Subtract => moved(x, (from, to), y, true)
+        // The distance between two places is a number.
+        (.Address { range: x, .. }, .Address { range: y, .. }) if how == core.Binary.Subtract => .Number { range: binary_range(.Subtract, x, y, bits) }
+        _ => mix(a, b)
+    }
+}
+
+/// What a use of the frame's memory means for the bytes low .. high of it.
+@derive(Copy, Eq)
+priv enum Way {
+    /// Exactly these bytes are read or written by a load or store whose address is a constant offset.
+    Direct
+    /// Only these bytes can be touched, or have to be in one piece because their addresses are compared.
+    Bounded
+    /// An address from here gets out of sight, or something unknown is added to it. It can lead anywhere in the object it
+    /// belongs to. What is one object cannot be seen in machine code, so that is everything around it that is not known to
+    /// be something else.
+    Open
+}
+
+@derive(Copy)
+priv struct Reach { op: core.OpId, low: i64, high: i64, way: Way }
+
+/// Every use of the frame's memory in the function.
+priv fn reaches(im: core.Image, f: core.Func) -> Vec<Reach> {
+    let s = shapes_of(im, f)
+    let out: Vec<Reach> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let op = id.index()
+            let args = [s.at(f, a, b.to_u32()) for a in f.ops[op].args]
+            if !args.any({ a => origin(a).is_some() }) { continue }
+            let from: u64 = match f.ops[op].kind {
+                .Load { .. } => {
+                    out.push(touched(f, id, args[0], f.ops[op].bits))
+                    1
+                }
+                .Store { .. } => {
+                    if origin(args[0]).is_some() { out.push(touched(f, id, args[0], f.ops[f.ops[op].args[1].index()].bits)) }
+                    1
+                }
+                .FillMemory => {
+                    if origin(args[0]).is_some() { out.push(stretch(f, id, args[0], args[2], f.ops[f.ops[op].args[1].index()].bits)) }
+                    1
+                }
+                .CopyMemory { bits } => {
+                    for k in 0..2u64 { if origin(args[k]).is_some() { out.push(stretch(f, id, args[k], args[2], bits)) } }
+                    2
+                }
+                .Atomic { .. } | .CompareExchange { .. } => {
+                    if origin(args[0]).is_some() { out.push(touched(f, id, args[0], f.ops[op].bits)) }
+                    1
+                }
+                .Compare { .. } => {
+                    out.push(meeting(id, args[0], args[1]))
+                    2
+                }
+                .Binary { op: .Subtract } if origin(args[0]).is_some() && origin(args[1]).is_some() => {
+                    out.push(meeting(id, args[0], args[1]))
+                    2
+                }
+                // The frame is gone when the caller gets it.
+                .Return => continue
+                // The result carries what they are, and is looked at where it is used. For a phi, along all ways.
+                .Phi | .Select | .Unary { .. } | .Binary { .. } | .DivideWide { .. } | .ZeroExtend | .SignExtend | .Extract { .. } | .Concat => continue
+                _ => 0
+            }
+            for n in from..args.len() {
+                if origin(args[n]) is .Some((low, high)) { out.push(Reach { op: id, low, high, way: .Open }) }
+            }
+        }
+    }
+    out
+}
+
+/// No object has the return address in it. A range that says so was only stretched to end the analysis, and then the object
+/// is all that is known.
+priv fn bounded(id: core.OpId, address: Shape, low: i64, high: i64) -> Reach {
+    let (from, to) = origin(address) ?? (low, high)
+    if (from < 0 || low < 0) && high > 0 { return Reach { op: id, low: from, high: to, way: .Open } }
+    Reach { op: id, low, high, way: .Bounded }
+}
+
+/// The memory that a FillMemory or CopyMemory goes over from address on, count elements of bits bits. Exact if the number and
+/// the direction are known.
+priv fn stretch(f: core.Func, id: core.OpId, address: Shape, count: Shape, bits: u16) -> Reach {
+    let (from, to) = origin(address) ?? (0, 0)
+    let size = (bits / 8).to_i64()
+    let open = Reach { op: id, low: from, high: to, way: .Open }
+    let .Address { range, .. } = address else { return open }
+    let .Number { range: n } = count else { return open }
+    if n.low < 0 || n.high > FAR / size { return open }
+    if n.high == 0 { return Reach { op: id, low: range.low, high: range.low, way: .Bounded } }
+    match f.constant_value(f.ops[id.index()].args[3]) {
+        .Some(v) => if v.is_zero() {
+            bounded(id, address, range.low, range.high + n.high * size)
+        } else {
+            bounded(id, address, range.low - (n.high - 1) * size, range.high + size)
+        }
+        .None => open
+    }
+}
+
+/// What a load or store of this many bits touches.
+priv fn touched(f: core.Func, id: core.OpId, address: Shape, bits: u16) -> Reach {
+    let size = (bits / 8).to_i64()
+    let plain = f.ops[id.index()].kind is .Load { space: 0 } | .Store { space: 0 }
+    let ordinary = plain || f.ops[id.index()].kind is .Atomic { space: 0, .. } | .CompareExchange { space: 0 }
+    match address {
+        .Address { range, .. } if ordinary => {
+            let direct = plain && f.ops[f.ops[id.index()].args[0].index()].kind is .Frame { .. }
+            if direct { Reach { op: id, low: range.low, high: range.high + size, way: .Direct } } else { bounded(id, address, range.low, range.high + size) }
+        }
+        _ => {
+            let (low, high) = origin(address) ?? (0, 0)
+            Reach { op: id, low, high, way: .Open }
+        }
+    }
+}
+
+/// Two values that are compared or subtracted, at least one of them an address: both have to lead into one object for
+/// that to mean anything.
+priv fn meeting(id: core.OpId, a: Shape, b: Shape) -> Reach {
+    match (a, b) {
+        (.Address { range: x, .. }, .Address { range: y, .. }) =>
+            bounded(id, join_shapes(a, b), std.num.min(x.low, y.low), std.num.max(x.high, y.high))
+        _ => {
+            let (low, high) = origin(mix(a, b)) ?? (0, 0)
+            Reach { op: id, low, high, way: .Open }
+        }
+    }
+}

@@ -1,0 +1,197 @@
+namespace ssa
+
+/// The register file of one function, cut into cells: registers that share bytes with each other, as this function uses
+/// them, are one cell.
+pub struct File {
+    cells: Vec<Cell>
+    /// The cell of each byte, or NONE.
+    cell_of: Vec<u32>
+}
+
+pub fn File.of(bytes: u64, locs: Vec<core.Loc>) -> File {
+    let used: Vec<bool> = Vec.filled(bytes, false)
+    let with_last: Vec<bool> = Vec.filled(bytes, false)
+    // A flag is one bit in a byte of its own. If anything looks at the whole byte, the cell is the byte.
+    let whole: Vec<bool> = Vec.filled(bytes, false)
+    for l in locs {
+        for n in 0..l.bytes().to_u64() {
+            let at = l.offset.to_u64() + n
+            used[at] = true
+            if n > 0 { with_last[at] = true }
+            if l.bits > 1 { whole[at] = true }
+        }
+    }
+    let cells: Vec<Cell> = []
+    let cell_of: Vec<u32> = Vec.filled(bytes, NONE)
+    for at in 0..bytes {
+        if !used[at] { continue }
+        if with_last[at] {
+            let c = cells.len() - 1
+            // Far beyond any register: the caller refuses it, and the width must not overflow before that.
+            if cells[c].bits < 8192 { cells[c].bits += 8 }
+        } else {
+            cells.push(Cell { start: at.to_i64(), bits: if whole[at] { 8 } else { 1 } })
+        }
+        cell_of[at] = (cells.len() - 1).to_u32()
+    }
+    File { cells: move cells, cell_of: move cell_of }
+}
+
+pub fn File.access(r: File, op: core.OpId, l: core.Loc, act: Act) -> Access {
+    let cell = r.cell_of[l.offset.to_u64()]
+    let c = r.cells[cell.to_u64()]
+    let from = ((l.offset.to_i64() - c.start) * 8).to_u16()
+    // Writing a flag into a cell that is a whole byte sets the byte to 0 or 1.
+    let bits = if (act == Act.Write || act == Act.Lose) && c.bits > 1 { (l.bytes() * 8).to_u16() } else { l.bits }
+    Access { op, cell, from, bits, act }
+}
+
+/// What a call that preserves these registers destroys.
+pub fn File.lost(r: File, preserved: Vec<core.Loc>, stack: core.Loc) -> Vec<Access> {
+    let safe: Vec<bool> = Vec.filled(r.cell_of.len(), false)
+    for l in preserved { mark_bytes(mut safe, l) }
+    mark_bytes(mut safe, stack)
+    let out: Vec<Access> = []
+    let nobody = core.OpId { raw: NONE }
+    for c in 0..r.cells.len() {
+        let cell = r.cells[c]
+        if cell.bits == 1 {
+            if !safe[cell.start.to_u64()] { out.push(Access { op: nobody, cell: c.to_u32(), from: 0, bits: 1, act: .Lose }) }
+            continue
+        }
+        let run: u16 = 0
+        for n in 0..=cell.bits / 8 {
+            if n < cell.bits / 8 && !safe[cell.start.to_u64() + n.to_u64()] { run += 1 } else if run > 0 {
+                out.push(Access { op: nobody, cell: c.to_u32(), from: (n - run) * 8, bits: run * 8, act: .Lose })
+                run = 0
+            }
+        }
+    }
+    out
+}
+
+priv fn mark_bytes(mut bytes: Vec<bool>, l: core.Loc) {
+    for n in 0..l.bytes().to_u64() {
+        let at = l.offset.to_u64() + n
+        if at < bytes.len() { bytes[at] = true }
+    }
+}
+
+/// Which bytes of the register file the function itself writes. Calls do not count.
+priv fn written_bytes(im: core.Image, f: core.Func) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(im.arch.register_bytes.to_u64(), false)
+    for b in f.blocks {
+        for id in b.ops {
+            match f.ops[id.index()].kind {
+                .Put { loc } => mark_bytes(mut out, loc)
+                .Intrinsic { index } => for loc in f.intrinsics[index.to_u64()].writes { mark_bytes(mut out, loc) }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+priv fn touches(bytes: Vec<bool>, l: core.Loc) -> bool {
+    for n in 0..l.bytes().to_u64() {
+        let at = l.offset.to_u64() + n
+        if at < bytes.len() && bytes[at] { return true }
+    }
+    false
+}
+
+priv fn whole_bytes(bits: u16) -> u16 { (bits + 7) / 8 * 8 }
+
+/// What a return has to look at: results that this function might give, and what it must not have changed.
+priv fn ends_of(im: core.Image, f: core.Func, own: Option<core.Signature>) -> Ends {
+    let written = written_bytes(im, f)
+    let ends = Ends { reads: [], integer: .None, float: .None, second: .None, preserved: 0 }
+    if own is .Some(s) {
+        if s.result is .Some(carrier) {
+            if carrier.place is .Register { loc } {
+                ends.integer = .Some(0)
+                ends.reads.push(core.Loc { offset: loc.offset, bits: whole_bytes(carrier.bits) })
+            }
+        }
+    } else {
+        if im.abi.integer_results.len() > 0 {
+            ends.integer = .Some(ends.reads.len())
+            ends.reads.push(im.abi.integer_results[0])
+        }
+        if im.abi.float_results.len() > 0 && touches(written, im.abi.float_results[0]) {
+            ends.float = .Some(ends.reads.len())
+            ends.reads.push(im.abi.float_results[0])
+        }
+        if im.abi.integer_results.len() > 1 && touches(written, im.abi.integer_results[1]) {
+            ends.second = .Some(ends.reads.len())
+            ends.reads.push(im.abi.integer_results[1])
+        }
+    }
+    ends.preserved = ends.reads.len()
+    for l in im.abi.preserved { if l != im.arch.stack && touches(written, l) { ends.reads.push(l) } }
+    ends
+}
+
+/// Every place an operation reads and writes besides its operands, in this order. Without what a call destroys.
+priv fn places_of(im: core.Image, f: core.Func, plans: Vec<Plan>, ends: Ends, id: core.OpId, mut out: Vec<(core.Loc, Act)>) {
+    out.clear()
+    match f.ops[id.index()].kind {
+        .Get { loc } => out.push((loc, .Read))
+        .Put { loc } => out.push((loc, .Write))
+        .Call { index } => {
+            let plan = plans[index.to_u64()]
+            out.push((im.arch.stack, .Try))
+            for n in 0..plan.reads.len() { out.push((plan.reads[n], if n < plan.certain { Act.Read } else { Act.Try })) }
+        }
+        .Intrinsic { index } => {
+            for l in f.intrinsics[index.to_u64()].reads { out.push((l, .Read)) }
+            for l in f.intrinsics[index.to_u64()].writes { out.push((l, .Lose)) }
+        }
+        .Return => {
+            out.push((im.arch.stack, .Try))
+            for l in ends.reads { out.push((l, .Try)) }
+        }
+        _ => {}
+    }
+}
+
+/// Replace all reading and writing of registers by values. Calls and returns get operands as Plan and Ends say.
+priv fn registers_to_values(im: core.Image, mut f: core.Func, plans: Vec<Plan>, ends: Ends) -> Renamer fails { core.Refused } {
+    let bytes = im.arch.register_bytes.to_u64()
+    let locs: Vec<core.Loc> = []
+    let places: Vec<(core.Loc, Act)> = []
+    for b in f.blocks {
+        for id in b.ops {
+            places_of(im, f, plans, ends, id, mut places)
+            for p in places {
+                if p.0.bits == 0 || p.0.offset.to_u64() + p.0.bytes().to_u64() > bytes { fail refusal(f, id, "a register that does not exist") }
+                locs.push(p.0)
+            }
+        }
+    }
+    let file = File.of(bytes, locs)
+    if file.cells.any({ c => c.bits > 512 }) { fail core.Refused { reason: "registers overlap in a way that is not supported" } }
+    let accesses: Vec<Access> = []
+    let first: Vec<u64> = [0]
+    let same: Vec<core.Loc> = []
+    let lost = file.lost(same, im.arch.stack)
+    for b in f.blocks {
+        for id in b.ops {
+            places_of(im, f, plans, ends, id, mut places)
+            for p in places { accesses.push(file.access(id, p.0, p.1)) }
+            if f.ops[id.index()].kind is .Call { index } {
+                if f.calls[index.to_u64()].preserved != same {
+                    same = f.calls[index.to_u64()].preserved.clone()
+                    lost = file.lost(same, im.arch.stack)
+                }
+                for a in lost { accesses.push(Access { op: id, ..a }) }
+            }
+        }
+        first.push(accesses.len())
+    }
+    let tree = Tree.of(f)
+    let r = Renamer.new(im, false, file.cells.clone(), move accesses, move first)
+    let _ = r.place(mut f, tree, std.u64.MAX)
+    r.run(mut f, tree)
+    r
+}
