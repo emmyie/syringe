@@ -1,0 +1,2006 @@
+/// The host: the only writer. It takes commands, makes them durable, publishes
+/// the index, hands out jobs, and checks everything a worker sends back. One
+/// loop, which never waits for a disk or for another process: the log is written
+/// and workers are started on threads of their own, and the dead are collected
+/// without waiting.
+namespace s3
+
+const LOG_MAGIC: u32 = 0x4c335953u32
+const REC_BYTES: u64 = 32u64
+const BOX_HEADER: u64 = 4u64
+const MAX_DEATHS: u32 = 3u32
+const CHUNK: u64 = 65536u64
+const MEMBER_US: u64 = 10000u64
+/// no argument count has been proposed for this function
+const NO_PROPOSAL: u32 = 256u32
+
+struct Cfg {
+    workers: u64,
+    inline_mode: bool,
+    solver: u32,
+    limit: u32,
+    work: u32,
+    mem_mib: u32,
+    silence_us: u64,
+    /// the processor time any job may take, plus `MEMBER_US` for each function in it
+    job_us: u64,
+    /// a worker that shows no sign of life for this long is killed whatever it used
+    hard_us: u64,
+    age_us: u64,
+    max_reject: u32,
+    plant: u32,
+    shuffle: bool,
+    seed: u64,
+    crash_point: u32,
+    crash_at: u64,
+    /// a group with this many members or more has its members' own work done
+    /// one batch of functions at a time, and then combined
+    split_at: u64,
+    batch: u64,
+    /// test knob: a killed worker counts as still dying for this long
+    slow_death_us: u64,
+    /// test knob: every sync takes at least this long
+    sync_delay_ms: u32,
+}
+
+struct Group {
+    members: Vec<u32>,
+    callers: Vec<u32>,
+    dirty: bool,
+    running: bool,
+    queued: bool,
+    pending: u32,
+    /// whether it has had any answer yet, and how many called groups have not
+    answered: bool,
+    unanswered: u32,
+    gen: u32,
+    rejects: u32,
+    deaths: u32,
+    injected: u32,
+    quarantined: bool,
+    dirty_since: u64,
+    starve_since: u64,
+    /// split groups: whether this round of work has been listed, what is left of
+    /// it to hand out, and how many batches are out
+    listed: bool,
+    todo: Vec<u32>,
+    inflight: u32,
+}
+
+@derive(Copy)
+struct Aged {
+    group: u32,
+    since: u64,
+}
+
+/// An accepted command that is not yet on disk.
+@derive(Copy)
+struct Unsynced {
+    lsn: u64,
+    since: u64,
+}
+
+/// One run of the host, and the last of its records in the log.
+@derive(Copy)
+struct Epoch {
+    low: u32,
+    high: u32,
+    last: u64,
+}
+
+struct Job {
+    seq: u32,
+    kind: u32,
+    /// local work: the function being worked on, and what was assumed for each
+    current: u32,
+    assumed: Vec<u32>,
+    first: u32,
+    gen: u32,
+    rev: u32,
+    members: Vec<u32>,
+    externals: Vec<u32>,
+    snap: u64,
+    has_snap: bool,
+    chaos: u32,
+    sent_at: u64,
+    /// the worker's processor time when it was given the job
+    cpu_at_sent: u64,
+}
+
+struct Peer {
+    fd: i32,
+    serial: u32,
+    inbox: Inbox,
+    out: std.bytes.Bytes,
+    sent: u64,
+    /// a client's last accepted command, and how far it was told the disk has got
+    accepted: u64,
+    told: u64,
+}
+
+struct Worker {
+    peer: Peer,
+    pid: i64,
+    incarnation: u32,
+    ready: bool,
+    busy: bool,
+    started: bool,
+    job: Job,
+    last_heard: u64,
+    /// its processor time when it was first found silent; 0 while it is not
+    suspect_cpu: u64,
+    /// why the host killed it: 0 it did not, 1 silent too long, 2 broke the protocol
+    killed: u32,
+}
+
+/// A worker that has been killed and not yet collected.
+struct Zombie {
+    pid: i64,
+    incarnation: u32,
+    killed_at: u64,
+    killed: u32,
+    busy: bool,
+    started: bool,
+    job: Job,
+    /// jobs that were running when it died
+    load: u64,
+}
+
+struct Stats {
+    dispatched: u64,
+    accepted: u64,
+    stale: u64,
+    provisional: u64,
+    discarded: u64,
+    deaths: u64,
+    deaths_blamed: u64,
+    deaths_cause: Vec<u64>,
+    corrupt: u64,
+    hangs: u64,
+    quarantines: u64,
+    injected: u64,
+    commands: u64,
+    limit_hits: u64,
+    max_loop_us: u64,
+    /// longest from "accepted" to on disk
+    max_disk_us: u64,
+    /// processor time used by the longest turn of the loop
+    turn_cpu_us: u64,
+    max_starve_us: u64,
+    /// the same, for groups of a thousand members and more
+    big_starve_us: u64,
+    /// answers (accepted or provisional) given for such groups
+    big_answers: u64,
+    /// longest time from handing such a group out to getting it back
+    big_job_us: u64,
+    max_rejects: u32,
+    /// most evaluations any one member had in one job
+    max_member_evals: u32,
+    evals: u64,
+    sccs_us: u64,
+    sccs_runs: u64,
+    job_bytes: u64,
+    result_bytes: u64,
+    local_jobs: u64,
+    local_funcs: u64,
+    combine_again: u64,
+    busy_time: Vec<u64>,
+}
+
+struct Host {
+    cfg: Cfg,
+    n: u64,
+    bodies: Vec<Vec<u32>>,
+    body_hash: Vec<u32>,
+    body_rev: Vec<u32>,
+    sums: Vec<Sum>,
+    sum_rev: Vec<u32>,
+    users: Vec<Vec<u32>>,
+    group_of: Vec<u32>,
+    groups: Vec<Group>,
+    next_gen: u32,
+    rev: u32,
+    structure_changed: bool,
+    dirty_count: u64,
+    ready: Vec<u32>,
+    ready_at: u64,
+    urgent: Vec<u32>,
+    urgent_at: u64,
+    /// groups by the time they went out of date, oldest first
+    aged: Vec<Aged>,
+    aged_at: u64,
+    names: Map<u32, u32>,
+    pubr: Publisher,
+    rng: u64,
+    next_seq: u32,
+    next_incarnation: u32,
+    last_seq: u32,
+    chaos_ppm: u32,
+    chaos_left: u64,
+    chaos_mask: u32,
+    chaos_turn: u32,
+    stats: Stats,
+    trace: std.bytes.Bytes,
+    arena_fd: i32,
+    box_fd: i32,
+    now: u64,
+    /// own work of functions in split groups: what was computed, and from what
+    loc_have: Vec<bool>,
+    loc_hash: Vec<u32>,
+    loc_assumed: Vec<u32>,
+    loc_digest: Vec<u32>,
+    /// argument counts a combine job gave that are not yet part of the answers
+    proposed: Vec<u32>,
+    func_deaths: Vec<u32>,
+    func_injected: Vec<u32>,
+    func_quarantined: Vec<bool>,
+    zombies: Vec<Zombie>,
+    epochs: Vec<Epoch>,
+    /// (run, client) -> the last command number of that client in that run
+    epoch_cseq: Map<u64, u32>,
+}
+
+priv fn say(msg: str) needs { std.os.Libc } {
+    std.os.eprint(msg) catch { std.os.Errno { .. } => () }
+}
+
+priv fn die(msg: str) needs { std.os.Libc } {
+    say("host: $msg\n")
+    std.os.exit(1u8)
+}
+
+@overflow(wrap)
+priv fn random(mut h: Host) -> u64 {
+    // xorshift64*
+    let x = h.rng
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    h.rng = x
+    x * 2685821657736338717u64
+}
+
+// ---- files ----
+
+priv fn joined(dir: str, name: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(dir)
+    b.push_str("/")
+    b.push_str(name)
+    b
+}
+
+priv fn read_whole(fd: i32) -> std.bytes.Bytes needs { Sys } {
+    let all = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.filled(CHUNK, 0u8)
+    while true {
+        let n = Sys.read(fd, mut chunk.slice_mut(0u64, CHUNK))
+        if n <= 0i64 { break }
+        all.push_bytes(chunk.view_of()[0u64..n.to_u64()])
+    }
+    all
+}
+
+// ---- the call graph ----
+
+priv fn callee_count(rec: Vec<u32>) -> u64 { rec[3u64].to_u64() }
+
+priv fn callee(rec: Vec<u32>, k: u64) -> u32 { rec[4u64 + 2u64 * k] }
+
+/// Groups of functions that call each other (Tarjan, with an explicit stack).
+/// Members are listed in number order.
+priv fn components(bodies: Vec<Vec<u32>>, mut group_of: Vec<u32>) -> Vec<Vec<u32>> {
+    let n = bodies.len()
+    let none: u32 = 0xFFFFFFFFu32
+    let index: Vec<u32> = Vec.filled(n, none)
+    let low: Vec<u32> = Vec.filled(n, 0u32)
+    let on: Vec<bool> = Vec.filled(n, false)
+    let stack: Vec<u32> = Vec.new()
+    let call: Vec<u32> = Vec.new()
+    let edge: Vec<u32> = Vec.new()
+    let found: Vec<Vec<u32>> = Vec.new()
+    let next: u32 = 0u32
+    for root in 0u64..n {
+        if index[root] != none { continue }
+        call.push(root.to_u32())
+        edge.push(0u32)
+        index[root] = next
+        low[root] = next
+        next += 1u32
+        stack.push(root.to_u32())
+        on[root] = true
+        while call.len() > 0u64 {
+            let top = call.len() - 1u64
+            let v = call[top].to_u64()
+            let e = edge[top].to_u64()
+            if e < bodies[v][3u64].to_u64() {
+                edge[top] += 1u32
+                let w = bodies[v][4u64 + 2u64 * e].to_u64()
+                if index[w] == none {
+                    call.push(w.to_u32())
+                    edge.push(0u32)
+                    index[w] = next
+                    low[w] = next
+                    next += 1u32
+                    stack.push(w.to_u32())
+                    on[w] = true
+                } else if on[w] {
+                    low[v] = std.num.min(low[v], index[w])
+                }
+            } else {
+                call.truncate(top)
+                edge.truncate(top)
+                if top > 0u64 {
+                    let u = call[top - 1u64].to_u64()
+                    low[u] = std.num.min(low[u], low[v])
+                }
+                if low[v] == index[v] {
+                    let members: Vec<u32> = Vec.new()
+                    while stack.len() > 0u64 {
+                        let w = stack[stack.len() - 1u64]
+                        stack.truncate(stack.len() - 1u64)
+                        on[w.to_u64()] = false
+                        group_of[w.to_u64()] = found.len().to_u32()
+                        members.push(w)
+                        if w.to_u64() == v { break }
+                    }
+                    members.sort_unstable()
+                    found.push(members)
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn push_ready(mut h: Host, g: u64) {
+    if h.groups[g].queued { return }
+    h.groups[g].queued = true
+    h.ready.push(g.to_u32())
+}
+
+/// An input of this group changed: it has to be done again.
+priv fn set_dirty(mut h: Host, g: u64) {
+    h.groups[g].deaths = 0u32
+    h.groups[g].injected = 0u32
+    h.groups[g].quarantined = false
+    if h.groups[g].dirty { return }
+    h.groups[g].dirty = true
+    h.groups[g].dirty_since = h.now
+    h.groups[g].starve_since = h.now
+    h.dirty_count += 1u64
+    let callers = std.mem.take(mut h.groups[g].callers)
+    for c in callers { h.groups[c.to_u64()].pending += 1u32 }
+    h.groups[g].callers = callers
+    h.aged.push(Aged { group: g.to_u32(), since: h.now })
+    if h.groups[g].pending == 0u32 && !h.groups[g].running { push_ready(mut h, g) }
+}
+
+priv fn progressed(mut h: Host, g: u64) {
+    let waited = h.now - std.num.min(h.now, h.groups[g].starve_since)
+    if waited > h.stats.max_starve_us { h.stats.max_starve_us = waited }
+    if h.groups[g].members.len() >= 1000u64 {
+        h.stats.big_answers += 1u64
+        if waited > h.stats.big_starve_us { h.stats.big_starve_us = waited }
+    }
+    h.groups[g].starve_since = h.now
+}
+
+/// The first answer this group has had, clean or provisional.
+priv fn first_answer(mut h: Host, g: u64) {
+    if h.groups[g].answered { return }
+    h.groups[g].answered = true
+    let callers = std.mem.take(mut h.groups[g].callers)
+    for c in callers { h.groups[c.to_u64()].unanswered -= 1u32 }
+    h.groups[g].callers = callers
+}
+
+priv fn set_clean(mut h: Host, g: u64) {
+    if !h.groups[g].dirty { return }
+    first_answer(mut h, g)
+    progressed(mut h, g)
+    h.groups[g].dirty = false
+    h.dirty_count -= 1u64
+    let callers = std.mem.take(mut h.groups[g].callers)
+    for c in callers {
+        let cu = c.to_u64()
+        h.groups[cu].pending -= 1u32
+        if h.groups[cu].pending == 0u32 && h.groups[cu].dirty && !h.groups[cu].running {
+            push_ready(mut h, cu)
+        }
+    }
+    h.groups[g].callers = callers
+}
+
+/// Recompute the groups after the call graph changed. A group with the same
+/// members as before keeps its state.
+priv fn regroup(mut h: Host) needs { Sys } {
+    let t0 = Sys.now_us()
+    let fresh_of: Vec<u32> = Vec.filled(h.n, 0u32)
+    let found = components(h.bodies, mut fresh_of)
+    let fresh: Vec<Group> = Vec.with_capacity(found.len())
+    let changed: Vec<u32> = Vec.new()
+    for i in 0u64..found.len() {
+        let members = found[i].clone()
+        let first = members[0u64].to_u64()
+        let kept = false
+        if h.groups.len() > 0u64 {
+            let old = h.group_of[first].to_u64()
+            if h.groups[old].members.len() == members.len() {
+                kept = true
+                for k in 0u64..members.len() {
+                    if h.groups[old].members[k] != members[k] {
+                        kept = false
+                        break
+                    }
+                }
+            }
+            if kept {
+                let g = std.mem.replace(mut h.groups[old], blank_group(0u32))
+                g.callers.clear()
+                g.pending = 0u32
+                g.unanswered = 0u32
+                g.queued = false
+                fresh.push(g)
+            }
+        }
+        if !kept {
+            h.next_gen += 1u32
+            let g = blank_group(h.next_gen)
+            g.members = members
+            for m in g.members { h.proposed[m.to_u64()] = NO_PROPOSAL }
+            fresh.push(g)
+            changed.push(i.to_u32())
+        }
+    }
+    h.groups = fresh
+    h.group_of = fresh_of
+    // who calls which group
+    let edges: Vec<u64> = Vec.new()
+    for f in 0u64..h.n {
+        let g = h.group_of[f]
+        for k in 0u64..callee_count(h.bodies[f]) {
+            let t = h.group_of[callee(h.bodies[f], k).to_u64()]
+            if t != g { edges.push((t.to_u64() << 32u64) | g.to_u64()) }
+        }
+    }
+    edges.sort_unstable()
+    edges.dedup()
+    for e in edges {
+        let t = e >> 32u64
+        h.groups[t].callers.push((e & 0xFFFFFFFFu64).to_u32())
+    }
+    for g in 0u64..h.groups.len() {
+        let answered = true
+        for m in h.groups[g].members { if h.sums[m.to_u64()].nargs == UNKNOWN_ARGS { answered = false } }
+        h.groups[g].answered = answered
+    }
+    for g in 0u64..h.groups.len() {
+        if !h.groups[g].answered {
+            let callers = h.groups[g].callers.clone()
+            for c in callers { h.groups[c.to_u64()].unanswered += 1u32 }
+        }
+    }
+    h.dirty_count = 0u64
+    h.ready.clear()
+    h.ready_at = 0u64
+    h.urgent.clear()
+    h.urgent_at = 0u64
+    h.aged.clear()
+    h.aged_at = 0u64
+    let waiting: Vec<(u64, u32)> = Vec.new()
+    for g in 0u64..h.groups.len() {
+        if h.groups[g].dirty {
+            h.dirty_count += 1u64
+            waiting.push((h.groups[g].dirty_since, g.to_u32()))
+            let callers = h.groups[g].callers.clone()
+            for c in callers { h.groups[c.to_u64()].pending += 1u32 }
+        }
+    }
+    waiting.sort_unstable()
+    for w in waiting { h.aged.push(Aged { group: w.1, since: w.0 }) }
+    for g in 0u64..h.groups.len() {
+        if h.groups[g].dirty && h.groups[g].pending == 0u32 && !h.groups[g].running { push_ready(mut h, g) }
+    }
+    for i in changed { set_dirty(mut h, i.to_u64()) }
+    h.structure_changed = false
+    h.stats.sccs_us += Sys.now_us() - t0
+    h.stats.sccs_runs += 1u64
+}
+
+priv fn blank_group(gen: u32) -> Group {
+    Group {
+        members: Vec.new(), callers: Vec.new(), dirty: false, running: false, queued: false,
+        pending: 0u32, answered: false, unanswered: 0u32, gen, rejects: 0u32, deaths: 0u32, injected: 0u32, quarantined: false,
+        dirty_since: 0u64, starve_since: 0u64, listed: false, todo: Vec.new(), inflight: 0u32,
+    }
+}
+
+// ---- answers ----
+
+priv fn apply_sum(mut h: Host, f: u64, s: Sum) {
+    if h.sums[f] == s { return }
+    h.sums[f] = s
+    h.rev += 1u32
+    h.sum_rev[f] = h.rev
+    h.pubr.touch_sum(f)
+    let own = h.group_of[f]
+    for k in 0u64..h.users[f].len() {
+        let g = h.group_of[h.users[f][k].to_u64()]
+        if g != own { set_dirty(mut h, g.to_u64()) }
+    }
+}
+
+priv fn is_split(h: Host, g: u64) -> bool { h.groups[g].members.len() >= h.cfg.split_at }
+
+/// What the own work of `f` assumes now: the argument count of each function it
+/// calls, in call order.
+priv fn assumed_args(h: Host, f: u64) -> Vec<u32> {
+    let g = h.group_of[f]
+    let out: Vec<u32> = Vec.new()
+    for k in 0u64..callee_count(h.bodies[f]) {
+        let c = callee(h.bodies[f], k).to_u64()
+        let proposed = h.proposed[c]
+        out.push(if h.group_of[c] == g && proposed != NO_PROPOSAL { proposed } else { h.sums[c].nargs })
+    }
+    out
+}
+
+/// Whether the stored own work of `f` still holds.
+priv fn local_fresh(h: Host, f: u64) -> bool {
+    if h.func_quarantined[f] { return true }
+    if h.cfg.plant == P_STALE_LOCAL { return h.loc_have[f] }
+    h.loc_have[f] && h.loc_hash[f] == h.body_hash[f]
+        && h.loc_assumed[f] == fnv_words(assumed_args(h, f).view_of())
+}
+
+priv fn quarantine(mut h: Host, g: u64) {
+    h.stats.quarantines += 1u64
+    let members = h.groups[g].members.clone()
+    for m in members { apply_sum(mut h, m.to_u64(), cautious_sum(S_QUARANTINED)) }
+    h.groups[g].quarantined = true
+    set_clean(mut h, g)
+}
+
+// ---- commands ----
+
+priv fn body_changed(mut h: Host, f: u64) {
+    h.rev += 1u32
+    h.body_rev[f] = h.rev
+    h.body_hash[f] = fnv_words(h.bodies[f].view_of())
+    h.pubr.touch_body(f)
+    h.func_deaths[f] = 0u32
+    h.func_injected[f] = 0u32
+    h.func_quarantined[f] = false
+    // With the groups as they are now. If the call graph changed too, regrouping
+    // keeps this mark for every group whose members stay the same.
+    set_dirty(mut h, h.group_of[f].to_u64())
+}
+
+priv fn command_valid(h: Host, kind: u32, func: u32, a1: u32) -> bool {
+    if kind == C_TOUCH_ALL { return true }
+    if func.to_u64() >= h.n { return false }
+    if kind == C_ADD_CALL {
+        return a1.to_u64() < h.n && h.bodies[func.to_u64()][3u64] < MAX_CALLS
+    }
+    if kind == C_DEL_CALL { return h.bodies[func.to_u64()][3u64] > 0u32 }
+    kind == C_SET_SEED || kind == C_SET_FLAGS || kind == C_RENAME
+}
+
+priv fn apply_command(mut h: Host, kind: u32, func: u32, a1: u32, a2: u32) {
+    h.stats.commands += 1u64
+    let f = func.to_u64()
+    if kind == C_TOUCH_ALL {
+        // everything, the stored own work too
+        for f2 in 0u64..h.n {
+            h.loc_have[f2] = false
+            h.proposed[f2] = NO_PROPOSAL
+            h.func_deaths[f2] = 0u32
+            h.func_injected[f2] = 0u32
+            h.func_quarantined[f2] = false
+        }
+        for g in 0u64..h.groups.len() { set_dirty(mut h, g) }
+        return
+    }
+    if !command_valid(h, kind, func, a1) { return }
+    if kind == C_SET_SEED {
+        h.bodies[f][0u64] = a1
+        body_changed(mut h, f)
+    } else if kind == C_SET_FLAGS {
+        h.bodies[f][1u64] = a1 & 0x00000F07u32
+        body_changed(mut h, f)
+    } else if kind == C_ADD_CALL {
+        h.bodies[f][3u64] += 1u32
+        h.bodies[f].push(a1)
+        h.bodies[f].push(a2)
+        h.users[a1.to_u64()].push(func)
+        h.structure_changed = true
+        body_changed(mut h, f)
+    } else if kind == C_DEL_CALL {
+        let count = h.bodies[f][3u64].to_u64()
+        let k = a1.to_u64() % count
+        let gone = h.bodies[f][4u64 + 2u64 * k].to_u64()
+        let rec: Vec<u32> = Vec.with_capacity(h.bodies[f].len() - 2u64)
+        for i in 0u64..h.bodies[f].len() {
+            if i != 4u64 + 2u64 * k && i != 5u64 + 2u64 * k { rec.push(h.bodies[f][i]) }
+        }
+        rec[3u64] = count.to_u32() - 1u32
+        h.bodies[f] = rec
+        // drop one use of the callee
+        for i in 0u64..h.users[gone].len() {
+            if h.users[gone][i] == func {
+                let last = h.users[gone].len() - 1u64
+                h.users[gone][i] = h.users[gone][last]
+                h.users[gone].truncate(last)
+                break
+            }
+        }
+        h.structure_changed = true
+        body_changed(mut h, f)
+    } else if kind == C_RENAME {
+        // names are added when text is printed: nothing to analyse or publish
+        h.names.insert(func, a1)
+    }
+}
+
+priv fn log_record(client: u32, cseq: u32, kind: u32, func: u32, a1: u32, a2: u32, mut out: std.bytes.Bytes) {
+    let w: [u32; 7] = [LOG_MAGIC, client, cseq, kind, func, a1, a2]
+    for x in w { out.push_u32_le(x) }
+    out.push_u32_le(fnv_words(w))
+}
+
+/// Note that record number `lsn` belongs to the current run and, if it is a
+/// command, to this client.
+priv fn record_owner(mut h: Host, lsn: u64, client: u32, cseq: u32) {
+    if h.epochs.len() == 0u64 { return }
+    let i = h.epochs.len() - 1u64
+    h.epochs[i].last = lsn
+    if cseq != 0u32 { h.epoch_cseq.insert((i << 32u64) | client.to_u64(), cseq) }
+}
+
+/// Replay the log and cut off a half-written record at its end.
+priv fn replay(mut h: Host, fd: i32) -> u64 needs { Sys, std.os.Libc } {
+    let all = read_whole(fd)
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    while at + REC_BYTES <= all.len() {
+        let w: Vec<u32> = Vec.with_capacity(8u64)
+        for i in 0u64..8u64 { w.push(word_at(all.view_of(), at + 4u64 * i)) }
+        if w[0u64] != LOG_MAGIC || w[7u64] != fnv_words(w.view_of()[0u64..7u64]) { break }
+        at += REC_BYTES
+        count += 1u64
+        if w[3u64] == C_EPOCH {
+            h.epochs.push(Epoch { low: w[5u64], high: w[6u64], last: count })
+        } else {
+            apply_command(mut h, w[3u64], w[4u64], w[5u64], w[6u64])
+            record_owner(mut h, count, w[1u64], w[2u64])
+        }
+    }
+    if h.structure_changed { regroup(mut h) }
+    if at != all.len() {
+        say("host: dropping ${all.len() - at} bytes of an unfinished record\n")
+        if Sys.truncate(fd, at) != 0i32 || Sys.fdatasync(fd) != 0i32 { die("cannot truncate the log") }
+    }
+    count
+}
+
+// ---- sending ----
+
+priv fn flush(mut p: Peer) -> bool needs { Sys } {
+    while p.sent < p.out.len() {
+        let n = Sys.send(p.fd, p.out.view_of()[p.sent..p.out.len()])
+        if n == -1i64 { return true }
+        if n < 0i64 { return false }
+        p.sent += n.to_u64()
+    }
+    p.out.clear()
+    p.sent = 0u64
+    true
+}
+
+priv fn send_to(mut p: Peer, kind: u32, words: [u32]) needs { Sys } {
+    push_frame(mut p.out, kind, words)
+    let _ = flush(mut p)
+}
+
+priv fn peer_new(fd: i32) -> Peer {
+    Peer {
+        fd, serial: 0u32, inbox: Inbox.new(), out: std.bytes.Bytes.new(), sent: 0u64,
+        accepted: 0u64, told: 0u64,
+    }
+}
+
+/// Read what is waiting. False means the other end is gone.
+priv fn pump(mut p: Peer, mut chunk: Vec<u8>) -> bool needs { Sys } {
+    let total: u64 = 0u64
+    while total < 8u64 * 1048576u64 {
+        let n = Sys.read(p.fd, mut chunk.slice_mut(0u64, CHUNK))
+        if n == -1i64 { return true }
+        if n <= 0i64 { return false }
+        p.inbox.buf.push_bytes(chunk.view_of()[0u64..n.to_u64()])
+        total += n.to_u64()
+    }
+    true
+}
+
+// ---- workers ----
+
+priv fn blank_job() -> Job {
+    Job {
+        seq: 0u32, kind: JOB_GROUP, current: 0u32, assumed: Vec.new(), first: 0u32, gen: 0u32,
+        rev: 0u32, members: Vec.new(), externals: Vec.new(), snap: 0u64, has_snap: false,
+        chaos: K_NONE, sent_at: 0u64, cpu_at_sent: 0u64,
+    }
+}
+
+/// Ask for a new worker. The process is started by the spawner thread; its
+/// number arrives later.
+priv fn start_worker(mut h: Host) -> Worker needs { Sys, std.os.Libc } {
+    h.next_incarnation += 1u32
+    let fds: [i32; 2] = [0i32; 2]
+    if Sys.socketpair(mut fds) != 0i32 { die("socketpair") }
+    if Sys.spawn_request(fds[1u64], h.arena_fd, h.box_fd, h.next_incarnation, h.cfg.mem_mib, h.cfg.plant) != 0i32 {
+        die("too many workers waiting to be started")
+    }
+    Worker {
+        peer: peer_new(fds[0u64]), pid: 0i64, incarnation: h.next_incarnation, ready: false,
+        busy: false, started: false, job: blank_job(), last_heard: h.now, suspect_cpu: 0u64, killed: 0u32,
+    }
+}
+
+/// Process numbers from the spawner: records of (incarnation, 0, pid, 0).
+priv fn started_workers(mut h: Host, mut ws: Vec<Worker>, fd: i32) needs { Sys, std.os.Libc } {
+    let buf: [u8; 1024] = [0u8; 1024]
+    while true {
+        let n = Sys.read(fd, mut buf)
+        if n <= 0i64 { break }
+        let at: u64 = 0u64
+        while at + 16u64 <= n.to_u64() {
+            let inc = word_at(buf, at)
+            let pid = word_at(buf, at + 8u64).to_i64()
+            at += 16u64
+            if pid == 0i64 { die("cannot start a worker") }
+            for i in 0u64..ws.len() { if ws[i].incarnation == inc { ws[i].pid = pid } }
+            for k in 0u64..h.zombies.len() {
+                if h.zombies[k].incarnation == inc {
+                    h.zombies[k].pid = pid
+                    Sys.kill(pid)
+                }
+            }
+        }
+    }
+}
+
+priv fn release_job(mut h: Host, mut job: Job) {
+    if job.has_snap {
+        h.pubr.unpin(job.snap)
+        job.has_snap = false
+    }
+}
+
+/// The group a job was made for, if it still exists unchanged.
+priv fn group_for(h: Host, job: Job) -> u64 {
+    let g = h.group_of[job.first.to_u64()].to_u64()
+    if h.groups[g].gen == job.gen { g } else { std.u64.MAX }
+}
+
+/// Put a group whose job was lost or rejected back at the front. If something it
+/// calls is out of date, it waits for that instead (or for its age).
+priv fn requeue(mut h: Host, g: u64) {
+    if h.groups[g].dirty && h.groups[g].pending == 0u32 {
+        h.groups[g].queued = true
+        h.urgent.push(g.to_u32())
+    }
+}
+
+/// Go on with a round of work that has begun.
+priv fn keep_going(mut h: Host, g: u64) {
+    if h.groups[g].dirty {
+        h.groups[g].queued = true
+        h.urgent.push(g.to_u32())
+    }
+}
+
+/// Stop talking to a worker and kill it. It is collected later.
+priv fn bury(mut h: Host, mut ws: Vec<Worker>, i: u64, busy: u64) needs { Sys, std.os.Libc } {
+    let w = std.mem.replace(mut ws[i], blank_worker())
+    if w.pid > 0i64 { Sys.kill(w.pid) }
+    Sys.close(w.peer.fd)
+    h.zombies.push(Zombie {
+        pid: w.pid, incarnation: w.incarnation, killed_at: h.now, killed: w.killed, busy: w.busy,
+        started: w.started, job: std.mem.replace(mut w.job, blank_job()), load: busy,
+    })
+}
+
+/// A worker is gone for certain. Say which job it took with it.
+priv fn mourn(mut h: Host, mut z: Zombie, status: i64) needs { Sys, std.os.Libc } {
+    // 0 exit code, 1 signal, 2 hang, 3 broke the protocol
+    let cause: u32 = if z.killed == 1u32 { 2u32 } else if z.killed == 2u32 { 3u32 }
+        else if status >= 1000i64 { 1u32 } else { 0u32 }
+    h.stats.deaths += 1u64
+    h.stats.deaths_cause[cause.to_u64()] += 1u64
+    if cause == 2u32 { h.stats.hangs += 1u64 }
+    if cause == 3u32 { h.stats.corrupt += 1u64 }
+    let blamed: u32 = 0u32
+    if z.busy {
+        if z.started { blamed = z.job.seq }
+        if h.cfg.plant == P_WRONG_BLAME && z.started { blamed = h.last_seq }
+        let g = group_for(h, z.job)
+        release_job(mut h, mut z.job)
+        if blamed != 0u32 { h.stats.deaths_blamed += 1u64 }
+        // A kill from outside says nothing about the job. Anything the job can
+        // cause itself counts towards giving up on it.
+        let own_fault = blamed != 0u32 && !(cause == 1u32 && status == 1009i64)
+        if z.job.kind == JOB_LOCAL {
+            // one function is to blame: the last one the worker said it began
+            if own_fault {
+                let f = z.job.current.to_u64()
+                h.func_deaths[f] += 1u32
+                if h.func_deaths[f] >= MAX_DEATHS && !h.func_quarantined[f] {
+                    h.func_quarantined[f] = true
+                    h.stats.quarantines += 1u64
+                }
+            }
+            if g != std.u64.MAX {
+                h.groups[g].inflight -= 1u32
+                for m in z.job.members {
+                    if !h.func_quarantined[m.to_u64()] { h.groups[g].todo.push(m) }
+                }
+                keep_going(mut h, g)
+            }
+        } else if g != std.u64.MAX {
+            h.groups[g].running = false
+            h.groups[g].listed = false
+            if own_fault { h.groups[g].deaths += 1u32 }
+            if h.groups[g].deaths >= MAX_DEATHS && h.groups[g].dirty {
+                quarantine(mut h, g)
+            } else {
+                requeue(mut h, g)
+            }
+        }
+    }
+    let inc = z.incarnation
+    let load = z.load
+    h.trace.push_str("D $inc $blamed $status $cause $load\n")
+}
+
+/// Collect the dead that have finished dying, without waiting for any.
+priv fn reap(mut h: Host) needs { Sys, std.os.Libc } {
+    let k: u64 = 0u64
+    while k < h.zombies.len() {
+        let pid = h.zombies[k].pid
+        let ready_at = h.zombies[k].killed_at + h.cfg.slow_death_us
+        let status: i64 = -1i64
+        if pid > 0i64 {
+            if h.cfg.plant == P_WAIT_ON_LOOP {
+                // the planted fault: stand and wait for it
+                let now = Sys.now_us()
+                if now < ready_at { Sys.pause_us((ready_at - now).to_u32()) }
+                status = Sys.wait(pid, 1i32)
+            } else if Sys.now_us() >= ready_at {
+                status = Sys.wait(pid, 0i32)
+            }
+        }
+        if status < 0i64 {
+            k += 1u64
+            continue
+        }
+        let z = h.zombies.swap_remove(k) catch { std.NotFound { .. } => die_zombie() }
+        mourn(mut h, mut z, status)
+    }
+}
+
+priv fn die_zombie() -> Zombie needs { std.os.Libc } {
+    die("lost a zombie")
+    Zombie {
+        pid: 0i64, incarnation: 0u32, killed_at: 0u64, killed: 0u32, busy: false, started: false,
+        job: blank_job(), load: 0u64,
+    }
+}
+
+/// Whether a worker is stuck. Wall-clock time alone cannot say: on a loaded
+/// machine a healthy worker may not get a processor for a long while. So a
+/// silent worker is only stuck once it has also used processor time without a
+/// word, and a job is only too long once it has used that much.
+priv fn stuck(h: Host, mut w: Worker) -> bool needs { Sys } {
+    // not yet started
+    if w.pid == 0i64 { return false }
+    let patience = if w.ready { h.cfg.silence_us } else { 5000000u64 }
+    let silent = h.now - std.num.min(h.now, w.last_heard)
+    if w.busy {
+        let budget = h.cfg.job_us + MEMBER_US * w.job.members.len()
+        let taken = h.now - std.num.min(h.now, w.job.sent_at)
+        if taken > budget {
+            if taken > budget + h.cfg.hard_us { return true }
+            let used = Sys.cpu_of(w.pid)
+            if used - std.num.min(used, w.job.cpu_at_sent) > budget { return true }
+        }
+    }
+    if silent <= patience { return false }
+    if silent > h.cfg.hard_us { return true }
+    let used = Sys.cpu_of(w.pid)
+    if w.suspect_cpu == 0u64 {
+        w.suspect_cpu = std.num.max(used, 1u64)
+        return false
+    }
+    used - std.num.min(used, w.suspect_cpu) > patience
+}
+
+priv fn blank_worker() -> Worker {
+    Worker {
+        peer: peer_new(-1i32), pid: 0i64, incarnation: 0u32, ready: false, busy: false,
+        started: false, job: blank_job(), last_heard: 0u64, suspect_cpu: 0u64, killed: 0u32,
+    }
+}
+
+// ---- dispatch ----
+
+priv fn externals_of(h: Host, g: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for k in 0u64..h.groups[g].members.len() {
+        let f = h.groups[g].members[k].to_u64()
+        for c in 0u64..callee_count(h.bodies[f]) {
+            let t = callee(h.bodies[f], c)
+            if h.group_of[t.to_u64()].to_u64() != g { out.push(t) }
+        }
+    }
+    out.sort_unstable()
+    out.dedup()
+    out
+}
+
+/// The start of a job message, and the snapshot it may read.
+priv fn job_head(mut h: Host, seq: u32, kind: u32, chaos: u32, point: u32, mut snap: Vec<u64>)
+    -> Vec<u32> needs { Sys, std.os.Libc } {
+    let manifest: u32 = 0u32
+    if !h.cfg.inline_mode {
+        let s = h.pubr.publish(h.bodies, h.sums, h.rev, h.cfg.plant == P_REPUBLISH_ALL)
+        if h.pubr.failed { die("the snapshot arena is full") }
+        h.pubr.pin(s)
+        manifest = h.pubr.manifest_page(s).to_u32()
+        snap.push(s)
+    }
+    let p: Vec<u32> = Vec.new()
+    p.push(seq)
+    p.push(h.rev)
+    p.push(if h.cfg.inline_mode { 1u32 } else { 0u32 })
+    p.push(manifest)
+    p.push(kind)
+    p.push(h.cfg.solver)
+    p.push(h.cfg.limit)
+    p.push(h.cfg.work)
+    p.push(chaos)
+    p.push(point)
+    p
+}
+
+/// Choose the fault this job is told to have, if any.
+priv fn pick_chaos(mut h: Host) -> u32 {
+    if h.chaos_left == 0u64 || (random(mut h) % 1000000u64) >= h.chaos_ppm.to_u64() { return K_NONE }
+    // the next allowed kind, in turn, so that all are used equally
+    for _t in 0u32..8u32 {
+        h.chaos_turn = (h.chaos_turn + 1u32) % 8u32
+        if (h.chaos_mask & (1u32 << h.chaos_turn)) != 0u32 && h.chaos_turn != K_NONE {
+            h.chaos_left -= 1u64
+            h.stats.injected += 1u64
+            return h.chaos_turn
+        }
+    }
+    K_NONE
+}
+
+priv fn push_record(mut p: Vec<u32>, rec: Vec<u32>) {
+    p.push(rec.len().to_u32())
+    for k in 0u64..rec.len() { p.push(rec[k]) }
+}
+
+priv fn send_job(mut h: Host, mut ws: Vec<Worker>, i: u64, mut job: Job, p: Vec<u32>) needs { Sys } {
+    h.stats.dispatched += 1u64
+    h.stats.job_bytes += p.len() * 4u64
+    h.last_seq = job.seq
+    let inc = ws[i].incarnation
+    let seq = job.seq
+    h.trace.push_str("J $inc $seq\n")
+    job.sent_at = Sys.now_us()
+    job.cpu_at_sent = Sys.cpu_of(ws[i].pid)
+    // the clock as it is now: time the host spent since it woke is not the worker's
+    ws[i].last_heard = job.sent_at
+    ws[i].suspect_cpu = 0u64
+    ws[i].job = std.mem.replace(mut job, blank_job())
+    ws[i].busy = true
+    ws[i].started = false
+    send_to(mut ws[i].peer, M_JOB, p.view_of())
+}
+
+/// The own work of the next few functions on a split group's list.
+priv fn dispatch_local(mut h: Host, mut ws: Vec<Worker>, i: u64, g: u64) needs { Sys, std.os.Libc } {
+    h.next_seq += 1u32
+    let seq = h.next_seq
+    let funcs: Vec<u32> = Vec.with_capacity(h.cfg.batch)
+    while funcs.len() < h.cfg.batch && h.groups[g].todo.len() > 0u64 {
+        let last = h.groups[g].todo.len() - 1u64
+        let f = h.groups[g].todo[last]
+        h.groups[g].todo.truncate(last)
+        funcs.push(f)
+    }
+    let may = true
+    for f in funcs { if h.func_injected[f.to_u64()] >= 2u32 || h.func_deaths[f.to_u64()] >= 2u32 { may = false } }
+    let chaos = if may { pick_chaos(mut h) } else { K_NONE }
+    let point: u32 = 0u32
+    if chaos != K_NONE {
+        for f in funcs { h.func_injected[f.to_u64()] += 1u32 }
+        point = (random(mut h) % 1100u64).to_u32()
+    }
+    let snap: Vec<u64> = Vec.new()
+    let p = job_head(mut h, seq, JOB_LOCAL, chaos, point, mut snap)
+    p.push(funcs.len().to_u32())
+    let assumed: Vec<u32> = Vec.with_capacity(funcs.len())
+    for f in funcs {
+        let args = assumed_args(h, f.to_u64())
+        p.push(f)
+        p.push(args.len().to_u32())
+        for a in args { p.push(a) }
+        assumed.push(fnv_words(args.view_of()))
+    }
+    if h.cfg.inline_mode {
+        for f in funcs { push_record(mut p, h.bodies[f.to_u64()]) }
+    }
+    h.groups[g].inflight += 1u32
+    h.stats.local_jobs += 1u64
+    let job = blank_job()
+    job.seq = seq
+    job.kind = JOB_LOCAL
+    job.current = funcs[0u64]
+    job.assumed = assumed
+    job.first = h.groups[g].members[0u64]
+    job.gen = h.groups[g].gen
+    job.rev = h.rev
+    job.members = funcs
+    job.has_snap = !h.cfg.inline_mode
+    if job.has_snap { job.snap = snap[0u64] }
+    send_job(mut h, mut ws, i, mut job, p)
+}
+
+/// A whole group: all of it for a small one, the combining for a split one.
+priv fn dispatch_group(mut h: Host, mut ws: Vec<Worker>, i: u64, g: u64) needs { Sys, std.os.Libc } {
+    h.next_seq += 1u32
+    let seq = h.next_seq
+    let members = h.groups[g].members.clone()
+    let externals = externals_of(h, g)
+    let chaos = K_NONE
+    let point: u32 = 0u32
+    if h.groups[g].injected < 2u32 && h.groups[g].deaths < 2u32 { chaos = pick_chaos(mut h) }
+    if chaos != K_NONE {
+        h.groups[g].injected += 1u32
+        point = (random(mut h) % 1100u64).to_u32()
+    }
+    let snap: Vec<u64> = Vec.new()
+    let p = job_head(mut h, seq, JOB_GROUP, chaos, point, mut snap)
+    p.push(members.len().to_u32())
+    for m in members { p.push(m) }
+    p.push(externals.len().to_u32())
+    for x in externals { p.push(x) }
+    if is_split(h, g) {
+        p.push(1u32)
+        for m in members { p.push(h.loc_digest[m.to_u64()]) }
+        for m in members { p.push(if h.func_quarantined[m.to_u64()] { 1u32 } else { 0u32 }) }
+    } else {
+        p.push(0u32)
+    }
+    if h.cfg.inline_mode {
+        for m in members { push_record(mut p, h.bodies[m.to_u64()]) }
+        for x in externals {
+            let s = h.sums[x.to_u64()]
+            p.push(s.clob)
+            p.push(s.nargs)
+            p.push(s.ty)
+            p.push(s.status)
+        }
+    }
+    h.groups[g].running = true
+    let job = blank_job()
+    job.seq = seq
+    job.first = members[0u64]
+    job.gen = h.groups[g].gen
+    job.rev = h.rev
+    job.members = members
+    job.externals = externals
+    job.has_snap = !h.cfg.inline_mode
+    if job.has_snap { job.snap = snap[0u64] }
+    send_job(mut h, mut ws, i, mut job, p)
+}
+
+priv fn dispatch(mut h: Host, mut ws: Vec<Worker>, i: u64, g: u64) needs { Sys, std.os.Libc } {
+    if is_split(h, g) {
+        if !h.groups[g].listed {
+            // a round of work: the own work that no longer holds, then combining.
+            // What changes while it runs is found by the next round.
+            h.groups[g].listed = true
+            h.groups[g].todo.clear()
+            let k = h.groups[g].members.len()
+            while k > 0u64 {
+                k -= 1u64
+                let f = h.groups[g].members[k]
+                if !local_fresh(h, f.to_u64()) { h.groups[g].todo.push(f) }
+            }
+        }
+        if h.groups[g].todo.len() > 0u64 {
+            dispatch_local(mut h, mut ws, i, g)
+            if h.groups[g].todo.len() > 0u64 { keep_going(mut h, g) }
+            return
+        }
+        if h.groups[g].inflight > 0u32 { return }
+    }
+    dispatch_group(mut h, mut ws, i, g)
+}
+
+/// Whether there is something to send for a group now.
+priv fn sendable(h: Host, g: u64) -> bool {
+    !h.groups[g].running
+        && (!h.groups[g].listed || h.groups[g].todo.len() > 0u64 || h.groups[g].inflight == 0u32)
+}
+
+/// The next group to hand out, or MAX when there is none.
+priv fn pick(mut h: Host) -> u64 {
+    // A group that has waited too long goes first, even if something it calls is
+    // out of date: with a steady stream of changes it could wait for ever. But
+    // only once everything it calls has had some answer to work from. Without
+    // that condition a first analysis that takes longer than the age turns the
+    // bottom-up order into repeated guessing.
+    if h.cfg.plant != P_NO_ANTISTARVE {
+        let looked: u64 = 0u64
+        while h.aged_at < h.aged.len() && looked < 16u64 {
+            let e = h.aged[h.aged_at]
+            let g = e.group.to_u64()
+            if !h.groups[g].dirty || h.groups[g].dirty_since != e.since {
+                // done since, or listed again further on
+                h.aged_at += 1u64
+                continue
+            }
+            if h.now - std.num.min(h.now, e.since) < h.cfg.age_us { break }
+            h.aged_at += 1u64
+            h.groups[g].dirty_since = h.now
+            h.aged.push(Aged { group: e.group, since: h.now })
+            looked += 1u64
+            if sendable(h, g) && (h.groups[g].unanswered == 0u32 || h.cfg.plant == P_EARLY_AGE) { return g }
+        }
+    }
+    while h.urgent_at < h.urgent.len() {
+        let g = h.urgent[h.urgent_at].to_u64()
+        h.urgent_at += 1u64
+        h.groups[g].queued = false
+        if h.groups[g].dirty && sendable(h, g) { return g }
+    }
+    while h.ready_at < h.ready.len() {
+        if h.cfg.shuffle {
+            let j = h.ready_at + random(mut h) % (h.ready.len() - h.ready_at)
+            h.ready.swap(h.ready_at, j)
+        }
+        let g = h.ready[h.ready_at].to_u64()
+        h.ready_at += 1u64
+        h.groups[g].queued = false
+        if h.groups[g].dirty && sendable(h, g) && h.groups[g].pending == 0u32 { return g }
+    }
+    std.u64.MAX
+}
+
+priv fn compact_queues(mut h: Host) {
+    if h.ready_at > 4096u64 && h.ready_at * 2u64 > h.ready.len() {
+        h.ready.drop_front(h.ready_at)
+        h.ready_at = 0u64
+    }
+    if h.urgent_at > 1024u64 && h.urgent_at * 2u64 > h.urgent.len() {
+        h.urgent.drop_front(h.urgent_at)
+        h.urgent_at = 0u64
+    }
+    if h.aged_at > 4096u64 && h.aged_at * 2u64 > h.aged.len() {
+        h.aged.drop_front(h.aged_at)
+        h.aged_at = 0u64
+    }
+}
+
+// ---- results ----
+
+priv fn valid_sum(s: Sum) -> bool {
+    let nr = s.status & 3u32
+    (s.nargs <= 8u32 || s.nargs == CONFLICT_ARGS)
+        && ((s.ty & 1u32) == 1u32 || is_conflict(s.ty)) && (s.clob & 0xF0000000u32) == 0u32
+        && (nr == NR_YES || nr == NR_NO) && (s.status & 0xFFFFFEFCu32) == 0u32
+}
+
+/// An answer for a function that may still be waiting for its first one.
+priv fn possible_claim(s: Sum) -> bool {
+    s.nargs <= 8u32 || s.nargs == UNKNOWN_ARGS || s.nargs == CONFLICT_ARGS
+}
+
+priv enum Verdict {
+    Fine
+    Stale
+    Corrupt
+}
+
+/// Check a result against what was asked and against what is true now. A worker
+/// may be broken in any way, so nothing in it is taken on trust.
+priv fn check_result(h: Host, job: Job, words: Vec<u32>, mut answers: Vec<Sum>) -> Verdict {
+    let nm = job.members.len()
+    let ne = job.externals.len()
+    if words.len() != 7u64 + 6u64 * nm + 5u64 * ne { return .Corrupt }
+    if words[0u64] != job.seq || words[4u64].to_u64() != nm || words[3u64] > 1u32 { return .Corrupt }
+    if words[5u64 + 6u64 * nm].to_u64() != ne { return .Corrupt }
+    let stale = false
+    for i in 0u64..nm {
+        let at = 5u64 + 6u64 * i
+        let f = job.members[i].to_u64()
+        if words[at] != job.members[i] { return .Corrupt }
+        let s = Sum { clob: words[at + 2u64], nargs: words[at + 3u64], ty: words[at + 4u64], status: words[at + 5u64] }
+        // a member set aside has one answer, and only such a member has it
+        let aside = s == cautious_sum(S_QUARANTINED) && (h.func_quarantined[f] || h.body_rev[f] > job.rev)
+        if !valid_sum(s) && !aside { return .Corrupt }
+        answers.push(s)
+        if words[at + 1u64] != h.body_hash[f] {
+            // the claim is not true now: it must have changed since the job was made
+            if h.body_rev[f] <= job.rev { return .Corrupt }
+            stale = true
+        }
+    }
+    for k in 0u64..ne {
+        let at = 6u64 + 6u64 * nm + 5u64 * k
+        let x = job.externals[k].to_u64()
+        if words[at] != job.externals[k] { return .Corrupt }
+        let s = Sum { clob: words[at + 1u64], nargs: words[at + 2u64], ty: words[at + 3u64], status: words[at + 4u64] }
+        if !possible_claim(s) { return .Corrupt }
+        if s != h.sums[x] {
+            if h.sum_rev[x] <= job.rev { return .Corrupt }
+            stale = true
+        }
+    }
+    if stale { .Stale } else { .Fine }
+}
+
+/// A batch of own work. Returns false when the worker broke the protocol.
+priv fn take_local(mut h: Host, mut w: Worker, words: Vec<u32>) -> bool {
+    let n = w.job.members.len()
+    if words.len() != 3u64 + 4u64 * n || words[0u64] != w.job.seq || words[1u64].to_u64() != n { return false }
+    let stale: u64 = 0u64
+    for i in 0u64..n {
+        let at = 2u64 + 4u64 * i
+        let f = w.job.members[i].to_u64()
+        if words[at] != w.job.members[i] || words[at + 2u64] != w.job.assumed[i] { return false }
+        if words[at + 1u64] != h.body_hash[f] {
+            if h.body_rev[f] <= w.job.rev { return false }
+            stale += 1u64
+        }
+    }
+    let seq = w.job.seq
+    let inc = w.incarnation
+    h.trace.push_str("R $inc $seq\n")
+    h.stats.result_bytes += words.len() * 4u64
+    h.stats.local_funcs += n
+    h.stats.stale += stale
+    // Stored even if the function has changed since: it is marked with what it
+    // was made from, and the next round sees that it no longer holds.
+    for i in 0u64..n {
+        let at = 2u64 + 4u64 * i
+        let f = w.job.members[i].to_u64()
+        h.loc_have[f] = true
+        h.loc_hash[f] = words[at + 1u64]
+        h.loc_assumed[f] = words[at + 2u64]
+        h.loc_digest[f] = words[at + 3u64]
+        h.func_deaths[f] = 0u32
+        h.func_injected[f] = 0u32
+    }
+    let g = group_for(h, w.job)
+    release_job(mut h, mut w.job)
+    w.busy = false
+    w.started = false
+    if g != std.u64.MAX {
+        h.groups[g].inflight -= 1u32
+        if h.groups[g].todo.len() == 0u64 && h.groups[g].inflight == 0u32 { keep_going(mut h, g) }
+    }
+    true
+}
+
+/// Give out an answer that is right for what was read but not for what is true
+/// now, and keep the group on the list so that it is done again.
+priv fn give_provisionally(mut h: Host, g: u64, members: Vec<u32>, answers: Vec<Sum>) {
+    h.stats.provisional += 1u64
+    h.groups[g].rejects = 0u32
+    progressed(mut h, g)
+    for i in 0u64..members.len() {
+        h.proposed[members[i].to_u64()] = NO_PROPOSAL
+        apply_sum(mut h, members[i].to_u64(), answers[i])
+    }
+    first_answer(mut h, g)
+}
+
+priv fn count_reject(mut h: Host, g: u64) -> bool {
+    h.groups[g].rejects += 1u32
+    if h.groups[g].rejects > h.stats.max_rejects { h.stats.max_rejects = h.groups[g].rejects }
+    h.groups[g].rejects > h.cfg.max_reject && h.cfg.plant != P_NO_ANTISTARVE
+}
+
+/// Returns false when the worker broke the protocol and must be killed.
+priv fn take_result(mut h: Host, mut w: Worker, words: Vec<u32>) -> bool {
+    if !w.busy { return false }
+    if w.job.kind == JOB_LOCAL { return take_local(mut h, mut w, words) }
+    let answers: Vec<Sum> = Vec.with_capacity(w.job.members.len())
+    let verdict = check_result(h, w.job, words, mut answers)
+    if verdict is .Corrupt { return false }
+    let seq = w.job.seq
+    let inc = w.incarnation
+    h.trace.push_str("R $inc $seq\n")
+    h.stats.result_bytes += words.len() * 4u64
+    if w.job.members.len() >= 1000u64 {
+        h.stats.big_job_us = std.num.max(h.stats.big_job_us, h.now - std.num.min(h.now, w.job.sent_at))
+    }
+    let g = group_for(h, w.job)
+    let members = std.mem.take(mut w.job.members)
+    release_job(mut h, mut w.job)
+    w.busy = false
+    w.started = false
+    if g == std.u64.MAX {
+        h.stats.discarded += 1u64
+        return true
+    }
+    h.groups[g].running = false
+    h.groups[g].listed = false
+    let most = words[1u64]
+    if most > h.stats.max_member_evals { h.stats.max_member_evals = most }
+    h.stats.evals += words[2u64].to_u64()
+    let stale = verdict is .Stale
+    if h.cfg.plant == P_SKIP_VALIDATE { stale = false }
+    if !h.groups[g].dirty {
+        h.stats.discarded += 1u64
+        return true
+    }
+    if stale {
+        h.stats.stale += 1u64
+        if count_reject(mut h, g) { give_provisionally(mut h, g, members, answers) }
+        requeue(mut h, g)
+        return true
+    }
+    if is_split(h, g) {
+        // the argument counts are right now; was the own work done with them?
+        for i in 0u64..members.len() { h.proposed[members[i].to_u64()] = answers[i].nargs }
+        let holds = true
+        for m in members {
+            if !local_fresh(h, m.to_u64()) {
+                holds = false
+                break
+            }
+        }
+        if !holds {
+            h.stats.combine_again += 1u64
+            // an answer counts as rejected only when something was changed
+            // under it, not when the first round had to guess
+            let answered = h.groups[g].answered
+            if answered && count_reject(mut h, g) { give_provisionally(mut h, g, members, answers) }
+            keep_going(mut h, g)
+            return true
+        }
+    }
+    h.stats.accepted += 1u64
+    if words[3u64] == 1u32 { h.stats.limit_hits += 1u64 }
+    h.groups[g].rejects = 0u32
+    h.groups[g].deaths = 0u32
+    h.groups[g].injected = 0u32
+    for i in 0u64..members.len() {
+        h.proposed[members[i].to_u64()] = NO_PROPOSAL
+        apply_sum(mut h, members[i].to_u64(), answers[i])
+    }
+    set_clean(mut h, g)
+    true
+}
+
+/// Handle everything a worker has sent. False: it broke the protocol.
+priv fn worker_frames(mut h: Host, mut w: Worker) -> bool needs { Sys } {
+    while true {
+        // no more than the result of the job it has
+        let most: u64 = if !w.busy {
+            8u64
+        } else if w.job.kind == JOB_LOCAL {
+            3u64 + 4u64 * w.job.members.len()
+        } else {
+            7u64 + 6u64 * w.job.members.len() + 5u64 * w.job.externals.len()
+        }
+        match move w.peer.inbox.take(std.num.max(most, 8u64)) {
+            .More => break,
+            .Bad => return false,
+            .Got(frame) => {
+                w.last_heard = h.now
+                w.suspect_cpu = 0u64
+                if frame.kind == M_HELLO {
+                    if w.ready || frame.words.len() != 1u64 || frame.words[0u64] != w.incarnation { return false }
+                    w.ready = true
+                } else if frame.kind == M_STARTED {
+                    if !w.busy || frame.words.len() != 1u64 || frame.words[0u64] != w.job.seq { return false }
+                    w.started = true
+                } else if frame.kind == M_PROGRESS {
+                    if !w.busy || frame.words.len() != 2u64 || frame.words[0u64] != w.job.seq { return false }
+                    if w.job.kind == JOB_LOCAL {
+                        // only a function it was given can take the blame
+                        let f = frame.words[1u64]
+                        if !w.job.members.contains(f) { return false }
+                        w.job.current = f
+                    }
+                } else if frame.kind == M_RESULT {
+                    if !take_result(mut h, mut w, frame.words.clone()) { return false }
+                } else {
+                    return false
+                }
+            },
+        }
+    }
+    w.peer.inbox.compact()
+    true
+}
+
+// ---- clients ----
+
+priv fn idle(h: Host, ws: Vec<Worker>) -> bool {
+    if h.dirty_count > 0u64 || h.zombies.len() > 0u64 { return false }
+    for i in 0u64..ws.len() { if ws[i].busy || !ws[i].ready { return false } }
+    true
+}
+
+priv fn split(mut out: Vec<u32>, v: u64) {
+    out.push((v & 0xFFFFFFFFu64).to_u32())
+    out.push((v >> 32u64).to_u32())
+}
+
+priv fn stats_words(mut h: Host, ws: Vec<Worker>, reset: bool) -> Vec<u32> needs { Sys } {
+    let longest = h.stats.max_starve_us
+    let big = h.stats.big_starve_us
+    // a group still waiting counts too
+    for g in 0u64..h.groups.len() {
+        if h.groups[g].dirty {
+            let waited = h.now - std.num.min(h.now, h.groups[g].starve_since)
+            if waited > longest { longest = waited }
+            if h.groups[g].members.len() >= 1000u64 && waited > big { big = waited }
+        }
+    }
+    let busy: u64 = 0u64
+    for i in 0u64..ws.len() { if ws[i].busy { busy += 1u64 } }
+    let v: Vec<u64> = Vec.new()
+    v.push(h.stats.dispatched)
+    v.push(h.stats.accepted)
+    v.push(h.stats.stale)
+    v.push(h.stats.provisional)
+    v.push(h.stats.discarded)
+    v.push(h.stats.deaths)
+    v.push(h.stats.deaths_blamed)
+    v.push(h.stats.deaths_cause[0u64])
+    v.push(h.stats.deaths_cause[1u64])
+    v.push(h.stats.deaths_cause[2u64])
+    v.push(h.stats.deaths_cause[3u64])
+    v.push(h.stats.quarantines)
+    v.push(h.stats.injected)
+    v.push(h.stats.commands)
+    v.push(h.stats.limit_hits)
+    v.push(h.stats.max_loop_us)
+    v.push(h.stats.max_disk_us)
+    v.push(longest)
+    v.push(h.stats.max_rejects.to_u64())
+    v.push(h.stats.max_member_evals.to_u64())
+    v.push(h.stats.evals)
+    v.push(h.stats.sccs_us)
+    v.push(h.stats.sccs_runs)
+    v.push(h.stats.job_bytes)
+    v.push(h.stats.result_bytes)
+    v.push(h.pubr.publications)
+    v.push(h.pubr.body_written)
+    v.push(h.pubr.sum_written)
+    v.push(h.pubr.bytes_written)
+    v.push(h.pubr.live_pages)
+    v.push(h.pubr.peak_live_pages)
+    v.push(h.pubr.live_snaps)
+    v.push(Sys.arena_bytes())
+    v.push(Sys.cpu_us())
+    v.push(h.dirty_count)
+    v.push(busy)
+    v.push(h.groups.len())
+    v.push(Sys.commit_worst_us(if reset { 1i32 } else { 0i32 }))
+    v.push(h.stats.turn_cpu_us)
+    v.push(big)
+    v.push(h.stats.big_answers)
+    v.push(h.stats.big_job_us)
+    v.push(h.stats.local_jobs)
+    v.push(h.stats.local_funcs)
+    v.push(h.stats.combine_again)
+    for k in 0u64..h.stats.busy_time.len() { v.push(h.stats.busy_time[k]) }
+    if reset {
+        h.stats.max_loop_us = 0u64
+        h.stats.max_disk_us = 0u64
+        h.stats.turn_cpu_us = 0u64
+        h.stats.big_starve_us = 0u64
+        h.stats.max_starve_us = 0u64
+        h.stats.max_rejects = 0u32
+    }
+    let out: Vec<u32> = Vec.new()
+    for x in v { split(mut out, x) }
+    out
+}
+
+priv fn dump(h: Host, path: [u8]) -> bool needs { Sys } {
+    let b = std.bytes.Bytes.with_capacity(4u64 + 16u64 * h.n)
+    b.push_u32_le(h.n.to_u32())
+    for f in 0u64..h.n {
+        let s = h.sums[f]
+        b.push_u32_le(s.clob)
+        b.push_u32_le(s.nargs)
+        b.push_u32_le(s.ty)
+        b.push_u32_le(s.status)
+    }
+    Sys.replace_file(path, b.view_of()) == 0i32
+}
+
+// ---- the loop ----
+
+priv fn option(args: Vec<str>, key: str, fallback: u64) -> u64 {
+    for i in 0u64..args.len() {
+        let a = args[i]
+        if a.len() > key.len() + 1u64 && a.starts_with(key) && a.byte(key.len()) == 61u8 {
+            return std.num.parse_u64(a[key.len() + 1u64..a.len()]) ?? fallback
+        }
+    }
+    fallback
+}
+
+priv fn config(args: Vec<str>) -> Cfg {
+    Cfg {
+        workers: std.num.clamp(option(args, "workers", 16u64), 1u64, 64u64),
+        inline_mode: option(args, "inline", 0u64) == 1u64,
+        solver: option(args, "solver", SOLVE_WORKLIST.to_u64()).to_u32(),
+        // Evaluations of one member. A member's answer can change about 33 times
+        // and it has at most 64 callees, so this is never reached by accident.
+        limit: option(args, "limit", 4096u64).to_u32(),
+        work: option(args, "work", 0u64).to_u32(),
+        mem_mib: option(args, "mem", 128u64).to_u32(),
+        silence_us: option(args, "silence_ms", 1000u64) * 1000u64,
+        job_us: option(args, "job_ms", 30000u64) * 1000u64,
+        hard_us: option(args, "hard_ms", 30000u64) * 1000u64,
+        age_us: option(args, "age_ms", 2000u64) * 1000u64,
+        max_reject: option(args, "reject", 3u64).to_u32(),
+        plant: option(args, "plant", 0u64).to_u32(),
+        shuffle: option(args, "shuffle", 0u64) == 1u64,
+        seed: option(args, "seed", 1u64),
+        crash_point: option(args, "crash", 0u64).to_u32(),
+        crash_at: option(args, "crash_at", 0u64),
+        split_at: std.num.max(option(args, "split_at", 2u64), 2u64),
+        batch: std.num.clamp(option(args, "batch", 16u64), 1u64, 4096u64),
+        slow_death_us: option(args, "slow_death_ms", 0u64) * 1000u64,
+        sync_delay_ms: option(args, "sync_delay_ms", 0u64).to_u32(),
+    }
+}
+
+priv fn load_index(path: str) -> Vec<Vec<u32>> needs { Sys, std.os.Libc } {
+    let fd = Sys.log_open(std.bytes.of_str(path).view_of(), 0i32)
+    if fd < 0i32 { die("cannot open the index") }
+    let all = read_whole(fd)
+    Sys.close(fd)
+    let data = all.view_of()
+    if word_at(data, 0u64) != 0x58493353u32 { die("not an index file") }
+    let n = word_at(data, 4u64).to_u64()
+    if n == 0u64 || n > 4000000u64 { die("bad function count") }
+    let bodies: Vec<Vec<u32>> = Vec.with_capacity(n)
+    let at: u64 = 8u64
+    for _f in 0u64..n {
+        let len = word_at(data, at).to_u64()
+        at += 4u64
+        if len < 4u64 || at + 4u64 * len > data.len() { die("short index file") }
+        let rec: Vec<u32> = Vec.with_capacity(len)
+        for k in 0u64..len { rec.push(word_at(data, at + 4u64 * k)) }
+        at += 4u64 * len
+        if rec[3u64] > MAX_CALLS || len != 4u64 + 2u64 * rec[3u64].to_u64() { die("bad record") }
+        for k in 0u64..rec[3u64].to_u64() { if rec[4u64 + 2u64 * k].to_u64() >= n { die("bad call") } }
+        bodies.push(rec)
+    }
+    bodies
+}
+
+pub fn host_main(args: Vec<str>) needs { Sys, std.os.Libc } {
+    if args.len() < 3u64 { die("usage: s3 host INDEX RUNDIR [key=value ...]") }
+    let cfg = config(args)
+    let dir = args[2u64].clone()
+    let start = Sys.now_us()
+
+    let bodies = load_index(args[1u64])
+    let n = bodies.len()
+    let log_fd = Sys.log_open(joined(dir, "commands.log").view_of(), 1i32)
+    if log_fd == -2i32 { die("another host has this project open") }
+    if log_fd < 0i32 { die("cannot open the log") }
+    if Sys.sync_dir(std.bytes.of_str(dir).view_of()) != 0i32 { die("cannot sync the folder") }
+
+    let arena_fd = Sys.arena_create(ARENA_RESERVE)
+    if arena_fd < 0i32 { die("cannot create the snapshot memory") }
+    // The black box and the trace exist for the tests. They can be kept apart
+    // from the project, away from the disk that holds the log.
+    let records = dir.clone()
+    for i in 3u64..args.len() {
+        let a = args[i]
+        if a.len() > 8u64 && a.starts_with("records=") { records = a[8u64..a.len()].clone() }
+    }
+    let box_fd = Sys.log_open(joined(records, "blackbox.bin").view_of(), 0i32)
+    let trace_fd = Sys.log_open(joined(records, "trace.txt").view_of(), 0i32)
+    if box_fd < 0i32 || trace_fd < 0i32 { die("cannot open the run files") }
+
+    let users: Vec<Vec<u32>> = Vec.with_capacity(n)
+    for _f in 0u64..n { users.push(Vec.new()) }
+    let hashes: Vec<u32> = Vec.with_capacity(n)
+    for f in 0u64..n {
+        hashes.push(fnv_words(bodies[f].view_of()))
+        for k in 0u64..callee_count(bodies[f]) { users[callee(bodies[f], k).to_u64()].push(f.to_u32()) }
+    }
+    let h = Host {
+        cfg, n, bodies, body_hash: hashes, body_rev: Vec.filled(n, 0u32),
+        sums: Vec.filled(n, unknown_sum()), sum_rev: Vec.filled(n, 0u32), users,
+        group_of: Vec.filled(n, 0u32), groups: Vec.new(), next_gen: 0u32, rev: 1u32,
+        structure_changed: false, dirty_count: 0u64, ready: Vec.new(), ready_at: 0u64,
+        urgent: Vec.new(), urgent_at: 0u64, aged: Vec.new(), aged_at: 0u64, names: Map.new(),
+        pubr: Publisher.new(n), rng: 0u64, next_seq: 0u32, next_incarnation: 0u32, last_seq: 0u32,
+        chaos_ppm: 0u32, chaos_left: 0u64, chaos_mask: 0u32, chaos_turn: 0u32,
+        stats: Stats {
+            dispatched: 0u64, accepted: 0u64, stale: 0u64, provisional: 0u64, discarded: 0u64,
+            deaths: 0u64, deaths_blamed: 0u64, deaths_cause: Vec.filled(4u64, 0u64), corrupt: 0u64,
+            hangs: 0u64, quarantines: 0u64, injected: 0u64, commands: 0u64, limit_hits: 0u64,
+            max_loop_us: 0u64, max_disk_us: 0u64, turn_cpu_us: 0u64, max_starve_us: 0u64, big_starve_us: 0u64, big_answers: 0u64, big_job_us: 0u64, max_rejects: 0u32,
+            max_member_evals: 0u32, evals: 0u64, sccs_us: 0u64, sccs_runs: 0u64, job_bytes: 0u64,
+            result_bytes: 0u64, local_jobs: 0u64, local_funcs: 0u64, combine_again: 0u64,
+            busy_time: Vec.filled(65u64, 0u64),
+        },
+        trace: std.bytes.Bytes.new(), arena_fd, box_fd, now: Sys.now_us(),
+        loc_have: Vec.filled(n, false), loc_hash: Vec.filled(n, 0u32),
+        loc_assumed: Vec.filled(n, 0u32), loc_digest: Vec.filled(n, 0u32),
+        proposed: Vec.filled(n, NO_PROPOSAL), func_deaths: Vec.filled(n, 0u32),
+        func_injected: Vec.filled(n, 0u32), func_quarantined: Vec.filled(n, false),
+        zombies: Vec.new(), epochs: Vec.new(), epoch_cseq: Map.new(),
+    }
+    h.rng = (h.cfg.seed * 2u64) | 1u64
+    regroup(mut h)
+    let replayed = replay(mut h, log_fd)
+    h.stats.commands = 0u64
+
+    // The test emulates power loss from the length this file says is synced.
+    let marker_fd = Sys.marker_open(joined(records, "synced").view_of())
+    if marker_fd < 0i32 { die("cannot open the run files") }
+    // What was replayed may only be in memory still, if the last host was killed
+    // before it synced. It is synced now, before anything is said to be on disk.
+    let presync: i32 = if h.cfg.plant == P_NO_REPLAY_SYNC { 0i32 } else { 1i32 }
+    let nosync: i32 = if h.cfg.plant == P_NO_FSYNC { 1i32 } else { 0i32 }
+    let commit_fd = Sys.commit_start(log_fd, marker_fd, replayed, nosync, presync, h.cfg.sync_delay_ms)
+    if commit_fd < 0i32 { die("cannot start the committer") }
+    let spawn_fd = Sys.spawner_start()
+    if spawn_fd < 0i32 { die("cannot start the spawner") }
+    let ws: Vec<Worker> = Vec.with_capacity(h.cfg.workers)
+    for _i in 0u64..h.cfg.workers { ws.push(start_worker(mut h)) }
+
+    let sock = joined(dir, "host.sock")
+    let listener = Sys.listen(sock.view_of())
+    if listener < 0i32 { die("cannot listen") }
+    say("host: ready, $n functions, ${h.groups.len()} groups, $replayed commands replayed, ${(Sys.now_us() - start) / 1000u64} ms\n")
+
+    let clients: Vec<Peer> = Vec.new()
+    let chunk: Vec<u8> = Vec.filled(CHUNK, 0u8)
+    let pending_log = std.bytes.Bytes.new()
+    let logged: u64 = replayed
+    let commands_seen: u64 = 0u64
+    let waiting: Vec<Unsynced> = Vec.new()
+    // This run of the host: a number no other run has had. It is written to the
+    // log ahead of the first command accepted, so a run that accepts nothing
+    // writes nothing.
+    let marked = false
+    let me = Sys.random_u64()
+    let epoch_low = (me & 0xFFFFFFFFu64).to_u32()
+    let epoch_high = (me >> 32u64).to_u32()
+
+    let next_serial: u32 = 0u32
+    let fds: Vec<i32> = Vec.new()
+    let want: Vec<u32> = Vec.new()
+    let got: Vec<u32> = Vec.new()
+    let last_now = Sys.now_us()
+    let busy_now: u64 = 0u64
+    let running = true
+
+    while running {
+        // ---- wait ----
+        fds.clear()
+        want.clear()
+        fds.push(listener)
+        want.push(1u32)
+        fds.push(commit_fd)
+        want.push(1u32)
+        fds.push(spawn_fd)
+        want.push(1u32)
+        let nclients = clients.len()
+        for i in 0u64..nclients {
+            fds.push(clients[i].fd)
+            want.push(if clients[i].out.len() > 0u64 { 3u32 } else { 1u32 })
+        }
+        let free = false
+        for i in 0u64..ws.len() {
+            fds.push(ws[i].peer.fd)
+            want.push(if ws[i].peer.out.len() > 0u64 { 3u32 } else { 1u32 })
+            if ws[i].ready && !ws[i].busy { free = true }
+        }
+        got.clear()
+        for _i in 0u64..fds.len() { got.push(0u32) }
+        let work_waiting = free && (h.ready_at < h.ready.len() || h.urgent_at < h.urgent.len())
+        let _ = Sys.poll(fds.view_of(), want.view_of(), mut got.slice_mut(0u64, got.len()), if work_waiting { 0i32 } else { 2i32 })
+        h.now = Sys.now_us()
+        let woke = h.now
+        let woke_cpu = Sys.cpu_us()
+        h.stats.busy_time[std.num.min(busy_now, 64u64)] += h.now - last_now
+        last_now = h.now
+
+        // ---- clients first: a command must not wait for analysis ----
+        if (got[0u64] & 1u32) != 0u32 {
+            let fd = Sys.accept(listener)
+            if fd >= 0i32 && clients.len() < 32u64 {
+                let p = peer_new(fd)
+                next_serial += 1u32
+                p.serial = next_serial
+                clients.push(p)
+            } else {
+                Sys.close(fd)
+            }
+        }
+        let gone: Vec<u32> = Vec.new()
+        for i in 0u64..nclients {
+            if (got[3u64 + i] & 2u32) != 0u32 { let _ = flush(mut clients[i]) }
+            if (got[3u64 + i] & 1u32) == 0u32 { continue }
+            let alive = pump(mut clients[i], mut chunk)
+            while true {
+                match move clients[i].inbox.take(16u64) {
+                    .More => break,
+                    .Bad => {
+                        gone.push(i.to_u32())
+                        break
+                    },
+                    .Got(frame) => {
+                        let w = frame.words.clone()
+                        if frame.kind == M_CMD && w.len() == 6u64 {
+                            commands_seen += 1u64
+                            if !command_valid(h, w[2u64], w[3u64], w[4u64]) {
+                                let r: [u32; 5] = [w[1u64], 0u32, 0u32, epoch_low, epoch_high]
+                                send_to(mut clients[i], M_ACCEPTED, r)
+                            } else {
+                                if !marked {
+                                    marked = true
+                                    log_record(0u32, 0u32, C_EPOCH, 0u32, epoch_low, epoch_high, mut pending_log)
+                                    logged += 1u64
+                                    h.epochs.push(Epoch { low: epoch_low, high: epoch_high, last: logged })
+                                }
+                                log_record(w[0u64], w[1u64], w[2u64], w[3u64], w[4u64], w[5u64], mut pending_log)
+                                logged += 1u64
+                                record_owner(mut h, logged, w[0u64], w[1u64])
+                                apply_command(mut h, w[2u64], w[3u64], w[4u64], w[5u64])
+                                // "Accepted" at once. "On disk" follows when it is true.
+                                let r: [u32; 5] = [w[1u64], 1u32, logged.to_u32(), epoch_low, epoch_high]
+                                send_to(mut clients[i], M_ACCEPTED, r)
+                                clients[i].accepted = logged
+                                waiting.push(Unsynced { lsn: logged, since: h.now })
+                                if h.cfg.plant == P_EARLY_ACK {
+                                    // the planted fault: "on disk" before it is written
+                                    let d: [u32; 1] = [logged.to_u32()]
+                                    send_to(mut clients[i], M_ON_DISK, d)
+                                    clients[i].told = logged
+                                    if h.cfg.crash_point == 2u32 && commands_seen >= h.cfg.crash_at { Sys.kill_self() }
+                                }
+                            }
+                        } else if frame.kind == M_QUERY && w.len() == 1u64 && w[0u64].to_u64() < h.n {
+                            let f = w[0u64].to_u64()
+                            let s = h.sums[f]
+                            let dirty: u32 = if h.groups[h.group_of[f].to_u64()].dirty { 1u32 } else { 0u32 }
+                            // the answer shows every command up to the first
+                            // number; those up to the second are on disk
+                            let durable = std.num.min(Sys.commit_durable(), logged)
+                            let r: [u32; 8] = [w[0u64], dirty, s.clob, s.nargs, s.ty, s.status,
+                                               logged.to_u32(), durable.to_u32()]
+                            send_to(mut clients[i], M_QREPLY, r)
+                        } else if frame.kind == M_SURVIVED && w.len() == 3u64 {
+                            // what of an earlier run is still part of the project
+                            let last: u32 = 0u32
+                            let cseq: u32 = 0u32
+                            for k in 0u64..h.epochs.len() {
+                                if h.epochs[k].low == w[1u64] && h.epochs[k].high == w[2u64] {
+                                    last = h.epochs[k].last.to_u32()
+                                    cseq = h.epoch_cseq.lookup((k << 32u64) | w[0u64].to_u64()) ?? 0u32
+                                }
+                            }
+                            let r: [u32; 4] = [w[1u64], w[2u64], last, cseq]
+                            send_to(mut clients[i], M_SURVIVED_REPLY, r)
+                        } else if frame.kind == M_IDLE {
+                            let r: [u32; 3] = [if idle(h, ws) { 1u32 } else { 0u32 }, h.dirty_count.to_u32(), h.stats.deaths.to_u32()]
+                            send_to(mut clients[i], M_IDLE_REPLY, r)
+                        } else if frame.kind == M_STATS {
+                            let r = stats_words(mut h, ws, w.len() == 1u64 && w[0u64] == 1u32)
+                            send_to(mut clients[i], M_STATS_REPLY, r.view_of())
+                        } else if frame.kind == M_SEGLOG {
+                            let r = h.pubr.seg_log.clone()
+                            if w.len() == 1u64 && w[0u64] == 1u32 { h.pubr.seg_log.clear() }
+                            send_to(mut clients[i], M_SEGLOG_REPLY, r.view_of())
+                        } else if frame.kind == M_CHAOS && w.len() == 3u64 {
+                            h.chaos_ppm = w[0u64]
+                            h.chaos_left = w[1u64].to_u64()
+                            h.chaos_mask = w[2u64]
+                            let none: [u32; 0] = []
+                            send_to(mut clients[i], M_DONE, none)
+                        } else if frame.kind == M_DUMP {
+                            let ok: [u32; 1] = [if dump(h, joined(dir, "final.bin").view_of()) { 1u32 } else { 0u32 }]
+                            send_to(mut clients[i], M_DONE, ok)
+                        } else if frame.kind == M_SHUTDOWN {
+                            running = false
+                            while Sys.commit_durable() < logged { Sys.pause_us(1000u32) }
+                            let none: [u32; 0] = []
+                            send_to(mut clients[i], M_DONE, none)
+                        } else {
+                            gone.push(i.to_u32())
+                            break
+                        }
+                    },
+                }
+            }
+            clients[i].inbox.compact()
+            if !alive { gone.push(i.to_u32()) }
+        }
+
+        // ---- hand the new records to the committer, say what has reached disk ----
+        if pending_log.len() > 0u64 && h.cfg.plant != P_EARLY_ACK {
+            let crash: i32 = if (h.cfg.crash_point == 1u32 || h.cfg.crash_point == 3u32 || h.cfg.crash_point == 4u32)
+                && commands_seen >= h.cfg.crash_at { h.cfg.crash_point.to_i32() } else { 0i32 }
+            if Sys.commit_queue(pending_log.view_of(), logged, crash) != 0i32 { die("out of memory") }
+            pending_log.clear()
+        }
+        let durable = Sys.commit_durable()
+        if durable == std.u64.MAX { die("cannot write the log") }
+        let told = false
+        for i in 0u64..clients.len() {
+            if clients[i].fd >= 0i32 && clients[i].told < std.num.min(durable, clients[i].accepted) {
+                let r: [u32; 1] = [std.num.min(durable, logged).to_u32()]
+                send_to(mut clients[i], M_ON_DISK, r)
+                clients[i].told = durable
+                told = true
+            }
+        }
+        let synced: u64 = 0u64
+        while synced < waiting.len() && waiting[synced].lsn <= durable {
+            let took = Sys.now_us() - std.num.min(Sys.now_us(), waiting[synced].since)
+            if took > h.stats.max_disk_us { h.stats.max_disk_us = took }
+            synced += 1u64
+        }
+        if synced > 0u64 { waiting.drop_front(synced) }
+        if told && h.cfg.crash_point == 2u32 && commands_seen >= h.cfg.crash_at { Sys.kill_self() }
+
+        // once for however many commands arrived together
+        if h.structure_changed { regroup(mut h) }
+
+        let t_clients = Sys.now_us()
+
+        // ---- workers ----
+        if (got[2u64] & 1u32) != 0u32 { started_workers(mut h, mut ws, spawn_fd) }
+        let busy: u64 = 0u64
+        for i in 0u64..ws.len() { if ws[i].busy { busy += 1u64 } }
+        for i in 0u64..ws.len() {
+            if ws[i].incarnation == 0u32 { continue }
+            let slot = 3u64 + nclients + i
+            if (got[slot] & 2u32) != 0u32 { let _ = flush(mut ws[i].peer) }
+            let dead = false
+            if (got[slot] & 1u32) != 0u32 {
+                let alive = pump(mut ws[i].peer, mut chunk)
+                let w = std.mem.replace(mut ws[i], blank_worker())
+                let fine = worker_frames(mut h, mut w)
+                ws[i] = w
+                if !fine { ws[i].killed = 2u32 }
+                dead = !alive || !fine
+            }
+            if !dead && (ws[i].busy || !ws[i].ready) {
+                let w = std.mem.replace(mut ws[i], blank_worker())
+                let overdue = stuck(h, mut w)
+                ws[i] = w
+                if overdue {
+                    // one last look, in case a word is already there
+                    let before = ws[i].last_heard
+                    let alive = pump(mut ws[i].peer, mut chunk)
+                    let w = std.mem.replace(mut ws[i], blank_worker())
+                    let fine = worker_frames(mut h, mut w)
+                    ws[i] = w
+                    if !fine {
+                        ws[i].killed = 2u32
+                        dead = true
+                    } else if !alive {
+                        dead = true
+                    } else if (ws[i].busy || !ws[i].ready) && ws[i].last_heard == before {
+                        ws[i].killed = 1u32
+                        dead = true
+                    }
+                }
+            }
+            if dead { bury(mut h, mut ws, i, busy) }
+        }
+        reap(mut h)
+        // replace the dead, unless a great many have still not finished dying
+        for i in 0u64..ws.len() {
+            if ws[i].incarnation == 0u32 && h.zombies.len() < 2u64 * h.cfg.workers { ws[i] = start_worker(mut h) }
+        }
+
+        let t_workers = Sys.now_us()
+
+        // ---- the plant that confirms first writes only now ----
+        if pending_log.len() > 0u64 {
+            if Sys.commit_queue(pending_log.view_of(), logged, 0i32) != 0i32 { die("out of memory") }
+            pending_log.clear()
+        }
+
+        // ---- hand out work ----
+        for i in 0u64..ws.len() {
+            if ws[i].ready && !ws[i].busy {
+                let g = pick(mut h)
+                if g == std.u64.MAX { break }
+                dispatch(mut h, mut ws, i, g)
+            }
+        }
+        compact_queues(mut h)
+        busy_now = 0u64
+        for i in 0u64..ws.len() { if ws[i].busy { busy_now += 1u64 } }
+
+        let t_dispatch = Sys.now_us()
+
+        // ---- drop clients that left ----
+        let g = gone.len()
+        while g > 0u64 {
+            g -= 1u64
+            let i = gone[g].to_u64()
+            if i < clients.len() && clients[i].fd >= 0i32 {
+                Sys.close(clients[i].fd)
+                clients[i].fd = -1i32
+            }
+        }
+        let j: u64 = 0u64
+        while j < clients.len() {
+            if clients[j].fd < 0i32 {
+                let _ = clients.swap_remove(j) catch { std.NotFound { .. } => peer_new(-1i32) }
+            } else {
+                j += 1u64
+            }
+        }
+
+        let t_drop = Sys.now_us()
+        if h.trace.len() > 0u64 {
+            let _ = Sys.write_all(trace_fd, h.trace.view_of())
+            h.trace.clear()
+        }
+        let t_trace = Sys.now_us()
+        // Nothing left to analyse: the snapshot must still show the latest answers.
+        if h.dirty_count == 0u64 && h.pubr.dirty && !h.cfg.inline_mode {
+            let _ = h.pubr.publish(h.bodies, h.sums, h.rev, h.cfg.plant == P_REPUBLISH_ALL)
+        }
+        let took = Sys.now_us() - woke
+        if took > 100000u64 {
+            let a = t_clients - woke
+            let b = t_workers - t_clients
+            let c = t_dispatch - t_workers
+            let d = t_drop - t_dispatch
+            let e = t_trace - t_drop
+            let f = Sys.now_us() - t_trace
+            let used = Sys.cpu_us() - woke_cpu
+            h.trace.push_str("S $took $used clients $a workers $b dispatch $c drop $d trace $e publish $f\n")
+        }
+        if took > h.stats.max_loop_us {
+            h.stats.max_loop_us = took
+            h.stats.turn_cpu_us = Sys.cpu_us() - woke_cpu
+        }
+    }
+
+    // leaving: everything is killed and collected, waiting is fine now
+    started_workers(mut h, mut ws, spawn_fd)
+    for i in 0u64..ws.len() {
+        if ws[i].pid > 0i64 {
+            Sys.kill(ws[i].pid)
+            let _ = Sys.wait(ws[i].pid, 1i32)
+        }
+    }
+    for k in 0u64..h.zombies.len() {
+        if h.zombies[k].pid > 0i64 { let _ = Sys.wait(h.zombies[k].pid, 1i32) }
+    }
+    for i in 0u64..clients.len() { let _ = flush(mut clients[i]) }
+}

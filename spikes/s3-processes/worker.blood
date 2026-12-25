@@ -1,0 +1,528 @@
+/// A worker: one job at a time, reading the snapshot it was given, returning the
+/// answers together with exactly what it read. Every worker is disposable.
+namespace s3
+
+const FD_SOCK: i32 = 3i32
+const FD_ARENA: i32 = 4i32
+const FD_BOX: i32 = 5i32
+
+const BOX_START: u32 = 1u32
+const BOX_END: u32 = 2u32
+const BOX_DYING: u32 = 3u32
+
+struct Me {
+    incarnation: u32,
+    plant: u32,
+    hoard: Vec<u32>,
+    out: std.bytes.Bytes,
+}
+
+/// The black box: what this process was doing, appended to a file that outlives
+/// it. Only the judge reads it; the host does not.
+priv fn note(w: Me, kind: u32, seq: u32, extra: u32) needs { Sys } {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    b.push_u32_le(kind)
+    b.push_u32_le(w.incarnation)
+    b.push_u32_le(seq)
+    b.push_u32_le(extra)
+    let _ = Sys.write_all(FD_BOX, b.view_of())
+}
+
+priv fn send_bytes(buf: [u8]) needs { Sys, std.os.Libc } {
+    let at: u64 = 0u64
+    while at < buf.len() {
+        let n = Sys.send(FD_SOCK, buf[at..buf.len()])
+        if n < 0i64 { std.os.exit(0u8) }
+        at += n.to_u64()
+    }
+}
+
+priv fn send_frame(mut w: Me, kind: u32, words: [u32]) needs { Sys, std.os.Libc } {
+    w.out.clear()
+    push_frame(mut w.out, kind, words)
+    send_bytes(w.out.view_of())
+}
+
+priv fn beat(mut w: Me, seq: u32, member: u32) needs { Sys, std.os.Libc } {
+    let m: [u32; 2] = [seq, member]
+    send_frame(mut w, M_PROGRESS, m)
+}
+
+// ---- the faults that a worker can be told to have ----
+
+priv fn deep(n: u64) -> u64 {
+    let a: [u64; 64] = [std.u64.black_box(n); 64]
+    if n == std.u64.MAX { return 0u64 }
+    let r = deep(n + 1u64)
+    r ^ std.u64.black_box(a[(n & 63u64)])
+}
+
+priv fn exhaust() -> u64 {
+    let keep: Vec<Vec<u8>> = Vec.new()
+    while std.u64.black_box(1u64) == 1u64 {
+        keep.push(Vec.filled(4u64 * 1048576u64, 7u8))
+    }
+    keep.len()
+}
+
+/// Ways 6 and 7 do the job properly and then lie inside an answer of the right
+/// shape, so that they reach the host's checks of values and of claims.
+pub const LIES: u32 = 8u32
+
+priv fn corrupt(mut w: Me, seq: u32, variant: u32, members: Vec<u32>) needs { Sys, std.os.Libc } {
+    let junk: Vec<u32> = Vec.new()
+    match variant % LIES {
+        0u32 => {
+            let b = std.bytes.Bytes.new()
+            for i in 0u32..64u32 { b.push_u32_le(mix(seq, i)) }
+            send_bytes(b.view_of())
+        },
+        1u32 => {
+            let b = std.bytes.Bytes.new()
+            b.push_u32_le(0xFFFFFFF0u32)
+            b.push_u32_le(M_RESULT)
+            send_bytes(b.view_of())
+        },
+        2u32 => {
+            junk.push(seq + 1000u32)
+            for _i in 0u32..8u32 { junk.push(0u32) }
+            send_frame(mut w, M_RESULT, junk.view_of())
+        },
+        3u32 => {
+            // right shape, impossible values
+            junk.push(seq)
+            junk.push(1u32)
+            junk.push(1u32)
+            junk.push(0u32)
+            junk.push(members.len().to_u32())
+            for m in members {
+                junk.push(m + 100000000u32)
+                for _i in 0u32..5u32 { junk.push(0xAAAAAAAAu32) }
+            }
+            junk.push(0u32)
+            junk.push(0u32)
+            send_frame(mut w, M_RESULT, junk.view_of())
+        },
+        4u32 => {
+            // right members, a claim about what was read that was never true
+            junk.push(seq)
+            junk.push(1u32)
+            junk.push(1u32)
+            junk.push(0u32)
+            junk.push(members.len().to_u32())
+            for m in members {
+                junk.push(m)
+                junk.push(0x12345678u32)
+                junk.push(0u32)
+                junk.push(1u32)
+                junk.push(1u32)
+                junk.push(1u32)
+            }
+            junk.push(0u32)
+            junk.push(0u32)
+            send_frame(mut w, M_RESULT, junk.view_of())
+        },
+        _ => {
+            let b = std.bytes.Bytes.new()
+            b.push_u32_le(100u32)
+            b.push_u32_le(M_RESULT)
+            b.push_u32_le(seq)
+            send_bytes(b.view_of())
+            std.os.exit(0u8)
+        },
+    }
+}
+
+/// Do what the job's chaos order says. Only reached in test runs.
+priv fn misbehave(mut w: Me, seq: u32, kind: u32, members: Vec<u32>) needs { Sys, std.os.Libc } {
+    if kind == K_TRAP {
+        note(w, BOX_DYING, seq, kind)
+        let v: Vec<u32> = Vec.filled(4u64, 0u32)
+        let _ = std.u32.black_box(v[std.u64.black_box(10u64)])
+    } else if kind == K_STACK {
+        note(w, BOX_DYING, seq, kind)
+        let _ = std.u64.black_box(deep(0u64))
+    } else if kind == K_OOM {
+        note(w, BOX_DYING, seq, kind)
+        let _ = std.u64.black_box(exhaust())
+    } else if kind == K_HANG {
+        note(w, BOX_DYING, seq, kind)
+        // Three ways: spinning in silence; spinning and still reporting progress,
+        // which silence alone would not catch; and, rarely, asleep for good,
+        // which processor time would not catch.
+        let x: u64 = 0u64
+        while std.u64.black_box(x) != 1u64 {
+            x = std.u64.black_box(0u64)
+            if seq % 64u32 == 5u32 {
+                Sys.pause_us(1000000u32)
+            } else if seq % 2u32 == 0u32 {
+                let _ = burn(seq, 1000000u32)
+                beat(mut w, seq, 0u32)
+            }
+        }
+    } else if kind == K_SELFKILL {
+        note(w, BOX_DYING, seq, kind)
+        Sys.kill_self()
+    } else if kind == K_CORRUPT && seq % LIES < 6u32 {
+        note(w, BOX_DYING, seq, kind)
+        corrupt(mut w, seq, seq, members)
+    } else if kind == K_SCRIBBLE {
+        note(w, BOX_DYING, seq, kind)
+        // report every way of writing to the snapshot that worked, then try a plain store
+        let got = Sys.arena_attack()
+        note(w, 4u32, seq, got)
+        Sys.arena_scribble()
+    }
+}
+
+// ---- reading the snapshot ----
+
+priv fn broken_snapshot() needs { std.os.Libc } {
+    std.os.exit(3u8)
+}
+
+priv fn copy_words(off: u64, n: u64) -> Vec<u32> needs { Sys, std.os.Libc } {
+    let v: Vec<u32> = Vec.filled(n, 0u32)
+    if n > 0u64 {
+        if Sys.arena_copy(off, mut v.slice_mut(0u64, n)) != 0i32 { broken_snapshot() }
+    }
+    v
+}
+
+/// (body page, body words, summary page, summary words) of one segment.
+priv fn segment(manifest: u64, seg: u64) -> Vec<u32> needs { Sys, std.os.Libc } {
+    copy_words(manifest + (MAN_HEADER + 4u64 * seg) * 4u64, 4u64)
+}
+
+priv fn record_at(manifest: u64, f: u32) -> Vec<u32> needs { Sys, std.os.Libc } {
+    let seg = f.to_u64() / SEG
+    let i = f.to_u64() % SEG
+    let entry = segment(manifest, seg)
+    let base = entry[0u64].to_u64() * PAGE
+    let head = copy_words(base, 3u64)
+    if head[0u64] != MAGIC_BODY || head[1u64].to_u64() != seg || i >= head[2u64].to_u64() { broken_snapshot() }
+    let span = copy_words(base + (3u64 + i) * 4u64, 2u64)
+    if span[1u64] < span[0u64] || span[1u64] > entry[1u64] { broken_snapshot() }
+    copy_words(base + span[0u64].to_u64() * 4u64, (span[1u64] - span[0u64]).to_u64())
+}
+
+priv fn sum_at(manifest: u64, f: u32) -> Sum needs { Sys, std.os.Libc } {
+    let seg = f.to_u64() / SEG
+    let i = f.to_u64() % SEG
+    let entry = segment(manifest, seg)
+    let base = entry[2u64].to_u64() * PAGE
+    let head = copy_words(base, 3u64)
+    if head[0u64] != MAGIC_SUM || head[1u64].to_u64() != seg || i >= head[2u64].to_u64() { broken_snapshot() }
+    let s = copy_words(base + (4u64 + 4u64 * i) * 4u64, 4u64)
+    Sum { clob: s[0u64], nargs: s[1u64], ty: s[2u64], status: s[3u64] }
+}
+
+/// Plant: keep a private copy of the whole snapshot, which the memory check must notice.
+priv fn hoard_snapshot(mut w: Me, manifest: u64) needs { Sys, std.os.Libc } {
+    if w.hoard.len() > 0u64 { return }
+    let head = copy_words(manifest, MAN_HEADER)
+    for seg in 0u64..head[3u64].to_u64() {
+        let e = segment(manifest, seg)
+        let body = copy_words(e[0u64].to_u64() * PAGE, e[1u64].to_u64())
+        for x in body { w.hoard.push(x) }
+        let sums = copy_words(e[2u64].to_u64() * PAGE, e[3u64].to_u64())
+        for x in sums { w.hoard.push(x) }
+    }
+}
+
+// ---- jobs ----
+
+/// What every job begins with.
+struct Head {
+    seq: u32,
+    inline_mode: bool,
+    manifest: u64,
+    kind: u32,
+    solver: u32,
+    limit: u32,
+    work: u32,
+    chaos: u32,
+    chaos_point: u32,
+}
+
+priv fn head(mut c: Cur, job: Vec<u32>) -> Head {
+    let seq = c.next(job.view_of())
+    let _rev = c.next(job.view_of())
+    let inline_mode = c.next(job.view_of()) == 1u32
+    let manifest = c.next(job.view_of()).to_u64() * PAGE
+    let kind = c.next(job.view_of())
+    let solver = c.next(job.view_of())
+    let limit = c.next(job.view_of())
+    let work = c.next(job.view_of())
+    let chaos = c.next(job.view_of())
+    let chaos_point = c.next(job.view_of())
+    Head { seq, inline_mode, manifest, kind, solver, limit, work, chaos, chaos_point }
+}
+
+priv fn started(mut w: Me, h: Head, first: u32) needs { Sys, std.os.Libc } {
+    let ack: [u32; 1] = [h.seq]
+    send_frame(mut w, M_STARTED, ack)
+    note(w, BOX_START, h.seq, first)
+    if w.plant == P_COPY_SNAPSHOT && !h.inline_mode { hoard_snapshot(mut w, h.manifest) }
+}
+
+/// The record of one function, from the message or from the snapshot.
+priv fn record(mut c: Cur, job: Vec<u32>, h: Head, f: u32) -> Vec<u32> needs { Sys, std.os.Libc } {
+    let rec: Vec<u32> = Vec.new()
+    if h.inline_mode {
+        let n = c.next(job.view_of()).to_u64()
+        if n > 4u64 + 2u64 * MAX_CALLS.to_u64() { std.os.exit(4u8) }
+        for _k in 0u64..n { rec.push(c.next(job.view_of())) }
+    } else {
+        rec = record_at(h.manifest, f)
+    }
+    if rec.len() < 4u64 || rec.len() != 4u64 + 2u64 * rec[3u64].to_u64() { broken_snapshot() }
+    rec
+}
+
+/// A function that always brings its worker down.
+priv fn poisoned(w: Me, seq: u32) needs { Sys } {
+    note(w, BOX_DYING, seq, K_TRAP)
+    let v: Vec<u32> = Vec.filled(1u64, 0u32)
+    let _ = std.u32.black_box(v[std.u64.black_box(9u64)])
+}
+
+/// Send a finished result, unless this worker is one that lies.
+priv fn deliver(mut w: Me, h: Head, mut r: Vec<u32>, lie_at: u64, other_lie_at: u64)
+    needs { Sys, std.os.Libc } {
+    if h.chaos == K_CORRUPT {
+        note(w, BOX_DYING, h.seq, h.chaos)
+        if h.seq % LIES == 6u32 {
+            r[lie_at] = if h.kind == JOB_GROUP { 200u32 } else { r[lie_at] ^ 1u32 }
+        } else {
+            r[other_lie_at] ^= 1u32
+        }
+        send_frame(mut w, M_RESULT, r.view_of())
+        return
+    }
+    send_frame(mut w, M_RESULT, r.view_of())
+    note(w, BOX_END, h.seq, 0u32)
+}
+
+/// The own work of some functions: the part that stands in for decompiling.
+priv fn run_local(mut w: Me, mut c: Cur, job: Vec<u32>, h: Head) needs { Sys, std.os.Libc } {
+    let n = c.next(job.view_of()).to_u64()
+    let funcs: Vec<u32> = Vec.with_capacity(n)
+    let assumed: Vec<u32> = Vec.with_capacity(n)
+    for _i in 0u64..n {
+        funcs.push(c.next(job.view_of()))
+        let args: Vec<u32> = Vec.new()
+        let na = c.next(job.view_of()).to_u64()
+        if na > MAX_CALLS.to_u64() { std.os.exit(4u8) }
+        for _k in 0u64..na { args.push(c.next(job.view_of())) }
+        assumed.push(fnv_words(args.view_of()))
+    }
+    if c.bad || n == 0u64 { std.os.exit(4u8) }
+    started(mut w, h, funcs[0u64])
+
+    let strike = n * h.chaos_point.to_u64() / 1000u64
+    let r: Vec<u32> = Vec.with_capacity(3u64 + 4u64 * n)
+    r.push(h.seq)
+    r.push(n.to_u32())
+    let spent: u64 = 0u64
+    for i in 0u64..n {
+        let f = funcs[i]
+        // said before the work, so that the host knows which function it was
+        beat(mut w, h.seq, f)
+        if h.chaos != K_NONE && i == strike && h.chaos_point < 1000u32 { misbehave(mut w, h.seq, h.chaos, funcs) }
+        let rec = record(mut c, job, h, f)
+        if (rec[1u64] & F_POISON) != 0u32 { poisoned(w, h.seq) }
+        spent = std.u64.wrapping_add(spent, burn(rec[0u64], h.work))
+        let hash = fnv_words(rec.view_of())
+        r.push(f)
+        r.push(hash)
+        r.push(assumed[i])
+        r.push(local_digest(hash, assumed[i]))
+    }
+    if c.bad { std.os.exit(4u8) }
+    r.push((std.u64.black_box(spent) & 1u64).to_u32())
+    if h.chaos != K_NONE && h.chaos_point >= 1000u32 { misbehave(mut w, h.seq, h.chaos, funcs) }
+    if h.chaos == K_CORRUPT && h.seq % LIES < 6u32 { return }
+    deliver(mut w, h, mut r, 4u64, 3u64)
+}
+
+/// One group's answers. If the own work of its members was done elsewhere their
+/// digests come with the job, and only the combining is left.
+priv fn run_group(mut w: Me, mut c: Cur, job: Vec<u32>, h: Head) needs { Sys, std.os.Libc } {
+    let nm = c.next(job.view_of()).to_u64()
+    let members: Vec<u32> = Vec.with_capacity(nm)
+    for _i in 0u64..nm { members.push(c.next(job.view_of())) }
+    let ne_sent = c.next(job.view_of()).to_u64()
+    let sent: Vec<u32> = Vec.with_capacity(ne_sent)
+    for _i in 0u64..ne_sent { sent.push(c.next(job.view_of())) }
+    let combine_only = c.next(job.view_of()) == 1u32
+    let own: Vec<u32> = Vec.filled(nm, 0u32)
+    let fixed: Vec<bool> = Vec.filled(nm, false)
+    if combine_only {
+        for i in 0u64..nm { own[i] = c.next(job.view_of()) }
+        for i in 0u64..nm { fixed[i] = c.next(job.view_of()) == 1u32 }
+    }
+    if c.bad || nm == 0u64 { std.os.exit(4u8) }
+    started(mut w, h, members[0u64])
+
+    let local: Map<u32, u32> = Map.new()
+    for i in 0u64..nm { local.insert(members[i], i.to_u32()) }
+
+    // Read the members.
+    let strike = nm * h.chaos_point.to_u64() / 1000u64
+    let g = Body.new()
+    let callees: Vec<u32> = Vec.new()
+    let hashes: Vec<u32> = Vec.with_capacity(nm)
+    let spent: u64 = 0u64
+    for i in 0u64..nm {
+        if h.chaos != K_NONE && i == strike && h.chaos_point < 1000u32 { misbehave(mut w, h.seq, h.chaos, members) }
+        let f = members[i]
+        let rec = record(mut c, job, h, f)
+        if (rec[1u64] & F_POISON) != 0u32 && !fixed[i] { poisoned(w, h.seq) }
+        hashes.push(fnv_words(rec.view_of()))
+        g.ids.push(f)
+        g.seed.push(rec[0u64])
+        g.flags.push(rec[1u64])
+        g.clob.push(rec[2u64])
+        for k in 0u64..rec[3u64].to_u64() {
+            let callee = rec[4u64 + 2u64 * k]
+            callees.push(callee)
+            g.target.push(callee)
+            g.info.push(rec[5u64 + 2u64 * k])
+        }
+        g.first.push(g.target.len().to_u32())
+        if !combine_only { spent = std.u64.wrapping_add(spent, burn(rec[0u64], h.work)) }
+        if (i & 63u64) == 63u64 { beat(mut w, h.seq, f) }
+    }
+
+    // What the members call outside the group: read once each, in number order.
+    let externals: Vec<u32> = Vec.new()
+    callees.sort_unstable()
+    for x in callees {
+        if local.contains(x) { continue }
+        if externals.len() > 0u64 && externals[externals.len() - 1u64] == x { continue }
+        externals.push(x)
+    }
+    let table: Vec<Sum> = Vec.with_capacity(nm + externals.len())
+    for i in 0u64..nm {
+        table.push(if fixed[i] { cautious_sum(S_QUARANTINED) } else { unknown_sum() })
+    }
+    for k in 0u64..externals.len() {
+        local.insert(externals[k], (nm + k).to_u32())
+        if h.inline_mode {
+            let clob = c.next(job.view_of())
+            let nargs = c.next(job.view_of())
+            let ty = c.next(job.view_of())
+            let status = c.next(job.view_of())
+            table.push(Sum { clob, nargs, ty, status })
+        } else {
+            table.push(sum_at(h.manifest, externals[k]))
+        }
+    }
+    if c.bad { std.os.exit(4u8) }
+    // calls now point into the table
+    for i in 0u64..g.target.len() {
+        g.target[i] = local.lookup(g.target[i]) ?? 0u32
+    }
+
+    let solve = Solve {
+        solver: h.solver, limit: h.limit, first_wins: w.plant == P_FIRST_WINS,
+        rng: h.seq.to_u64() * 2u64 + 1u64, evals: 0u64, most: 0u32, limit_hit: false,
+    }
+    let none: Vec<u32> = Vec.new()
+    solve.run(g, mut table, nm, fixed, none, false)
+    beat(mut w, h.seq, members[0u64])
+    if !combine_only {
+        // what each member's own work gives, with the argument counts now known
+        for m in 0u64..nm {
+            let args: Vec<u32> = Vec.new()
+            for i in g.first[m].to_u64()..g.first[m + 1u64].to_u64() {
+                let t = g.target[i].to_u64()
+                let a = table[t].nargs
+                args.push(if t < nm && a == UNKNOWN_ARGS { 8u32 } else { a })
+            }
+            own[m] = local_digest(hashes[m], fnv_words(args.view_of()))
+        }
+    }
+    solve.run(g, mut table, nm, fixed, own, true)
+    finish(mut table, nm, fixed, solve.limit_hit)
+
+    if h.chaos != K_NONE && h.chaos_point >= 1000u32 { misbehave(mut w, h.seq, h.chaos, members) }
+    if h.chaos == K_CORRUPT && h.seq % LIES < 6u32 { return }
+
+    let r: Vec<u32> = Vec.with_capacity(8u64 + 6u64 * nm + 5u64 * externals.len())
+    r.push(h.seq)
+    r.push(solve.most)
+    r.push(std.num.min(solve.evals, 0xFFFFFFFFu64).to_u32())
+    r.push(if solve.limit_hit { 1u32 } else { 0u32 })
+    r.push(nm.to_u32())
+    for i in 0u64..nm {
+        let s = table[i]
+        r.push(members[i])
+        r.push(hashes[i])
+        r.push(s.clob)
+        r.push(s.nargs)
+        r.push(s.ty)
+        r.push(s.status)
+    }
+    r.push(externals.len().to_u32())
+    for k in 0u64..externals.len() {
+        let s = table[nm + k]
+        r.push(externals[k])
+        r.push(s.clob)
+        r.push(s.nargs)
+        r.push(s.ty)
+        r.push(s.status)
+    }
+    r.push((std.u64.black_box(spent) & 1u64).to_u32())
+    // lie about an outside answer it did not read, or a record it did not read
+    let other = if externals.len() > 0u64 { 8u64 + 6u64 * nm } else { 6u64 }
+    deliver(mut w, h, mut r, 8u64, other)
+}
+
+priv fn run_job(mut w: Me, job: Vec<u32>) needs { Sys, std.os.Libc } {
+    let c = Cur { at: 0u64, bad: false }
+    let h = head(mut c, job)
+    if h.kind == JOB_LOCAL {
+        run_local(mut w, mut c, job, h)
+    } else {
+        run_group(mut w, mut c, job, h)
+    }
+}
+
+priv fn number(args: Vec<str>, i: u64) -> u64 {
+    if i >= args.len() { return 0u64 }
+    std.num.parse_u64(args[i]) ?? 0u64
+}
+
+pub fn worker_main(args: Vec<str>) needs { Sys, std.os.Libc } {
+    let w = Me {
+        incarnation: number(args, 1u64).to_u32(),
+        plant: number(args, 4u64).to_u32(),
+        hoard: Vec.new(),
+        out: std.bytes.Bytes.new(),
+    }
+    let mem = number(args, 2u64).to_u32()
+    let parent = number(args, 3u64).to_u32()
+    if Sys.worker_setup(mem, parent) != 0i32 { std.os.exit(5u8) }
+    if Sys.arena_map(FD_ARENA, ARENA_RESERVE) != 0i32 { std.os.exit(5u8) }
+    let hello: [u32; 1] = [w.incarnation]
+    send_frame(mut w, M_HELLO, hello)
+
+    let inbox = Inbox.new()
+    let chunk: Vec<u8> = Vec.filled(65536u64, 0u8)
+    while true {
+        match move inbox.take(MAX_JOB_WORDS) {
+            .Got(frame) => {
+                if frame.kind == M_JOB { run_job(mut w, frame.words.clone()) }
+            },
+            .Bad => std.os.exit(4u8),
+            .More => {
+                inbox.compact()
+                let n = Sys.read(FD_SOCK, mut chunk.slice_mut(0u64, 65536u64))
+                if n <= 0i64 { std.os.exit(0u8) }
+                inbox.buf.push_bytes(chunk.view_of()[0u64..n.to_u64()])
+            },
+        }
+    }
+}

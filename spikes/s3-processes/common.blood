@@ -1,0 +1,564 @@
+/// What the host and the workers share: the wire format, the snapshot layout and
+/// the made-up analysis.
+namespace s3
+
+/// System calls. See shim.c: only numbers and slices cross.
+extern service Sys {
+    fn now_us() -> u64 = "sys_now_us"
+    fn cpu_us() -> u64 = "sys_cpu_us"
+    fn cpu_of(pid: i64) -> u64 = "sys_cpu_of"
+    fn listen(path: [u8]) -> i32 = "sys_listen"
+    fn accept(l: i32) -> i32 = "sys_accept"
+    fn socketpair(mut fds: [i32]) -> i32 = "sys_socketpair"
+    fn read(fd: i32, mut buf: [u8]) -> i64 = "sys_read"
+    fn send(fd: i32, buf: [u8]) -> i64 = "sys_send"
+    fn close(fd: i32) = "sys_close"
+    fn poll(fds: [i32], want: [u32], mut got: [u32], timeout_ms: i32) -> i32 = "sys_poll"
+    fn spawner_start() -> i32 = "sys_spawner_start"
+    fn spawn_request(sock: i32, arena: i32, box_fd: i32, incarnation: u32, mem_mib: u32, plant: u32) -> i32 = "sys_spawn_request"
+    fn random_u64() -> u64 = "sys_random_u64"
+    fn worker_setup(mem_mib: u32, parent: u32) -> i32 = "sys_worker_setup"
+    fn wait(pid: i64, block: i32) -> i64 = "sys_wait"
+    fn kill_self() = "sys_kill_self"
+    fn kill(pid: i64) = "sys_kill"
+    fn pause_us(us: u32) = "sys_pause_us"
+    fn arena_create(reserve: u64) -> i32 = "sys_arena_create"
+    fn arena_write(off: u64, words: [u32]) -> i32 = "sys_arena_write"
+    fn arena_bytes() -> u64 = "sys_arena_bytes"
+    fn arena_map(fd: i32, reserve: u64) -> i32 = "sys_arena_map"
+    fn arena_copy(off: u64, mut words: [u32]) -> i32 = "sys_arena_copy"
+    fn arena_attack() -> u32 = "sys_arena_attack"
+    fn arena_scribble() = "sys_arena_scribble"
+    fn log_open(path: [u8], lock: i32) -> i32 = "sys_log_open"
+    fn marker_open(path: [u8]) -> i32 = "sys_marker_open"
+    fn sync_dir(path: [u8]) -> i32 = "sys_sync_dir"
+    fn write_all(fd: i32, buf: [u8]) -> i32 = "sys_write_all"
+    fn fdatasync(fd: i32) -> i32 = "sys_fdatasync"
+    fn truncate(fd: i32, len: u64) -> i32 = "sys_truncate"
+    fn replace_file(path: [u8], buf: [u8]) -> i32 = "sys_replace_file"
+    fn commit_start(log_fd: i32, marker_fd: i32, already: u64, nosync: i32, presync: i32, delay_ms: u32) -> i32 = "sys_commit_start"
+    fn commit_queue(buf: [u8], upto: u64, crash: i32) -> i32 = "sys_commit_queue"
+    fn commit_durable() -> u64 = "sys_commit_durable"
+    fn commit_worst_us(reset: i32) -> u64 = "sys_commit_worst_us"
+}
+
+// ---- message types ----
+
+pub const M_JOB: u32 = 1u32
+pub const M_HELLO: u32 = 10u32
+pub const M_STARTED: u32 = 11u32
+pub const M_PROGRESS: u32 = 12u32
+pub const M_RESULT: u32 = 13u32
+pub const M_CMD: u32 = 100u32
+pub const M_QUERY: u32 = 101u32
+pub const M_DUMP: u32 = 102u32
+pub const M_STATS: u32 = 103u32
+pub const M_SEGLOG: u32 = 104u32
+pub const M_CHAOS: u32 = 105u32
+pub const M_SHUTDOWN: u32 = 106u32
+pub const M_IDLE: u32 = 107u32
+pub const M_SURVIVED: u32 = 108u32
+/// "Accepted": the command has its number and is applied. Not yet on disk.
+pub const M_ACCEPTED: u32 = 200u32
+/// Every command up to this number is on disk.
+pub const M_ON_DISK: u32 = 205u32
+pub const M_SURVIVED_REPLY: u32 = 206u32
+pub const M_QREPLY: u32 = 201u32
+pub const M_DONE: u32 = 202u32
+pub const M_STATS_REPLY: u32 = 203u32
+pub const M_SEGLOG_REPLY: u32 = 204u32
+pub const M_IDLE_REPLY: u32 = 207u32
+
+/// The longest job a worker will accept. The host sets its own limit on what a
+/// worker may send from the size of the job it gave it.
+pub const MAX_JOB_WORDS: u64 = 67108864u64
+
+// ---- commands ----
+
+pub const C_SET_SEED: u32 = 1u32
+pub const C_ADD_CALL: u32 = 2u32
+pub const C_DEL_CALL: u32 = 3u32
+pub const C_SET_FLAGS: u32 = 4u32
+pub const C_RENAME: u32 = 5u32
+pub const C_TOUCH_ALL: u32 = 6u32
+/// Written to the log by the host when it starts: the numbers that follow belong
+/// to this run of it.
+pub const C_EPOCH: u32 = 7u32
+
+// ---- function records ----
+// words: [seed, flags | own_args << 8, own_clobber, ncalls, (callee, info) * ncalls]
+// info: low 4 bits = arguments set up at the call site, the rest = clobber mask.
+
+pub const F_EXITS: u32 = 1u32
+pub const F_LEAF: u32 = 2u32
+pub const F_POISON: u32 = 4u32
+pub const MAX_CALLS: u32 = 64u32
+
+// ---- answers ----
+
+pub const UNKNOWN_ARGS: u32 = 255u32
+/// Two calls disagree. Nothing changes it back.
+pub const CONFLICT_ARGS: u32 = 254u32
+pub const CLOB_ALL: u32 = 0x0FFFFFFFu32
+pub const NR_UNKNOWN: u32 = 0u32
+pub const NR_YES: u32 = 1u32
+pub const NR_NO: u32 = 2u32
+pub const S_LIMIT: u32 = 256u32
+pub const S_QUARANTINED: u32 = 512u32
+
+/// What is known about one function.
+@derive(Copy, Eq)
+pub struct Sum {
+    clob: u32,
+    nargs: u32,
+    ty: u32,
+    status: u32,
+}
+
+pub fn unknown_sum() -> Sum { Sum { clob: 0u32, nargs: UNKNOWN_ARGS, ty: 0u32, status: NR_UNKNOWN } }
+
+pub fn cautious_sum(flag: u32) -> Sum {
+    Sum { clob: CLOB_ALL, nargs: 8u32, ty: 0xFFFFFFFFu32, status: NR_NO | flag }
+}
+
+/// Deliberately broken versions, chosen on the command line, to show that the
+/// checks can fail.
+pub const P_EARLY_ACK: u32 = 1u32
+pub const P_SKIP_VALIDATE: u32 = 2u32
+pub const P_WRONG_BLAME: u32 = 3u32
+pub const P_NO_FSYNC: u32 = 4u32
+pub const P_NO_ANTISTARVE: u32 = 5u32
+pub const P_REPUBLISH_ALL: u32 = 6u32
+pub const P_COPY_SNAPSHOT: u32 = 7u32
+pub const P_EARLY_AGE: u32 = 8u32
+pub const P_NO_REPLAY_SYNC: u32 = 9u32
+pub const P_STALE_LOCAL: u32 = 10u32
+pub const P_FIRST_WINS: u32 = 11u32
+pub const P_WAIT_ON_LOOP: u32 = 12u32
+
+// ---- jobs ----
+
+/// Combine a group: all its answers at once.
+pub const JOB_GROUP: u32 = 0u32
+/// The own work of some functions of one group.
+pub const JOB_LOCAL: u32 = 1u32
+
+// ---- orders in which a group can be solved ----
+
+pub const SOLVE_ROUNDS_POST: u32 = 0u32
+pub const SOLVE_ROUNDS_ASC: u32 = 1u32
+pub const SOLVE_WORKLIST: u32 = 2u32
+pub const SOLVE_WORKLIST_LIFO: u32 = 3u32
+pub const SOLVE_WORKLIST_RANDOM: u32 = 4u32
+
+// ---- chaos ----
+
+pub const K_NONE: u32 = 0u32
+pub const K_TRAP: u32 = 1u32
+pub const K_STACK: u32 = 2u32
+pub const K_OOM: u32 = 3u32
+pub const K_HANG: u32 = 4u32
+pub const K_SELFKILL: u32 = 5u32
+pub const K_CORRUPT: u32 = 6u32
+pub const K_SCRIBBLE: u32 = 7u32
+
+// ---- snapshot ----
+
+/// Functions per segment.
+pub const SEG: u64 = 255u64
+pub const PAGE: u64 = 4096u64
+pub const ARENA_RESERVE: u64 = 1073741824u64
+pub const MAGIC_BODY: u32 = 0x59444f42u32
+pub const MAGIC_SUM: u32 = 0x534d5553u32
+pub const MAGIC_MAN: u32 = 0x4e414d53u32
+/// Manifest: [magic, revision, functions, segments, (body page, body words, sum page, sum words) * segments]
+pub const MAN_HEADER: u64 = 4u64
+
+@overflow(wrap)
+pub fn fnv_word(h: u32, w: u32) -> u32 { (h ^ w) * 16777619u32 }
+
+pub fn fnv_words(words: [u32]) -> u32 {
+    let h: u32 = 2166136261u32
+    for w in words { h = fnv_word(h, w) }
+    h
+}
+
+/// The made-up "type" of a function, which depends on the types of what it calls.
+@overflow(wrap)
+pub fn mix(a: u32, b: u32) -> u32 {
+    let x: u32 = (a ^ 0x9E3779B9u32) * 2654435761u32
+    let y: u32 = (x ^ b) * 2246822519u32
+    y ^ (y >> 15u32)
+}
+
+/// Counted work standing in for decompiling one function.
+@overflow(wrap)
+pub fn burn(seed: u32, iterations: u32) -> u64 {
+    let x: u64 = seed.to_u64() | 1u64
+    let i: u32 = 0u32
+    while i < iterations {
+        x = x * 6364136223846793005u64 + 1442695040888963407u64
+        i += 1u32
+    }
+    std.u64.black_box(x)
+}
+
+// ---- bytes and words ----
+
+pub fn word_at(b: [u8], at: u64) -> u32 {
+    if at + 4u64 > b.len() { return 0u32 }
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+pub fn push_frame(mut out: std.bytes.Bytes, kind: u32, words: [u32]) {
+    out.push_u32_le(words.len().to_u32())
+    out.push_u32_le(kind)
+    for w in words { out.push_u32_le(w) }
+}
+
+/// Reads words from a message; `bad` is set on any read past the end.
+pub struct Cur {
+    at: u64,
+    bad: bool,
+}
+
+pub fn Cur.next(mut c: Cur, words: [u32]) -> u32 {
+    if c.at >= words.len() {
+        c.bad = true
+        return 0u32
+    }
+    let w = words[c.at]
+    c.at += 1u64
+    w
+}
+
+/// A partly received stream of frames.
+pub struct Inbox {
+    buf: std.bytes.Bytes,
+    at: u64,
+}
+
+pub fn Inbox.new() -> Inbox { Inbox { buf: std.bytes.Bytes.new(), at: 0u64 } }
+
+pub struct Frame {
+    kind: u32,
+    words: Vec<u32>,
+}
+
+pub enum Take {
+    Got(Frame)
+    More
+    Bad
+}
+
+/// The next whole frame. A longer one than `most` payload words is refused before
+/// any memory is set aside for it.
+pub fn Inbox.take(mut q: Inbox, most: u64) -> Take {
+    let have = q.buf.len() - q.at
+    if have < 8u64 { return .More }
+    let n = word_at(q.buf.view_of(), q.at)
+    let kind = word_at(q.buf.view_of(), q.at + 4u64)
+    if n.to_u64() > most { return .Bad }
+    let total = 8u64 + n.to_u64() * 4u64
+    if have < total { return .More }
+    let words: Vec<u32> = Vec.with_capacity(n.to_u64())
+    let p = q.at + 8u64
+    for i in 0u64..n.to_u64() { words.push(word_at(q.buf.view_of(), p + i * 4u64)) }
+    q.at += total
+    .Got(Frame { kind, words })
+}
+
+/// Drop the bytes already consumed.
+pub fn Inbox.compact(mut q: Inbox) {
+    if q.at == 0u64 { return }
+    if q.at == q.buf.len() {
+        q.buf.clear()
+    } else {
+        let rest = std.bytes.Bytes.with_capacity(q.buf.len() - q.at)
+        rest.push_bytes(q.buf.view_range(q.at, q.buf.len()))
+        q.buf = rest
+    }
+    q.at = 0u64
+}
+
+// ---- the made-up analysis ----
+//
+// Every answer only moves up: unknown, then a value, then "conflict" (the set of
+// clobbered registers only grows). Each new answer is the join of the old one and
+// what the callees say now. So there is one least solution, and every order of
+// evaluation arrives at it.
+
+/// The functions one job works on, with calls turned into positions in one table:
+/// members first, then the functions outside the group that they call.
+pub struct Body {
+    ids: Vec<u32>,
+    flags: Vec<u32>,
+    seed: Vec<u32>,
+    clob: Vec<u32>,
+    first: Vec<u32>,
+    target: Vec<u32>,
+    info: Vec<u32>,
+}
+
+pub fn Body.new() -> Body {
+    let first: Vec<u32> = Vec.new()
+    first.push(0u32)
+    Body {
+        ids: Vec.new(), flags: Vec.new(), seed: Vec.new(), clob: Vec.new(),
+        first, target: Vec.new(), info: Vec.new(),
+    }
+}
+
+pub fn is_conflict(ty: u32) -> bool { (ty & 3u32) == 2u32 }
+
+/// A conflict as one function reports it. A value always has its low bit set.
+pub fn conflict_ty(own: u32) -> u32 { (mix(own, 3u32) & 0xFFFFFFFCu32) | 2u32 }
+
+pub fn join_args(a: u32, b: u32) -> u32 {
+    if a == UNKNOWN_ARGS { return b }
+    if b == UNKNOWN_ARGS || a == b { return a }
+    CONFLICT_ARGS
+}
+
+/// What a function's own work gives: it depends on its record and on the
+/// argument counts it assumed for what it calls.
+pub fn local_digest(record_hash: u32, assumed_hash: u32) -> u32 { mix(record_hash, assumed_hash) }
+
+/// Clobbered registers, argument count and "returns or not" for member `m`, from
+/// what is known now. `first_wins` is a planted fault: the first known callee
+/// settles the argument count, so the order of work shows in the answers.
+pub fn eval_flow(g: Body, table: [Sum], m: u64, first_wins: bool) -> Sum {
+    let old = table[m]
+    let lo = g.first[m].to_u64()
+    let hi = g.first[m + 1u64].to_u64()
+    let flags = g.flags[m] & 255u32
+    let own_args = (g.flags[m] >> 8u32) & 15u32
+
+    let clob = old.clob | g.clob[m]
+    for i in lo..hi {
+        let t = table[g.target[i].to_u64()]
+        clob = clob | (t.clob & (g.info[i] >> 4u32))
+    }
+
+    let nargs = old.nargs
+    if lo == hi {
+        nargs = std.num.min(own_args, 8u32)
+    } else if !(first_wins && nargs != UNKNOWN_ARGS) {
+        for i in lo..hi {
+            let t = table[g.target[i].to_u64()]
+            if t.nargs == UNKNOWN_ARGS { continue }
+            let derived = CONFLICT_ARGS
+            if t.nargs != CONFLICT_ARGS {
+                let set = g.info[i] & 15u32
+                let passed: u32 = if t.nargs > set { t.nargs - set } else { 0u32 }
+                derived = std.num.min(std.num.max(own_args, passed), 8u32)
+            }
+            nargs = join_args(nargs, derived)
+            if first_wins { break }
+        }
+    }
+
+    let nr = old.status & 3u32
+    if nr == NR_UNKNOWN {
+        if (flags & F_EXITS) != 0u32 {
+            nr = NR_YES
+        } else if lo == hi {
+            nr = NR_NO
+        } else {
+            nr = table[g.target[lo].to_u64()].status & 3u32
+        }
+    }
+
+    Sum { clob, nargs, ty: old.ty, status: nr }
+}
+
+/// The "type" of member `m`, given what its own work gave.
+pub fn eval_type(g: Body, table: [Sum], m: u64, own: u32) -> Sum {
+    let old = table[m]
+    let lo = g.first[m].to_u64()
+    let hi = g.first[m + 1u64].to_u64()
+    let ty = old.ty
+    if (g.flags[m] & F_LEAF) != 0u32 {
+        ty = mix(own, 1u32) | 1u32
+    } else if lo == hi {
+        ty = mix(own, 2u32) | 1u32
+    } else {
+        for i in lo..hi {
+            let t = table[g.target[i].to_u64()].ty
+            if t == 0u32 { continue }
+            let derived: u32 = if is_conflict(t) { conflict_ty(own) } else { mix(own, t) | 1u32 }
+            if ty == 0u32 {
+                ty = derived
+            } else if ty != derived {
+                ty = conflict_ty(own)
+            }
+        }
+    }
+    Sum { clob: old.clob, nargs: old.nargs, ty, status: old.status }
+}
+
+/// Depth first from the lowest numbered member, each function after the functions
+/// it calls. Without recursion.
+pub fn post_order(g: Body, members: u64) -> Vec<u32> {
+    let order: Vec<u32> = Vec.with_capacity(members)
+    let seen: Vec<bool> = Vec.filled(members, false)
+    let stack: Vec<u32> = Vec.new()
+    let edge: Vec<u32> = Vec.new()
+    for root in 0u64..members {
+        if seen[root] { continue }
+        seen[root] = true
+        stack.push(root.to_u32())
+        edge.push(g.first[root])
+        while stack.len() > 0u64 {
+            let top = stack.len() - 1u64
+            let v = stack[top].to_u64()
+            let e = edge[top]
+            if e < g.first[v + 1u64] {
+                edge[top] = e + 1u32
+                let w = g.target[e.to_u64()].to_u64()
+                if w < members && !seen[w] {
+                    seen[w] = true
+                    stack.push(w.to_u32())
+                    edge.push(g.first[w])
+                }
+            } else {
+                order.push(v.to_u32())
+                stack.truncate(top)
+                edge.truncate(top)
+            }
+        }
+    }
+    order
+}
+
+/// How one group is being solved.
+pub struct Solve {
+    solver: u32,
+    /// the most evaluations any one member may have
+    limit: u32,
+    first_wins: bool,
+    rng: u64,
+    evals: u64,
+    most: u32,
+    limit_hit: bool,
+}
+
+priv fn step(g: Body, table: [Sum], m: u64, own: Vec<u32>, types: bool, first_wins: bool) -> Sum {
+    if types { eval_type(g, table, m, own[m]) } else { eval_flow(g, table, m, first_wins) }
+}
+
+@overflow(wrap)
+priv fn draw(mut s: Solve) -> u64 {
+    let x = s.rng
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    s.rng = x
+    x * 2685821657736338717u64
+}
+
+/// Evaluate members until nothing changes. `fixed` members keep the answer they
+/// have. `types` picks the second half of an answer, which needs `own`.
+pub fn Solve.run(mut s: Solve, g: Body, mut table: Vec<Sum>, members: u64, fixed: Vec<bool>,
+                 own: Vec<u32>, types: bool) {
+    let order = post_order(g, members)
+    if s.solver == SOLVE_ROUNDS_ASC { order.sort_unstable() }
+    if s.solver == SOLVE_ROUNDS_POST || s.solver == SOLVE_ROUNDS_ASC {
+        let rounds: u32 = 0u32
+        let changed = true
+        while changed {
+            if rounds >= s.limit {
+                s.limit_hit = true
+                break
+            }
+            rounds += 1u32
+            changed = false
+            for m32 in order {
+                let m = m32.to_u64()
+                if fixed[m] { continue }
+                let new = step(g, table.view_of(), m, own, types, s.first_wins)
+                s.evals += 1u64
+                if new != table[m] {
+                    table[m] = new
+                    changed = true
+                }
+            }
+        }
+        s.most = std.num.max(s.most, rounds)
+        return
+    }
+    // a worklist: only the users of a changed answer are looked at again
+    let users: Vec<Vec<u32>> = Vec.with_capacity(members)
+    for _m in 0u64..members { users.push(Vec.new()) }
+    let queue: Vec<u32> = Vec.with_capacity(members)
+    let queued: Vec<bool> = Vec.filled(members, false)
+    let count: Vec<u32> = Vec.filled(members, 0u32)
+    for m32 in order {
+        let m = m32.to_u64()
+        if fixed[m] { continue }
+        queue.push(m32)
+        queued[m] = true
+        for i in g.first[m].to_u64()..g.first[m + 1u64].to_u64() {
+            let t = g.target[i].to_u64()
+            if t < members { users[t].push(m32) }
+        }
+    }
+    // taken from the end, so turn it round to start where the others start
+    if s.solver == SOLVE_WORKLIST_LIFO {
+        let n = queue.len()
+        for i in 0u64..n / 2u64 { queue.swap(i, n - 1u64 - i) }
+    }
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let m = 0u64
+        if s.solver == SOLVE_WORKLIST_LIFO || s.solver == SOLVE_WORKLIST_RANDOM {
+            let last = queue.len() - 1u64
+            if s.solver == SOLVE_WORKLIST_RANDOM {
+                let j = draw(mut s) % queue.len()
+                queue.swap(j, last)
+            }
+            m = queue[last].to_u64()
+            queue.truncate(last)
+        } else {
+            m = queue[head].to_u64()
+            head += 1u64
+        }
+        queued[m] = false
+        if count[m] >= s.limit {
+            s.limit_hit = true
+            break
+        }
+        count[m] += 1u32
+        s.most = std.num.max(s.most, count[m])
+        s.evals += 1u64
+        let new = step(g, table.view_of(), m, own, types, s.first_wins)
+        if new != table[m] {
+            table[m] = new
+            for k in 0u64..users[m].len() {
+                let u = users[m][k]
+                if !queued[u.to_u64()] {
+                    queued[u.to_u64()] = true
+                    queue.push(u)
+                }
+            }
+        }
+    }
+}
+
+/// What is still unknown gets the cautious answer. A group that hit its limit is
+/// given up as a whole: how far it got would depend on the order of work.
+pub fn finish(mut table: Vec<Sum>, members: u64, fixed: Vec<bool>, limit_hit: bool) {
+    for m in 0u64..members {
+        if fixed[m] { continue }
+        if limit_hit {
+            table[m] = cautious_sum(S_LIMIT)
+            continue
+        }
+        let s = table[m]
+        if s.nargs == UNKNOWN_ARGS { s.nargs = 8u32 }
+        if s.ty == 0u32 { s.ty = 0xFFFFFFFFu32 }
+        if (s.status & 3u32) == NR_UNKNOWN { s.status = (s.status & 0xFFFFFFFCu32) | NR_NO }
+        table[m] = s
+    }
+}

@@ -1,0 +1,213 @@
+/// The snapshot publisher: flat segments in shared memory, offsets instead of
+/// pointers, copy on write per segment, freed when no job holds a snapshot that
+/// names them.
+namespace s3
+
+struct Block {
+    page: u64,
+    pages: u64,
+    refs: u32,
+}
+
+struct Snapshot {
+    manifest: u64,
+    pins: u32,
+    blocks: Vec<u64>,
+    live: bool,
+}
+
+pub struct Publisher {
+    blocks: Vec<Block>,
+    /// free block ids, by size in pages
+    free: Vec<Vec<u64>>,
+    next_page: u64,
+    body: Vec<u64>,
+    body_words: Vec<u32>,
+    sums: Vec<u64>,
+    sum_words: Vec<u32>,
+    dirty_body: Vec<bool>,
+    dirty_sum: Vec<bool>,
+    dirty: bool,
+    snaps: Vec<Snapshot>,
+    spare: Vec<u64>,
+    latest: u64,
+    have_latest: bool,
+    publications: u64,
+    body_written: u64,
+    sum_written: u64,
+    bytes_written: u64,
+    live_pages: u64,
+    peak_live_pages: u64,
+    live_snaps: u64,
+    /// (kind, segment) of every segment written since the last reset
+    seg_log: Vec<u32>,
+    failed: bool,
+}
+
+pub fn segments_for(functions: u64) -> u64 { (functions + SEG - 1u64) / SEG }
+
+pub fn Publisher.new(functions: u64) -> Publisher {
+    let n = segments_for(functions)
+    Publisher {
+        blocks: Vec.new(), free: Vec.new(), next_page: 0u64,
+        body: Vec.filled(n, 0u64), body_words: Vec.filled(n, 0u32),
+        sums: Vec.filled(n, 0u64), sum_words: Vec.filled(n, 0u32),
+        dirty_body: Vec.filled(n, true), dirty_sum: Vec.filled(n, true), dirty: true,
+        snaps: Vec.new(), spare: Vec.new(), latest: 0u64, have_latest: false,
+        publications: 0u64, body_written: 0u64, sum_written: 0u64, bytes_written: 0u64,
+        live_pages: 0u64, peak_live_pages: 0u64, live_snaps: 0u64,
+        seg_log: Vec.new(), failed: false,
+    }
+}
+
+pub fn Publisher.touch_body(mut p: Publisher, f: u64) {
+    p.dirty_body[f / SEG] = true
+    p.dirty = true
+}
+
+pub fn Publisher.touch_sum(mut p: Publisher, f: u64) {
+    p.dirty_sum[f / SEG] = true
+    p.dirty = true
+}
+
+priv fn alloc(mut p: Publisher, pages: u64) -> u64 {
+    while p.free.len() <= pages { p.free.push(Vec.new()) }
+    p.live_pages += pages
+    if p.live_pages > p.peak_live_pages { p.peak_live_pages = p.live_pages }
+    if p.free[pages].len() > 0u64 {
+        let last = p.free[pages].len() - 1u64
+        let id = p.free[pages][last]
+        p.free[pages].truncate(last)
+        return id
+    }
+    let id = p.blocks.len()
+    p.blocks.push(Block { page: p.next_page, pages, refs: 0u32 })
+    p.next_page += pages
+    id
+}
+
+priv fn drop_ref(mut p: Publisher, id: u64) {
+    p.blocks[id].refs -= 1u32
+    if p.blocks[id].refs == 0u32 {
+        let pages = p.blocks[id].pages
+        p.live_pages -= pages
+        p.free[pages].push(id)
+    }
+}
+
+priv fn store(mut p: Publisher, words: Vec<u32>) -> u64 needs { Sys } {
+    let pages = (words.len() * 4u64 + PAGE - 1u64) / PAGE
+    let id = alloc(mut p, pages)
+    if Sys.arena_write(p.blocks[id].page * PAGE, words.view_of()) != 0i32 { p.failed = true }
+    p.bytes_written += words.len() * 4u64
+    id
+}
+
+priv fn release(mut p: Publisher, s: u64) {
+    if !p.snaps[s].live { return }
+    p.snaps[s].live = false
+    p.live_snaps -= 1u64
+    let blocks = std.mem.take(mut p.snaps[s].blocks)
+    for b in blocks { drop_ref(mut p, b) }
+    p.spare.push(s)
+}
+
+pub fn Publisher.pin(mut p: Publisher, s: u64) { p.snaps[s].pins += 1u32 }
+
+pub fn Publisher.unpin(mut p: Publisher, s: u64) {
+    p.snaps[s].pins -= 1u32
+    if p.snaps[s].pins == 0u32 && !(p.have_latest && s == p.latest) { release(mut p, s) }
+}
+
+pub fn Publisher.manifest_page(p: Publisher, s: u64) -> u64 { p.blocks[p.snaps[s].manifest].page }
+
+/// Bring the latest snapshot up to date and return it. Only segments that changed
+/// are written again.
+pub fn Publisher.publish(mut p: Publisher, bodies: Vec<Vec<u32>>, sums: Vec<Sum>, rev: u32,
+                         everything: bool) -> u64 needs { Sys } {
+    if !p.dirty && p.have_latest { return p.latest }
+    let n = bodies.len()
+    let nseg = p.body.len()
+    let words: Vec<u32> = Vec.new()
+    for seg in 0u64..nseg {
+        let lo = seg * SEG
+        let count = std.num.min(SEG, n - lo)
+        if p.dirty_body[seg] || everything {
+            words.clear()
+            words.push(MAGIC_BODY)
+            words.push(seg.to_u32())
+            words.push(count.to_u32())
+            let at = (3u64 + count + 1u64).to_u32()
+            for i in 0u64..count {
+                words.push(at)
+                at += bodies[lo + i].len().to_u32()
+            }
+            words.push(at)
+            for i in 0u64..count {
+                for k in 0u64..bodies[lo + i].len() { words.push(bodies[lo + i][k]) }
+            }
+            p.body[seg] = store(mut p, words)
+            p.body_words[seg] = words.len().to_u32()
+            p.dirty_body[seg] = false
+            p.body_written += 1u64
+            if p.seg_log.len() < 100000u64 { p.seg_log.push(seg.to_u32()) }
+        }
+        if p.dirty_sum[seg] || everything {
+            words.clear()
+            words.push(MAGIC_SUM)
+            words.push(seg.to_u32())
+            words.push(count.to_u32())
+            words.push(0u32)
+            for i in 0u64..count {
+                let s = sums[lo + i]
+                words.push(s.clob)
+                words.push(s.nargs)
+                words.push(s.ty)
+                words.push(s.status)
+            }
+            p.sums[seg] = store(mut p, words)
+            p.sum_words[seg] = words.len().to_u32()
+            p.dirty_sum[seg] = false
+            p.sum_written += 1u64
+            if p.seg_log.len() < 100000u64 { p.seg_log.push(seg.to_u32() | 0x80000000u32) }
+        }
+    }
+    words.clear()
+    words.push(MAGIC_MAN)
+    words.push(rev)
+    words.push(n.to_u32())
+    words.push(nseg.to_u32())
+    for seg in 0u64..nseg {
+        words.push(p.blocks[p.body[seg]].page.to_u32())
+        words.push(p.body_words[seg])
+        words.push(p.blocks[p.sums[seg]].page.to_u32())
+        words.push(p.sum_words[seg])
+    }
+    let manifest = store(mut p, words)
+    let held: Vec<u64> = Vec.with_capacity(2u64 * nseg + 1u64)
+    for seg in 0u64..nseg {
+        held.push(p.body[seg])
+        held.push(p.sums[seg])
+    }
+    held.push(manifest)
+    for b in held { p.blocks[b].refs += 1u32 }
+    let s = Snapshot { manifest, pins: 0u32, blocks: held, live: true }
+    let slot: u64 = 0u64
+    if p.spare.len() > 0u64 {
+        slot = p.spare[p.spare.len() - 1u64]
+        p.spare.truncate(p.spare.len() - 1u64)
+        p.snaps[slot] = s
+    } else {
+        slot = p.snaps.len()
+        p.snaps.push(s)
+    }
+    p.live_snaps += 1u64
+    let old = p.latest
+    let had = p.have_latest
+    p.latest = slot
+    p.have_latest = true
+    p.dirty = false
+    p.publications += 1u64
+    if had && p.snaps[old].pins == 0u32 { release(mut p, old) }
+    slot
+}
