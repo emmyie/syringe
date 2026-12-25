@@ -1,0 +1,238 @@
+/// The names made up for what a file has no name for. Every form of such a name is made here and nowhere else, so
+/// that one test can tell them from names that somebody chose.
+namespace core
+
+/// The longest made-up name, without the number that sets it apart from a name of the file.
+pub const MOST_MADE_NAME: u64 = 40
+
+/// What a made-up name says first. After it come the words that are known, if any, and the address.
+@derive(Copy, Eq, Show)
+pub enum NameForm {
+    /// Nothing is known about a function.
+    Function
+    /// Nothing is known about data.
+    Data
+    /// A place in the code that is jumped to.
+    Label
+    Entry
+    /// The loader runs it before the program, or after it.
+    Init
+    Fini
+    /// Does nothing but go on to another function.
+    To
+    Returns
+    Gets
+    Sets
+    Clears
+    DoesNothing
+    /// Refers to a text.
+    Uses
+    /// Refers to a text and never returns.
+    Dies
+    Calls
+    Exits
+    Aborts
+    NeverReturns
+    /// Holds the name of a source file.
+    From
+    Text
+    Table
+    TextTable
+    FunctionTable
+    Pointer
+    /// The code only ever writes 0 and 1 to it.
+    Flag
+    /// The code only ever clears it and steps it by one.
+    Counter
+}
+
+const NAME_STARTS: [str; 26] = [
+    "fn", "data", "at", "entry", "init", "fini", "to", "returns", "gets", "sets", "clears", "does_nothing", "uses",
+    "dies", "calls", "exits", "aborts", "noreturn", "from", "str", "table", "strs", "funcs", "ptr_to", "flag",
+    "counter",
+]
+
+/// The first word of a form. The order is that of NameForm and of NAME_STARTS.
+pub fn NameForm.start(f: NameForm) -> str {
+    let n: u64 = match f {
+        .Function => 0, .Data => 1, .Label => 2, .Entry => 3, .Init => 4, .Fini => 5, .To => 6, .Returns => 7,
+        .Gets => 8, .Sets => 9, .Clears => 10, .DoesNothing => 11, .Uses => 12, .Dies => 13, .Calls => 14,
+        .Exits => 15, .Aborts => 16, .NeverReturns => 17, .From => 18, .Text => 19, .Table => 20, .TextTable => 21,
+        .FunctionTable => 22, .Pointer => 23, .Flag => 24, .Counter => 25
+    }
+    NAME_STARTS[n].clone()
+}
+
+/// At least four digits and at least one of 0 to 9, so that no word is taken for an address.
+priv fn address_digits(v: u64) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let number = false
+    let length: u64 = 0
+    let rest = v
+    while rest != 0 || length < 4 {
+        if (rest & 15) < 10 { number = true }
+        rest = rest >> 4
+        length += 1
+    }
+    let out = if number { "" } else { "0" }
+    let k = length
+    while k > 0 {
+        k -= 1
+        out.push_byte(digits[(v >> (4 * k).to_u32()) & 15])
+    }
+    out
+}
+
+/// A made-up name. words is empty or letters, digits and single _, and is cut where the name would be too long.
+pub fn made_name(form: NameForm, words: view str, at: Addr) -> str {
+    let out = form.start()
+    let tail = address_digits(at.offset)
+    let bytes: [u8] = words
+    if bytes.len() > 0 && out.len() + tail.len() + 2 < MOST_MADE_NAME {
+        let most = std.num.min(bytes.len(), MOST_MADE_NAME - out.len() - tail.len() - 2)
+        while most > 0 && bytes[most - 1] == '_' { most -= 1 }
+        if most > 0 {
+            out.push("_")
+            for i in 0..most { out.push_byte(bytes[i]) }
+        }
+    }
+    out.push("_")
+    out.push(tail)
+    out
+}
+
+/// The label of a block: by its address, or by its number where it has none.
+pub fn label_name(at: Option<Addr>, number: u32) -> str {
+    match at { .Some(a) => made_name(.Label, "", a), .None => "block_$number" }
+}
+
+priv fn is_address(b: [u8], from: u64, to: u64) -> bool {
+    if to - from < 4 || to - from > 17 { return false }
+    let number = false
+    for i in from..to {
+        let c = b[i]
+        if c >= '0' && c <= '9' { number = true } else if !(c >= 'a' && c <= 'f') { return false }
+    }
+    number
+}
+
+/// Whether the text has the form of a made-up name. Nobody may give such a name to anything else: it would stand for
+/// an address that is not its own. Names of texts without an address do not have this form; they are only found in
+/// the table of names.
+pub fn made_up(text: view str) -> bool {
+    let b: [u8] = text
+    let known = false
+    for s in NAME_STARTS {
+        if b.len() > s.len() && b[s.len()] == '_' && std.text.starts_with(text, s) { known = true; break }
+    }
+    if !known { return false }
+    let end = b.len()
+    let at = end
+    while at > 0 && b[at - 1] != '_' { at -= 1 }
+    if at > 0 && is_address(b, at, end) { return true }
+    // A number behind the address sets the name apart from one that the file uses itself.
+    if at == 0 || at == end || end - at > 7 { return false }
+    for i in at..end { if !(b[i] >= '0' && b[i] <= '9') { return false } }
+    let to = at - 1
+    let from = to
+    while from > 0 && b[from - 1] != '_' { from -= 1 }
+    from > 0 && is_address(b, from, to)
+}
+
+@derive(Eq, Show)
+pub struct MadeName { at: Addr, name: str }
+
+/// The made-up names of a program. Both lists are sorted by address with one entry for each. What is not in them has
+/// the plain name of its address.
+@derive(Eq, Show)
+pub struct Names { functions: Vec<MadeName>, data: Vec<MadeName> }
+
+pub fn Names.none() -> Names { Names { functions: [], data: [] } }
+
+priv fn named_at(list: Vec<MadeName>, at: Addr) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if list[mid].at < at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < list.len() && list[lo].at == at { .Some(lo) } else { .None }
+}
+
+/// The name of a function that the file has none for.
+pub fn Names.function(n: Names, at: Addr) -> str {
+    match named_at(n.functions, at) { .Some(i) => n.functions[i].name.clone(), .None => made_name(.Function, "", at) }
+}
+
+/// The name of data that the file has none for.
+pub fn Names.datum(n: Names, at: Addr) -> str {
+    match named_at(n.data, at) { .Some(i) => n.data[i].name.clone(), .None => made_name(.Data, "", at) }
+}
+
+/// What the table says in place of a plain name, if the text is the plain name of what it stands for.
+priv fn Names.better(n: Names, what: Entity, text: view str) -> Option<str> {
+    match what {
+        .Function { at } => {
+            let Some(i) = named_at(n.functions, at) else { return .None }
+            if text == made_name(.Function, "", at) { .Some(n.functions[i].name.clone()) } else { .None }
+        }
+        .Global { at } => {
+            let Some(i) = named_at(n.data, at) else { return .None }
+            if text == made_name(.Data, "", at) { .Some(n.data[i].name.clone()) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// The text with new where old stands as a word of its own.
+priv fn with_word(text: view str, old: view str, new: view str) -> str {
+    let b: [u8] = text
+    let o: [u8] = old
+    let out = ""
+    let done: u64 = 0
+    let i: u64 = 0
+    while o.len() > 0 && i + o.len() <= b.len() {
+        let same = (i == 0 || !is_of_a_word(b[i - 1])) && (i + o.len() == b.len() || !is_of_a_word(b[i + o.len()]))
+        let k: u64 = 0
+        while same && k < o.len() && b[i + k] == o[k] { k += 1 }
+        if k == o.len() {
+            out.push(text[done..i])
+            out.push(new)
+            i += o.len()
+            done = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(text[done..b.len()])
+    out
+}
+
+priv fn is_of_a_word(c: u8) -> bool {
+    c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+/// Put the table's names into finished C, which was written with the plain ones: into its text and its warnings.
+pub fn Names.put_into(n: Names, mut code: Code) {
+    let changed: Set<str> = Set.new()
+    for i in 0..code.tokens.len() {
+        if n.better(code.tokens[i].what, code.tokens[i].text) is .Some(name) {
+            let old = code.tokens[i].text.clone()
+            if code.name == old { code.name = name.clone() }
+            code.tokens[i].text = name.clone()
+            if code.warnings.len() > 0 && changed.insert(old.clone()) {
+                for w in 0..code.warnings.len() {
+                    code.warnings[w].text = with_word(code.warnings[w].text, old, name)
+                }
+            }
+        }
+    }
+    for i in 0..code.refs.len() {
+        let at = code.refs[i].at
+        let found = match n.better(.Function { at }, code.refs[i].name) {
+            .Some(name) => Option.Some(name.clone()),
+            .None => n.better(.Global { at }, code.refs[i].name),
+        }
+        if found is .Some(name) { code.refs[i].name = name.clone() }
+    }
+}

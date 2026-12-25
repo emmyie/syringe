@@ -1,0 +1,104 @@
+namespace naming_real
+
+/// The name without its address: "calls_puts_16a0" gives "calls_puts".
+fn words_of(name: str) -> str {
+    let b: [u8] = name
+    let end = b.len()
+    while end > 0 && b[end - 1] != '_' { end -= 1 }
+    if end == 0 { name.clone() } else { name[0..end - 1].clone() }
+}
+
+/// What each function of rules.c is called whichever compiler built it: "fn" where nothing may be said.
+const FUNCTIONS: [(str, str); 51] = [
+    ("flag_on", "sets_global"), ("flag_off", "clears_global"), ("count_hit", "fn"), ("flag_read", "fn"),
+    ("level_two", "sets_global"), ("level_none", "clears_global"), ("touch", "calls_getc"), ("hand_out", "fn"),
+    ("argument_set", "sets_global"), ("does_nothing", "does_nothing"), ("gives_zero", "returns_0"),
+    ("gives_minus", "returns_minus_1"), ("gives_second", "returns_arg2"), ("gives_sum", "fn"),
+    ("field_get", "gets_field_0x10"), ("field_get_far", "fn"), ("field_set", "sets_field_0x18"),
+    ("field_clear", "clears_field_0x8"), ("field_two", "fn"), ("global_get", "gets_global"),
+    ("global_set", "sets_global"), ("global_add", "fn"), ("pass_changed", "calls_puts"),
+    ("say_usage", "uses_usage_tool_options_file"), ("open_fail", "uses_cannot_open_the_settings"),
+    ("shared_one", "calls_fflush_puts"), ("shared_two", "calls_puts"), ("shared_three", "calls_puts"),
+    ("shared_four", "calls_puts"), ("many_texts", "calls_puts"), ("makes_socket", "calls_socket"),
+    ("lists_folder", "calls_closedir_opendir"), ("only_copies", "fn"), ("write_out", "calls_fwrite"),
+    ("stop_soft", "exits"), ("stop_never", "calls_pause"), ("fixed_answer", "returns_str_a_fixed_answer"),
+    ("where_kept", "returns_address"), ("spin", "noreturn"), ("part_one", "from_parts_engine_c"),
+    ("part_two", "from_parts_engine_c"), ("header_one", "fn"), ("header_two", "fn"),
+    ("makes_file", "calls_fclose_fopen"), ("at_start", "init"), ("at_end", "fini"), ("_start", "entry"),
+    ("twice_one", "uses_same_words"), ("note_at", "calls_fprintf"), ("just_stop", "aborts"),
+    ("die_broken", "dies_the_store_is_broken"),
+]
+
+fn expect(mut wrong: Vec<str>, b: Built, t: core.Names, name: str, want: str) {
+    let Some(at) = b.address(name) else {
+        wrong.push("$name is not in the program")
+        return
+    }
+    let got = t.function(at)
+    if words_of(got) != want { wrong.push("$name is $got, not $want") }
+}
+
+/// Go puts its texts one after another with nothing between, so none of them can be told apart.
+fn no_texts_of_go(b: Built) needs { core.Cpu, std.test.Asserts } fails { elf.Bad } {
+    let l = loaded(b.file.clone())?
+    let im = loaded(b.file.clone())?.im
+    im.sections[0].name = ".gopclntab"
+    let texts = [d.name.clone() for d in naming.names(im, l.found, l.uses).data if std.text.starts_with(d.name, "str_")]
+    std.test.assert_eq("texts named in a Go file", texts.len(), 0u64)
+}
+
+test "the rules of the names, on gcc and clang" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, x86.Zx, x86.Cpu } {
+        let dir = std.r#test.TempDir.with_prefix("naming_real-")?.keep()
+        let wrong: Vec<str> = []
+        for compiler in ["gcc", "clang"] {
+            for level in ["-O1", "-O2"] {
+                let b = build(compiler.clone(), level.clone(), dir.clone())?
+                let program = loaded(b.file.clone())?
+                let t = program.names()
+                let found: Vec<str> = []
+                for f in FUNCTIONS { expect(mut found, b, t, f.0.clone(), f.1.clone()) }
+                // A function that only goes on is one at -O2; before that gcc calls and returns.
+                if level == "-O2" {
+                    expect(mut found, b, t, "pass_on", "to_puts")
+                    expect(mut found, b, t, "forward_socket", "to_calls_socket")
+                }
+                data_rules(mut found, b, t)
+                for w in found { wrong.push("$compiler $level: $w") }
+            }
+        }
+        for w in wrong { std.sys.Stdio.eprintln(w) }
+        std.test.assert_eq("wrong names", wrong.len(), 0u64)
+        no_texts_of_go(build("gcc", "-O2", dir.clone())?)?
+        let _ = run("rm", ["-rf", dir.clone()])
+    }
+}
+
+/// What the data of rules.c is called: the whole name up to the address.
+const DATA: [(str, str); 9] = [
+    ("verbose", "flag"), ("hits", "counter"), ("level", "data"), ("handed_out", "data"), ("lent", "data"),
+    ("from_argument", "data"), ("colours", "strs_red_colour"), ("steps", "funcs"), ("places", "table"),
+]
+
+fn data_rules(mut wrong: Vec<str>, b: Built, t: core.Names) {
+    for d in DATA {
+        let Some(at) = b.address(d.0.clone()) else {
+            wrong.push("${d.0} is not in the program")
+            continue
+        }
+        let got = t.datum(at)
+        if words_of(got) != d.1 { wrong.push("${d.0} is $got, not ${d.1}") }
+    }
+    if b.address("banner") is .Some(at) && words_of(t.datum(at)) != "ptr_to_welcome_to_the_tool" {
+        wrong.push("banner is ${t.datum(at)}")
+    }
+    // Texts with words of their own go without an address; two of the same words keep it.
+    let texts = [d.name.clone() for d in t.data if std.text.starts_with(d.name, "str_")]
+    for want in ["str_usage_tool_options_file", "str_cannot_open_the_settings", "str_a_fixed_answer"] {
+        if !(texts.any { n => n == want }) { wrong.push("no $want") }
+    }
+    let same = 0u64
+    for n in texts { if std.text.starts_with(n, "str_same_words_") { same += 1 } }
+    let bare = texts.any { n => n == "str_same_words" }
+    if same != 2 || bare { wrong.push("$same texts of the same words") }
+}

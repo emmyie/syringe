@@ -1,0 +1,185 @@
+/// What a function is called, from what it does: the strings it refers to and the functions it calls.
+namespace naming
+
+/// A function with more references than this gets no words from them: what is rare among them cannot be told.
+priv const MOST_REFERENCES: u64 = 2048
+/// With more different callees than this, one of them says too little about the caller.
+priv const MOST_CALLEES: u64 = 16
+/// The same for functions that nearly every program uses, such as fwrite.
+priv const FEW_CALLEES: u64 = 4
+
+/// The words of a name and what it says first. No form: nothing is known.
+struct Label {
+    form: Option<core.NameForm>
+    words: str
+}
+
+priv fn nothing() -> Label { Label { form: .None, words: "" } }
+priv fn label(form: core.NameForm, move words: str) -> Label { Label { form: .Some(form), words } }
+
+/// What one function refers to.
+struct Facts_ {
+    /// Positions in World_.callees, without repeats.
+    calls: Vec<u32>
+    /// Positions in World_.texts, without repeats.
+    texts: Vec<u32>
+    /// How many different functions and imports it calls, named or not.
+    callees: u64
+    too_many: bool
+}
+
+priv fn once(move v: Vec<u32>) -> Vec<u32> {
+    let v = v
+    v.sort_unstable()
+    v.dedup()
+    v
+}
+
+/// What the references of one function, from i up to j, come to.
+priv fn facts_of(w: World_, im: core.Image, refs: Vec<Reference_>, i: u64, j: u64) -> Facts_ {
+    if j - i > MOST_REFERENCES { return Facts_ { calls: [], texts: [], callees: j - i, too_many: true } }
+    let calls: Vec<u32> = []
+    let texts: Vec<u32> = []
+    let callees: Vec<u64> = []
+    for k in i..j {
+        let to = refs[k].to
+        if refs[k].call {
+            if w.callee_at(im, to) is .Some(c) {
+                if c.address != refs[k].function {
+                    callees.push(c.address)
+                    if c.id is .Some(id) { calls.push(id) }
+                }
+            }
+        } else if w.text(to) is .Some(t) {
+            texts.push(t.to_u32())
+        } else if im.pointer(core.Addr.at(to)) is .Some(through) && w.text(through.offset) is .Some(t) {
+            // A table of the lines of a usage message.
+            if w.texts[t].usage { texts.push(t.to_u32()) }
+        }
+    }
+    callees.sort_unstable()
+    callees.dedup()
+    Facts_ { calls: once(move calls), texts: once(move texts), callees: callees.len(), too_many: false }
+}
+
+/// The callees of one weight, the rarest first: up to two of them in one name.
+priv fn call_words(w: World_, f: Facts_, weight: Weight) -> str {
+    let first: Option<u64> = .None
+    let second: Option<u64> = .None
+    for id in f.calls {
+        let c = id.to_u64()
+        if w.callees[c].weight != weight { continue }
+        if first is .Some(a) && w.callees[a].words == w.callees[c].words { continue }
+        if first is .None || w.rarer(c, first ?? 0) {
+            second = first
+            first = .Some(c)
+        } else if second is .None || w.rarer(c, second ?? 0) {
+            second = .Some(c)
+        }
+    }
+    let out = ""
+    if first is .Some(a) {
+        out.push(w.callees[a].words)
+        if second is .Some(b) && w.callees[a].words != w.callees[b].words
+            && out.len() + 1 + w.callees[b].words.len() <= MOST_WORDS {
+            out.push("_")
+            out.push(w.callees[b].words)
+        }
+    }
+    out
+}
+
+priv fn calls_named(w: World_, f: Facts_, name: str) -> bool {
+    for id in f.calls { if w.callees[id.to_u64()].words == name { return true } }
+    false
+}
+
+/// Whether text a says more than text b: trouble first, then more words.
+priv fn says_more(a: Text_, b: Text_) -> bool {
+    if a.error != b.error { return a.error }
+    if a.count != b.count { return a.count > b.count }
+    a.words.len() > b.words.len()
+}
+
+/// The text that only this function refers to, or a usage message: what tells a function apart.
+priv fn telling_text(w: World_, f: Facts_) -> str {
+    let usage: Option<u64> = .None
+    let usages: u64 = 0
+    let messages: u64 = 0
+    let own: Option<u64> = .None
+    let owned: u64 = 0
+    for id in f.texts {
+        let t = id.to_u64()
+        if w.texts[t].source { continue }
+        if w.texts[t].usage {
+            usages += 1
+            if usage is .None { usage = .Some(t) }
+        }
+        if w.texts[t].count < 2 || w.texts[t].long == 0 { continue }
+        messages += 1
+        if w.text_users[t] != 1 { continue }
+        owned += 1
+        if own is .None || says_more(w.texts[t], w.texts[own ?? 0]) { own = .Some(t) }
+    }
+    if usage is .Some(t) && usages <= 3 { return w.texts[t].words.clone() }
+    // A function with many messages is not about any one of them.
+    if own is .Some(t) && owned <= 3 && messages <= 4 { return w.texts[t].words.clone() }
+    ""
+}
+
+/// A text that says less: shared with a few others, or a single word such as the name of a setting.
+priv fn lesser_text(w: World_, f: Facts_) -> str {
+    let best: Option<u64> = .None
+    let considered: u64 = 0
+    for id in f.texts {
+        let t = id.to_u64()
+        if w.texts[t].source || w.texts[t].long == 0 { continue }
+        considered += 1
+        let enough = w.texts[t].count >= 2 || w.texts[t].words.len() >= 5
+        if !enough || w.text_users[t] > 3 { continue }
+        if best is .None || says_more(w.texts[t], w.texts[best ?? 0]) { best = .Some(t) }
+    }
+    if considered > 2 { return "" }
+    match best { .Some(t) => w.texts[t].words.clone(), .None => "" }
+}
+
+/// The source file that the function's code came from, by the name the compiler left for a check.
+priv fn source_file(w: World_, f: Facts_) -> str {
+    let found: Option<u64> = .None
+    for id in f.texts {
+        let t = id.to_u64()
+        if !w.texts[t].unit { continue }
+        if found is .Some(other) && other != t { return "" }
+        found = .Some(t)
+    }
+    let Some(t) = found else { return "" }
+    // One function alone that names a file may as well read it or write it.
+    if w.text_users[t] < 2 && !calls_named(w, f, "assert_fail") { return "" }
+    w.texts[t].words.clone()
+}
+
+/// The name of a function by what it refers to. never_returns: no way through it comes back.
+priv fn described(w: World_, f: Facts_, never_returns: bool) -> Label {
+    if f.too_many { return if never_returns { label(.NeverReturns, "") } else { nothing() } }
+    let text = telling_text(w, f)
+    let uses: core.NameForm = if never_returns { .Dies } else { .Uses }
+    if text != "" { return label(uses, move text) }
+    if f.callees <= MOST_CALLEES {
+        let words = call_words(w, f, .Telling)
+        if words != "" { return label(.Calls, move words) }
+    }
+    let file = source_file(w, f)
+    if file != "" { return label(.From, move file) }
+    if never_returns {
+        return if calls_named(w, f, "exit") { label(.Exits, "") }
+            else if calls_named(w, f, "abort") { label(.Aborts, "") }
+            else { label(.NeverReturns, "") }
+    }
+    let text = lesser_text(w, f)
+    if text != "" { return label(.Uses, move text) }
+    if f.callees <= FEW_CALLEES {
+        let words = call_words(w, f, .Weak)
+        if words != "" { return label(.Calls, move words) }
+    }
+    nothing()
+}

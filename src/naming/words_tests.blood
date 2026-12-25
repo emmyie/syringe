@@ -1,0 +1,94 @@
+namespace naming
+
+priv fn words_of(text: str) -> str { slug(text).words.clone() }
+
+test "the words of a string" {
+    assert words_of("Cannot open '%s': %s\n") == "cannot_open"
+    assert words_of("usage: %s [options] FILE...") == "usage_options_file"
+    assert words_of("can't read %-8.3llu bytes") == "cant_read_bytes"
+    assert words_of("--no-ff") == "no_ff"
+    assert words_of("%d %s 100%%\n") == ""
+    assert words_of("42") == ""
+    assert words_of("") == ""
+    assert words_of("%") == ""
+    assert words_of("one two three four five six seven") == "one_two_three_four_five"
+    assert words_of("abcdefghijklmnopqrstuvwxyzabcdefghij k") == "abcdefghijklmnopqrstuvwxyzab"
+}
+
+test "any bytes give letters, digits and single _" {
+    // More of those that mean something to the readers.
+    let meaning: [u8] = "%_'ZNC1ISt \\09aA.$$"
+    let state: u64 = 7
+    for _ in 0..3000 {
+        let bytes: Vec<u8> = []
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(11)
+        for _ in 0..(state >> 40) % 120 {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(11)
+            let c = (state >> 33) % 256
+            bytes.push(if c < 100 { meaning[c % meaning.len()] } else { c.to_u8() })
+        }
+        let b = bytes.view_of()
+        let s = slug(b)
+        let mangled = demangle(b)
+        for words in [s.words.clone(), mangled.words.clone()] {
+            assert words.len() <= MOST_WORDS
+            let w: [u8] = words
+            for i in 0..w.len() {
+                assert is_word(w[i]) || w[i] == '_'
+                assert !(w[i] == '_' && (i == 0 || i + 1 == w.len() || w[i - 1] == '_'))
+            }
+        }
+    }
+}
+
+priv fn callee(name: str, words: str, weight: Weight) needs { std.test.Asserts } {
+    let c = callee_words(name)
+    std.test.assert_eq(name, c.words.clone(), words)
+    std.test.assert_eq("weight of $name", c.weight, weight)
+}
+
+test "the words and the weight of a callee's name" {
+    callee("socket", "socket", .Telling)
+    callee("regcomp@GLIBC_2.2.5", "regcomp", .Telling)
+    callee("fwrite", "fwrite", .Weak)
+    callee("__printf_chk", "printf", .Weak)
+    callee("__isoc23_strtol", "strtol", .Weak)
+    callee("fopen64", "fopen64", .Weak)
+    callee("fputc_unlocked", "fputc_unlocked", .Weak)
+    callee("__memcpy_chk", "memcpy", .Dull)
+    callee("__stack_chk_fail", "stack_chk_fail", .Dull)
+    callee("strlen", "strlen", .Dull)
+    callee("dcgettext", "dcgettext", .Dull)
+    callee("__cxa_throw", "throw", .Weak)
+    callee("__cxa_begin_catch", "cxa_begin_catch", .Dull)
+    callee("runtime.newobject", "runtime_newobject", .Telling)
+    callee("", "", .Dull)
+    callee("@@@", "", .Dull)
+}
+
+test "names of C++ and Rust" {
+    callee("_ZN4Json5Value6appendEOS0_", "Value_append", .Telling)
+    callee("_ZNK4Json5Value8isStringEv", "Value_isString", .Telling)
+    callee("_ZN4Json5ValueC1Ev", "Value_new", .Telling)
+    callee("_Z5parsePKc", "parse", .Telling)
+    callee("_ZN3foo3barIiEEvv", "foo_bar", .Telling)
+    // Cleaning up and the standard library say little.
+    callee("_ZN4Json5ValueD1Ev", "Value_delete", .Dull)
+    callee("_ZNSt6vectorIiSaIiEE9push_backERKi", "vector", .Dull)
+    callee("_ZdlPvm", "", .Dull)
+    // Rust puts a hash behind the name.
+    callee("_ZN4mine6server5start17h0123456789abcdefE", "server_start", .Telling)
+    callee("_ZN4core3fmt5write17h0123456789abcdefE", "fmt_write", .Dull)
+    callee("_RNvCs1234_4mine4main", "", .Dull)
+    callee("_Z", "Z", .Telling)
+    callee("_ZN999999999999x", "", .Dull)
+}
+
+test "a name of the file as C has it" {
+    assert as_in_c("a.b@GLIBC") == .Some("a_b")
+    assert as_in_c("9lives") == .Some("_9lives")
+    assert as_in_c("fn_1000") == .Some("fn_1000")
+    let long = ""
+    for _ in 0..1000 { long.push("x") }
+    assert as_in_c(long) == .None
+}

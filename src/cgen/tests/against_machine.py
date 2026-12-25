@@ -193,7 +193,7 @@ def batch(command, ways, totals, folder):
     parts = [keys[n::CHUNKS] for n in range(CHUNKS)]
     for n, part in enumerate(parts):
         (folder / f"part{n}.c").write_text(PRELUDE + "\n".join(code[k] for k in part))
-    own = [f"FUN_401000_{i}{w}" for i, w in keys]
+    own = [f"fn_401000_{i}{w}" for i, w in keys]
     (folder / "table.c").write_text("".join(f"extern char {n}[];\n" for n in own) + "char *const table[] = {"
                                     + ",".join(own) + "};\nconst char *const narrow[] = {"
                                     + ",".join(f'"{narrow(code[k], n)}"' for k, n in zip(keys, own)) + "};\n")

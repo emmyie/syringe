@@ -39,7 +39,7 @@ def test_bad_functions(lab):
     prog = lab.program(text(*lines))
     _, c = lab.open(prog, "--workers", "3", "--job-seconds", "1", "--memory", "256")
     main = c.decompile(addr(0x1000), 90)
-    assert "FUN_1100" in c_text(main), main
+    assert "fn_1100" in c_text(main), main
     assert "a2" in c_text(c.decompile(addr(0x2000)))
     for a in (0x1100, 0x1200, 0x1400, 0x1500, 0x1600):
         refused(c.decompile(addr(a), 90), "ended its worker")

@@ -1,0 +1,248 @@
+/// What data is called that is no text: pointers, tables of them, and numbers that only say yes or no or count.
+namespace naming
+
+/// The most entries of a table that are looked at.
+priv const MOST_ENTRIES: u64 = 64
+/// The most instructions that are looked at for one place in the data.
+priv const MOST_WRITES: u64 = 64
+/// How far before a place nothing's address may be taken, for it to be a variable of its own.
+priv const MOST_APART: u64 = 64
+/// With more references than this just before it, the place is not looked into.
+priv const MOST_NEAR: u64 = 256
+
+/// Where the relocation that starts at a is, as a position in the image's list.
+priv fn relocation_at(im: core.Image, a: u64) -> Option<u64> {
+    let at = core.Addr.at(a)
+    let lo: u64 = 0
+    let hi = im.relocations.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if im.relocations[mid].at < at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < im.relocations.len() && im.relocations[lo].at == at { .Some(lo) } else { .None }
+}
+
+/// The address that a pointer at a holds when the program starts, if the file says that there is one.
+priv fn first_value(w: World_, im: core.Image, a: u64) -> Option<u64> {
+    if relocation_at(im, a) is .Some(k) {
+        return match im.relocations[k].value { .Inside { to } => .Some(to.offset), _ => .None }
+    }
+    if im.movable { return .None }
+    // A program that cannot move has its addresses as plain numbers: only one of something known is believed.
+    let at = core.Addr.at(a)
+    let v: u64 = 0
+    let bytes = im.read(at, 8)
+    if bytes.len() != 8 { return .None }
+    for k in 0..8u64 { v = v | (bytes[k].to_u64() << (8 * k.to_u32())) }
+    if w.is_start(v) || w.text(v) is .Some(_) { .Some(v) } else { .None }
+}
+
+priv fn unchanging(im: core.Image, a: u64) -> bool {
+    let Some(n) = im.segment_of(core.Addr.at(a)) else { return false }
+    !im.segments[n].access.write || im.segments[n].settled
+}
+
+/// A pointer at at, or a table of pointers that starts there.
+priv fn pointer_label(w: World_, im: core.Image, named: Vec<Label>, refs: Referred_, at: u64) -> Label {
+    let count: u64 = 0
+    let first: u64 = 0
+    let functions = true
+    let texts = true
+    let a = at
+    while count < MOST_ENTRIES {
+        // What the code refers to by itself is a variable of its own, not an entry.
+        if count > 0 && refs.direct(a) { break }
+        let Some(to) = first_value(w, im, a) else { break }
+        if count == 0 { first = to }
+        functions = functions && w.is_start(to)
+        texts = texts && w.text(to) is .Some(_)
+        count += 1
+        a = a.wrapping_add(8)
+    }
+    if count == 0 { return nothing() }
+    // What can be written may hold something else later.
+    let stays = unchanging(im, at)
+    if count >= 2 {
+        if !stays { return label(.Table, "") }
+        if functions { return label(.FunctionTable, "") }
+        // A table of texts is told apart by its first one.
+        return if texts { label(.TextTable, w.thing_words(named, first)) } else { label(.Table, "") }
+    }
+    if !stays { return nothing() }
+    label(.Pointer, w.thing_words(named, first))
+}
+
+/// The references to data, by the address referred to.
+struct Referred_ {
+    /// (to, instruction, how): how is 0 for reading, 1 for writing, 2 for taking the address.
+    list: Vec<(u64, u64, u8)>
+    /// Where each section starts, sorted.
+    sections: Vec<u64>
+    /// Where the data that starts as zeros begins. The startup code takes this address as the end of the other
+    /// data, whatever lies there.
+    zeros: u64
+}
+
+/// The start of the section that an address is in.
+fn Referred_.section(r: Referred_, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = r.sections.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if r.sections[mid] <= at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { 0 } else { r.sections[lo - 1] }
+}
+
+fn Referred_.first(r: Referred_, to: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = r.list.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if r.list[mid].0 < to { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Whether an instruction refers to this address.
+fn Referred_.direct(r: Referred_, to: u64) -> bool {
+    let i = r.first(to)
+    i < r.list.len() && r.list[i].0 == to
+}
+
+/// What an instruction stores, as far as it matters here.
+@derive(Copy, Eq)
+enum Stored_ {
+    Zero
+    One
+    /// The result of a comparison: 0 or 1.
+    Truth
+    Stepped
+    Other
+}
+
+/// Follow the one instruction at a that writes to the address to: what it stores and how many bytes.
+priv fn stored_by(im: core.Image, a: u64, to: u64) -> Option<(Stored_, u16)> needs { core.Cpu } {
+    let here = core.Addr.at(a)
+    let insn = match core.Cpu.decode(im, here) { .Ok(insn) => insn, .Err(_) => return .None }
+    for o in insn.operands {
+        if o.value is .Memory { address } && address.index is .Some(_) { return .None }
+    }
+    let f = core.Func.new(here)
+    let block = f.add_block(.Some(here))
+    let _ = core.Cpu.lift(im, insn, mut f, block)
+    let out: Option<(Stored_, u16)> = .None
+    for i in 0..f.ops.len() {
+        match f.ops[i].kind {
+            .Store { .. } => {
+                if out.is_some() || !is_address(f, f.ops[i].args[0], to) { return .None }
+                let v = f.ops[i].args[1]
+                out = .Some((stored_value(f, v, to), f.ops[v.index()].bits))
+            }
+            .Atomic { op, .. } => {
+                if out.is_some() || !is_address(f, f.ops[i].args[0], to) { return .None }
+                let v = f.ops[i].args[1]
+                let steps = (op == .Add || op == .Subtract) && number(f, v) is .Some(1)
+                out = .Some((if steps { .Stepped } else { .Other }, f.ops[v.index()].bits))
+            }
+            .CompareExchange { .. } | .FillMemory | .CopyMemory { .. } => return .None,
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn number(f: core.Func, id: core.OpId) -> Option<u64> {
+    match f.ops[id.index()].kind { .Const { value } => .Some(value), _ => .None }
+}
+
+priv fn is_address(f: core.Func, id: core.OpId, to: u64) -> bool {
+    match f.ops[id.index()].kind {
+        .Global { at } => at.space == core.MEMORY && at.offset == to,
+        .Const { value } => value == to,
+        _ => false
+    }
+}
+
+priv fn is_load_of(f: core.Func, id: core.OpId, to: u64) -> bool {
+    match f.ops[id.index()].kind {
+        .Load { space } => space == core.MEMORY && is_address(f, f.ops[id.index()].args[0], to),
+        _ => false
+    }
+}
+
+priv fn stored_value(f: core.Func, id: core.OpId, to: u64) -> Stored_ {
+    let i = id.index()
+    match f.ops[i].kind {
+        .Const { value } => if value == 0 { .Zero } else if value == 1 { .One } else { .Other },
+        .ZeroExtend => if f.ops[f.ops[i].args[0].index()].bits == 1 { .Truth } else { .Other },
+        .Binary { op } => {
+            if (op == .Add || op == .Subtract) && is_load_of(f, f.ops[i].args[0], to)
+                && number(f, f.ops[i].args[1]) is .Some(1) { .Stepped } else { .Other }
+        }
+        _ => .Other
+    }
+}
+
+/// A writable number whose every write by the code is seen: a flag or a counter, or nothing.
+priv fn written_label(im: core.Image, refs: Referred_, at: u64) -> Label needs { core.Cpu } {
+    let first = refs.first(at)
+    let end = first
+    let writes: u64 = 0
+    while end < refs.list.len() && refs.list[end].0 == at {
+        // Whoever has the address can write anything through it.
+        if refs.list[end].2 == 2 { return nothing() }
+        if refs.list[end].2 == 1 { writes += 1 }
+        end += 1
+        if end - first > MOST_WRITES { return nothing() }
+    }
+    if writes == 0 { return nothing() }
+    let width: u16 = 0
+    let truths = true
+    let steps = true
+    let zero = false
+    let one = false
+    let stepped = false
+    for k in first..end {
+        if refs.list[k].2 != 1 { continue }
+        let Some(stored) = stored_by(im, refs.list[k].1, at) else { return nothing() }
+        let (what, bits) = stored
+        if bits > 64 || (width != 0 && bits != width) { return nothing() }
+        width = bits
+        match what {
+            .Zero => { zero = true }
+            .One => { one = true; steps = false }
+            .Truth => { zero = true; one = true; steps = false }
+            .Stepped => { stepped = true; truths = false }
+            .Other => return nothing()
+        }
+    }
+    let bytes = width.to_u64() / 8
+    if bytes == 0 { return nothing() }
+    // Nothing else may reach into it, from before or from inside.
+    if end < refs.list.len() && refs.list[end].0 - at < bytes { return nothing() }
+    let k = first
+    while k > 0 && at - refs.list[k - 1].0 < 16 {
+        k -= 1
+        if refs.list[k].2 != 1 { continue }
+        let Some(stored) = stored_by(im, refs.list[k].1, refs.list[k].0) else { return nothing() }
+        if stored.1.to_u64() / 8 > at - refs.list[k].0 { return nothing() }
+    }
+    if steps && stepped { return label(.Counter, "") }
+    if !truths { return nothing() }
+    // It may be a part of something whose start is taken, and be given any value through that.
+    let section = refs.section(at)
+    let near = first
+    while near > 0 && refs.list[near - 1].0 >= section && at - refs.list[near - 1].0 < MOST_APART {
+        near -= 1
+        if first - near > MOST_NEAR { return nothing() }
+        if refs.list[near].2 == 2 && refs.list[near].0 != refs.zeros { return nothing() }
+    }
+    let starts = im.read(core.Addr.at(at), bytes)
+    for i in 0..starts.len() {
+        if i == 0 && starts[i] == 0 { zero = true }
+        else if i == 0 && starts[i] == 1 { one = true }
+        else if starts[i] != 0 { return nothing() }
+    }
+    if zero && one { label(.Flag, "") } else { nothing() }
+}

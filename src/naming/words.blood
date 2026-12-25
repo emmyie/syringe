@@ -1,0 +1,273 @@
+/// Words for names, made of bytes from the file. They can be anything: every function here reads a bounded number
+/// of them and gives letters, digits and single _ only.
+namespace naming
+
+/// The longest run of words taken from one string or symbol.
+priv const MOST_WORDS: u64 = 28
+/// How much of a symbol's name is read.
+priv const MOST_SYMBOL: u64 = 512
+/// A name of the file that is longer than this cannot be the same as a made-up one.
+priv const MOST_TAKEN: u64 = 64
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+priv fn is_word(c: u8) -> bool { is_digit(c) || is_letter(c) }
+
+/// Letters and digits of from up to to, with one _ where anything else stood, and none at either end.
+priv fn cleaned(b: [u8], from: u64, to: u64, mut out: str) {
+    let gap = out.len() > 0
+    for i in from..to {
+        if out.len() >= MOST_WORDS { break }
+        if is_word(b[i]) {
+            if gap && out.len() > 0 { out.push("_") }
+            gap = false
+            out.push_byte(b[i])
+        } else {
+            gap = true
+        }
+    }
+}
+
+/// The name as C text has it for a symbol of the file: what follows an @ is a version, and every byte that C does
+/// not allow is a _. Nothing for a name too long to meet one of ours.
+priv fn as_in_c(name: view str) -> Option<str> {
+    let b: [u8] = name
+    let out = ""
+    for i in 0..b.len() {
+        if b[i] == '@' && i > 0 { break }
+        if out.len() > MOST_TAKEN { return .None }
+        if i == 0 && is_digit(b[i]) { out.push("_") }
+        if is_word(b[i]) || b[i] == '_' { out.push_byte(b[i]) } else { out.push("_") }
+    }
+    .Some(out)
+}
+
+/// The words of a string, in small letters: "Cannot open '%s': %s\n" gives "cannot_open". Formats of printf are
+/// left out, and numbers that stand alone.
+struct Slug {
+    words: str
+    count: u64
+    /// Words that have at least three letters.
+    long: u64
+}
+
+/// Where the text goes on behind the format that starts with the % at i.
+priv fn after_format(b: [u8], i: u64) -> u64 {
+    let k = i + 1
+    while k < b.len() && k < i + 16 && (b[k] == '-' || b[k] == '+' || b[k] == ' ' || b[k] == '#' || b[k] == '\''
+        || b[k] == '.' || b[k] == '*' || is_digit(b[k])) {
+        k += 1
+    }
+    while k < b.len() && k < i + 20 && (b[k] == 'h' || b[k] == 'l' || b[k] == 'j' || b[k] == 'z' || b[k] == 't'
+        || b[k] == 'L' || b[k] == 'q') {
+        k += 1
+    }
+    if k < b.len() && (is_letter(b[k]) || b[k] == '%') { k + 1 } else { k }
+}
+
+priv fn small(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn slug(b: [u8]) -> Slug {
+    let s = Slug { words: "", count: 0, long: 0 }
+    let end = std.num.min(b.len(), 256)
+    let i: u64 = 0
+    while i < end && s.count < 5 {
+        if b[i] == '%' { i = after_format(b, i); continue }
+        if !is_word(b[i]) { i += 1; continue }
+        let word = ""
+        let letters: u64 = 0
+        while i < end {
+            // An apostrophe inside a word does not end it: "can't".
+            if b[i] == '\'' && i + 1 < end && is_letter(b[i + 1]) && letters > 0 { i += 1; continue }
+            if !is_word(b[i]) { break }
+            if word.len() < MOST_WORDS { word.push_byte(small(b[i])) }
+            if is_letter(b[i]) { letters += 1 }
+            i += 1
+        }
+        if letters == 0 { continue }
+        if s.count > 0 {
+            if s.words.len() + 1 + word.len() > MOST_WORDS { break }
+            s.words.push("_")
+        }
+        s.words.push(word)
+        s.count += 1
+        if letters >= 3 { s.long += 1 }
+    }
+    s
+}
+
+/// The parts of a C++ or Rust symbol in the common form (Itanium), as far as they are simple: names inside names,
+/// constructors and destructors. Operators and the arguments of templates end it.
+struct Mangled {
+    words: str
+    /// It belongs to the standard library.
+    standard: bool
+    destructor: bool
+}
+
+/// The number that starts at i, and where it ends. At most 9999.
+priv fn length_at(b: [u8], i: u64) -> (u64, u64) {
+    let v: u64 = 0
+    let k = i
+    while k < b.len() && is_digit(b[k]) && v < 1000 {
+        v = v * 10 + (b[k] - '0').to_u64()
+        k += 1
+    }
+    (v, k)
+}
+
+/// Whether these bytes are the hash that Rust puts last: h and 16 digits of base 16.
+priv fn is_hash(b: [u8], from: u64, to: u64) -> bool {
+    if to - from != 17 || b[from] != 'h' { return false }
+    for i in from + 1..to { if !(is_digit(b[i]) || (b[i] >= 'a' && b[i] <= 'f')) { return false } }
+    true
+}
+
+priv fn same(b: [u8], from: u64, to: u64, word: str) -> bool {
+    let w: [u8] = word
+    if to - from != w.len() { return false }
+    for i in 0..w.len() { if b[from + i] != w[i] { return false } }
+    true
+}
+
+/// b starts with _Z. Nothing to be made of it gives no words.
+priv fn demangle(b: [u8]) -> Mangled {
+    let n = b.len()
+    let standard = false
+    // The last two parts, as (from, to); 0, 0 is none.
+    let before: (u64, u64) = (0, 0)
+    let last: (u64, u64) = (0, 0)
+    let special = ""
+    let i: u64 = 2
+    if i < n && b[i] == 'L' { i += 1 }
+    let nested = i < n && b[i] == 'N'
+    if nested {
+        i += 1
+        while i < n && (b[i] == 'K' || b[i] == 'V' || b[i] == 'r' || b[i] == 'R' || b[i] == 'O') { i += 1 }
+    }
+    let parts: u64 = 0
+    while i < n && parts < 32 {
+        parts += 1
+        if is_digit(b[i]) {
+            let (length, from) = length_at(b, i)
+            if length == 0 || from + length > n { break }
+            i = from + length
+            if same(b, from, i, "std") || same(b, from, i, "__cxx11") || (parts == 1
+                && (same(b, from, i, "core") || same(b, from, i, "alloc"))) {
+                standard = true
+            } else if !is_hash(b, from, i) {
+                before = last
+                last = (from, i)
+            }
+            if !nested { break }
+        } else if b[i] == 'S' && i + 1 < n {
+            let c = b[i + 1]
+            if c == 't' || c == 'a' || c == 'b' || c == 's' || c == 'i' || c == 'o' || c == 'd' {
+                standard = true
+                i += 2
+            } else {
+                while i < n && b[i] != '_' { i += 1 }
+                i += 1
+            }
+        } else if (b[i] == 'C' || b[i] == 'D') && i + 1 < n && is_digit(b[i + 1]) {
+            special = if b[i] == 'C' { "new" } else { "delete" }
+            break
+        } else {
+            break
+        }
+    }
+    let words = ""
+    // Of a constructor or destructor, the class says it all: Value_new and not Value_Value_new.
+    if before.1 > before.0 && special == "" { cleaned(b, before.0, before.1, mut words) }
+    if last.1 > last.0 { cleaned(b, last.0, last.1, mut words) }
+    if special != "" && words.len() > 0 && words.len() + 1 + special.len() <= MOST_WORDS {
+        words.push("_")
+        words.push(special)
+    }
+    Mangled { words, standard, destructor: special == "delete" }
+}
+
+/// How much a call of a function says about the caller.
+@derive(Copy, Eq, Ord, Show)
+pub enum Weight {
+    /// Says a lot.
+    Telling
+    /// Input, output and the like: said if there is nothing else.
+    Weak
+    /// Nearly every program does it all the time: never said.
+    Dull
+}
+
+const DULL: [str; 64] = [
+    "malloc", "calloc", "realloc", "reallocarray", "free", "memcpy", "memmove", "memset", "memcmp", "memchr",
+    "memrchr", "mempcpy", "bzero", "strlen", "strnlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "strchr",
+    "strrchr", "strchrnul", "strstr", "strcpy", "strncpy", "stpcpy", "stpncpy", "strcat", "strncat", "strdup",
+    "strndup", "strspn", "strcspn", "strpbrk", "stack_chk_fail", "errno_location", "tolower", "toupper",
+    "gmon_start", "libc_start_main", "assert_fail", "pthread_mutex_lock", "pthread_mutex_unlock",
+    "pthread_mutex_init", "pthread_mutex_destroy", "sigemptyset", "sigaddset", "wcslen", "tls_get_addr",
+    "explicit_bzero", "register_atfork", "cxa_finalize", "cxa_atexit", "morestack", "fentry", "mcount",
+    "ITM_registerTMCloneTable", "ITM_deregisterTMCloneTable", "gettext", "dgettext", "dcgettext", "ngettext",
+    "dngettext", "dcngettext",
+]
+
+const WEAK: [str; 71] = [
+    "printf", "fprintf", "vprintf", "vfprintf", "sprintf", "snprintf", "vsprintf", "vsnprintf", "asprintf",
+    "vasprintf", "dprintf", "puts", "fputs", "putchar", "putc", "fputc", "fwrite", "fflush", "fread", "fgets",
+    "fgetc", "getc", "getchar", "fopen", "fclose", "ferror", "feof", "fileno", "clearerr", "fseek", "ftell",
+    "fseeko", "ftello", "open", "openat", "close", "read", "write", "lseek", "stat", "fstat", "lstat", "access",
+    "fcntl", "ioctl", "strerror", "perror", "setlocale", "getenv", "exit", "abort", "atoi", "atol", "atoll", "strtol", "strtoul", "strtoll", "strtoull",
+    "strtod", "qsort", "bsearch", "time", "getpid", "raise", "signal", "sigaction", "isatty", "error",
+    "sigprocmask", "strtoimax", "strtoumax",
+]
+
+/// The name of a function that the file has, as words for the name of its caller, and how much it says.
+struct Callee_ {
+    words: str
+    weight: Weight
+}
+
+priv fn listed(list: [str], name: view str) -> bool {
+    for w in list { if w == name { return true } }
+    false
+}
+
+/// The name without an ending that says which variant of a function of the C library it is.
+priv fn without_ending(name: view str, end: str) -> view str {
+    let n = name.len()
+    if n > end.len() && std.text.ends_with(name, end) { name[0..n - end.len()] } else { name }
+}
+
+priv fn callee_words(name: view str) -> Callee_ {
+    let all: [u8] = name
+    let end: u64 = 0
+    while end < all.len() && end < MOST_SYMBOL && all[end] != '@' { end += 1 }
+    let b = all[0..end]
+    if end > 2 && b[0] == '_' && (b[1] == 'Z' || b[1] == 'R') {
+        // Rust's newer form is not read.
+        if b[1] == 'R' { return Callee_ { words: "", weight: .Dull } }
+        let m = demangle(b)
+        // Destructors are called wherever something goes out of use.
+        let weight: Weight = if m.standard || m.destructor || m.words.len() == 0 { .Dull } else { .Telling }
+        return Callee_ { words: m.words.clone(), weight }
+    }
+    // __memcpy_chk and __isoc23_strtol are memcpy and strtol.
+    let from: u64 = 0
+    while from < end && b[from] == '_' { from += 1 }
+    for prefix in ["isoc99_", "isoc23_"] {
+        let p: [u8] = prefix
+        if end - from > p.len() && same(b, from, from + p.len(), prefix) { from += p.len() }
+    }
+    let to = end
+    if from > 0 && to - from > 4 && same(b, to - 4, to, "_chk") { to -= 4 }
+    let words = ""
+    cleaned(b, from, to, mut words)
+    let throws = words == "cxa_throw"
+    let weight: Weight = if words.len() == 0 { .Dull }
+        else if throws { .Weak }
+        else if listed(DULL, words) || std.text.starts_with(words, "cxa_") || std.text.starts_with(words, "Unwind_")
+            || std.text.starts_with(words, "ctype_") { .Dull }
+        else if listed(WEAK, words) || listed(WEAK, without_ending(words, "64"))
+            || listed(WEAK, without_ending(words, "_unlocked")) { .Weak }
+        else { .Telling }
+    Callee_ { words: if throws { "throw" } else { words }, weight }
+}
