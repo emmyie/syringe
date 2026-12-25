@@ -1,0 +1,110 @@
+namespace core
+
+fn known(name: view str) -> LibraryFunction {
+    match library(name) {
+        .Some(f) => f,
+        .None => {
+            let missing: str = name.to_owned()
+            assert missing == ""
+            LibraryFunction { name: "", header: "", result: "", params: [], variadic: false, stops: false }
+        },
+    }
+}
+
+fn shown(name: view str) -> str {
+    match known(name).signature(sysv_x86_64()) {
+        .Some(s) => {
+            let f = Func.new(Addr.at(0x10))
+            f.stage = .Ssa
+            f.signature = .Some(s)
+            let text = show(f, x86_64())
+            let out: str = ""
+            for line in std.text.lines_views(text) {
+                if std.text.contains(line, "signature") { out = trimmed(line) }
+            }
+            out
+        },
+        .None => "none",
+    }
+}
+
+test "a declaration is read into its parts" {
+    let f = known("printf")
+    assert f.name == "printf" && f.header == "stdio.h" && f.result == "int" && f.variadic && !f.stops
+    assert f.params == ["const char *"]
+    let q = known("qsort")
+    assert q.header == "stdlib.h" && q.result == "void"
+    assert q.params == ["void *", "size_t", "size_t", "int (*)(const void *, const void *)"]
+    let e = known("exit")
+    assert e.stops && e.result == "void" && e.params == ["int"]
+    let g = known("getchar")
+    assert g.params.len() == 0 && g.result == "int"
+    assert known("malloc").result == "void *"
+    assert known("__stack_chk_fail").header == ""
+}
+
+test "versions and the names of newer standards are the plain functions" {
+    assert known("printf@GLIBC_2.2.5").name == "printf"
+    assert known("__isoc99_scanf").name == "scanf"
+    assert known("__isoc23_strtol@GLIBC_2.38").name == "strtol"
+    assert library("print") is .None
+    assert library("printff") is .None
+    assert library("") is .None
+    assert library("@GLIBC") is .None
+    assert library("__isoc99_") is .None
+    assert library("int") is .None
+    assert library("const") is .None
+}
+
+test "what never returns says so" {
+    for name in ["exit", "_exit", "_Exit", "quick_exit", "abort", "__stack_chk_fail", "__assert_fail",
+        "__assert_perror_fail", "__chk_fail", "__fortify_fail", "longjmp", "_longjmp", "siglongjmp", "__longjmp_chk",
+        "pthread_exit", "thrd_exit", "err", "errx", "verr", "verrx", "__cxa_throw", "__cxa_rethrow",
+        "__cxa_bad_cast", "__cxa_bad_typeid", "_Unwind_Resume", "__libc_start_main"] {
+        let stops = known(name).stops
+        let wrong = if stops { "" } else { "$name returns" }
+        assert wrong == ""
+    }
+    for name in ["printf", "error", "execv", "raise", "setjmp", "fork"] { assert !known(name).stops }
+}
+
+test "arguments go where the convention puts them" {
+    assert shown("printf") == "signature (rdi:64, ...) -> rax:32 library"
+    assert shown("memset") == "signature (rdi:64, rsi:32, rdx:64) -> rax:64 library"
+    assert shown("free") == "signature (rdi:64) library"
+    assert shown("exit") == "signature (rdi:32) noreturn library"
+    assert shown("fputc") == "signature (rdi:32, rsi:64) -> rax:32 library"
+    assert shown("htons") == "signature (rdi:16) -> rax:16 library"
+    assert shown("ldexp") == "signature (xmm0:64, rdi:32) -> xmm0:64 library"
+    assert shown("fma") == "signature (xmm0:64, xmm1:64, xmm2:64) -> xmm0:64 library"
+    assert shown("sqrtf") == "signature (xmm0:32) -> xmm0:32 library"
+    // The seventh whole number goes on the stack, the eighth after it.
+    assert shown("__libc_start_main")
+        == "signature (rdi:64, rsi:32, rdx:64, rcx:64, r8:64, r9:64, stack+8:64) noreturn library"
+    assert shown("getnameinfo")
+        == "signature (rdi:64, rsi:32, rdx:64, rcx:32, r8:64, r9:32, stack+8:32) -> rax:32 library"
+    assert shown("strtold") == "none"
+    assert shown("ldiv") == "none"
+}
+
+test "the whole list can be read, and every type in it is one we know" {
+    let names = library_names()
+    let lines: u64 = 0
+    let list: str = DECLARATIONS.clone()
+    for line in std.text.lines_views(list) {
+        if line.len > 0 && !std.text.starts_with(line, "#") { lines += 1 }
+    }
+    assert names.len() == lines
+    assert names.len() > 700
+    let unsigned: str = ""
+    for i in 0..names.len() {
+        let f = known(names[i])
+        // Each name once.
+        assert f.name == names[i]
+        for j in i + 1..names.len() { assert names[j] != names[i] }
+        if f.signature(sysv_x86_64()) is .None { unsigned.push("${names[i]} ") }
+        assert !f.stops || f.result == "void"
+    }
+    // Only those that return more than one carrier holds, or a long double.
+    assert unsigned == "strtold ldiv lldiv "
+}

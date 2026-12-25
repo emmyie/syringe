@@ -345,6 +345,13 @@ fn check_op(mut c: Checker, f: Func, b: u64, i: u64) {
             operands_are(mut c, f, b, i, [pointer])
         },
         .Store { .. } => check_store(mut c, f, b, i),
+        .FillMemory => check_fill(mut c, f, b, i),
+        .CopyMemory { bits: each } => check_copy(mut c, f, b, i, each),
+        .Atomic { .. } => { check_atomic_width(mut c, f, b, i); operands_are(mut c, f, b, i, [pointer, bits]) },
+        .CompareExchange { .. } => {
+            check_atomic_width(mut c, f, b, i)
+            operands_are(mut c, f, b, i, [pointer, bits, bits])
+        },
         .Phi => check_phi(mut c, f, b, i),
         .Call { index } => check_call(mut c, f, b, i, index.to_u64()),
         .After { loc } => check_after(mut c, f, b, i, loc),
@@ -445,6 +452,33 @@ fn check_concat(mut c: Checker, f: Func, b: u64, i: u64) {
             if sum != f.ops[i].bits.to_u32() { c.report("b$b: v$i: $high and $low bits make $sum") }
         }
     }
+}
+
+/// The widths that processors move and exchange as one.
+fn is_machine_width(bits: u16) -> bool { bits == 8 || bits == 16 || bits == 32 || bits == 64 }
+
+fn check_fill(mut c: Checker, f: Func, b: u64, i: u64) {
+    let pointer = c.pointer_bits
+    makes(mut c, f, b, i, 0)
+    if !count_is(mut c, f, b, i, 4) { return }
+    operand_is(mut c, f, b, i, 0, pointer)
+    if operand(mut c, f, b, i, 1) is .Some(w) {
+        if !is_machine_width(w) { c.report("b$b: v$i: memory filled with values of $w bits") }
+    }
+    operand_is(mut c, f, b, i, 2, pointer)
+    operand_is(mut c, f, b, i, 3, 1)
+}
+
+fn check_copy(mut c: Checker, f: Func, b: u64, i: u64, each: u16) {
+    let pointer = c.pointer_bits
+    if !is_machine_width(each) { c.report("b$b: v$i: memory copied $each bits at a time") }
+    makes(mut c, f, b, i, 0)
+    operands_are(mut c, f, b, i, [pointer, pointer, pointer, 1])
+}
+
+fn check_atomic_width(mut c: Checker, f: Func, b: u64, i: u64) {
+    let bits = f.ops[i].bits
+    if !is_machine_width(bits) { c.report("b$b: v$i: an indivisible step of $bits bits") }
 }
 
 fn check_store(mut c: Checker, f: Func, b: u64, i: u64) {

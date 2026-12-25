@@ -432,3 +432,177 @@ b0:
     assert m.read(Addr.at(0x500000), 8) == .Some(Bits.from_u64(0x04030201, 64))
     assert m.read(Addr.at(0x400004), 4) == .Some(Bits.from_u64(0, 32))
 }
+
+/// A function that does one thing with its arguments: to (rdi), from (rsi), count (rdx), backwards (cl).
+fn moving(line: view str) -> Func {
+    made("func 0x10 ssa\n  signature (rdi:64, rsi:64, rdx:64, rcx:8)\nb0:\n  v0:64 = param 0\n  v1:64 = param 1\n  v2:64 = param 2\n  v3:8 = param 3\n  v4:1 = extract v3 0\n${line}\n  return\n")
+}
+
+const AREA: u64 = 0x60_0000
+
+/// A machine with 16 bytes counted from 1 and zeros behind them.
+fn counted(f: Func) -> Machine {
+    let m = Machine.new(f, x86_64())
+    assert m.map(MEMORY, AREA, 0x100, true, .Zero)
+    for i in 0..16u64 { assert m.write(Addr.at(AREA + i), Bits.from_u64(i + 1, 8)) }
+    m
+}
+
+fn bytes_at(m: Machine, at: u64, count: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..count { out.push(match m.read(Addr.at(at + i), 1) { .Some(v) => v.low(), .None => 999 }) }
+    out
+}
+
+/// Run a memory function on the arguments; how it ends.
+fn move_by(mut m: Machine, f: Func, to: u64, from: u64, count: u64, backwards: u64) -> Stop {
+    set(mut m, "rdi", to)
+    set(mut m, "rsi", from)
+    set(mut m, "rdx", count)
+    set(mut m, "rcx", backwards)
+    m.step_until(f, 1000)
+}
+
+test "a copy goes one element after another, the way it is told" {
+    let f = moving("  copymemory.8 v0 v1 v2 v4")
+    // Forwards onto what has not been read yet: the first byte is smeared along.
+    let m = counted(f)
+    assert move_by(mut m, f, AREA + 1, AREA, 4, 0) is .Returned { .. }
+    assert bytes_at(m, AREA, 6) == [1u64, 1, 1, 1, 1, 6]
+    // Backwards from the far end: every byte is read before it is written over.
+    let m = counted(f)
+    assert move_by(mut m, f, AREA + 4, AREA + 3, 4, 1) is .Returned { .. }
+    assert bytes_at(m, AREA, 6) == [1u64, 1, 2, 3, 4, 6]
+    // And the other way round: forwards downwards is safe, backwards upwards smears.
+    let m = counted(f)
+    assert move_by(mut m, f, AREA, AREA + 1, 4, 0) is .Returned { .. }
+    assert bytes_at(m, AREA, 6) == [2u64, 3, 4, 5, 5, 6]
+    let m = counted(f)
+    assert move_by(mut m, f, AREA + 2, AREA + 3, 3, 1) is .Returned { .. }
+    assert bytes_at(m, AREA, 6) == [4u64, 4, 4, 4, 5, 6]
+}
+
+test "an element is read whole before it is written" {
+    let f = moving("  copymemory.32 v0 v1 v2 v4")
+    let m = counted(f)
+    assert move_by(mut m, f, AREA + 2, AREA, 2, 0) is .Returned { .. }
+    assert bytes_at(m, AREA, 11) == [1u64, 2, 1, 2, 3, 4, 3, 4, 7, 8, 11]
+}
+
+test "a fill writes its value along, forwards or backwards, and nothing for a count of 0" {
+    let f = moving("  v5:16 = const 0xabcd\n  fillmemory v0 v5 v2 v4")
+    let m = counted(f)
+    assert move_by(mut m, f, AREA + 0x20, 0, 3, 0) is .Returned { .. }
+    assert bytes_at(m, AREA + 0x1e, 10) == [0u64, 0, 0xcd, 0xab, 0xcd, 0xab, 0xcd, 0xab, 0, 0]
+    let m = counted(f)
+    assert move_by(mut m, f, AREA + 0x20, 0, 3, 1) is .Returned { .. }
+    assert bytes_at(m, AREA + 0x1a, 10) == [0u64, 0, 0xcd, 0xab, 0xcd, 0xab, 0xcd, 0xab, 0, 0]
+    // Nothing is there at address 0, and nothing is touched.
+    let m = counted(f)
+    assert move_by(mut m, f, 0, 0, 0, 0) is .Returned { .. }
+    let copy = moving("  copymemory.64 v0 v1 v2 v4")
+    let m = counted(copy)
+    assert move_by(mut m, copy, 0, 0, 0, 1) is .Returned { .. }
+}
+
+test "a fault in the middle leaves what was stored before it" {
+    let f = moving("  v5:64 = const 0x1111111111111111\n  fillmemory v0 v5 v2 v4")
+    let m = counted(f)
+    let stop = move_by(mut m, f, AREA + 0xf0, 0, 5, 0)
+    assert stop is .Fault { fault: .Store { at: Addr { offset: 0x600100, .. } }, .. }
+    assert bytes_at(m, AREA + 0xf0, 2) == [0x11u64, 0x11] && bytes_at(m, AREA + 0xff, 1) == [0x11u64]
+    let m = counted(f)
+    let stop = move_by(mut m, f, AREA + 8, 0, 5, 1)
+    assert stop is .Fault { fault: .Store { at: Addr { offset: 0x5ffff8, .. } }, .. }
+    assert bytes_at(m, AREA, 1) == [0x11u64] && bytes_at(m, AREA + 15, 2) == [0x11u64, 0]
+
+    let copy = moving("  copymemory.32 v0 v1 v2 v4")
+    let m = counted(copy)
+    let stop = move_by(mut m, copy, AREA + 0x20, AREA + 0xf8, 5, 0)
+    assert stop is .Fault { fault: .Load { at: Addr { offset: 0x600100, .. } }, .. }
+    assert bytes_at(m, AREA + 0x20, 1) == [0u64] && m.changes().len() == 16
+}
+
+test "every element of a fill costs fuel, and a run goes on where it stopped" {
+    let f = moving("  v5:8 = const 7\n  fillmemory v0 v5 v2 v4")
+    let m = counted(f)
+    set(mut m, "rdi", AREA + 0x40)
+    set(mut m, "rdx", 20)
+    set(mut m, "rcx", 0)
+    assert m.step_until(f, 10) == .OutOfFuel
+    let some = m.changes().len()
+    assert some > 16 && some < 16 + 20
+    while m.step_until(f, 3) == .OutOfFuel {}
+    assert bytes_at(m, AREA + 0x40 + 19, 2) == [7u64, 0]
+    assert m.steps() > 20
+    // A count without end runs out of fuel and not of time.
+    let m = counted(moving("  v5:8 = const 7\n  fillmemory v0 v5 v2 v4"))
+    set(mut m, "rdi", AREA)
+    set(mut m, "rdx", u64.MAX)
+    set(mut m, "rcx", 0)
+    assert m.step_until(f, 100) == .OutOfFuel
+    // And after a reset it starts at the first element again.
+    m.reset(1)
+    set(mut m, "rdi", AREA + 0x80)
+    set(mut m, "rdx", 2)
+    set(mut m, "rcx", 0)
+    assert m.map(MEMORY, 0x70_0000, 16, true, .Zero)
+    assert m.step_until(f, 100) is .Returned { .. }
+    assert bytes_at(m, AREA + 0x80, 3) == [7u64, 7, 0]
+}
+
+test "addresses wrap at the width of a pointer" {
+    let f = moving("  v5:64 = const 0x0807060504030201\n  fillmemory v0 v5 v2 v4")
+    let m = Machine.new(f, x86_64())
+    assert m.map(MEMORY, 0, 16, true, .Zero)
+    assert m.map(MEMORY, u64.MAX - 15, 16, true, .Zero)
+    assert move_by(mut m, f, u64.MAX - 3, 0, 1, 0) is .Returned { .. }
+    assert bytes_at(m, 0, 5) == [5u64, 6, 7, 8, 0]
+    assert bytes_at(m, u64.MAX - 4, 4) == [0u64, 1, 2, 3]
+    let copy = moving("  copymemory.64 v0 v1 v2 v4")
+    let c = Machine.new(copy, x86_64())
+    assert c.map(MEMORY, 0, 16, true, .Zero)
+    assert c.map(MEMORY, u64.MAX - 15, 16, true, .Zero)
+    assert c.write(Addr.at(0), Bits.from_u64(0x99, 8))
+    assert move_by(mut c, copy, 8, u64.MAX - 6, 1, 0) is .Returned { .. }
+    assert bytes_at(c, 14, 2) == [0u64, 0x99]
+}
+
+/// What an indivisible operation on the value at AREA gives, and what is there afterwards.
+fn atomically(line: view str, held: u64, value: u64) -> (u64, u64) {
+    let f = made("func 0x10 ssa\n  signature (rdi:64, rsi:32, rdx:32) -> eax:32\nb0:\n  v0:64 = param 0\n  v1:32 = param 1\n  v2:32 = param 2\n${line}\n  return v3\n")
+    let m = counted(f)
+    assert m.write(Addr.at(AREA), Bits.from_u64(held, 32))
+    set(mut m, "rdi", AREA)
+    set(mut m, "rsi", value)
+    set(mut m, "rdx", 1000)
+    let old = returned(m.step_until(f, 100))
+    (old, match m.read(Addr.at(AREA), 4) { .Some(v) => v.low(), .None => 0 })
+}
+
+test "an indivisible operation gives what was there and stores what it says" {
+    assert atomically("  v3:32 = atomicexchange v0 v1", 10, 3) == (10u64, 3)
+    assert atomically("  v3:32 = atomicadd v0 v1", 0xffff_ffff, 3) == (0xffff_ffffu64, 2)
+    assert atomically("  v3:32 = atomicsub v0 v1", 10, 13) == (10u64, 0xffff_fffd)
+    assert atomically("  v3:32 = atomicand v0 v1", 12, 10) == (12u64, 8)
+    assert atomically("  v3:32 = atomicor v0 v1", 12, 10) == (12u64, 14)
+    assert atomically("  v3:32 = atomicxor v0 v1", 12, 10) == (12u64, 6)
+    // v1 is expected, v2 the new value, 1000.
+    assert atomically("  v3:32 = cmpxchg v0 v1 v2", 10, 10) == (10u64, 1000)
+    assert atomically("  v3:32 = cmpxchg v0 v1 v2", 10, 11) == (10u64, 10)
+}
+
+test "an indivisible operation faults where it cannot read or write" {
+    for op in ["atomicadd v0 v1", "cmpxchg v0 v1 v1"] {
+        let f = made("func 0x10 ssa\n  signature (rdi:64, rsi:32)\nb0:\n  v0:64 = param 0\n  v1:32 = param 1\n  v2:32 = ${op}\n  return\n")
+        let m = Machine.new(f, x86_64())
+        assert m.map(MEMORY, AREA, 16, false, .Zero)
+        set(mut m, "rdi", AREA)
+        set(mut m, "rsi", 5)
+        // Also when a comparison fails and there is nothing new to store.
+        assert m.step_until(f, 100) is .Fault { fault: .Store { .. }, .. }
+        m.reset(0)
+        set(mut m, "rdi", 0x10)
+        assert m.step_until(f, 100) is .Fault { fault: .Load { .. }, .. }
+    }
+}

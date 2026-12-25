@@ -732,15 +732,15 @@ fn read_plain(word: view str) -> Option<Kind> {
     if arithmetic_named(word) is .Some(k) { return .Some(k) }
     let dot = bytes_before_dot(word)
     let stem: view str = word[0..dot]
-    if stem == "load" || stem == "store" {
-        let space = if dot == word.len {
-            MEMORY
-        } else {
-            match space_named(word[dot + 1..word.len]) { .Some(s) => s, .None => return .None }
-        }
-        return .Some(if stem == "load" { Kind.Load { space } } else { Kind.Store { space } })
+    if stem == "copymemory" {
+        if dot == word.len { return .None }
+        let .Some(n) = read_magnitude(word[dot + 1..word.len]) else { return .None }
+        if n.low() > 0xffff || n.resize(16).resize(512) != n { return .None }
+        return .Some(.CopyMemory { bits: n.low().to_u16() })
     }
+    if read_memory_name(word, stem, dot) is .Some(k) { return .Some(k) }
     let kind = if word == "undefined" { Kind.Undefined }
+    else if word == "fillmemory" { Kind.FillMemory }
     else if word == "dead" { Kind.Dead }
     else if word == "zext" { Kind.ZeroExtend }
     else if word == "sext" { Kind.SignExtend }
@@ -753,6 +753,22 @@ fn read_plain(word: view str) -> Option<Kind> {
     else if word == "stop" { Kind.Stop }
     else { return .None }
     .Some(kind)
+}
+
+/// load, store, the atomics and cmpxchg, with the space after a dot.
+fn read_memory_name(word: view str, stem: view str, dot: u64) -> Option<Kind> {
+    let space = if dot == word.len {
+        MEMORY
+    } else {
+        match space_named(word[dot + 1..word.len]) { .Some(s) => s, .None => return .None }
+    }
+    if stem == "load" { return .Some(.Load { space }) }
+    if stem == "store" { return .Some(.Store { space }) }
+    if stem == "cmpxchg" { return .Some(.CompareExchange { space }) }
+    for op in all_atomics() {
+        if atomic_name(op) == stem { return .Some(.Atomic { space, op }) }
+    }
+    .None
 }
 
 fn bytes_before_dot(word: view str) -> u64 {
