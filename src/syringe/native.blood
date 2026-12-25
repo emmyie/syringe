@@ -1,0 +1,78 @@
+/// The engine at work: as a worker of the host, and for one command that needs no host.
+namespace syringe
+
+priv fn read_program(path: str) -> engine.Program needs { std.sys.Fs, core.Cpu } fails { Stop } {
+    let shown = mcp_server.clean(path)
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail Stop { why: "cannot read $shown" },
+    }
+    try { engine.load(bytes)? } catch {
+        engine.Unreadable { why } => fail Stop { why: "$shown: ${mcp_server.clean(why)}" },
+    }
+}
+
+priv fn worker(args: Vec<str>) -> u8 needs { host.Os, proto.Sys, std.sys.Fs, core.Cpu } {
+    let w = host.Desk.start(args)
+    let loaded: Vec<engine.Program> = []
+    while w.next() is .Some(job) {
+        let result: proto.Result = if job is .Load { path } {
+            match move (try read_program(path)) {
+                .Ok(p) => {
+                    let result = p.loaded()
+                    loaded.clear()
+                    loaded.push(move p)
+                    result
+                }
+                .Err(e) => .Failed { why: e.why.clone() },
+            }
+        } else if loaded.len() == 0 {
+            .Failed { why: "no program has been loaded" }
+        } else {
+            loaded[0].answer(job)
+        }
+        w.reply(result)
+    }
+    w.status()
+}
+
+/// A program in this process, analysed in the order the host does it, so that both give the same C.
+priv struct Loaded {
+    priv program: engine.Program
+    priv index: host.Index
+    priv analysis: host.Analysis
+}
+
+priv fn load(path: str) -> Loaded needs { std.sys.Fs, core.Cpu } fails { Stop } {
+    let program = read_program(path)?
+    let index = host.Index.new(program.status(), program.rows(), program.globals(), program.calls(),
+        program.references())
+    let analysis = host.Analysis.new(index)
+    Loaded { program, index, analysis }
+}
+
+priv fn listed(p: Loaded) -> Vec<Entry> {
+    [Entry { at: f.at, size: f.size, name: f.name.clone(), import: f.import } for f in p.index.functions]
+}
+
+/// Work out what is known of function f and of those it calls.
+priv fn settle(mut p: Loaded, f: u64) -> core.Known needs { core.Cpu } fails { Stop } {
+    p.analysis.hurry(f, p.index)
+    while !p.analysis.settled(f) {
+        let Some(g) = p.analysis.next() else { fail Stop { why: "a fault in Syringe: the analysis stopped" } }
+        let known = p.analysis.known(g, p.index, false)
+        p.analysis.result(g, p.program.summarise(p.index.functions[g].at, known), p.index)
+    }
+    p.analysis.known(f, p.index, true)
+}
+
+priv fn answer_for(mut p: Loaded, f: u64) -> core.Outcome needs { core.Cpu } fails { Stop } {
+    let known = settle(mut p, f)?
+    p.program.decompile(p.index.functions[f].at, known)
+}
+
+priv fn stage_for(mut p: Loaded, f: u64, stage: engine.Stage) -> str needs { core.Cpu } fails { Stop } {
+    let known = settle(mut p, f)?
+    try { core.show(p.program.at_stage(p.index.functions[f].at, known, stage)?, p.program.im.arch) } catch {
+        core.Refused { reason } => fail Stop { why: "refused: ${mcp_server.clean(reason)}" },
+    }
+}

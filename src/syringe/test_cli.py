@@ -1,60 +1,68 @@
 #!/usr/bin/env python3
-"""Every form of the command line.
+"""Every form of the command line, on small programs that GCC makes here.
 
 usage: python3 tools/build.py build syringe
        python3 src/syringe/test_cli.py          (SYRINGE names the program; default build/bin/syringe)
 
-The programs are stand-ins written as text (see standin.blood) until the engine is there.
+Whether the C is right is not looked at here: gate/ does that.
 """
+import json
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SYRINGE = os.environ.get("SYRINGE", str(ROOT / "build" / "bin" / "syringe"))
-BANNER = "/* STAND-IN ENGINE: this is not a decompilation of any program. */\n"
 
-PROGRAM = """SYRINGE-STANDIN 1
-fn 0x1000 32 main
-c 0x1000 int main(void) {
-c - }
-warn a doubt
-fn 0x1020 16 helper
-c 0x1020 int helper(void) {
-c - }
-fn 0x1030 16 vector
-refuse not supported yet: vpgatherdd at 0x1030
-fn 0x1040 16 twin
-c - first
-fn 0x1050 16 twin
-c - second
-fn 0x1060 16 odd\x1b[31mname
-c - odd
-import 0x2000 puts
+MAIN = r"""
+int puts(const char *);
+unsigned given(void);
+__attribute__((noinline)) int helper(int a, int b) { return a * 3 + b; }
+__attribute__((noinline)) int vector(int a) { __asm__ volatile("vpgatherdd %xmm1,(%rax,%xmm2,4),%xmm0"); return a; }
+__attribute__((noinline)) static int twin(int a) { return a ^ 5; }
+__attribute__((noinline)) int odd(int a) { return a - 9; }
+/* What an unknown function takes can only be guessed. */
+__attribute__((noinline)) int doubt(int (*f)(int), int a) { return f(a + 1) + 2; }
+int main(int n, char **v) { puts(v[0]); return helper(n, 2) + vector(n) + twin(n) + given() + odd(n) + doubt(helper == 0 ? 0 : odd, n); }
 """
+OTHER = "__attribute__((noinline)) static int twin(int a) { return a | 64; }\nunsigned given(void) { return twin(3); }\n"
 
 
 class Cli(unittest.TestCase):
-    def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temporary.cleanup)
-        self.program = os.path.join(self.temporary.name, "program")
-        pathlib.Path(self.program).write_text(PROGRAM)
+    @classmethod
+    def setUpClass(cls):
+        temporary = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temporary.cleanup)
+        cls.folder = temporary.name
+        cls.program = os.path.join(cls.folder, "program")
+        for name, text in (("main.c", MAIN), ("other.c", OTHER)):
+            pathlib.Path(cls.folder, name).write_text(text)
+        subprocess.run(["gcc", "-O1", "-no-pie", "-fno-inline", "-o", "program", "main.c", "other.c"], cwd=cls.folder,
+                       check=True)
+        subprocess.run(["objcopy", "--redefine-sym", "odd=odd\x1b[31mname", cls.program], check=True)
 
     def run_it(self, *arguments, **how):
         how.setdefault("stdout", subprocess.PIPE)
         return subprocess.run([SYRINGE, *arguments], stderr=subprocess.PIPE, text=True, timeout=30, **how)
 
-    def code(self, *bodies):
-        return "\n".join(BANNER + body for body in bodies)
+    def rows(self):
+        return [line.split("\t") for line in self.run_it("functions", self.program).stdout.splitlines()]
+
+    def address(self, name):
+        return next(row[0] for row in self.rows() if row[3] == name)
+
+    def defined(self, code):
+        """The functions that a C text defines, in order."""
+        return re.findall(r"^[a-z_0-9 *]*?\*?([A-Za-z_]\w*)\([^;]*\) \{$", code, re.M)
 
     def test_help(self):
         for word in ("help", "--help", "-h"):
             done = self.run_it(word)
             self.assertEqual((done.returncode, done.stderr), (0, ""))
-            for command in ("decompile FILE", "functions FILE", "mcp --allow", "exit status"):
+            for command in ("decompile FILE", "functions FILE", "mcp --allow", "answer REQUEST", "exit status"):
                 self.assertIn(command, done.stdout)
         done = self.run_it()
         self.assertEqual((done.returncode, done.stdout), (2, ""))
@@ -63,31 +71,42 @@ class Cli(unittest.TestCase):
     def test_functions(self):
         done = self.run_it("functions", self.program)
         self.assertEqual((done.returncode, done.stderr), (0, ""))
-        rows = [line.split("\t") for line in done.stdout.splitlines()]
-        self.assertEqual(rows[0], ["0x1000", "32", "function", "main"])
-        self.assertEqual(rows[-1], ["0x2000", "0", "import", "puts"])
-        self.assertEqual(len(rows), 7)
+        rows = self.rows()
+        symbols = subprocess.run(["nm", "--defined-only", self.program], check=True, capture_output=True, text=True)
+        places = {name: hex(int(at, 16)) for at, _, name in (line.split(" ", 2) for line in symbols.stdout.splitlines())}
+        for name in ("main", "helper", "vector", "given", "doubt"):
+            self.assertEqual([row[0] for row in rows if row[3] == name], [places[name]], name)
+        self.assertEqual(len([row for row in rows if row[3] == "twin"]), 2)
+        self.assertEqual([row[2] for row in rows if row[3] == "puts"], ["import"])
+        self.assertEqual(rows, sorted(rows, key=lambda row: int(row[0], 16)))
         self.assertNotIn("\x1b", done.stdout, "a name cannot drive the terminal")
 
     def test_decompile_all(self):
         done = self.run_it("decompile", self.program)
         self.assertEqual(done.returncode, 1, "one function is refused")
-        self.assertEqual(done.stdout, self.code("int main(void) {\n}\n", "int helper(void) {\n}\n", "first\n",
-                                                "second\n", "odd\n"))
-        self.assertEqual(done.stderr.splitlines(), [
-            "syringe: warning: main at 0x1000: at 0x1000: a doubt",
-            "syringe: refused: vector at 0x1030: not supported yet: vpgatherdd at 0x1030"])
+        names = self.defined(done.stdout)
+        for name in ("main", "helper", "given", "doubt"):
+            self.assertEqual(names.count(name), 1, name)
+        self.assertNotIn("vector", names)
+        self.assertNotIn("\x1b", done.stdout + done.stderr)
+        self.assertRegex(done.stderr, r"(?m)^syringe: refused: vector at 0x[0-9a-f]+: .*vpgatherdd")
+        self.assertRegex(done.stderr, r"(?m)^syringe: warning: doubt at 0x[0-9a-f]+: .*guess")
 
     def test_decompile_chosen(self):
-        for word in ("helper", "0x1020", "0x102f"):
+        at = self.address("helper")
+        inside = hex(int(at, 16) + 1)
+        texts = set()
+        for word in ("helper", at, inside):
             done = self.run_it("decompile", self.program, word)
-            self.assertEqual((done.returncode, done.stderr, done.stdout),
-                             (0, "", self.code("int helper(void) {\n}\n")), word)
-        done = self.run_it("decompile", self.program, "helper", "main")
-        self.assertEqual(done.stdout, self.code("int helper(void) {\n}\n", "int main(void) {\n}\n"), "as asked")
+            self.assertEqual((done.returncode, done.stderr, self.defined(done.stdout)), (0, "", ["helper"]), word)
+            texts.add(done.stdout)
+        self.assertEqual(len(texts), 1)
+        done = self.run_it("decompile", self.program, "helper", "given")
+        self.assertEqual(self.defined(done.stdout), ["helper", "given"], "as asked")
+        done = self.run_it("decompile", self.program, "doubt")
         self.assertEqual(done.returncode, 0, "a warning is not a failure")
         done = self.run_it("decompile", self.program, "twin")
-        self.assertEqual(done.stdout, self.code("first\n", "second\n"), "every function of that name")
+        self.assertEqual(len(self.defined(done.stdout)), 2, "every function of that name")
 
     def test_decompile_failures(self):
         done = self.run_it("decompile", self.program, "vector")
@@ -101,15 +120,44 @@ class Cli(unittest.TestCase):
             self.assertIn(f"no function {word}", done.stderr)
         done = self.run_it("decompile", self.program, "absent", "vector", "helper")
         self.assertEqual(done.returncode, 2, "the worst outcome counts")
-        self.assertEqual(done.stdout, self.code("int helper(void) {\n}\n"), "what can be done is done")
+        self.assertEqual(self.defined(done.stdout), ["helper"], "what can be done is done")
+
+    def test_answer(self):
+        request = os.path.join(self.folder, "request.json")
+        asked = [self.address("helper"), self.address("vector"), self.address("doubt"), "0x9000", "main"]
+        pathlib.Path(request).write_text(json.dumps({"protocol": 1, "program": self.program, "functions": asked}))
+        done = self.run_it("answer", request)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        answer = json.loads(done.stdout)
+        self.assertEqual(answer["protocol"], 1)
+        self.assertEqual([r["address"] for r in answer["results"]], asked)
+        self.assertEqual([r["status"] for r in answer["results"]], ["ok", "refused", "ok", "refused", "refused"])
+        helper, vector, doubt = answer["results"][:3]
+        self.assertEqual((helper["name"], self.defined(helper["code"]), helper["warnings"]), ("helper", ["helper"], []))
+        self.assertIn("vpgatherdd", vector["reason"])
+        self.assertTrue(doubt["warnings"])
+        for text in ("", "{}", '{"protocol": 2, "program": "x", "functions": []}'):
+            pathlib.Path(request).write_text(text)
+            done = self.run_it("answer", request)
+            self.assertEqual((done.returncode, done.stdout), (2, ""), text)
+        self.assertEqual(self.run_it("answer", "/nowhere/at/all").returncode, 2)
+
+    def test_stage(self):
+        for stage in ("machine", "ssa", "simple"):
+            done = self.run_it("stage", stage, self.program, "helper")
+            self.assertEqual((done.returncode, done.stderr), (0, ""), stage)
+            self.assertTrue(done.stdout.startswith("func " + self.address("helper")), stage)
+        self.assertEqual(self.run_it("stage", "raw", self.program, "helper").returncode, 2)
 
     def test_bad_input(self):
-        real = os.path.join(self.temporary.name, "elf")
-        pathlib.Path(real).write_bytes(b"\x7fELF\x02\x01\x01" + bytes(range(256)))
+        broken = os.path.join(self.folder, "broken")
+        pathlib.Path(broken).write_bytes(b"\x7fELF\x02\x01\x01" + bytes(range(256)))
+        text = os.path.join(self.folder, "main.c")
         for command in ("decompile", "functions"):
-            done = self.run_it(command, real)
-            self.assertEqual((done.returncode, done.stdout), (2, ""))
-            self.assertIn("STAND-IN", done.stderr)
+            for name in (broken, text):
+                done = self.run_it(command, name)
+                self.assertEqual((done.returncode, done.stdout), (2, ""))
+                self.assertTrue(done.stderr.startswith("syringe: "), done.stderr)
             done = self.run_it(command, "/nowhere/at/all")
             self.assertEqual(done.returncode, 2)
             self.assertIn("cannot read", done.stderr)
@@ -130,8 +178,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(done.returncode, 2, "no death by signal")
 
     def test_mcp_options(self):
-        folder = self.temporary.name
-        done = self.run_it("mcp", "--allow", folder, stdin=subprocess.DEVNULL)
+        done = self.run_it("mcp", "--allow", self.folder, stdin=subprocess.DEVNULL)
         self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""), "input ends at once")
         for arguments, word in ((("--allow",), "needs a value"), (("--port", "1"), "unknown option"),
                                 (("--allow", "/nowhere"), "existing folder"),
@@ -139,12 +186,6 @@ class Cli(unittest.TestCase):
             done = self.run_it("mcp", *arguments, stdin=subprocess.DEVNULL)
             self.assertEqual((done.returncode, done.stdout), (2, ""), arguments)
             self.assertIn(word, done.stderr)
-
-    def test_parts_not_built_yet(self):
-        for command in ("host", "worker"):
-            done = self.run_it(command, self.program)
-            self.assertEqual((done.returncode, done.stdout), (2, ""))
-            self.assertIn("not built in", done.stderr)
 
 
 if __name__ == "__main__":
