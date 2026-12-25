@@ -104,6 +104,11 @@ priv fn whole_bytes(bits: u16) -> u16 { (bits + 7) / 8 * 8 }
 
 /// What a return has to look at: results that this function might give, and what it must not have changed.
 priv fn ends_of(im: core.Image, f: core.Func, own: Option<core.Signature>) -> Ends {
+    if own is .Some(s) && s.origin is .Inferred {
+        // It was read from this code. What speaks against it has to be said here as well, so look at all places again.
+        let all = ends_of(im, f, .None)
+        if result_place(all, s).is_some() || s.result.is_none() { return all }
+    }
     let written = written_bytes(im, f)
     let ends = Ends { reads: [], integer: .None, float: .None, second: .None, preserved: 0 }
     if own is .Some(s) {
@@ -130,6 +135,12 @@ priv fn ends_of(im: core.Image, f: core.Func, own: Option<core.Signature>) -> En
     ends.preserved = ends.reads.len()
     for l in im.abi.preserved { if l != im.arch.stack && touches(written, l) { ends.reads.push(l) } }
     ends
+}
+
+/// Which of the places that a return reads has the result of a signature.
+priv fn result_place(ends: Ends, s: core.Signature) -> Option<u64> {
+    let .Register { loc } = s.result?.place else { return .None }
+    ends.reads.find_index { l => l.offset == loc.offset }
 }
 
 /// Every place an operation reads and writes besides its operands, in this order. Without what a call destroys.

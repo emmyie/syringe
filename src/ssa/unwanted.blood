@@ -1,0 +1,146 @@
+namespace ssa
+
+// Which bits of a value matter, bit by bit. Vector code sign-extends by putting a number into the upper half of a register
+// that nobody has set, and shifts the lower half out. What is only read to be thrown away is read by nobody: it must not
+// look like an argument.
+
+/// Replace what operations read of which no bit gets anywhere by 0. Says whether there was something.
+priv fn forget_unwanted(mut f: core.Func) -> bool {
+    let wanted = wanted_bits(f)
+    let any = false
+    for b in 0..f.blocks.len() {
+        let zeros: Vec<core.OpId> = []
+        for n in 0..f.blocks[b].ops.len() {
+            let id = f.blocks[b].ops[n]
+            let kind = f.ops[id.index()].kind
+            // Phis take their operands somewhere else. What they do not need, they do not need as a whole.
+            if f.ops[id.index()].bits == 0 || kind == core.Kind.Phi || is_root(f, id) || wanted[id.index()].is_zero() { continue }
+            for k in 0..f.ops[id.index()].args.len() {
+                let a = f.ops[id.index()].args[k]
+                if f.ops[a.index()].bits == 0 || f.constant_value(a).is_some() || !asks(f, id, k, wanted[id.index()]).is_zero() { continue }
+                let bits = f.ops[a.index()].bits
+                let had = zeros.find_index { z => f.ops[z.index()].bits == bits }
+                let zero = if had is .Some(at) { zeros[at] } else {
+                    let kind = f.constant_kind(core.Bits.zero(bits))
+                    let new = loose(mut f, core.BlockId.of(b), core.NO_SOURCE, kind, bits, [])
+                    zeros.push(new)
+                    new
+                }
+                f.ops[id.index()].args[k] = zero
+                any = true
+            }
+        }
+        if zeros.len() == 0 { continue }
+        for id in f.blocks[b].ops { zeros.push(id) }
+        f.blocks[b].ops = move zeros
+        phis_first(mut f, b)
+    }
+    any
+}
+
+/// What does something, and so looks at all of its operands.
+priv fn is_root(f: core.Func, id: core.OpId) -> bool { has_effect(f, id) || can_fault(f, id) }
+
+/// For each value the bits that can change what the function does or gives back.
+priv fn wanted_bits(f: core.Func) -> Vec<core.Bits> {
+    let out: Vec<core.Bits> = [core.Bits.zero(op.bits) for op in f.ops]
+    let queued: Vec<bool> = Vec.filled(f.ops.len(), false)
+    let work: Vec<core.OpId> = []
+    for b in f.blocks {
+        for id in b.ops {
+            if !is_root(f, id) { continue }
+            for a in f.ops[id.index()].args { want(mut out, mut queued, mut work, a, lowest(f.ops[a.index()].bits, f.ops[a.index()].bits)) }
+        }
+    }
+    // Bits are only ever added, and an operation is looked at again only if some were, so this ends.
+    while work.try_pop() is .Some(id) {
+        queued[id.index()] = false
+        for k in 0..f.ops[id.index()].args.len() {
+            let a = f.ops[id.index()].args[k]
+            want(mut out, mut queued, mut work, a, asks(f, id, k, out[id.index()]))
+        }
+    }
+    out
+}
+
+priv fn want(mut out: Vec<core.Bits>, mut queued: Vec<bool>, mut work: Vec<core.OpId>, id: core.OpId, more: core.Bits) {
+    let sum = both_masks(out[id.index()], more)
+    if sum == out[id.index()] { return }
+    out[id.index()] = sum
+    if !queued[id.index()] {
+        queued[id.index()] = true
+        work.push(id)
+    }
+}
+
+/// The lowest count bits of a mask of this width.
+priv fn lowest(count: u16, width: u16) -> core.Bits {
+    let m = core.Bits.zero(width)
+    for n in 0..core.words_for(width) {
+        let below = (n * 64).to_u16()
+        if count > below { m.words[n] = core.low_mask(std.num.min(count, width) - below) }
+    }
+    m
+}
+
+priv fn both_masks(a: core.Bits, b: core.Bits) -> core.Bits {
+    let m = a
+    for n in 0..core.words_for(a.width) { m.words[n] = a.words[n] | b.words[n] }
+    m
+}
+
+priv fn move_up(m: core.Bits, by: u16) -> core.Bits { shifted_mask(.ShiftLeft, m, by) }
+priv fn move_down(m: core.Bits, by: u16) -> core.Bits { shifted_mask(.ShiftRight, m, by) }
+
+priv fn shifted_mask(op: core.Binary, m: core.Bits, by: u16) -> core.Bits {
+    match core.eval_binary(op, m, core.Bits.from_u64(by.to_u64(), m.width)) { .Ok(v) => v, .Err(_) => lowest(m.width, m.width) }
+}
+
+/// The bits up to the highest that is set.
+priv fn up_to_highest(m: core.Bits) -> core.Bits { lowest(m.width - core.eval_unary(.LeadingZeros, m).low().to_u16(), m.width) }
+
+/// Which bits of operand k have a say in these bits of a value.
+priv fn asks(f: core.Func, id: core.OpId, k: u64, m: core.Bits) -> core.Bits {
+    let op = id.index()
+    let a = f.ops[op].args[k]
+    let width = f.ops[a.index()].bits
+    let all = lowest(width, width)
+    if m.is_zero() { return core.Bits.zero(width) }
+    match f.ops[op].kind {
+        .Phi | .Unary { op: .Not } | .Binary { op: .Xor } => m
+        .Select => if k == 0 { all } else { m }
+        .Extract { from } => move_up(m.resize(width), from)
+        .ZeroExtend => m.resize(width)
+        .SignExtend => {
+            let low = m.resize(width)
+            if move_down(m, width).is_zero() { low } else { both_masks(low, move_up(lowest(1, width), width - 1)) }
+        }
+        .Concat => if k == 1 { m.resize(width) } else { move_down(m, m.width - width).resize(width) }
+        // A bit only has a say in itself and in those above it.
+        .Unary { op: .Negate } | .Binary { op: .Add | .Subtract | .Multiply } => up_to_highest(m)
+        .Binary { op: .And } => match f.constant_value(f.ops[op].args[1 - k]) { .Some(v) => mask_and(m, v), .None => m }
+        .Binary { op: .Or } => match f.constant_value(f.ops[op].args[1 - k]) { .Some(v) => mask_and(m, core.eval_unary(.Not, v)), .None => m }
+        .Binary { op: .ShiftLeft | .ShiftRight | .ShiftRightSigned } => if k == 1 { all } else { asks_shifted(f, id, m) ?? all }
+        _ => all
+    }
+}
+
+priv fn mask_and(a: core.Bits, b: core.Bits) -> core.Bits {
+    let m = a
+    for n in 0..core.words_for(a.width) { m.words[n] = a.words[n] & b.words[n] }
+    m
+}
+
+/// The same for what is shifted, if it is known how far.
+priv fn asks_shifted(f: core.Func, id: core.OpId, m: core.Bits) -> Option<core.Bits> {
+    let left = f.ops[id.index()].kind == (core.Kind.Binary { op: .ShiftLeft })
+    let v = f.constant_value(f.ops[id.index()].args[1])
+    let Some(by) = v else { return if left { .Some(up_to_highest(m)) } else { .None } }
+    if by.low() >= m.width.to_u64() || by != core.Bits.from_u64(by.low(), by.width) { return .None }
+    let n = by.low().to_u16()
+    if left { return .Some(move_down(m, n)) }
+    let moved = move_up(m, n)
+    // The bits that come in from above are copies of the highest.
+    let copies = f.ops[id.index()].kind == (core.Kind.Binary { op: .ShiftRightSigned }) && n > 0 && !move_down(m, m.width - n).is_zero()
+    .Some(if copies { both_masks(moved, move_up(lowest(1, m.width), m.width - 1)) } else { moved })
+}

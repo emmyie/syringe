@@ -18,8 +18,12 @@ priv fn result_bits(im: core.Image, plan: Plan, loc: core.Loc) -> u16 {
 priv struct Evidence {
     /// On some path a value is put there that nothing else needs. Compilers do not compute what nobody wants.
     meant: bool = false
+    /// The last such value.
+    value: Option<core.OpId> = .None
     /// On some path the register holds what it held at the start, or what a call destroyed.
     nothing: bool = false
+    /// The same without what was there at the start.
+    gone: bool = false
     /// On some path it holds something that was needed for something else too, or the result of a call.
     perhaps: bool = false
     /// On some path something was computed from what nobody has set.
@@ -95,11 +99,13 @@ priv fn evidence(f: core.Func, offered: Offered, given: Vec<Given>, unset: Set<u
         let bits = f.ops[v.index()].bits
         if only_guards(f, v) {
             out.nothing = true
+            out.gone = true
             continue
         }
         // What a pop took off the stack that nobody put there only made room.
         if t.start || t.lost || unset.contains(v.raw) {
             out.nothing = true
+            out.gone = out.gone || t.lost || unset.contains(v.raw)
             if unset.contains(v.raw) { continue }
         }
         let extent = if g.place { std.num.max(g.extent(bits), std.num.min(bits, 64)) } else { g.extent(bits) }
@@ -110,7 +116,10 @@ priv fn evidence(f: core.Func, offered: Offered, given: Vec<Given>, unset: Set<u
             if !t.start && !t.lost { out.murky = true }
             continue
         }
-        if t.only_here { out.meant = true } else if t.used || t.beside || t.result { out.perhaps = true }
+        if t.only_here {
+            out.meant = true
+            out.value = .Some(v)
+        } else if t.used || t.beside || t.result { out.perhaps = true }
         out.rubbish = out.rubbish || !g.is_clean()
         out.extent = std.num.max(out.extent, extent)
         out.bits = std.num.max(out.bits, bits)
@@ -129,23 +138,29 @@ priv fn gives(e: Evidence) -> bool { (e.bits > 0 && (e.meant || (e.perhaps && !e
 
 /// The function's result, decided, with a warning if the code speaks for two answers. ends has the places that were
 /// looked at. The answer is a position in ends.reads and a width.
-priv fn decide_result(im: core.Image, mut f: core.Func, plans: Vec<Plan>, offered: Offered, ends: Ends, unwritten: Vec<core.OpId>) -> Option<(u64, u16)> {
+priv fn decide_result(im: core.Image, mut f: core.Func, plans: Vec<Plan>, offered: Offered, ends: Ends, frame: Frame) -> Option<(u64, u16)> {
     let unset = Set.new<u32>()
-    for id in unwritten { let _ = unset.insert(id.raw) }
+    for id in frame.unwritten { let _ = unset.insert(id.raw) }
     let returns = f.blocks.filter { b => f.ops[b.ops[b.ops.len() - 1].index()].kind == core.Kind.Return }
     if returns.len() == 0 { return .None }
     let last = returns[0].ops[returns[0].ops.len() - 1]
     let given = all_given(im, f, plans)
     let integer = if ends.integer is .Some(k) { evidence(f, offered, given, unset, k) } else { Evidence {} }
     let float = if ends.float is .Some(k) { evidence(f, offered, given, unset, k) } else { Evidence {} }
+    // No number is as wide as this register. Vector code works in it and leaves there what it stored: that is no result.
+    if !float.meant && float.extent > 64 { float = Evidence { nothing: true } }
     if ends.second is .Some(k) {
         let e = evidence(f, offered, given, unset, k)
-        if e.meant && !e.nothing && gives(integer) { warn(mut f, last, "the function may return more than one register") }
+        // Written after its last use and still there at the return: only a caller can want that. No caller can if a call
+        // has destroyed the register on another way. But one that leaves it alone does not speak against it: an argument
+        // can be handed back where it came in.
+        let popped = returns.any { b => frame.popped.contains(b.ops[b.ops.len() - 1].raw) }
+        if e.meant && !e.gone && !popped && gives(integer) { warn(mut f, e.value ?? last, "the function may return more than one register") }
     }
     if float.meant && !float.nothing && integer.meant && !integer.nothing { warn(mut f, last, "the function may return more than one register") }
     if gives(float) && gives(integer) && !float.meant && !integer.meant { warn(mut f, last, "the function may return a floating-point number instead") }
-    // Memory is copied and cleared through this register, more at a time than any number has. A function that gives back
-    // such a thing would have made it for that alone. But a zero that also served as a number looks the same.
+    // Memory is cleared through this register, more at a time than any number has. But a zero that is also given back as a
+    // number looks the same.
     let copied = gives(float) && !float.meant && float.width() > im.arch.pointer_bits
     if copied && !gives(integer) {
         warn(mut f, last, "the function may return the number that it leaves in the register for floating-point results")

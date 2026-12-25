@@ -1,0 +1,40 @@
+namespace ssa
+
+/// What is said about a function that returns 1 in rax after this.
+fn doubts_about(lines: str, own: Option<core.Signature>) -> bool needs { std.test.Asserts } {
+    let f = read_func("func 0x1000 machine\nb0:\n$lines  v90:64 = const 1\n  put rax v90\n  return\n")
+    let g = f.clone()
+    let refused = try { convert(test_image(), mut g, random_known(), own)?
+        "" } catch { e => e.reason.clone() }
+    if refused != "" { std.test.fail_msg(refused) }
+    g.warnings.any { w => w.text == "the function may return more than one register" }
+}
+
+test "a second register that is set for nothing else is told" {
+    assert doubts_about("  v1:64 = const 3\n  put rdx v1\n", .None)
+    assert doubts_about("  v1:64 = get rsi\n  put rdx v1\n", .None)
+    // What was needed for something else explains itself, and so does what a call destroyed.
+    assert !doubts_about("  v1:64 = get rsi\n  put rdx v1\n  v2:64 = get rdx\n  v3:64 = global 0x600000\n  store v3 v2\n", .None)
+    assert !doubts_about("  v1:64 = const 3\n  put rdx v1\n  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n", .None)
+    assert !doubts_about("", .None)
+    // Set on one way, and left alone on the other, where it is what the function was given.
+    let ways = "  v1:64 = get rdi\n  v2:64 = const 0\n  v3:1 = eq v1 v2\n  branch v3 b1 b2\nb1: preds b0\n  v4:64 = const 3\n  put rdx v4\n  jump b2\nb2: preds b0 b1\n"
+    assert doubts_about(ways, .None)
+    // Set on one way, and destroyed by a call on the other: then no caller can want it.
+    let destroyed = "  v1:64 = get rdi\n  v2:64 = const 0\n  v3:1 = eq v1 v2\n  branch v3 b1 b2\nb1: preds b0\n  v4:64 = const 3\n  put rdx v4\n  jump b3\nb2: preds b0\n  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  jump b3\nb3: preds b1 b2\n"
+    assert !doubts_about(destroyed, .None)
+    // Pushed as an argument, and popped only to get rid of it.
+    let pushed = "  v1:64 = get rsp\n  v2:64 = const -8\n  v3:64 = add v1 v2 @1\n  put rsp v3 @1\n  v4:64 = const 5\n  store v3 v4 @1\n  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n"
+    assert !doubts_about("$pushed  v5:64 = get rsp @3\n  v6:64 = load v5 @3\n  v7:64 = const 8 @3\n  v8:64 = add v5 v7 @3\n  put rsp v8 @3\n  put rdx v6 @3\n", .None)
+}
+
+test "doubts are also told if the signature was read from the same code before" {
+    let f = read_func("func 0x1000 machine\nb0:\n  v1:64 = const 3\n  put rdx v1\n  v90:64 = const 1\n  put rax v90\n  return\n")
+    let s = try { summarise(test_image(), f, random_known())? } catch { e => {
+        std.test.fail_msg(e.reason.clone())
+        return
+    } }
+    assert doubts_about("  v1:64 = const 3\n  put rdx v1\n", .Some(s.clone()))
+    // Somebody knows better.
+    assert !doubts_about("  v1:64 = const 3\n  put rdx v1\n", .Some(core.Signature { origin: .Debug, ..s.clone() }))
+}

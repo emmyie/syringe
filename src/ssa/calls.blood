@@ -233,7 +233,10 @@ priv fn offer(o: Offered, op: core.OpId, n: u64) -> Traits {
 /// for the callee, too little does.
 ///
 /// The address of a function that is called through a register was put there for the call, not for the callee.
-priv fn guess_count(f: core.Func, o: Offered, op: core.OpId, from: u64, places: u64) -> u64 {
+///
+/// Vector registers also copy and clear memory, many bytes at a time, and what they moved stays in them. So a value there
+/// that something else looks at has done its work. copies says that this is about such places.
+priv fn guess_count(f: core.Func, o: Offered, op: core.OpId, from: u64, places: u64, copies: bool) -> u64 {
     let count: u64 = 0
     let args: [core.OpId] = f.ops[op.index()].args
     let .Call { index } = f.ops[op.index()].kind else { return 0 }
@@ -242,7 +245,7 @@ priv fn guess_count(f: core.Func, o: Offered, op: core.OpId, from: u64, places: 
         let t = offer(o, op, from + n)
         if t.lost || t.result { break }
         if front == 1 && same(f, args[0], args[front + from + n]) { continue }
-        if t.only_here || t.beside || t.used { count = n + 1 }
+        if t.only_here || ((t.beside || t.used) && !copies) { count = n + 1 }
     }
     count
 }
@@ -291,9 +294,9 @@ priv fn decide_arguments(im: core.Image, mut f: core.Func, mut plans: Vec<Plan>,
             plans[n].takes = move takes
         } else {
             let count = im.abi.integer_args.len()
-            let used = guess_count(f, offered, id, 1, count)
+            let used = guess_count(f, offered, id, 1, count, false)
             let takes = [in_register(im.abi.integer_args[k]) for k in 0..used]
-            let vectors = guess_count(f, offered, id, 1 + count, plans[n].reads.len() - count)
+            let vectors = guess_count(f, offered, id, 1 + count, plans[n].reads.len() - count, true)
             for k in 0..vectors { takes.push(in_register(plans[n].reads[count + k])) }
             if used == count { guess_stack(im, f, id, mut takes, im.abi.stack_args_at, sp[n], stored) }
             plans[n].takes = move takes
@@ -477,11 +480,12 @@ priv fn free_registers(im: core.Image, plan: Plan) -> (Vec<core.Loc>, Vec<core.L
 /// What a variadic call seems to take beyond the signature.
 priv fn guess_extras(im: core.Image, f: core.Func, plan: Plan, offered: Offered, id: core.OpId, sp: i64, stored: Stored, said: Option<u64>) -> Vec<core.Carrier> {
     let (integers, floats) = free_registers(im, plan)
-    let used = guess_count(f, offered, id, 1, integers.len())
+    let used = guess_count(f, offered, id, 1, integers.len(), false)
     let out = [in_register(integers[k]) for k in 0..used]
     // The caller has to say how many vector registers it uses, or more, those for fixed arguments among them.
     let most = if said is .Some(n) { std.num.min(floats.len(), n - std.num.min(n, im.abi.float_args.len() - floats.len())) } else { floats.len() }
-    let vectors = guess_count(f, offered, id, 1 + integers.len(), most)
+    // If the caller says how many there are, those that did something before can be among them.
+    let vectors = guess_count(f, offered, id, 1 + integers.len(), most, said.is_none())
     for k in 0..vectors { out.push(in_register(floats[k])) }
     if used == integers.len() { guess_stack(im, f, id, mut out, next_on_stack(im, plan), sp, stored) }
     out

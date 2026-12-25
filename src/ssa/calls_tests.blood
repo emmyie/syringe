@@ -311,3 +311,16 @@ test "a function that saves the rest of the argument registers takes any number 
     let reason = try { ssa.convert(im, mut f, core.Known.none(), .None)?; "" } catch { core.Refused { reason } => reason }
     assert reason.contains("variable number of arguments")
 }
+
+test "a vector register that copied something is no argument" {
+    // 16 bytes are copied through xmm0, and then a function is called of which nothing is known.
+    let copy = "func 0x1000 machine\nb0:\n  v1:64 = global 0x600000\n  v2:128 = load v1\n  put xmm0 v2\n  v3:128 = get xmm0\n  v4:64 = global 0x600100\n  store v4 v3\n"
+    let call = "  v9:64 = load v4\n  call v9 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  return\n"
+
+    assert first_takes(must_convert(test_image(), read_func("$copy$call"), core.Known.none())) == 0
+    // What nothing else looks at was put there for the call.
+    let set = "  v5:64 = global 0x600200\n  v6:128 = load v5\n  put xmm0 v6\n"
+    assert first_takes(must_convert(test_image(), read_func("$copy$set$call"), core.Known.none())) == 1
+}
+
+fn first_takes(g: core.Func) -> u64 { if g.calls[0].signature is .Some(s) { s.params.len() } else { 99 } }
