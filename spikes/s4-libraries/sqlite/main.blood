@@ -1,0 +1,445 @@
+namespace sx
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(line)
+    out.push_byte('\n')
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+/// Failed expectations are counted and named, never fatal.
+struct Tally { checks: u64, bad: u64 }
+
+fn expect(mut t: Tally, ok: bool, what: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    t.checks += 1
+    if !ok {
+        t.bad += 1
+        say("  WRONG: $what")?
+    }
+}
+
+fn message(db: u64) -> str needs { Sx } {
+    let buf: [u8; 200] = [0; 200]
+    let n = std.num.min(Sx.message(db, mut buf), 200u64)
+    std.text.from_utf8_lossy(buf[0..n])
+}
+
+fn open(path: str, options: Options, mut db: u64) -> i32 needs { Sx } {
+    let p = std.bytes.of_str(path)
+    Sx.open(p, options, mut db)
+}
+
+fn exec(db: u64, sql: str) -> i32 needs { Sx } {
+    let s = std.bytes.of_str(sql)
+    Sx.exec(db, s)
+}
+
+/// 0 when the statement could not be made; every later call on 0 is refused.
+fn prepare(db: u64, sql: str) -> u64 needs { Sx } {
+    let s = std.bytes.of_str(sql)
+    let st: u64 = 0
+    let _ = Sx.prepare(db, s, mut st)
+    st
+}
+
+/// The single integer a query gives, or -1.
+fn query_int(db: u64, sql: str) -> i64 needs { Sx } {
+    let st = prepare(db, sql)
+    let out: i64 = -1
+    if Sx.step(st) == 100 { out = Sx.column_int(st, 0) }
+    let _ = Sx.finalize(st)
+    out
+}
+
+fn query_is_ok(db: u64) -> bool needs { Sx } {
+    let st = prepare(db, "PRAGMA integrity_check")
+    let buf: [u8; 2] = [0; 2]
+    let ok = Sx.step(st) == 100 && Sx.column_bytes(st, 0, mut buf) == 2 && buf[0] == 'o' && buf[1] == 'k'
+    let _ = Sx.finalize(st)
+    ok
+}
+
+/// Bytes that depend on a row's number, so a wrong or cut blob is noticed.
+@overflow(wrap)
+fn blob_of(seq: u64, len: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len { v.push((seq * 31 + i * 7 + (i >> 8)).to_u8()) }
+    v
+}
+
+fn column_vec(st: u64, column: u32) -> Vec<u8> needs { Sx } {
+    let none: [u8; 1] = [0]
+    let len = Sx.column_bytes(st, column, mut none)
+    if len <= 1 {
+        let v: Vec<u8> = []
+        if len == 1 { v.push(none[0]) }
+        return v
+    }
+    let v = Vec.filled(len, 0u8)
+    let _ = Sx.column_bytes(st, column, mut v.slice_mut(0, len))
+    v
+}
+
+fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+// ---------------------------------------------------------------- layout tests
+
+@overflow(wrap)
+fn pattern(seed: u64, field: u64) -> u64 {
+    let x = seed * 0x9E3779B97F4A7C15 + field * 0xBF58476D1CE4E5B9
+    x ^ (x >> 31)
+}
+
+fn test_fields() -> u64 needs { Sx, std.sys.Stdio } fails { std.sys.IoError } {
+    let t = Tally { checks: 0, bad: 0 }
+    for round in 0..256u64 {
+        let seed = 1 + round
+        // C to Blood
+        let i = Info.zero()
+        Sx.test_fill(mut i, seed)
+        let got: Vec<u64> = [
+            i.code.to_u64() & 0xffffffff, i.os_errno.to_u64() & 0xffffffff, i.changes.to_u64(),
+            i.last_rowid.to_u64(), i.page_size.to_u64(), i.page_count.to_u64(), i.defensive.to_u64(),
+            i.trusted_schema.to_u64(), i.wal.to_u64(), i.durability.to_u64(),
+            i.cell_size_check.to_u64(), i.in_transaction.to_u64(), i.reserved.to_u64(),
+        ]
+        let bits: [u64; 13] = [32, 32, 64, 64, 32, 32, 8, 8, 8, 8, 8, 8, 16]
+        for f in 0..13u64 {
+            let want = if bits[f] == 64 { pattern(seed, f) } else { pattern(seed, f) & ((1u64 << bits[f]) - 1) }
+            expect(mut t, got[f] == want, "info field $f")?
+        }
+        // Blood to C
+        let o = Options {
+            busy_ms: pattern(seed, 0).to_u32(), create: pattern(seed, 1).to_u8(),
+            wal: pattern(seed, 2).to_u8(), durability: pattern(seed, 3).to_u8(),
+            reserved: pattern(seed, 4).to_u8(), max_value_bytes: pattern(seed, 5),
+        }
+        let first = Sx.test_check(o, seed)
+        expect(mut t, first == 0, "options field, 1-based: $first")?
+    }
+    say("fields: values=${t.checks} bad=${t.bad} options_bytes=$OPTIONS_BYTES info_bytes=$INFO_BYTES")?
+    t.bad
+}
+
+// ---------------------------------------------------------------- behaviour
+
+fn test_basic(dir: str) -> u64 needs { Sx, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let t = Tally { checks: 0, bad: 0 }
+    let path = "$dir/basic.db"
+    let db: u64 = 0
+    let rc = open(path, Options.safe(), mut db)
+    expect(mut t, rc == 0 && db != 0, "open: $rc")?
+
+    let info = Info.zero()
+    expect(mut t, Sx.get_info(db, mut info) == 0, "info")?
+    expect(mut t, info.defensive == 1, "defensive is on")?
+    expect(mut t, info.trusted_schema == 0, "trusted_schema is off")?
+    expect(mut t, info.wal == 1, "write-ahead log")?
+    expect(mut t, info.durability == 2, "synchronous=FULL, got ${info.durability}")?
+    expect(mut t, info.cell_size_check == 1, "cell_size_check")?
+
+    expect(mut t, exec(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER, f REAL, s TEXT, b BLOB)") == 0, "create")?
+
+    // transactions: a rolled back one leaves nothing
+    expect(mut t, exec(db, "BEGIN IMMEDIATE; INSERT INTO t(n) VALUES(1); ROLLBACK") == 0, "rollback")?
+    expect(mut t, query_int(db, "SELECT count(*) FROM t") == 0, "nothing after rollback")?
+
+    // one prepared statement, used for every size; extremes for numbers and text
+    let sizes: [u64; 8] = [0, 1, 2, 255, 4096, 65537, 1048576, 9000000]
+    let numbers: [i64; 8] = [std.i64.MIN, std.i64.MAX, -1, 0, 1, 4294967296, -4294967297, 1234567890123456789]
+    let text: [u8; 9] = [0x61, 0x00, 0x62, 0xc3, 0xa9, 0xe4, 0xb8, 0xad, 0x27]
+    let insert = prepare(db, "INSERT INTO t(n, f, s, b) VALUES(?1, ?2, ?3, ?4)")
+    expect(mut t, insert != 0, "prepare")?
+    expect(mut t, exec(db, "BEGIN IMMEDIATE") == 0, "begin")?
+    for i in 0..8u64 {
+        let b = blob_of(i, sizes[i])
+        expect(mut t, Sx.bind_int(insert, 1, numbers[i]) == 0, "bind int")?
+        expect(mut t, Sx.bind_float(insert, 2, -1.5e300) == 0, "bind float")?
+        expect(mut t, Sx.bind_text(insert, 3, text) == 0, "bind text")?
+        expect(mut t, Sx.bind_blob(insert, 4, b) == 0, "bind blob ${sizes[i]}")?
+        // the blob is freed here, before the statement runs: the shim must have copied it
+        drop_bytes(move b)
+        let scribble = blob_of(i + 99, sizes[i])
+        expect(mut t, Sx.step(insert) == 101, "insert ${sizes[i]}: ${message(db)}")?
+        expect(mut t, scribble.len() == sizes[i], "scribble")?
+        expect(mut t, Sx.reset(insert) == 0, "reset")?
+    }
+    expect(mut t, exec(db, "COMMIT") == 0, "commit")?
+    expect(mut t, Sx.get_info(db, mut info) == 0 && info.last_rowid == 8 && info.changes == 1, "last row ${info.last_rowid}")?
+
+    // close and open again: everything is read back from the file
+    expect(mut t, Sx.close(db) == 0, "close")?
+    expect(mut t, Sx.close(db) == 21, "closing twice is refused")?
+    expect(mut t, Sx.step(insert) == 21, "a statement of a closed database is refused")?
+    expect(mut t, exec(db, "SELECT 1") == 21, "a closed handle is refused")?
+    let db2: u64 = 0
+    expect(mut t, open(path, Options.safe(), mut db2) == 0 && db2 != db, "reopen")?
+    let select = prepare(db2, "SELECT n, f, s, b, typeof(b) FROM t ORDER BY id")
+    expect(mut t, Sx.column_int(select, 0) == 0, "no column before the first row")?
+    for i in 0..8u64 {
+        expect(mut t, Sx.step(select) == 100, "row $i")?
+        expect(mut t, Sx.column_int(select, 0) == numbers[i], "number $i")?
+        expect(mut t, Sx.column_float(select, 1) == -1.5e300, "float $i")?
+        expect(mut t, same_bytes(column_vec(select, 2), text), "text with NUL $i")?
+        expect(mut t, Sx.column_type(select, 3) == 4, "empty blob is a blob, not NULL: $i")?
+        expect(mut t, same_bytes(column_vec(select, 3), blob_of(i, sizes[i])), "blob of ${sizes[i]}")?
+    }
+    expect(mut t, Sx.step(select) == 101, "done")?
+    expect(mut t, Sx.column_int(select, 99) == 0, "no such column")?
+    expect(mut t, Sx.finalize(select) == 0 && Sx.finalize(select) == 21, "finalize twice is refused")?
+    expect(mut t, query_is_ok(db2), "integrity")?
+
+    // the defensive settings, by what they stop
+    expect(mut t, exec(db2, "PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql='x'") != 0, "the schema cannot be written")?
+    expect(mut t, Sx.test_register(db2) == 0, "register")?
+    expect(mut t, query_int(db2, "SELECT sx_test_direct()") == 1, "the function itself works")?
+    expect(mut t, exec(db2, "CREATE VIEW v AS SELECT sx_test_direct()") == 0, "view")?
+    expect(mut t, query_int(db2, "SELECT * FROM v") == -1, "a schema cannot call it")?
+    expect(mut t, message(db2).contains("unsafe use of"), "and says why: ${message(db2)}")?
+    expect(mut t, prepare(db2, "SELECT 1; SELECT 2") == 0, "two statements are refused")?
+    expect(mut t, Sx.close(db2) == 0, "close 2")?
+
+    // paths and files that must not open
+    let bad: u64 = 0
+    let no_create = Options { create: 0, ..Options.safe() }
+    expect(mut t, open("$dir/missing.db", no_create, mut bad) != 0 && bad == 0, "missing file")?
+    expect(mut t, open(":memory:", Options.safe(), mut bad) == 21, "memory")?
+    expect(mut t, open("file:$dir/x.db?mode=rwc", Options.safe(), mut bad) == 21, "URI")?
+    expect(mut t, open("", Options.safe(), mut bad) == 21, "empty path")?
+    std.sys.write_text("$dir/notadb.db", "this is not a database, only a long enough line of text to be read\n")?
+    expect(mut t, open("$dir/notadb.db", Options.safe(), mut bad) == 26 && bad == 0, "not a database")?
+
+    let version: [u8; 16] = [0; 16]
+    let n = std.num.min(Sx.version(mut version), 16u64)
+    say("basic: sqlite=${std.text.from_utf8_lossy(version[0..n])} checks=${t.checks} bad=${t.bad}")?
+    t.bad
+}
+
+fn drop_bytes(move _v: Vec<u8>) {}
+
+// ---------------------------------------------------------------- speed and crashes
+
+const ROWS: u64 = 10
+const BLOB: u64 = 200
+
+/// One transaction: ROWS rows and the counter that says how many there must be.
+/// With `halt`, it stops between the rows and the counter, says so, and waits to be killed.
+fn transaction(db: u64, insert: u64, count: u64, turn: u64, blob: [u8], halt: bool) -> bool needs { Sx, std.sys.Stdio } fails { std.sys.IoError } {
+    if exec(db, "BEGIN IMMEDIATE") != 0 { return false }
+    for r in 0..ROWS {
+        let seq = turn * ROWS + r
+        let _ = Sx.bind_int(insert, 1, seq.to_i64())
+        let _ = Sx.bind_blob(insert, 2, blob)
+        if Sx.step(insert) != 101 { return false }
+        let _ = Sx.reset(insert)
+    }
+    if halt {
+        say("mid")?
+        let _ = std.sys.Stdio.read_all_bytes(16)?
+    }
+    let _ = Sx.bind_int(count, 1, (turn + 1).to_i64())
+    if Sx.step(count) != 101 { return false }
+    let _ = Sx.reset(count)
+    exec(db, "COMMIT") == 0
+}
+
+fn writer_open(path: str, mut db: u64) -> bool needs { Sx } {
+    if open(path, Options.safe(), mut db) != 0 { return false }
+    exec(db, "CREATE TABLE IF NOT EXISTS t(seq INTEGER PRIMARY KEY, b BLOB); CREATE TABLE IF NOT EXISTS c(turns INTEGER); INSERT INTO c SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM c)") == 0
+}
+
+/// Run `turns` transactions, saying after each commit how many are done. With `halt`,
+/// begin one more and stop in the middle of it.
+fn run_writer(path: str, turns: u64, speak: bool, halt: bool) -> u64 needs { Sx, std.sys.Stdio } fails { std.sys.IoError } {
+    let db: u64 = 0
+    if !writer_open(path, mut db) {
+        say("writer: cannot open: ${message(db)}")?
+        return 1
+    }
+    let insert = prepare(db, "INSERT INTO t VALUES(?1, ?2)")
+    let count = prepare(db, "UPDATE c SET turns=?1")
+    let start = query_int(db, "SELECT turns FROM c").to_u64()
+    let blob = blob_of(5, BLOB)
+    let t0 = std.perf.now_ns()
+    let all = if halt { turns + 1 } else { turns }
+    for turn in start..start + all {
+        if !transaction(db, insert, count, turn, blob, halt && turn == start + turns)? {
+            say("writer: failed: ${message(db)}")?
+            return 1
+        }
+        if speak { say("ack ${turn + 1}")? }
+    }
+    let ns = std.perf.now_ns() - t0
+    if !speak {
+        say("bench: transactions=$turns rows_each=$ROWS blob_bytes=$BLOB ns=$ns per_second=${turns * 1000000000 / std.num.max(ns, 1u64)}")?
+    }
+    let _ = Sx.close(db)
+    0
+}
+
+/// After a kill: the file is sound, no transaction is half there, and every one that
+/// was acknowledged is present.
+fn run_verify(path: str, acked: u64) -> u64 needs { Sx, std.sys.Stdio } fails { std.sys.IoError } {
+    let db: u64 = 0
+    let rc = open(path, Options.safe(), mut db)
+    if rc != 0 {
+        say("verify: open failed: $rc")?
+        return 1
+    }
+    let ok = query_is_ok(db)
+    let turns = query_int(db, "SELECT turns FROM c")
+    let rows = query_int(db, "SELECT count(*) FROM t")
+    // turns is -1 when the process was killed before it had made its tables
+    let good = ok && ((acked == 0 && turns == -1) || (turns >= acked.to_i64() && rows == turns * ROWS.to_i64()))
+    let _ = Sx.close(db)
+    say("verify: integrity=$ok acked=$acked turns=$turns rows=$rows good=$good")?
+    if good { 0 } else { 1 }
+}
+
+// ---------------------------------------------------------------- damaged files
+
+/// A small database to damage: many rows, some of them spilling into overflow pages.
+fn run_sample(path: str, rows: u64) -> u64 needs { Sx, std.sys.Stdio } fails { std.sys.IoError } {
+    let db: u64 = 0
+    if !writer_open(path, mut db) { return 1 }
+    let insert = prepare(db, "INSERT INTO t VALUES(?1, ?2)")
+    let bad: u64 = 0
+    if exec(db, "BEGIN") != 0 { bad += 1 }
+    for seq in 0..rows {
+        let blob = blob_of(seq, (seq * 997) % 9000)
+        let _ = Sx.bind_int(insert, 1, seq.to_i64())
+        let _ = Sx.bind_blob(insert, 2, blob)
+        if Sx.step(insert) != 101 { bad += 1 }
+        let _ = Sx.reset(insert)
+    }
+    if exec(db, "COMMIT") != 0 { bad += 1 }
+    let _ = Sx.close(db)
+    say("sample: rows=$rows bad=$bad")?
+    bad
+}
+
+/// Read every row. Returns the last result: 101 when the table was read to its end.
+fn read_all(db: u64, mut seen: u64) -> i32 needs { Sx } {
+    let st = prepare(db, "SELECT seq, b FROM t")
+    let rc = Sx.step(st)
+    while rc == 100 && seen < 100000 {
+        let b = column_vec(st, 1)
+        seen += 1
+        rc = Sx.step(st)
+    }
+    let _ = Sx.finalize(st)
+    rc
+}
+
+@overflow(wrap)
+fn next(mut state: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    state
+}
+
+fn damage(mut data: Vec<u8>, mut state: u64) {
+    let kind = next(mut state) % 4
+    if data.len() == 0 { return }
+    if kind == 0 {
+        // a few bytes anywhere
+        for k in 0..(1 + next(mut state) % 16) { data[next(mut state) % data.len()] = (next(mut state) >> 9).to_u8() }
+    } else if kind == 1 {
+        // the header and the first page, where the schema lives
+        for k in 0..(1 + next(mut state) % 8) { data[next(mut state) % std.num.min(data.len(), 4096u64)] = (next(mut state) >> 9).to_u8() }
+    } else if kind == 2 {
+        data.truncate(next(mut state) % data.len())
+    } else {
+        // a whole block of rubbish
+        let start = next(mut state) % data.len()
+        let end = std.num.min(data.len(), start + 1 + next(mut state) % 4096)
+        for i in start..end { data[i] = (next(mut state) >> 17).to_u8() }
+    }
+}
+
+/// Damage copies of a database (and its log, if it has one) and use them. Every one
+/// must end in a result or an error.
+fn run_damage(path: str, work: str, seed: u64, rounds: u64) -> u64 needs { Sx, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    let log: Vec<u8> = []
+    if std.sys.Fs.exists("$path-wal")? { log = std.sys.Fs.read("$path-wal")? }
+    // The control: without damage the walk reads the table to its end, or the rest of
+    // this test would be counting its own mistakes.
+    let control = "$work/control.db"
+    std.sys.Fs.write(control, data)?
+    if log.len() > 0 { std.sys.Fs.write("$control-wal", log)? }
+    let first: u64 = 0
+    let rows: u64 = 0
+    if open(control, Options.safe(), mut first) != 0 || read_all(first, mut rows) != 101 || rows == 0 || !query_is_ok(first) {
+        say("damage: the undamaged database does not read")?
+        return 1
+    }
+    let _ = Sx.close(first)
+    let state = seed | 1
+    let refused: u64 = 0
+    let errors: u64 = 0
+    let unsound: u64 = 0
+    let sound: u64 = 0
+    for round in 0..rounds {
+        let copy = data.clone()
+        let log_copy = log.clone()
+        if log.len() > 0 && (round % 2) == 1 { damage(mut log_copy, mut state) } else { damage(mut copy, mut state) }
+        // a fresh name each time: the shared-memory file of the last round must not be reused
+        let file = "$work/damaged-$round.db"
+        std.sys.Fs.write(file, copy)?
+        if log.len() > 0 { std.sys.Fs.write("$file-wal", log_copy)? }
+        let db: u64 = 0
+        if open(file, Options.safe(), mut db) != 0 {
+            refused += 1
+        } else {
+            let seen: u64 = 0
+            let rc = read_all(db, mut seen)
+            let written = exec(db, "BEGIN; INSERT INTO t(seq) VALUES(-1); UPDATE c SET turns=turns; COMMIT")
+            if query_is_ok(db) { sound += 1 } else { unsound += 1 }
+            if rc != 101 || written != 0 { errors += 1 }
+            let _ = Sx.close(db)
+        }
+    }
+    say("damage: control_rows=$rows files=$rounds refused=$refused opened_with_errors=$errors integrity_failed=$unsound integrity_passed=$sound")?
+    // damage that nothing ever notices would mean the test does not damage anything
+    if refused + errors + unsound == 0 { 1 } else { 0 }
+}
+
+// ---------------------------------------------------------------- entry
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let a = std.os.args()
+    if a.len() == 0 { fail std.Malformed { at: 0 } }
+    let cmd = a[0].clone()
+    let bad: u64 = 0
+    provide { Sx } {
+        if cmd == "fields" {
+            bad = test_fields()?
+        } else if cmd == "basic" {
+            bad = test_basic(a[1])?
+        } else if cmd == "bench" {
+            bad = run_writer(a[1], std.num.parse_u64(a[2]) catch { _ => 1 }, false, false)?
+        } else if cmd == "writer" {
+            bad = run_writer(a[1], std.num.parse_u64(a[2]) catch { _ => 1 }, true, false)?
+        } else if cmd == "halfway" {
+            bad = run_writer(a[1], std.num.parse_u64(a[2]) catch { _ => 1 }, true, true)?
+        } else if cmd == "verify" {
+            bad = run_verify(a[1], std.num.parse_u64(a[2]) catch { _ => 0 })?
+        } else if cmd == "sample" {
+            bad = run_sample(a[1], std.num.parse_u64(a[2]) catch { _ => 1 })?
+        } else if cmd == "damage" {
+            bad = run_damage(a[1], a[2], std.num.parse_u64(a[3]) catch { _ => 1 }, std.num.parse_u64(a[4]) catch { _ => 100 })?
+        } else {
+            fail std.Malformed { at: 0 }
+        }
+    }
+    if bad != 0 {
+        say("FAILED $bad")?
+        fail std.Malformed { at: bad }
+    }
+}

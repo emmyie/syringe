@@ -1,0 +1,55 @@
+namespace silent
+
+// Every declaration here disagrees with m.c. The point is to record which of them
+// the build refuses (none) and what the program then sees.
+
+@repr(C) @derive(Copy)
+pub struct Three { a: u64, b: u64, c: u64 }
+
+// Not a wrong declaration: Blood 0.0.23 lays this out wrongly (24 bytes, not 16).
+@repr(C) @derive(Copy)
+pub struct Named { name: std.ffi.CStr, x: u64 }
+
+extern service Wrong {
+    fn named_x(p: Named) -> u64 = "m_named_x"
+    fn fewer(a: u64) -> u64 = "m_second"
+    fn more(a: u64, b: u64) -> u64 = "m_one"
+    fn result_too_wide(a: u64) -> u64 = "m_narrow_result"
+    fn result_too_narrow() -> u32 = "m_wide_result"
+    fn argument_too_narrow(a: u32) -> u64 = "m_wide_argument"
+    fn integer_for_double(x: u64) -> u64 = "m_double"
+    fn slice_for_pointer(p: [u8], tag: u64) -> u64 = "m_after_pointer"
+    fn swapped(b: u64, a: u64) -> u64 = "m_subtract"
+    fn value_for_pointer(move p: Three) -> u64 = "m_sum"
+    fn bool_for_int() -> bool = "m_two"
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(line)
+    out.push_byte('\n')
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
+    let which = std.os.args()
+    provide { Wrong } {
+        if which.len() > 0 {
+            // may crash, so it runs on its own
+            say("value for pointer: ${Wrong.value_for_pointer(Three { a: 1, b: 2, c: 3 })} (right: 6)")?
+        } else {
+            say("one parameter too few: ${Wrong.fewer(7)} (right: refused)")?
+            say("one parameter too many: ${Wrong.more(7, 8)} (looks right)")?
+            say("result declared too wide: ${Wrong.result_too_wide(0xaaaa_bbbb_0000_0001)} (right: 1)")?
+            say("result declared too narrow: ${Wrong.result_too_narrow()} (right: 1234605616436508552)")?
+            say("argument declared too narrow: ${Wrong.argument_too_narrow(5)} (looks right: 5)")?
+            say("integer where C takes a double: ${Wrong.integer_for_double(41)} (right: 42)")?
+            let data: [u8; 3] = [1, 2, 3]
+            say("slice where C takes a bare pointer: ${Wrong.slice_for_pointer(data, 99)} (right: 99)")?
+            say("two parameters swapped: ${Wrong.swapped(1, 10)} (meant: 10 - 1 = 9)")?
+            say("CStr in a struct: size ${std.mem.size_of<Named>()} (C: 16), x reads as ${Wrong.named_x(Named { name: c"hi", x: 7 })} (right: 7)")?
+            let b = Wrong.bool_for_int()
+            say("int returned as bool: ${if b { "true" } else { "false" }} equals_true=${b == true} equals_false=${b == false}")?
+        }
+    }
+}

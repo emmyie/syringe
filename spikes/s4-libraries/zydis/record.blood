@@ -1,0 +1,118 @@
+namespace zx
+
+// The Blood mirror of zx.h. Blood has no offset_of, so sizes are checked here at
+// compile time and every field's position by the two-way tests in `fields`.
+
+@repr(C) @derive(Copy)
+pub struct Operand {
+    kind: u8
+    access: u8
+    visibility: u8
+    flags: u8
+    size_bits: u16
+    reg: u16
+    base: u16
+    index: u16
+    segment: u16
+    scale: u8
+    mem_type: u8
+    value: i64
+}
+
+@repr(C) @derive(Copy)
+pub struct Insn {
+    address: u64
+    target: u64
+    flags_read: u32
+    flags_written: u32
+    flags_zero: u32
+    flags_one: u32
+    flags_undefined: u32
+    op: u16
+    length: u8
+    status: u8
+    flow: u8
+    noperands: u8
+    has_target: u8
+    address_bits: u8
+    operand_bits: u8
+    reserved: u8
+    attributes: u16
+    operands: [Operand; 10]
+}
+
+fn operand_layout() -> u64 {
+    assert std.mem.size_of<Operand>() == 24
+    assert std.mem.align_of<Operand>() == 8
+    24
+}
+
+fn insn_layout() -> u64 {
+    assert std.mem.size_of<Insn>() == 288
+    assert std.mem.align_of<Insn>() == 8
+    288
+}
+
+pub const OPERAND_BYTES: u64 = operand_layout()
+pub const INSN_BYTES: u64 = insn_layout()
+
+pub fn Operand.zero() -> Operand {
+    Operand { kind: 0, access: 0, visibility: 0, flags: 0, size_bits: 0, reg: 0, base: 0, index: 0, segment: 0, scale: 0, mem_type: 0, value: 0 }
+}
+
+pub fn Insn.zero() -> Insn {
+    Insn {
+        address: 0, target: 0, flags_read: 0, flags_written: 0, flags_zero: 0, flags_one: 0,
+        flags_undefined: 0, op: 0, length: 0, status: 0, flow: 0, noperands: 0, has_target: 0,
+        address_bits: 0, operand_bits: 0, reserved: 0, attributes: 0, operands: [Operand.zero(); 10],
+    }
+}
+
+pub extern service Zx {
+    fn decode(mode: u32, code: [u8], address: u64, mut out: Insn) -> u32 = "zx_decode"
+    fn decode_batch(mode: u32, code: [u8], address: u64, mut out: [Insn], mut consumed: u64) -> u64 = "zx_decode_batch"
+    fn op_name(op: u32, mut out: [u8]) -> u64 = "zx_op_name"
+    fn hash(insn: Insn) -> u64 = "zx_hash"
+    fn test_fill(mut out: [Insn], seed: u64) = "zx_test_fill"
+    fn test_check(insn: Insn, seed: u64) -> u32 = "zx_test_check"
+}
+
+/// The same hash as zx_hash, computed from the fields as Blood sees them.
+@overflow(wrap)
+pub fn hash(insn: Insn) -> u64 {
+    let p: u64 = 0x100000001b3
+    let h: u64 = 0xcbf29ce484222325
+    h = (h ^ insn.address) * p
+    h = (h ^ insn.target) * p
+    h = (h ^ insn.flags_read.to_u64()) * p
+    h = (h ^ insn.flags_written.to_u64()) * p
+    h = (h ^ insn.flags_zero.to_u64()) * p
+    h = (h ^ insn.flags_one.to_u64()) * p
+    h = (h ^ insn.flags_undefined.to_u64()) * p
+    h = (h ^ insn.op.to_u64()) * p
+    h = (h ^ insn.length.to_u64()) * p
+    h = (h ^ insn.status.to_u64()) * p
+    h = (h ^ insn.flow.to_u64()) * p
+    h = (h ^ insn.noperands.to_u64()) * p
+    h = (h ^ insn.has_target.to_u64()) * p
+    h = (h ^ insn.address_bits.to_u64()) * p
+    h = (h ^ insn.operand_bits.to_u64()) * p
+    h = (h ^ insn.reserved.to_u64()) * p
+    h = (h ^ insn.attributes.to_u64()) * p
+    for k in 0..10u64 {
+        let o = insn.operands[k]
+        h = (h ^ o.kind.to_u64()) * p
+        h = (h ^ o.access.to_u64()) * p
+        h = (h ^ o.visibility.to_u64()) * p
+        h = (h ^ o.flags.to_u64()) * p
+        h = (h ^ o.size_bits.to_u64()) * p
+        h = (h ^ o.reg.to_u64()) * p
+        h = (h ^ o.base.to_u64()) * p
+        h = (h ^ o.index.to_u64()) * p
+        h = (h ^ o.segment.to_u64()) * p
+        h = (h ^ o.scale.to_u64()) * p
+        h = (h ^ o.mem_type.to_u64()) * p
+        h = (h ^ o.value.to_u64()) * p
+    }
+    h
+}

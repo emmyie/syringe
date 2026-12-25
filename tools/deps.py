@@ -122,6 +122,9 @@ def look(item):
     found = candidates(item)
     if not found:
         raise CannotCheck("no stable release found")
+    if item["track"].startswith("github:") and not found.get(item["version"], {"files": 1})["files"]:
+        raise CannotCheck("no file of the pinned release matches \"asset\", so an update would fail; "
+                          "for source archives use \"github-tags:\"")
     newest = newest_of(item, found)
     hold, remark = item.get("hold"), None
     if hold:
