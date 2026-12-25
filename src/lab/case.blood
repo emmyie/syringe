@@ -1,0 +1,103 @@
+namespace lab
+
+// The cases, as gen.py writes them: cases.py describes the format, and nrun.c reads it the same way.
+
+/// Where the instruction lies, and the two places of the memory window.
+pub const CODE_AT: u64 = 0x500000000
+pub const WINDOW_HIGH: u64 = 0x510000000
+pub const WINDOW_LOW: u64 = 0x30000000
+pub const WINDOW_SIZE: u64 = 4096
+pub const STACK_START: u64 = 0x800
+pub const OPT_REP: u8 = 1
+pub const OPT_GS: u8 = 2
+pub const OPT_FS: u8 = 4
+
+@derive(Copy)
+pub struct Patch { at: u64, from: u64, length: u64 }
+
+/// One case with the whole state it stands for.
+pub struct Case {
+    code: Vec<u8>
+    window: u8
+    options: u8
+    flags: u8
+    /// rax to r15.
+    regs: [u64; 16]
+    /// zmm0 to zmm15, eight words each, the lowest first.
+    zmm: [u64; 128]
+    /// Bytes of the window that differ from the background: at, length, and where their bytes are in data.
+    patches: Vec<Patch>
+    data: Vec<u8>
+}
+
+pub fn Case.base(c: Case) -> u64 { if c.window == 0 { WINDOW_HIGH } else { WINDOW_LOW } }
+
+pub fn splitmix(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9E3779B97F4A7C15)
+    let z = state
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z ^ (z >> 31)
+}
+
+/// What the window holds before a case changes it: the same for every case.
+pub fn background() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..WINDOW_SIZE / 8 {
+        let state = i
+        let word = splitmix(mut state)
+        for k in 0..8u64 { out.push(((word >> (8 * k)) & 0xff).to_u8()) }
+    }
+    out
+}
+
+/// The case in these bytes (without the length in front), or nothing if they are damaged.
+pub fn parse(bytes: [u8]) -> Option<Case> {
+    let r = std.bytes.Reader.new(bytes)
+    let _form = r.u32_le()?
+    let length = r.u8()?
+    let code = r.take(length.to_u64())?.to_vec()
+    let window = r.u8()?
+    let options = r.u8()?
+    let seed = r.u32_le()?
+    let flags = r.u8()?
+    let state = seed.to_u64()
+    let regs: [u64; 16] = [0; 16]
+    for i in 0..16u64 { regs[i] = splitmix(mut state) }
+    let zmm: [u64; 128] = [0; 128]
+    for i in 0..128u64 { zmm[i] = splitmix(mut state) }
+    let c = Case { code, window, options, flags, regs, zmm, patches: [], data: [] }
+    c.regs[4] = c.base() + STACK_START
+    let n = r.u8()?
+    for _ in 0..n {
+        let which = r.u8()?.to_u64() % 16
+        c.regs[which] = r.u64_le()?
+    }
+    let vectors = r.u8()?
+    for _ in 0..vectors {
+        let which = r.u8()?.to_u64() % 16
+        c.zmm[8 * which] = r.u64_le()?
+        c.zmm[8 * which + 1] = r.u64_le()?
+    }
+    let patches = r.u8()?
+    for _ in 0..patches {
+        let at = r.u16_le()?.to_u64()
+        let length = r.u8()?.to_u64()
+        let from = c.data.len()
+        let patch = r.take(length)?
+        for b in patch { c.data.push(b) }
+        c.patches.push(Patch { at, from, length })
+    }
+    .Some(c)
+}
+
+/// The window as the case starts.
+pub fn Case.image(c: Case, background: Vec<u8>) -> Vec<u8> {
+    let out = background.clone()
+    for p in c.patches {
+        for i in 0..p.length {
+            if p.at + i < WINDOW_SIZE { out[p.at + i] = c.data[p.from + i] }
+        }
+    }
+    out
+}

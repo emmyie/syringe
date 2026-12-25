@@ -1,0 +1,105 @@
+namespace lab
+
+// What our side says about one case: the same layout as the native runner writes, then what only we know.
+
+pub const DONE: u8 = 0
+pub const SEGV: u8 = 1
+pub const FPE: u8 = 2
+pub const ILL: u8 = 3
+pub const BREAK: u8 = 5
+pub const BAD_ENCODING: u8 = 8
+pub const REFUSED: u8 = 9
+pub const BAD_IR: u8 = 10
+pub const STOPPED: u8 = 11
+pub const INTRINSIC: u8 = 12
+
+pub const LIFTED_NEXT: u8 = 0
+pub const LIFTED_JUMP: u8 = 1
+pub const LIFTED_BRANCH: u8 = 2
+pub const LIFTED_CALL: u8 = 3
+pub const LIFTED_JUMP_TO: u8 = 4
+pub const LIFTED_RETURN: u8 = 5
+pub const LIFTED_STOP: u8 = 6
+pub const LIFTED_UNSUPPORTED: u8 = 7
+
+/// A byte of the window: its value, or which of its bits are open.
+@derive(Copy)
+pub struct Byte { at: u16, value: u8 }
+
+pub struct Answer {
+    status: u8 = 0
+    rip: u64 = 0
+    fault: u64 = 0
+    regs: [u64; 16] = [0; 16]
+    flags: u8 = 0
+    /// The vector registers that changed, bit n for zmm n, and their eight words each.
+    zmm_changed: u16 = 0
+    zmm: [u64; 128] = [0; 128]
+    mem: Vec<Byte> = []
+    /// Bits that depend on what Undefined was given.
+    open_flags: u8 = 0
+    open_regs: [u64; 16] = [0; 16]
+    open_zmm: [u64; 128] = [0; 128]
+    open_mem: Vec<Byte> = []
+    lifted: u8 = 7
+    /// Our own text of the instruction.
+    text: str = ""
+    /// Why there is no result, or what was wrong.
+    reason: str = ""
+    /// For intrinsics: what they declare. 1: reads memory, 2: writes memory, 4: may not return.
+    effects: u8 = 0
+    /// Each place of the register file that they declare as written.
+    writes: Vec<core.Loc> = []
+}
+
+fn put_text(mut w: std.bytes.Writer, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let length = std.num.min(bytes.len(), 2000)
+    w.push_u16_le((length & 0xffff).to_u16())
+    w.push_bytes(bytes[0..length])
+}
+
+fn low16(x: u64) -> u16 { (x & 0xffff).to_u16() }
+
+/// The record, without its length in front.
+pub fn Answer.encode(a: Answer) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u8(a.status)
+    w.push_u64_le(a.rip)
+    w.push_u64_le(a.fault)
+    for i in 0..16u64 { w.push_u64_le(a.regs[i]) }
+    w.push_u8(a.flags)
+    w.push_u16_le(a.zmm_changed)
+    for n in 0..16u64 {
+        if (a.zmm_changed.to_u64() >> n) & 1 != 0 {
+            for k in 0..8u64 { w.push_u64_le(a.zmm[8 * n + k]) }
+        }
+    }
+    w.push_u16_le(low16(a.mem.len()))
+    for b in a.mem { w.push_u16_le(b.at); w.push_u8(b.value) }
+
+    w.push_u8(a.open_flags)
+    let regs: u64 = 0
+    let zmm: u64 = 0
+    for n in 0..16u64 {
+        if a.open_regs[n] != 0 { regs = regs | (1u64 << n) }
+        for k in 0..8u64 { if a.open_zmm[8 * n + k] != 0 { zmm = zmm | (1u64 << n) } }
+    }
+    w.push_u16_le(low16(regs))
+    for n in 0..16u64 { if a.open_regs[n] != 0 { w.push_u64_le(a.open_regs[n]) } }
+    w.push_u16_le(low16(zmm))
+    for n in 0..16u64 {
+        if (zmm >> n) & 1 != 0 {
+            for k in 0..8u64 { w.push_u64_le(a.open_zmm[8 * n + k]) }
+        }
+    }
+    w.push_u16_le(low16(a.open_mem.len()))
+    for b in a.open_mem { w.push_u16_le(b.at); w.push_u8(b.value) }
+    w.push_u8(a.lifted)
+    put_text(mut w, a.text)
+    put_text(mut w, a.reason)
+    w.push_u8(a.effects)
+    w.push_u16_le(low16(a.writes.len()))
+    for l in a.writes { w.push_u32_le(l.offset); w.push_u16_le(l.bits) }
+    w.into_vec()
+}

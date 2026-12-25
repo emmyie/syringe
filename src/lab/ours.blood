@@ -1,0 +1,196 @@
+namespace lab
+
+/// What lifting one instruction gave. Cases with the same bytes follow one another, so it is kept.
+struct Prepared {
+    code: Vec<u8> = []
+    /// DONE if there is something to run.
+    status: u8 = 9
+    reason: str = ""
+    text: str = ""
+    lifted: core.Lifted = .Next
+    f: core.Func
+    block: core.BlockId
+    /// The planted fault found something to break in it.
+    planted: bool = false
+}
+
+pub struct Lab {
+    background: Vec<u8>
+    arch: core.Arch
+    image: core.Image
+    last: Prepared
+    /// The planted fault, or "", and how often it found something to break.
+    plant: str
+    planted: u64 = 0
+}
+
+pub fn Lab.new(mode: str) -> Lab {
+    let empty = core.Func.new(core.Addr.at(CODE_AT))
+    let block = empty.add_block(.Some(core.Addr.at(CODE_AT)))
+    Lab {
+        background: background()
+        arch: core.x86_64()
+        image: image()
+        last: Prepared { f: empty, block }
+        plant: if mode == "show" { "" } else { mode.clone() }
+    }
+}
+
+/// A program of one segment, which holds the instruction of the case and nothing else.
+fn image() -> core.Image {
+    core.Image {
+        arch: core.x86_64(), abi: core.sysv_x86_64(), moved_by: 0, movable: false, entry: .None,
+        segments: [core.Segment {
+            start: core.Addr.at(CODE_AT), size: 0, bytes: [],
+            access: core.Access { read: true, execute: true },
+        }],
+        sections: [], symbols: [], imports: [], relocations: [], listed_starts: [], notes: [],
+    }
+}
+
+fn lifted_code(l: core.Lifted) -> u8 {
+    match l {
+        .Next => LIFTED_NEXT,
+        .Jump { .. } => LIFTED_JUMP,
+        .Branch { .. } => LIFTED_BRANCH,
+        .Call { .. } => LIFTED_CALL,
+        .JumpTo { .. } => LIFTED_JUMP_TO,
+        .Return => LIFTED_RETURN,
+        .Stop => LIFTED_STOP,
+        .Unsupported { .. } => LIFTED_UNSUPPORTED,
+    }
+}
+
+/// The function as the verifier wants it: its one block has to end in something.
+fn closed(f: core.Func, block: core.BlockId) -> core.Func {
+    let g = f.clone()
+    let _ = g.push(block, .Stop, 0, [], core.NO_SOURCE)
+    g
+}
+
+/// What the verifier says about the function, and what only the caller of lift can check.
+fn faults(p: Prepared, arch: core.Arch) -> str {
+    let problems = core.verify(closed(p.f, p.block), arch)
+    if p.f.blocks.len() != 1 { problems.push("lift made a block") }
+    for id in p.f.blocks[p.block.index()].ops {
+        if core.ends_block(p.f.ops[id.index()].kind) { problems.push("lift added an operation that ends a block") }
+    }
+    match p.lifted {
+        .Branch { when, .. } => {
+            if when.index() >= p.f.ops.len() || p.f.ops[when.index()].bits != 1 {
+                problems.push("the condition of the branch is not one bit")
+            }
+        }
+        .JumpTo { address } => {
+            if address.index() >= p.f.ops.len() || p.f.ops[address.index()].bits != arch.pointer_bits {
+                problems.push("the address of the jump has not the width of a pointer")
+            }
+        }
+        .Call { index } => {
+            if index.to_u64() >= p.f.calls.len() { problems.push("there is no such call") }
+        }
+        .Next => {},
+        .Jump { .. } => {},
+        .Return => {},
+        .Stop => {},
+        .Unsupported { .. } => {},
+    }
+    let out = ""
+    for k in 0..problems.len() {
+        if k != 0 { out.push("; ") }
+        out.push(problems[k])
+    }
+    out
+}
+
+/// A plant that the verifier refuses would be noticed for the wrong reason, so such a case is set aside.
+fn plant_into(mut p: Prepared, name: str, arch: core.Arch) {
+    let planter = Planter { f: p.f.clone(), block: p.block }
+    if !apply(name, mut planter) {
+        p.status = STOPPED
+        p.reason = "there is no such plant"
+        return
+    }
+    if !planter.changed { return }
+    p.f = planter.f.clone()
+    p.planted = true
+    if faults(p, arch).len() != 0 {
+        p.status = STOPPED
+        p.reason = "the plant made bad IR: ${faults(p, arch)}"
+    }
+}
+
+fn Lab.prepare(mut lab: Lab, code: Vec<u8>) needs { core.Cpu } {
+    if lab.last.code == code { return }
+    let at = core.Addr.at(CODE_AT)
+    lab.image.segments[0].size = code.len()
+    lab.image.segments[0].bytes = code.clone()
+    let f = core.Func.new(at)
+    let block = f.add_block(.Some(at))
+    let p = Prepared { code: code.clone(), f, block }
+    match core.Cpu.decode(lab.image, at) {
+        .Err(e) => {
+            p.status = BAD_ENCODING
+            p.reason = "$e"
+        }
+        .Ok(insn) => {
+            for t in core.Cpu.text(insn) { p.text.push(t.text) }
+            if insn.length.to_u64() != code.len() {
+                p.status = BAD_ENCODING
+                p.reason = "the decoder takes ${insn.length} bytes of ${code.len()}"
+            } else {
+                p.lifted = core.Cpu.lift(lab.image, insn, mut p.f, block)
+                if p.lifted is .Unsupported { why } {
+                    p.status = REFUSED
+                    p.reason = why.clone()
+                    if p.f.ops.len() != 0 {
+                        p.status = BAD_IR
+                        p.reason = "unsupported, but operations were added"
+                    }
+                } else {
+                    p.status = DONE
+                    let wrong = faults(p, lab.arch)
+                    if wrong.len() != 0 {
+                        p.status = BAD_IR
+                        p.reason = wrong
+                    } else if lab.plant.len() != 0 {
+                        plant_into(mut p, lab.plant, lab.arch)
+                    }
+                }
+            }
+        }
+    }
+    lab.last = p
+}
+
+/// The answer to one case.
+pub fn Lab.answer(mut lab: Lab, body: [u8]) -> Answer needs { core.Cpu } {
+    let Some(c) = parse(body) else { return Answer { status: BAD_ENCODING, reason: "damaged case" } }
+    lab.prepare(c.code)
+    if lab.last.status != DONE {
+        return Answer {
+            status: lab.last.status, reason: lab.last.reason.clone(), text: lab.last.text.clone(),
+            lifted: lifted_code(lab.last.lifted),
+        }
+    }
+    if lab.last.planted { lab.planted += 1 }
+    let a = execute(mut lab, c)
+    a.text = lab.last.text.clone()
+    a.lifted = lifted_code(lab.last.lifted)
+    a
+}
+
+/// The lifted function of one case, as text.
+pub fn Lab.show(mut lab: Lab, body: [u8]) -> str needs { core.Cpu } {
+    let Some(c) = parse(body) else { return "damaged case\n=====\n" }
+    lab.prepare(c.code)
+    let out = "${lab.last.text}\n"
+    if lab.last.status == DONE {
+        out.push(core.show(closed(lab.last.f, lab.last.block), lab.arch))
+        out.push("then: ${lab.last.lifted}\n")
+    } else {
+        out.push("${lab.last.reason}\n")
+    }
+    out.push("=====\n")
+    out
+}

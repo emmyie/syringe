@@ -1,0 +1,426 @@
+namespace lab
+
+// Faults put on purpose into a copy of what the lifter made, to show that the check notices them. Each one is a
+// mistake that a lifter or an interpreter could really have. A plant changes the function only where the mistake
+// would show, and says whether it found such a place: a plant that changed nothing proves nothing.
+
+const CF: u32 = 128
+const AF: u32 = 130
+const SF: u32 = 132
+const OF: u32 = 134
+const RSP: u32 = 32
+
+struct Planter {
+    f: core.Func
+    block: core.BlockId
+    changed: bool = false
+}
+
+fn Planter.add(mut p: Planter, kind: core.Kind, bits: u16, move args: Vec<core.OpId>) -> core.OpId {
+    p.f.push(p.block, kind, bits, args, core.NO_SOURCE)
+}
+
+/// Make a new operation that stands right after another.
+fn Planter.after(mut p: Planter, at: core.OpId, kind: core.Kind, bits: u16, move args: Vec<core.OpId>) -> core.OpId {
+    let id = p.add(kind, bits, args)
+    let b = p.block.index()
+    let order: Vec<core.OpId> = []
+    for o in p.f.blocks[b].ops {
+        if o == id { continue }
+        order.push(o)
+        if o == at { order.push(id) }
+    }
+    p.f.blocks[b].ops = order
+    id
+}
+
+fn Planter.order(p: Planter) -> Vec<core.OpId> { p.f.blocks[p.block.index()].ops.clone() }
+
+/// Every operand that is old becomes new, but not in the operations from first_new on.
+fn Planter.replace(mut p: Planter, old: core.OpId, new: core.OpId, first_new: u64) {
+    for i in 0..first_new {
+        for k in 0..p.f.ops[i].args.len() {
+            if p.f.ops[i].args[k] == old {
+                p.f.ops[i].args[k] = new
+                p.changed = true
+            }
+        }
+    }
+}
+
+fn Planter.is_get(p: Planter, id: core.OpId, offset: u32) -> bool {
+    match p.f.ops[id.index()].kind { .Get { loc } => loc.offset == offset, _ => false }
+}
+
+fn Planter.is_get_of_flag(p: Planter, id: core.OpId) -> bool {
+    match p.f.ops[id.index()].kind { .Get { loc } => loc.bits == 1, _ => false }
+}
+
+fn Planter.arg(p: Planter, id: core.OpId, k: u64) -> core.OpId { p.f.ops[id.index()].args[k] }
+
+fn Planter.set_kind(mut p: Planter, id: core.OpId, kind: core.Kind) {
+    p.f.ops[id.index()].kind = kind
+    p.changed = true
+}
+
+fn Planter.set_arg(mut p: Planter, id: core.OpId, k: u64, value: core.OpId) {
+    p.f.ops[id.index()].args[k] = value
+    p.changed = true
+}
+
+/// The put of one flag, if the function has one.
+fn Planter.put_of(p: Planter, offset: u32) -> Option<core.OpId> {
+    for id in p.order() {
+        match p.f.ops[id.index()].kind {
+            .Put { loc } => { if loc.offset == offset && loc.bits == 1 { return .Some(id) } }
+            _ => {},
+        }
+    }
+    .None
+}
+
+/// sbb: the borrow that the carry in makes on its own is forgotten.
+fn borrow(mut p: Planter) {
+    let Some(put) = p.put_of(CF) else { return }
+    let v = p.arg(put, 0)
+    match p.f.ops[v.index()].kind {
+        .Binary { op } => { if op == .Or { p.set_arg(put, 0, p.arg(v, 0)) } }
+        _ => {},
+    }
+}
+
+/// adc and sbb: the carry in is read as 0.
+fn carry_in(mut p: Planter) {
+    for id in p.order() {
+        if p.is_get(id, CF) { p.set_kind(id, core.Kind.Const { value: 0 }) }
+    }
+}
+
+/// cmp and sub: below-or-equal where below belongs.
+fn compare_carry(mut p: Planter) {
+    for id in p.order() {
+        match p.f.ops[id.index()].kind {
+            .Compare { op } => {
+                if op == .LessUnsigned { p.set_kind(id, core.Kind.Compare { op: .LessEqualUnsigned }) }
+            }
+            _ => {},
+        }
+    }
+}
+
+/// Shifts and rotates: a flag is written although the amount is 0.
+fn shift_zero(mut p: Planter, only_carry: bool) {
+    for id in p.order() {
+        let Some(offset) = flag_put(p.f.ops[id.index()].kind) else { continue }
+        if only_carry && offset != CF { continue }
+        let v = p.arg(id, 0)
+        if !(p.f.ops[v.index()].kind is .Select) || !p.is_get_of_flag(p.arg(v, 1)) { continue }
+        p.set_arg(id, 0, p.arg(v, 2))
+    }
+}
+
+fn flag_put(kind: core.Kind) -> Option<u32> {
+    match kind { .Put { loc } => if loc.bits == 1 { .Some(loc.offset) } else { .None }, _ => .None }
+}
+
+/// A 32-bit write leaves the upper half of the register as it was.
+fn upper_half(mut p: Planter) {
+    for id in p.order() {
+        let Some(offset) = quad_put(p.f.ops[id.index()].kind) else { continue }
+        let v = p.arg(id, 0)
+        if !(p.f.ops[v.index()].kind is .ZeroExtend) { continue }
+        let low = p.arg(v, 0)
+        if p.f.ops[low.index()].bits != 32 { continue }
+        p.set_kind(id, core.Kind.Put { loc: core.Loc { offset, bits: 32 } })
+        p.set_arg(id, 0, low)
+    }
+}
+
+fn quad_put(kind: core.Kind) -> Option<u32> {
+    match kind { .Put { loc } => if loc.bits == 64 && loc.offset < CF { .Some(loc.offset) } else { .None }, _ => .None }
+}
+
+/// ah, ch, dh and bh are taken for al, cl, dl and bl.
+fn high_byte(mut p: Planter) {
+    for id in p.order() {
+        match p.f.ops[id.index()].kind {
+            .Get { loc } => {
+                if loc.bits == 8 && loc.offset < CF && loc.offset % 8 == 1 {
+                    p.set_kind(id, core.Kind.Get { loc: core.Loc { offset: loc.offset - 1, bits: 8 } })
+                }
+            }
+            .Put { loc } => {
+                if loc.bits == 8 && loc.offset < CF && loc.offset % 8 == 1 {
+                    p.set_kind(id, core.Kind.Put { loc: core.Loc { offset: loc.offset - 1, bits: 8 } })
+                }
+            }
+            _ => {},
+        }
+    }
+}
+
+/// idiv: the remainder takes the sign of the divisor instead of the dividend's.
+fn remainder_sign(mut p: Planter) {
+    for id in p.order() {
+        match p.f.ops[id.index()].kind {
+            .DivideWide { op } => {
+                if op != .RemainderSigned { continue }
+                let first_new = p.f.ops.len()
+                let divisor = p.arg(id, 1)
+                let bits = p.f.ops[id.index()].bits
+                let zero = p.after(id, core.Kind.Const { value: 0 }, bits, [])
+                let below = p.after(zero, core.Kind.Compare { op: .LessSigned }, 1, [divisor, zero])
+                let negated = p.after(below, core.Kind.Unary { op: .Negate }, bits, [id])
+                let chosen = p.after(negated, core.Kind.Select, bits, [below, negated, id])
+                p.replace(id, chosen, first_new)
+            }
+            _ => {},
+        }
+    }
+}
+
+/// add: the overflow flag is computed as if the numbers had no sign.
+fn overflow_of_add(mut p: Planter) {
+    let Some(put) = p.put_of(OF) else { return }
+    let v = p.arg(put, 0)
+    match p.f.ops[v.index()].kind {
+        .Compare { op } => {
+            if op == .AddOverflowsSigned { p.set_kind(v, core.Kind.Compare { op: .AddOverflowsUnsigned }) }
+        }
+        _ => {},
+    }
+}
+
+/// The auxiliary carry is taken from bit 3 instead of bit 4.
+fn auxiliary_bit(mut p: Planter) {
+    let Some(put) = p.put_of(AF) else { return }
+    let v = p.arg(put, 0)
+    match p.f.ops[v.index()].kind {
+        .Extract { from } => { if from == 4 { p.set_kind(v, core.Kind.Extract { from: 3 }) } }
+        _ => {},
+    }
+}
+
+/// The parity is taken over the whole result instead of its low byte.
+fn wide_parity(mut p: Planter) {
+    for id in p.order() {
+        match p.f.ops[id.index()].kind {
+            .Unary { op } => {
+                if op != .CountOnes { continue }
+                let v = p.arg(id, 0)
+                if !(p.f.ops[v.index()].kind is .Extract { .. }) { continue }
+                let whole = p.arg(v, 0)
+                p.f.ops[id.index()].bits = p.f.ops[whole.index()].bits
+                p.set_arg(id, 0, whole)
+            }
+            _ => {},
+        }
+    }
+}
+
+/// The amount of a shift or rotate is cut to the wrong number of bits.
+fn count_mask(mut p: Planter) {
+    for id in p.order() {
+        match p.f.ops[id.index()].kind {
+            .Const { value } => {
+                let bits = p.f.ops[id.index()].bits
+                if value == 63 { p.set_kind(id, core.Kind.Const { value: 31 }) }
+                if value == 31 && bits < 32 {
+                    p.set_kind(id, core.Kind.Const { value: bits.to_u64() - 1 })
+                }
+            }
+            _ => {},
+        }
+    }
+}
+
+/// Signed less and greater look only at the sign, not at the overflow.
+fn signed_condition(mut p: Planter) {
+    let first_new = p.f.ops.len()
+    for id in p.order() {
+        match p.f.ops[id.index()].kind {
+            .Binary { op } => {
+                if op == .Xor && p.is_get(p.arg(id, 0), SF) && p.is_get(p.arg(id, 1), OF) {
+                    p.replace(id, p.arg(id, 0), first_new)
+                }
+            }
+            _ => {},
+        }
+    }
+}
+
+/// Above and below-or-equal look only at the carry, not at zero.
+fn unsigned_condition(mut p: Planter) {
+    let first_new = p.f.ops.len()
+    for id in p.order() {
+        match p.f.ops[id.index()].kind {
+            .Binary { op } => {
+                if op == .Or && p.is_get(p.arg(id, 0), CF) { p.replace(id, p.arg(id, 0), first_new) }
+            }
+            _ => {},
+        }
+    }
+}
+
+fn Planter.swap_binary(mut p: Planter, from: core.Binary, to: core.Binary) {
+    for id in p.order() {
+        match p.f.ops[id.index()].kind {
+            .Binary { op } => { if op == from { p.set_kind(id, core.Kind.Binary { op: to }) } }
+            _ => {},
+        }
+    }
+}
+
+/// movsx and the like fill with zeros.
+fn no_sign(mut p: Planter) {
+    for id in p.order() {
+        if p.f.ops[id.index()].kind is .SignExtend { p.set_kind(id, .ZeroExtend) }
+    }
+}
+
+/// push rsp pushes the stack pointer as it is after the push.
+fn push_of_rsp(mut p: Planter) {
+    let new: Option<core.OpId> = .None
+    for id in p.order() {
+        match p.f.ops[id.index()].kind {
+            .Binary { op } => { if op == .Subtract { new = .Some(id) } }
+            _ => {},
+        }
+    }
+    let Some(lower) = new else { return }
+    for id in p.order() {
+        if p.f.ops[id.index()].kind is .Store { .. } && p.is_get(p.arg(id, 1), RSP) { p.set_arg(id, 1, lower) }
+    }
+}
+
+/// inc and dec write the carry, which they must leave alone.
+fn inc_writes_carry(mut p: Planter) {
+    let sum: Option<core.OpId> = .None
+    for id in p.order() {
+        match p.f.ops[id.index()].kind {
+            .Binary { op } => { if sum is .None && (op == .Add || op == .Subtract) { sum = .Some(id) } }
+            _ => {},
+        }
+    }
+    let Some(s) = sum else { return }
+    let (a, b) = (p.arg(s, 0), p.arg(s, 1))
+    let less = p.f.ops[s.index()].kind is .Binary { op: .Subtract }
+    let how: core.Compare = if less { .LessUnsigned } else { .AddOverflowsUnsigned }
+    let carry = p.add(core.Kind.Compare { op: how }, 1, [a, b])
+    let _ = p.add(core.Kind.Put { loc: core.Loc { offset: CF, bits: 1 } }, 0, [carry])
+    p.changed = true
+}
+
+/// mul multiplies as imul would.
+fn signed_multiply(mut p: Planter) {
+    for id in p.order() {
+        match p.f.ops[id.index()].kind {
+            .Binary { op } => {
+                if op != .Multiply { continue }
+                for k in 0..2u64 {
+                    let a = p.arg(id, k)
+                    if p.f.ops[a.index()].kind is .ZeroExtend { p.set_kind(a, .SignExtend) }
+                }
+            }
+            _ => {},
+        }
+    }
+}
+
+/// A definite value where the manual leaves the result open.
+fn definite(mut p: Planter) {
+    for id in p.order() {
+        if p.f.ops[id.index()].kind is .Undefined && p.f.ops[id.index()].bits == 1 {
+            p.set_kind(id, core.Kind.Const { value: 0 })
+        }
+    }
+}
+
+/// "Undefined" where the manual says what happens.
+fn left_open(mut p: Planter) {
+    let Some(put) = p.put_of(AF) else { return }
+    let open = p.add(.Undefined, 1, [])
+    let b = p.block.index()
+    let order: Vec<core.OpId> = []
+    for o in p.f.blocks[b].ops {
+        if o == open { continue }
+        if o == put { order.push(open) }
+        order.push(o)
+    }
+    p.f.blocks[b].ops = order
+    p.set_arg(put, 0, open)
+}
+
+/// cmov does not read its memory operand: the value is 0 and nothing faults.
+fn lost_load(mut p: Planter) {
+    for id in p.order() {
+        if p.f.ops[id.index()].kind is .Load { .. } {
+            p.f.ops[id.index()].args = []
+            p.set_kind(id, core.Kind.Const { value: 0 })
+        }
+    }
+}
+
+/// The scale of an index is half of what it is.
+fn index_scale(mut p: Planter) {
+    for id in p.order() {
+        match p.f.ops[id.index()].kind {
+            .Binary { op } => {
+                if op != .Multiply { continue }
+                let by = p.arg(id, 1)
+                match p.f.ops[by.index()].kind {
+                    .Const { value } => {
+                        if value == 2 || value == 4 || value == 8 {
+                            p.set_kind(by, core.Kind.Const { value: value / 2 })
+                        }
+                    }
+                    _ => {},
+                }
+            }
+            _ => {},
+        }
+    }
+}
+
+/// The interpreter puts the two halves of a double-width value together the wrong way round.
+fn halves_swapped(mut p: Planter) {
+    for id in p.order() {
+        if !(p.f.ops[id.index()].kind is .Concat) { continue }
+        let (high, low) = (p.arg(id, 0), p.arg(id, 1))
+        if p.f.ops[high.index()].bits != p.f.ops[low.index()].bits { continue }
+        p.set_arg(id, 0, low)
+        p.set_arg(id, 1, high)
+    }
+}
+
+/// Plant the named fault. False if there is no such plant.
+fn apply(name: str, mut p: Planter) -> bool {
+    match name {
+        "borrow" => borrow(mut p),
+        "carry-in" => carry_in(mut p),
+        "compare-carry" => compare_carry(mut p),
+        "shift-zero" => shift_zero(mut p, false),
+        "rotate-zero" => shift_zero(mut p, true),
+        "upper-half" => upper_half(mut p),
+        "high-byte" => high_byte(mut p),
+        "remainder-sign" => remainder_sign(mut p),
+        "overflow-add" => overflow_of_add(mut p),
+        "auxiliary-bit" => auxiliary_bit(mut p),
+        "wide-parity" => wide_parity(mut p),
+        "count-mask" => count_mask(mut p),
+        "signed-condition" => signed_condition(mut p),
+        "unsigned-condition" => unsigned_condition(mut p),
+        "shift-kind" => p.swap_binary(.ShiftRightSigned, .ShiftRight),
+        "no-sign" => no_sign(mut p),
+        "push-rsp" => push_of_rsp(mut p),
+        "inc-carry" => inc_writes_carry(mut p),
+        "signed-multiply" => signed_multiply(mut p),
+        "definite" => definite(mut p),
+        "left-open" => left_open(mut p),
+        "lost-load" => lost_load(mut p),
+        "index-scale" => index_scale(mut p),
+        "halves" => halves_swapped(mut p),
+        _ => return false,
+    }
+    true
+}

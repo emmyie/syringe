@@ -1,0 +1,289 @@
+namespace lab
+
+// Running the lifted instruction of a case in the interpreter, and reading off what a processor would show.
+//
+// The interpreter knows nothing about calls and returns beyond the ir, so what the ir leaves to "the call" and "the
+// return" is done here: a call pushes the address of the next instruction, and a return goes to what was at the stack
+// pointer when the instruction began and takes 8 bytes off the stack. Whatever the lifted operations did to the stack
+// pointer comes on top of that, so a lifter that pushes by itself, or forgets the number of "ret 16", shows.
+
+const FUEL: u64 = 100000
+
+/// What one run in the interpreter left.
+struct Run {
+    status: u8 = 0
+    reason: str = ""
+    rip: u64 = 0
+    fault: u64 = 0
+    regs: [u64; 16] = [0; 16]
+    flags: u8 = 0
+    zmm: [u64; 128] = [0; 128]
+    mem: Vec<Byte> = []
+}
+
+fn flag_loc(i: u64) -> core.Loc { core.Loc { offset: (128 + i).to_u32(), bits: 1 } }
+fn register_loc(n: u64) -> core.Loc { core.Loc { offset: (8 * n).to_u32(), bits: 64 } }
+fn vector_loc(n: u64) -> core.Loc { core.Loc { offset: (256 + 64 * n).to_u32(), bits: 512 } }
+
+fn has_undefined(f: core.Func) -> bool {
+    for i in 0..f.ops.len() { if f.ops[i].kind is .Undefined { return true } }
+    false
+}
+
+fn has_intrinsic(f: core.Func) -> bool {
+    for i in 0..f.ops.len() { if f.ops[i].kind is .Intrinsic { .. } { return true } }
+    false
+}
+
+/// The function with every Undefined as zeros or as ones.
+fn decided(f: core.Func, ones: bool) -> core.Func {
+    let g = f.clone()
+    for i in 0..g.ops.len() {
+        if !(g.ops[i].kind is .Undefined) { continue }
+        let bits = g.ops[i].bits
+        let word: u64 = if ones { u64.MAX } else { 0 }
+        if bits <= 64 {
+            g.ops[i].kind = core.Kind.Const { value: word & core.low_mask(bits) }
+        } else {
+            let index = g.wide.len().to_u32()
+            g.wide.push(Vec.filled(core.words_for(bits), word))
+            g.ops[i].kind = core.Kind.Wide { index }
+        }
+    }
+    g
+}
+
+/// The window of one case as a program's memory: once where it lies, and again for a segment register that points
+/// at it.
+fn window(c: Case, bytes: Vec<u8>) -> core.Image {
+    let access = core.Access { read: true, write: true }
+    let segments: Vec<core.Segment> = []
+    segments.push(core.Segment { start: core.Addr.at(c.base()), size: WINDOW_SIZE, bytes: bytes.clone(), access })
+    if (c.options & OPT_FS) != 0 {
+        let start = core.Addr { space: core.FS, offset: 0 }
+        segments.push(core.Segment { start, size: WINDOW_SIZE, bytes: bytes.clone(), access })
+    }
+    if (c.options & OPT_GS) != 0 {
+        let start = core.Addr { space: core.GS, offset: 0 }
+        segments.push(core.Segment { start, size: WINDOW_SIZE, bytes: bytes.clone(), access })
+    }
+    core.Image {
+        arch: core.x86_64(), abi: core.sysv_x86_64(), moved_by: 0, movable: false, entry: .None, segments,
+        sections: [], symbols: [], imports: [], relocations: [], listed_starts: [], notes: [],
+    }
+}
+
+/// Every register from the case: nothing is left to what reset puts there.
+fn start(mut m: core.Machine, c: Case, seed: u64) {
+    m.reset(seed)
+    for n in 0..16u64 { m.set_register(register_loc(n), core.Bits.from_u64(c.regs[n], 64)) }
+    for i in 0..7u64 { m.set_register(flag_loc(i), core.Bits.from_u64((c.flags.to_u64() >> i) & 1, 1)) }
+    for n in 0..16u64 {
+        let words = [c.zmm[8 * n + k] for k in 0..8u64]
+        m.set_register(vector_loc(n), core.Bits.from_words(words, 512))
+    }
+}
+
+fn fault_of(fault: core.Fault, mut r: Run) {
+    match fault {
+        .DivideByZero => r.status = FPE,
+        .DivideOverflow => r.status = FPE,
+        .Load { at } => { r.status = SEGV; r.fault = at.offset },
+        .Store { at } => { r.status = SEGV; r.fault = at.offset },
+    }
+}
+
+/// Run to the end of the block. Returns where a call in it goes, if there was one.
+fn finish(mut m: core.Machine, f: core.Func, mut r: Run) -> Option<u64> {
+    let target: Option<u64> = .None
+    loop {
+        match m.step_until(f, FUEL) {
+            .Stopped { .. } => break,
+            .Call { index, target: to, .. } => {
+                match f.calls[index.to_u64()].to {
+                    .Function { at } => target = .Some(at.offset),
+                    .Value => target = to,
+                    .Import { .. } => { r.status = STOPPED; r.reason = "a call of an import" },
+                }
+            }
+            .Intrinsic { .. } => { r.status = STOPPED; r.reason = "an intrinsic"; break },
+            .Fault { fault, .. } => { fault_of(fault, mut r); break },
+            .Returned { .. } => { r.status = STOPPED; r.reason = "returned from inside the block"; break },
+            .Jumped { .. } => { r.status = STOPPED; r.reason = "jumped from inside the block"; break },
+            .OutOfFuel => { r.status = STOPPED; r.reason = "out of fuel"; break },
+            .NotSupported { why } => { r.status = STOPPED; r.reason = why.clone(); break },
+        }
+    }
+    target
+}
+
+fn value_of(m: core.Machine, f: core.Func, op: core.OpId) -> u64 {
+    match m.value(f, op) { .Some(v) => v.low(), .None => 0 }
+}
+
+/// Where the processor goes, and what the call or the return of the ir adds to the state.
+fn transfer(mut m: core.Machine, f: core.Func, c: Case, lifted: core.Lifted, target: Option<u64>, mut r: Run) {
+    let next = CODE_AT + c.code.len()
+    let sp = register_loc(4)
+    match lifted {
+        .Next => r.rip = next,
+        .Jump { to } => r.rip = to.offset,
+        .Branch { when, to } => r.rip = if value_of(m, f, when) != 0 { to.offset } else { next },
+        .JumpTo { address } => r.rip = value_of(m, f, address),
+        .Call { .. } => {
+            match target {
+                .Some(to) => {
+                    r.rip = to
+                    let top = m.register(sp).low().wrapping_sub(8)
+                    if m.write(core.Addr.at(top), core.Bits.from_u64(next, 64)) {
+                        m.set_register(sp, core.Bits.from_u64(top, 64))
+                    } else {
+                        r.status = SEGV
+                        r.fault = top
+                    }
+                }
+                .None => { r.status = STOPPED; r.reason = "the call was not reached" }
+            }
+        }
+        .Return => {
+            match m.read(core.Addr.at(c.regs[4]), 8) {
+                .Some(to) => {
+                    r.rip = to.low()
+                    m.set_register(sp, core.Bits.from_u64(m.register(sp).low().wrapping_add(8), 64))
+                }
+                .None => { r.status = SEGV; r.fault = c.regs[4] }
+            }
+        }
+        .Stop => r.rip = next,
+        .Unsupported { .. } => { r.status = STOPPED; r.reason = "unsupported" },
+    }
+    // A processor refuses to go to an address whose upper bits do not repeat bit 47. The ir says where the program
+    // goes, not that nothing can be fetched there, so this is the judge's part.
+    if r.status == DONE && (r.rip >> 47) != 0 && (r.rip >> 47) != 0x1ffff {
+        r.status = SEGV
+        r.fault = r.rip
+    }
+}
+
+/// Where a changed byte lies in the window, or 0xffff, where no processor writes, if it is outside.
+fn offset_of(c: Case, at: core.Addr) -> u16 {
+    let start: u64 = if at.space == core.MEMORY { c.base() } else { 0 }
+    if at.offset >= start && at.offset - start < WINDOW_SIZE { (at.offset - start).to_u16() } else { 0xffff }
+}
+
+fn one_run(mut m: core.Machine, f: core.Func, c: Case, lifted: core.Lifted, seed: u64) -> Run {
+    start(mut m, c, seed)
+    let r = Run {}
+    let target = finish(mut m, f, mut r)
+    if r.status == DONE { transfer(mut m, f, c, lifted, target, mut r) }
+    if r.status != DONE { return r }
+    for n in 0..16u64 { r.regs[n] = m.register(register_loc(n)).low() }
+    for i in 0..7u64 { if m.register(flag_loc(i)).low() != 0 { r.flags = r.flags | (1u64 << i).to_u8() } }
+    for n in 0..16u64 {
+        let v = m.register(vector_loc(n))
+        for k in 0..8u64 { r.zmm[8 * n + k] = v.words[k] }
+    }
+    for change in m.changes() { r.mem.push(Byte { at: offset_of(c, change.0), value: change.1 }) }
+    r.mem.sort_unstable_by { a, b => a.at.cmp(b.at) }
+    r
+}
+
+fn byte_at(r: Run, at: u16, otherwise: u8) -> u8 {
+    for b in r.mem { if b.at == at { return b.value } }
+    otherwise
+}
+
+/// Every bit in which other differs from base is open.
+fn widen(mut a: Answer, base: Run, other: Run, image: Vec<u8>) {
+    if base.status != other.status || base.rip != other.rip {
+        a.status = BAD_IR
+        a.reason = "whether it faults, or where it goes, depends on Undefined"
+        return
+    }
+    for n in 0..16u64 { a.open_regs[n] = a.open_regs[n] | (base.regs[n] ^ other.regs[n]) }
+    a.open_flags = a.open_flags | (base.flags ^ other.flags)
+    for k in 0..128u64 { a.open_zmm[k] = a.open_zmm[k] | (base.zmm[k] ^ other.zmm[k]) }
+    let places: Vec<u16> = []
+    for b in base.mem { places.push(b.at) }
+    for b in other.mem { if !places.contains(b.at) { places.push(b.at) } }
+    places.sort_unstable()
+    for at in places {
+        let before = if at.to_u64() < WINDOW_SIZE { image[at.to_u64()] } else { 0 }
+        let differ = byte_at(base, at, before) ^ byte_at(other, at, before)
+        if differ == 0 { continue }
+        let found = false
+        for i in 0..a.open_mem.len() {
+            if a.open_mem[i].at == at {
+                a.open_mem[i].value = a.open_mem[i].value | differ
+                found = true
+            }
+        }
+        if !found { a.open_mem.push(Byte { at, value: differ }) }
+    }
+}
+
+/// The record of the first run.
+fn answer_of(c: Case, run: Run) -> Answer {
+    let a = Answer { status: run.status, reason: run.reason.clone(), rip: run.rip }
+    if run.status != DONE {
+        a.rip = CODE_AT
+        a.fault = run.fault
+        return a
+    }
+    a.regs = run.regs
+    a.flags = run.flags
+    for n in 0..16u64 {
+        for k in 0..8u64 {
+            a.zmm[8 * n + k] = run.zmm[8 * n + k]
+            if run.zmm[8 * n + k] != c.zmm[8 * n + k] { a.zmm_changed = a.zmm_changed | (1u64 << n).to_u16() }
+        }
+    }
+    for b in run.mem { a.mem.push(b) }
+    a
+}
+
+/// For an intrinsic nothing runs: what it and the operations beside it declare is all there is to check.
+fn declared(f: core.Func) -> Answer {
+    let a = Answer { status: INTRINSIC }
+    for i in 0..f.ops.len() {
+        match f.ops[i].kind {
+            .Put { loc } => a.writes.push(loc),
+            .Store { .. } => a.effects = a.effects | 2,
+            .Load { .. } => a.effects = a.effects | 1,
+            .Intrinsic { index } => {
+                let k = index.to_u64()
+                if f.intrinsics[k].reads_memory { a.effects = a.effects | 1 }
+                if f.intrinsics[k].writes_memory { a.effects = a.effects | 2 }
+                if f.intrinsics[k].may_not_return { a.effects = a.effects | 4 }
+                for l in f.intrinsics[k].writes { a.writes.push(l) }
+                if a.reason.len() != 0 { a.reason.push(" ") }
+                a.reason.push(f.intrinsics[k].name)
+            }
+            _ => {},
+        }
+    }
+    a
+}
+
+/// Runs the prepared instruction from the state of the case. A function with an Undefined in it runs three times:
+/// with the interpreter's noise, and with all of them zeros, and all ones. What differs between the three is open.
+pub fn execute(mut lab: Lab, c: Case) -> Answer {
+    let lifted = lab.last.lifted
+    let f = closed(lab.last.f, lab.last.block)
+    if has_intrinsic(f) { return declared(f) }
+    let bytes = c.image(lab.background)
+    let im = window(c, bytes.clone())
+    let m = core.Machine.new(f, lab.arch)
+    m.load_image(im)
+    let base = one_run(mut m, f, c, lifted, 0x5eed_0001)
+    let a = answer_of(c, base)
+    if !has_undefined(f) { return a }
+    for ones in [false, true] {
+        let g = decided(f, ones)
+        let other = core.Machine.new(g, lab.arch)
+        other.load_image(im)
+        let run = one_run(mut other, g, c, lifted, 0x5eed_0002)
+        widen(mut a, base, run, bytes)
+    }
+    a
+}
