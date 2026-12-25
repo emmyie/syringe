@@ -1,0 +1,99 @@
+namespace elf
+
+// The program headers: what the system really puts into memory.
+
+const PT_LOAD: u32 = 1
+const PT_DYNAMIC: u32 = 2
+const PT_INTERP: u32 = 3
+const PT_GNU_EH_FRAME: u32 = 0x6474e550
+const PT_GNU_RELRO: u32 = 0x6474e552
+
+const PF_X: u32 = 1
+const PF_W: u32 = 2
+const PF_R: u32 = 4
+
+/// No program has memory beyond this, and staying below it keeps every sum of two addresses from wrapping.
+const HIGHEST: u64 = 0x0100_0000_0000_0000u64
+const MOST_LOADS: u64 = 4096
+
+@derive(Copy)
+struct Phdr { kind: u32, flags: u32, offset: u64, address: u64, file_size: u64, size: u64 }
+
+fn program_headers(file: [u8], h: Header) -> Vec<Phdr> fails { Bad } {
+    let count = h.program_count.to_u64()
+    if count == 0xffff {
+        // More headers than 16 bits count: the number is in the first section header.
+        count = match entry_at(h.section_table, 44, 1) {
+            .Some(at) => (u32_at(file, at) ?? 0).to_u64(),
+            .None => 0,
+        }
+    }
+    if count == 0 { fail Bad { reason: "the file has no program headers, so nothing says what is loaded" } }
+    if h.program_table > file.len() || count > (file.len() - h.program_table) / 56 {
+        fail Bad { reason: "the program headers lie outside the file: it is cut off or damaged" }
+    }
+    let out: Vec<Phdr> = []
+    for i in 0..count {
+        let at = h.program_table + 56 * i
+        out.push(Phdr {
+            kind: u32_at(file, at) ?? 0
+            flags: u32_at(file, at + 4) ?? 0
+            offset: u64_at(file, at + 8) ?? 0
+            address: u64_at(file, at + 16) ?? 0
+            file_size: u64_at(file, at + 32) ?? 0
+            size: u64_at(file, at + 40) ?? 0
+        })
+    }
+    out
+}
+
+/// The first header of a kind.
+fn header_of(headers: Vec<Phdr>, kind: u32) -> Option<Phdr> {
+    for p in headers { if p.kind == kind { return .Some(p) } }
+    .None
+}
+
+priv fn check_load(file: [u8], p: Phdr) fails { Bad } {
+    if p.address >= HIGHEST || p.size >= HIGHEST - p.address {
+        fail Bad { reason: "a segment lies at an impossible address: the file is damaged" }
+    }
+    if p.file_size > p.size {
+        fail Bad { reason: "a segment has more bytes in the file than room in memory: the file is damaged" }
+    }
+    if p.offset > file.len() || p.file_size > file.len() - p.offset {
+        fail Bad { reason: "a segment reaches past the end of the file: it is cut off or damaged" }
+    }
+}
+
+/// The memory of the program as the system fills it, before any relocation. Sorted, without overlaps.
+fn load_memory(file: [u8], headers: Vec<Phdr>) -> Mem fails { Bad } {
+    let loads: Vec<Phdr> = []
+    for p in headers {
+        if p.kind != PT_LOAD || p.size == 0 { continue }
+        check_load(file, p)?
+        if loads.len() >= MOST_LOADS { fail Bad { reason: "the file has an absurd number of segments" } }
+        loads.push(p)
+    }
+    if loads.len() == 0 { fail Bad { reason: "the file has no segment to load" } }
+    loads.sort_by(|a: Phdr, b: Phdr| -> std.Ordering { a.address.cmp(b.address) })
+    let pieces: Vec<Piece> = []
+    let end: u64 = 0
+    // Segments may share bytes of the file, so their copies are counted: a small file must not fill the memory.
+    let allowed = 2 * file.len() + 65536
+    for p in loads {
+        if p.address < end { fail Bad { reason: "two segments overlap in memory: the file is damaged" } }
+        end = p.address + p.size
+        if p.file_size > allowed { fail Bad { reason: "the segments repeat the same file bytes too often" } }
+        allowed = allowed - p.file_size
+        let Some(bytes) = part(file, p.offset, p.file_size) else {
+            fail Bad { reason: "a segment reaches past the end of the file: it is cut off or damaged" }
+        }
+        let access = core.Access {
+            read: p.flags & PF_R != 0
+            write: p.flags & PF_W != 0
+            execute: p.flags & PF_X != 0
+        }
+        pieces.push(Piece { start: p.address, size: p.size, bytes: bytes.to_vec(), access })
+    }
+    Mem { pieces, spare: file.len() + 1048576 }
+}

@@ -1,0 +1,140 @@
+namespace elf
+
+// A small program written byte by byte, with one of everything the loader reads.
+
+fn put(mut f: Vec<u8>, at: u64, bytes: u64, value: u64) {
+    for i in 0..bytes { f[at + i] = ((value >> (8 * i)) & 0xff).to_u8() }
+}
+
+fn put_all(mut f: Vec<u8>, at: u64, bytes: [u8]) {
+    for i in 0..bytes.len() { f[at + i] = bytes[i] }
+}
+
+fn put_header(mut f: Vec<u8>, n: u64, kind: u64, flags: u64, offset: u64, address: u64, file_size: u64, size: u64) {
+    let at = 64 + 56 * n
+    put(mut f, at, 4, kind)
+    put(mut f, at + 4, 4, flags)
+    put(mut f, at + 8, 8, offset)
+    put(mut f, at + 16, 8, address)
+    put(mut f, at + 32, 8, file_size)
+    put(mut f, at + 40, 8, size)
+}
+
+fn put_symbol(mut f: Vec<u8>, n: u64, name: u64, info: u64, section: u64, value: u64, size: u64) {
+    let at = 0x300 + 24 * n
+    put(mut f, at, 4, name)
+    put(mut f, at + 4, 1, info)
+    put(mut f, at + 6, 2, section)
+    put(mut f, at + 8, 8, value)
+    put(mut f, at + 16, 8, size)
+}
+
+fn put_rela(mut f: Vec<u8>, at: u64, place: u64, kind: u64, symbol: u64, addend: u64) {
+    put(mut f, at, 8, place)
+    put(mut f, at + 8, 8, (symbol << 32) | kind)
+    put(mut f, at + 16, 8, addend)
+}
+
+/// ff 25: jump through the slot at an address.
+fn put_jump(mut f: Vec<u8>, at: u64, slot: u64) {
+    put_all(mut f, at, [0xffu8, 0x25u8])
+    put(mut f, at + 2, 4, slot.wrapping_sub(at + 6))
+}
+
+fn put_tables(mut f: Vec<u8>) {
+    put_all(mut f, 0x200, b"\0puts\0__gmon_start__\0stdout\0own\0GLIBC_2.2.5\0libc.so.6\0")
+    // puts and __gmon_start__ come from outside, stdout is copied into the program, own is the program's.
+    put_symbol(mut f, 1, 1, 0x12, 0, 0, 0)
+    put_symbol(mut f, 2, 6, 0x20, 0, 0, 0)
+    put_symbol(mut f, 3, 21, 0x11, 1, 0x1800, 12)
+    put_symbol(mut f, 4, 28, 0x12, 1, 0x800, 16)
+    for n in 0..5u64 {
+        let number: u64 = if n == 1 || n == 3 { 2 } else if n == 4 { 1 } else { 0 }
+        put(mut f, 0x400 + 2 * n, 2, number)
+    }
+    // One file needed, one version of it, numbered 2.
+    put(mut f, 0x420, 2, 1)
+    put(mut f, 0x422, 2, 1)
+    put(mut f, 0x428, 4, 16)
+    put(mut f, 0x436, 2, 2)
+    put(mut f, 0x438, 4, 32)
+    put_rela(mut f, 0x480, 0x1000, 6, 2, 0)
+    put_rela(mut f, 0x498, 0x1008, 8, 0, 0x800)
+    put_rela(mut f, 0x4b0, 0x1010, 1, 4, 4)
+    put_rela(mut f, 0x4c8, 0x1018, 37, 0, 0x820)
+    put_rela(mut f, 0x4e0, 0x1800, 5, 3, 0)
+    put_rela(mut f, 0x4f8, 0x1020, 18, 0, 8)
+    put_rela(mut f, 0x580, 0x1040, 7, 1, 0)
+    // Packed: the word at 0x1050, then of the words after it the second.
+    put(mut f, 0x600, 8, 0x1050)
+    put(mut f, 0x608, 8, 0x5)
+    put(mut f, 0x1050, 8, 0x800)
+    put(mut f, 0x1060, 8, 0x810)
+}
+
+fn put_code(mut f: Vec<u8>) {
+    // A PLT entry as for lazy binding, one as for indirect branch tracking, and a function that only jumps on.
+    put_jump(mut f, 0x700, 0x1040)
+    put_all(mut f, 0x706, [0x68u8, 0u8, 0u8, 0u8, 0u8, 0xe9u8])
+    put_all(mut f, 0x710, [0xf3u8, 0x0fu8, 0x1eu8, 0xfau8, 0xf2u8])
+    put_jump(mut f, 0x715, 0x1040)
+    put_all(mut f, 0x71b, [0x0fu8, 0x1fu8, 0x44u8, 0u8, 0u8])
+    put_jump(mut f, 0x720, 0x1040)
+    put(mut f, 0x800, 1, 0xc3)
+    put(mut f, 0x820, 1, 0xc3)
+}
+
+/// The search table and two entries: own (0x800, 16 bytes) and the one that only jumps (0x720, 6 bytes).
+fn put_unwind(mut f: Vec<u8>) {
+    put_all(mut f, 0x900, [1u8, 0x1bu8, 0x03u8, 0x3bu8])
+    put(mut f, 0x904, 4, 0x940 - 0x904)
+    put(mut f, 0x908, 4, 2)
+    let table: [u64; 4] = [0x720, 0x968, 0x800, 0x954]
+    for i in 0..4u64 { put(mut f, 0x90c + 4 * i, 4, table[i].wrapping_sub(0x900)) }
+    // The common part: "zR", addresses relative to themselves, signed, 4 bytes.
+    put(mut f, 0x940, 4, 16)
+    put_all(mut f, 0x948, [1u8, 0x7au8, 0x52u8, 0u8, 1u8, 0x78u8, 16u8, 1u8, 0x1bu8])
+    let entries: [(u64, u64, u64); 2] = [(0x954, 0x800, 16), (0x968, 0x720, 6)]
+    for i in 0..2u64 {
+        let (at, start, length) = entries[i]
+        put(mut f, at, 4, 16)
+        put(mut f, at + 4, 4, at + 4 - 0x940)
+        put(mut f, at + 8, 4, start.wrapping_sub(at + 8))
+        put(mut f, at + 12, 4, length)
+    }
+}
+
+fn put_dynamic(mut f: Vec<u8>, needed: u64) {
+    let entries: [(u64, u64); 16] = [
+        (needed, 44), (5, 0x200), (10, 54), (6, 0x300), (0x6ffffff0u64, 0x400), (0x6ffffffeu64, 0x420),
+        (0x6fffffffu64, 1), (7, 0x480), (8, 144), (23, 0x580), (2, 24), (20, 7), (36, 0x600), (35, 16), (12, 0x810), (0, 0),
+    ]
+    for i in 0..16u64 {
+        put(mut f, 0x1100 + 16 * i, 8, entries[i].0)
+        put(mut f, 0x1108 + 16 * i, 8, entries[i].1)
+    }
+}
+
+/// A position-independent program: code in the first page, writable memory from 0x1000 to 0x4000 of which the
+/// file gives the first page, and the first page of that read-only after relocation.
+fn fixture() -> Vec<u8> {
+    let f = [0u8 for _ in 0..0x2000u64]
+    put_all(mut f, 0, b"\x7fELF\x02\x01\x01")
+    put(mut f, 16, 2, 3)
+    put(mut f, 18, 2, 62)
+    put(mut f, 24, 8, 0x800)
+    put(mut f, 32, 8, 64)
+    put(mut f, 54, 2, 56)
+    put(mut f, 56, 2, 6)
+    put_header(mut f, 0, 1, 5, 0, 0, 0x1000, 0x1000)
+    put_header(mut f, 1, 1, 6, 0x1000, 0x1000, 0x1000, 0x3000)
+    put_header(mut f, 2, 2, 6, 0x1100, 0x1100, 256, 256)
+    put_header(mut f, 3, 0x6474e552u64, 4, 0x1000, 0x1000, 0x1000, 0x1000)
+    put_header(mut f, 4, 3, 4, 0x200, 0x200, 1, 1)
+    put_header(mut f, 5, 0x6474e550u64, 4, 0x900, 0x900, 28, 28)
+    put_tables(mut f)
+    put_code(mut f)
+    put_unwind(mut f)
+    put_dynamic(mut f, 1)
+    f
+}

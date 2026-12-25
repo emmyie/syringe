@@ -1,0 +1,103 @@
+namespace elf
+
+// Finding PLT entries by what they do and how they are laid out, so that no section table is needed.
+
+/// The import that the slot at an address belongs to.
+priv fn import_of(slots: Vec<Slot>, at: u64) -> Option<u32> {
+    let lo: u64 = 0
+    let hi = slots.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if slots[mid].at < at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < slots.len() && slots[lo].at == at { .Some(slots[lo].import) } else { .None }
+}
+
+priv fn endbr_at(code: [u8], at: u64) -> bool {
+    u32_at(code, at) is .Some(v) && v == 0xfa1e0ff3u32
+}
+
+/// Whether something can run on into the byte at at. A PLT entry follows padding, a jump or a return.
+priv fn closed_before(code: [u8], at: u64) -> bool {
+    if at == 0 { return true }
+    let b = code[at - 1]
+    if b == 0x90 || b == 0xcc || b == 0x00 || b == 0xc3 { return true }
+    (at >= 5 && code[at - 5] == 0xe9) || (at >= 2 && code[at - 2] == 0xeb)
+}
+
+/// What may follow the jump of a PLT entry: padding up to the next entry, or the part that binds the symbol on
+/// first use (push, then jmp).
+priv fn entry_goes_on(code: [u8], at: u64) -> bool {
+    if at >= code.len() { return true }
+    let b = code[at]
+    let next = u8_at(code, at + 1) ?? 0
+    if b == 0x90 || b == 0xcc || b == 0x00 { return true }
+    if b == 0x0f { return next == 0x1f }
+    if b == 0x66 { return next == 0x90 || next == 0x0f || next == 0x2e }
+    b == 0x68 && (u8_at(code, at + 5) ?? 0) == 0xe9
+}
+
+/// The address of the PLT entry whose jump is at position jump of the code, if it looks like one.
+priv fn entry_of(code: [u8], start: u64, jump: u64) -> Option<u64> {
+    // An old prefix that marked jumps for bounds checking.
+    let at = if jump > 0 && code[jump - 1] == 0xf2 { jump - 1 } else { jump }
+    let marked = at >= 4 && endbr_at(code, at - 4)
+    if marked { at = at - 4 }
+    let align: u64 = if marked { 16 } else { 8 }
+    if (start + at) % align != 0 || !closed_before(code, at) || !entry_goes_on(code, jump + 6) { return .None }
+    .Some(start + at)
+}
+
+priv fn listed(sorted: Vec<u64>, at: u64) -> bool {
+    let lo: u64 = 0
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if sorted[mid] < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo < sorted.len() && sorted[lo] == at
+}
+
+priv fn inside(ranges: Vec<core.Range>, at: u64) -> bool {
+    for r in ranges { if r.holds(core.Addr.at(at)) { return true } }
+    false
+}
+
+/// Look in all code for "jmp through this slot" (ff 25 and the distance to the slot) and give each import the
+/// entries found. A function of the program's own that only jumps on (a tail call) looks much the same, so one
+/// that a symbol or the unwind tables (own) show to be a function is left out. So is what lies in text, the
+/// section of ordinary code, if the section table has one.
+fn find_stubs(
+    mem: Mem, slots: Vec<Slot>, symbols: Vec<core.Symbol>, own: Vec<u64>, text: Vec<core.Range>,
+    mut imports: Vec<core.Import>,
+) {
+    if slots.len() == 0 { return }
+    // Sorted, as symbols are.
+    let named = [s.at.offset for s in symbols if s.kind == core.SymbolKind.Function]
+    for p in mem.pieces {
+        if !p.access.execute || p.bytes.len() < 6 { continue }
+        for i in 0..p.bytes.len() - 5 {
+            if p.bytes[i] != 0xff || p.bytes[i + 1] != 0x25 { continue }
+            let Some(d) = u32_at(p.bytes, i + 2) else { continue }
+            // The distance is signed and counts from the end of the jump.
+            let distance = if d < 0x80000000u32 { d.to_u64() } else { d.to_u64() | 0xffffffff00000000u64 }
+            let target = (p.start + i + 6).wrapping_add(distance)
+            let Some(import) = import_of(slots, target) else { continue }
+            let Some(entry) = entry_of(p.bytes, p.start, i) else { continue }
+            if listed(named, entry) || listed(own, entry) || inside(text, entry) { continue }
+            imports[import.to_u64()].stubs.push(core.Addr.at(entry))
+        }
+    }
+}
+
+/// Each import gets the slot that its PLT entry uses, or else the one for its address.
+fn give_slots(slots: Vec<Slot>, mut imports: Vec<core.Import>) {
+    for s in slots {
+        let n = s.import.to_u64()
+        if s.plt && imports[n].slot is .None { imports[n].slot = .Some(core.Addr.at(s.at)) }
+    }
+    for s in slots {
+        let n = s.import.to_u64()
+        if imports[n].slot is .None { imports[n].slot = .Some(core.Addr.at(s.at)) }
+    }
+}

@@ -1,0 +1,69 @@
+namespace elf
+
+// Symbol versions, as in "puts, version GLIBC_2.2.5".
+
+/// Versions are numbered below this.
+const MOST_VERSIONS: u64 = 32768
+
+/// The name of each version number, "" for those without one.
+struct Versions { names: Vec<str> }
+
+priv fn Versions.set(mut v: Versions, index: u64, move name: str) {
+    if index >= MOST_VERSIONS { return }
+    while v.names.len() <= index { v.names.push("") }
+    v.names[index] = move name
+}
+
+/// Both lists are chains of records that each say where the next one is. steps bounds the walk, since a damaged
+/// chain can go on for ever.
+fn read_versions(mem: Mem, d: Dynamic, mut names: Names, mut notes: Notes) -> Versions {
+    let v = Versions { names: [] }
+    let strings = mem.table(d.strings, d.strings_size)
+    needed_versions(mem, d, strings, mut v, mut names, mut notes)
+    defined_versions(mem, d, strings, mut v, mut names, mut notes)
+    v
+}
+
+priv fn needed_versions(mem: Mem, d: Dynamic, strings: [u8], mut v: Versions, mut names: Names, mut notes: Notes) {
+    let table = mem.from(d.needed_versions)
+    let at: u64 = 0
+    let steps: u64 = 0
+    for _ in 0..d.needed_count {
+        let Some(record) = part(table, at, 16) else { return }
+        let aux = at + (u32_at(record, 8) ?? 0).to_u64()
+        for _ in 0..(u16_at(record, 2) ?? 0) {
+            steps = steps + 1
+            if steps > MOST_VERSIONS { return }
+            let Some(a) = part(table, aux, 16) else { break }
+            let index = ((u16_at(a, 6) ?? 0) & 0x7fff).to_u64()
+            if names.read(strings, (u32_at(a, 8) ?? 0).to_u64(), mut notes) is .Some(name) { v.set(index, name) }
+            let next = (u32_at(a, 12) ?? 0).to_u64()
+            if next == 0 { break }
+            aux = aux + next
+        }
+        let next = (u32_at(record, 12) ?? 0).to_u64()
+        steps = steps + 1
+        if next == 0 || steps > MOST_VERSIONS { return }
+        at = at + next
+    }
+}
+
+priv fn defined_versions(mem: Mem, d: Dynamic, strings: [u8], mut v: Versions, mut names: Names, mut notes: Notes) {
+    let table = mem.from(d.defined_versions)
+    let at: u64 = 0
+    for _ in 0..std.num.min(d.defined_count, MOST_VERSIONS) {
+        let Some(record) = part(table, at, 20) else { return }
+        // The first record names the library itself, which is no version of a symbol.
+        let base = (u16_at(record, 2) ?? 0) & 1 != 0
+        let index = ((u16_at(record, 4) ?? 0) & 0x7fff).to_u64()
+        let aux = at + (u32_at(record, 12) ?? 0).to_u64()
+        if !base {
+            if u32_at(table, aux) is .Some(offset) {
+                if names.read(strings, offset.to_u64(), mut notes) is .Some(name) { v.set(index, name) }
+            }
+        }
+        let next = (u32_at(record, 16) ?? 0).to_u64()
+        if next == 0 { return }
+        at = at + next
+    }
+}

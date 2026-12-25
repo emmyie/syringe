@@ -1,0 +1,121 @@
+/// Reads Linux programs and shared libraries for x86-64 into the image that the rest of the engine works on.
+namespace elf
+
+/// The file cannot be loaded at all, with the reason in words for the user.
+@derive(Eq, Show)
+pub struct Bad { reason: str }
+
+/// The segments of the image, with the part that the loader makes read-only after relocation split off.
+priv fn image_segments(mem: Mem, relro: Option<Phdr>) -> Vec<core.Segment> {
+    let from: u64 = 0
+    let to: u64 = 0
+    if relro is .Some(p) && p.address < HIGHEST && p.size < HIGHEST {
+        // The system protects whole pages, and leaves a page that is only partly covered at the end writable.
+        from = p.address - p.address % 4096
+        to = (p.address + p.size) - (p.address + p.size) % 4096
+    }
+    let out: Vec<core.Segment> = []
+    for p in mem.pieces {
+        let end = p.start + p.size
+        let low = std.num.clamp(from, p.start, end)
+        let high = std.num.clamp(to, p.start, end)
+        if p.access.write && low < high {
+            add_segment(mut out, p, p.start, low, false)
+            add_segment(mut out, p, low, high, true)
+            add_segment(mut out, p, high, end, false)
+        } else {
+            add_segment(mut out, p, p.start, end, false)
+        }
+    }
+    out
+}
+
+priv fn add_segment(mut out: Vec<core.Segment>, p: Piece, from: u64, to: u64, settled: bool) {
+    if from >= to { return }
+    let have = p.bytes.len()
+    let a = std.num.min(from - p.start, have)
+    let b = std.num.min(to - p.start, have)
+    out.push(core.Segment {
+        start: core.Addr.at(from), size: to - from, bytes: p.bytes[a..b].to_vec(), access: p.access, settled,
+    })
+}
+
+/// Sorted, without repeats, and only addresses in code.
+priv fn starts_in_code(mem: Mem, mut found: Vec<u64>) -> Vec<core.Addr> {
+    found.sort()
+    found.dedup()
+    [core.Addr.at(a) for a in found if mem.executable(a)]
+}
+
+/// Whether a dynamic loader relocates the program. A static program or a loader relocates itself: it writes what
+/// should be read-only afterwards from its own code.
+priv fn loaded_by_another(headers: Vec<Phdr>, d: Dynamic) -> bool {
+    d.present && (d.needs_libraries || header_of(headers, PT_INTERP) is .Some(_))
+}
+
+priv fn entry_point(mem: Mem, h: Header, mut notes: Notes) -> Option<core.Addr> {
+    if h.entry == 0 { return .None }
+    if !mem.executable(h.entry) {
+        notes.add("the entry point is not in the program's code")
+        return .None
+    }
+    .Some(core.Addr.at(h.entry))
+}
+
+/// What the section table calls ordinary code.
+priv fn text_ranges(file: [u8], sections: Sections) -> Vec<core.Range> {
+    let out: Vec<core.Range> = []
+    if sections.named(file, ".text") is .Some(s) && s.address < HIGHEST && s.size < HIGHEST {
+        out.push(core.Range { start: core.Addr.at(s.address), size: s.size })
+    }
+    out
+}
+
+/// Where the section table places the dynamic symbols, if it agrees with the dynamic segment: how many there are.
+priv fn dynamic_symbols_in_sections(sections: Sections, d: Dynamic) -> u64 {
+    for s in sections.list {
+        if s.kind == SHT_DYNSYM && s.address == d.symbols { return s.size / 24 }
+    }
+    0
+}
+
+/// Load an ELF file. Never traps, whatever the bytes are, and takes memory in proportion to the file.
+pub fn load(file: [u8]) -> core.Image fails { Bad } {
+    let header = read_header(file)?
+    let headers = program_headers(file, header)?
+    let mem = load_memory(file, headers)?
+    let notes = Notes { list: [] }
+    let names = Names.new(file.len())
+    let sections = read_sections(file, header, mut notes)
+    let overwritten = Overwritten { debug: [], tables: [] }
+    let dynamic = read_dynamic(mem, headers, mut overwritten, mut notes)
+    let versions = read_versions(mem, dynamic, mut names, mut notes)
+    let raws = read_relocations(file.len(), mem, dynamic, sections, mut notes)
+    let used = std.num.max(symbols_used(raws), dynamic_symbols_in_sections(sections, dynamic))
+    let dynsyms = dynamic_symbols(mem, dynamic, versions, used, mut names, mut notes)
+    let symbols = all_symbols(file, sections, mem, dynsyms, mut names, mut notes)
+    let imports = find_imports(dynsyms, raws)
+    let loader = loaded_by_another(headers, dynamic)
+    let movable = header.kind == ET_DYN
+    let applied = apply(mut mem, raws, dynsyms, imports, dynamic, overwritten, loader, movable, mut notes)
+    let Imports { list: imported, .. } = move imports
+    give_slots(applied.slots, mut imported)
+    let unwound = unwind_starts(file, mem, headers, sections, mut notes)
+    find_stubs(mem, applied.slots, symbols, unwound.own, text_ranges(file, sections), mut imported)
+    let Unwound { starts, .. } = move unwound
+    // Code that the file names in other ways than through the unwind tables.
+    for a in applied.resolvers { starts.push(a) }
+    if dynamic.init != 0 { starts.push(dynamic.init) }
+    if dynamic.fini != 0 { starts.push(dynamic.fini) }
+    let listed_starts = starts_in_code(mem, mut starts)
+    let sections_out = memory_sections(file, sections, mem, mut names, mut notes)
+    let entry = entry_point(mem, header, mut notes)
+    let relro: Option<Phdr> = if loader { header_of(headers, PT_GNU_RELRO) } else { .None }
+    let segments = image_segments(mem, relro)
+    let Applied { list: relocations, .. } = move applied
+    let Notes { list: said } = move notes
+    core.Image {
+        arch: core.x86_64(), abi: core.sysv_x86_64(), moved_by: 0, movable, entry,
+        segments, sections: sections_out, symbols, imports: imported, relocations, listed_starts, notes: said,
+    }
+}

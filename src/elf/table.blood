@@ -1,0 +1,90 @@
+namespace elf
+
+// Symbol tables, both the one for the dynamic loader and the full one.
+
+const STT_NOTYPE: u8 = 0
+const STT_OBJECT: u8 = 1
+const STT_FUNC: u8 = 2
+const STT_SECTION: u8 = 3
+const STT_FILE: u8 = 4
+const STT_COMMON: u8 = 5
+const STT_TLS: u8 = 6
+const STT_GNU_IFUNC: u8 = 10
+
+const STB_LOCAL: u8 = 0
+const SHN_UNDEF: u16 = 0
+const SHN_ABS: u16 = 0xfff1
+
+@derive(Copy)
+struct Sym { name: u32, info: u8, section: u16, value: u64, size: u64 }
+
+fn Sym.kind(s: Sym) -> u8 { s.info & 0xf }
+fn Sym.bind(s: Sym) -> u8 { s.info >> 4 }
+fn Sym.defined(s: Sym) -> bool { s.section != SHN_UNDEF }
+
+fn sym_at(table: [u8], index: u64) -> Option<Sym> {
+    let Some(at) = entry_at(0, index, 24) else { return .None }
+    let Some(d) = part(table, at, 24) else { return .None }
+    .Some(Sym {
+        name: u32_at(d, 0) ?? 0
+        info: u8_at(d, 4) ?? 0
+        section: u16_at(d, 6) ?? 0
+        value: u64_at(d, 8) ?? 0
+        size: u64_at(d, 16) ?? 0
+    })
+}
+
+/// One entry of the dynamic symbol table. hidden: not the version that a new program would get.
+struct DynSym { sym: Sym, name: str, version: str, hidden: bool }
+
+/// How many symbols the classic hash table says there are.
+priv fn count_by_hash(mem: Mem, d: Dynamic) -> u64 {
+    if d.hash == 0 { return 0 }
+    (u32_at(mem.from(d.hash), 4) ?? 0).to_u64()
+}
+
+/// The GNU hash table does not give the number. It is one past the end of the chain that starts last.
+priv fn count_by_gnu_hash(mem: Mem, d: Dynamic) -> u64 {
+    if d.gnu_hash == 0 { return 0 }
+    let t = mem.from(d.gnu_hash)
+    let buckets = (u32_at(t, 0) ?? 0).to_u64()
+    let first = (u32_at(t, 4) ?? 0).to_u64()
+    let bloom = (u32_at(t, 8) ?? 0).to_u64()
+    let buckets_at = 16 + 8 * bloom
+    let last: u64 = 0
+    for i in 0..buckets {
+        let Some(b) = u32_at(t, buckets_at + 4 * i) else { return 0 }
+        last = std.num.max(last, b.to_u64())
+    }
+    if last < first { return first }
+    let chain = buckets_at + 4 * buckets
+    while true {
+        let Some(h) = u32_at(t, chain + 4 * (last - first)) else { return 0 }
+        last = last + 1
+        if h & 1 != 0 { break }
+    }
+    last
+}
+
+/// The dynamic symbols. at_least is what relocations refer to and the section table says.
+fn dynamic_symbols(mem: Mem, d: Dynamic, versions: Versions, at_least: u64, mut names: Names, mut notes: Notes) -> Vec<DynSym> {
+    let out: Vec<DynSym> = []
+    if d.symbols == 0 { return out }
+    let table = mem.from(d.symbols)
+    let strings = mem.table(d.strings, d.strings_size)
+    let numbers = mem.from(d.versions)
+    let said = std.num.max(at_least, std.num.max(count_by_hash(mem, d), count_by_gnu_hash(mem, d)))
+    let count = std.num.min(said, table.len() / 24)
+    if count < said { notes.add("the dynamic symbol table is cut off: some imports or names may be missing") }
+    for i in 0..count {
+        let Some(sym) = sym_at(table, i) else { break }
+        let name = if sym.name == 0 { "" } else { names.read(strings, sym.name.to_u64(), mut notes) ?? "" }
+        let number = if d.versions == 0 { 1u16 } else { u16_at(numbers, 2 * i) ?? 1 }
+        let index = (number & 0x7fff).to_u64()
+        // Numbers 0 and 1 mean local and global without a version.
+        let version = if index < 2 || index >= versions.names.len() { "" }
+            else { names.copy_of(versions.names[index], mut notes) }
+        out.push(DynSym { sym, name, version, hidden: number & 0x8000 != 0 })
+    }
+    out
+}

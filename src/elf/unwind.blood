@@ -1,0 +1,182 @@
+namespace elf
+
+// The unwind tables list where functions start, also in a stripped program.
+
+/// starts: every start listed. own: the sorted starts of entries whose code ends in the middle of 8 bytes, which
+/// a function on its own does and a run of PLT entries never does.
+struct Unwound { starts: Vec<u64>, own: Vec<u64> }
+
+/// How the addresses in the entries that use one common part (CIE) are written.
+@derive(Copy)
+struct Common { at: u64, encoding: u8, usable: bool }
+
+/// Where one record of .eh_frame lies: id_at is the position of its second field, end is one past it.
+@derive(Copy)
+struct Record { id_at: u64, id: u32, end: u64 }
+
+priv fn record_at(d: [u8], at: u64) -> Option<Record> {
+    let Some(short) = u32_at(d, at) else { return .None }
+    let start = at + 4
+    let length = short.to_u64()
+    if short == 0xffffffffu32 {
+        let Some(long) = u64_at(d, start) else { return .None }
+        length = long
+        start = start + 8
+    }
+    if length < 4 || start > d.len() || length > d.len() - start { return .None }
+    let Some(id) = u32_at(d, start) else { return .None }
+    .Some(Record { id_at: start, id, end: start + length })
+}
+
+/// The encoding of the entries' addresses, from the augmentation of a common part.
+priv fn encoding_of(d: [u8], r: Record) -> Option<u8> {
+    let at = r.id_at + 4
+    let Some(version) = u8_at(d, at) else { return .None }
+    if version != 1 && version != 3 && version != 4 { return .None }
+    let letters = at + 1
+    let end = letters
+    while end < r.end && d[end] != 0 { end = end + 1 }
+    if end >= r.end || end - letters > 8 { return .None }
+    let i = end + 1
+    // Version 4 says the sizes of addresses and segments first.
+    if version == 4 { i = i + 2 }
+    if letters == end { return .Some(0) }
+    // Without the "z" the size of the data is unknown. Only very old compilers wrote such tables.
+    if d[letters] != 0x7a { return .None }
+    let Some((_, after_code)) = leb(d, i, false) else { return .None }
+    let Some((_, after_data)) = leb(d, after_code, true) else { return .None }
+    let after_register = if version == 1 {
+        after_data + 1
+    } else {
+        let Some((_, n)) = leb(d, after_data, false) else { return .None }
+        n
+    }
+    let Some((_, data)) = leb(d, after_register, false) else { return .None }
+    augmentation_data(d[0..r.end], letters + 1, end, data)
+}
+
+priv fn augmentation_data(d: [u8], from: u64, to: u64, data: u64) -> Option<u8> {
+    let at = data
+    for i in from..to {
+        let letter = d[i]
+        if letter == 0x52 { return u8_at(d, at) }
+        if letter == 0x4c {
+            at = at + 1
+        } else if letter == 0x50 {
+            let Some(encoding) = u8_at(d, at) else { return .None }
+            let Some((_, next)) = plain_number(d, at + 1, encoding) else { return .None }
+            at = next
+        } else if letter != 0x53 && letter != 0x42 && letter != 0x47 {
+            return .None
+        }
+    }
+    // No "R": plain addresses.
+    .Some(0)
+}
+
+priv fn common_at(seen: Vec<Common>, at: u64) -> Option<Common> {
+    let lo: u64 = 0
+    let hi = seen.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if seen[mid].at < at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < seen.len() && seen[lo].at == at { .Some(seen[lo]) } else { .None }
+}
+
+/// Walk the records from address on and add the start of every function, up to the end marker. promised is how
+/// many entries there are at least: what follows the last of those may already be something else, if there is no
+/// end marker, so there the first record that does not fit ends the walk. False if the table is damaged.
+priv fn walk(mem: Mem, address: u64, size: u64, promised: u64, mut out: Unwound) -> bool {
+    let d = mem.table(address, size)
+    if d.len() == 0 { return false }
+    let seen: Vec<Common> = []
+    let at: u64 = 0
+    let entries: u64 = 0
+    let sound = true
+    while at + 4 <= d.len() {
+        if u32_at(d, at) is .Some(0u32) { break }
+        let Some(r) = record_at(d, at) else { return sound && entries >= promised }
+        if r.id == 0 {
+            let encoding = encoding_of(d, r)
+            if encoding is .None && entries >= promised { break }
+            seen.push(Common { at, encoding: encoding ?? 0, usable: encoding is .Some(_) })
+        } else {
+            // The second field of an entry is how far back its common part starts.
+            let back = r.id.to_u64()
+            let common: Option<Common> = if back <= r.id_at { common_at(seen, r.id_at - back) } else { .None }
+            if !add_start(d[0..r.end], r, common, address, mut out) {
+                if entries >= promised { break }
+                sound = false
+            }
+            entries = entries + 1
+        }
+        at = r.end
+    }
+    sound
+}
+
+priv fn add_start(d: [u8], r: Record, common: Option<Common>, address: u64, mut out: Unwound) -> bool {
+    let Some(c) = common else { return false }
+    if !c.usable { return false }
+    let at = r.id_at + 4
+    let Some((start, next)) = pointer(d, at, c.encoding, address.wrapping_add(at), .None) else { return false }
+    let Some((length, _)) = plain_number(d, next, c.encoding) else { return false }
+    // An entry for code that the linker dropped has no length or points nowhere.
+    if length > 0 {
+        out.starts.push(start)
+        if length % 8 != 0 { out.own.push(start) }
+    }
+    true
+}
+
+/// The search table in front: where the records are, how many, and the starts it lists itself.
+priv struct Index { frames: u64, count: u64 }
+
+priv fn read_index(mem: Mem, p: Phdr, mut listed: Vec<u64>) -> Option<Index> {
+    let d = mem.table(p.address, p.file_size)
+    if (u8_at(d, 0) ?? 0) != 1 { return .None }
+    let Some(frames_encoding) = u8_at(d, 1) else { return .None }
+    let count_encoding = u8_at(d, 2) ?? DW_EH_PE_OMIT
+    let table_encoding = u8_at(d, 3) ?? DW_EH_PE_OMIT
+    let base: Option<u64> = .Some(p.address)
+    let Some((frames, after)) = pointer(d, 4, frames_encoding, p.address.wrapping_add(4), base) else { return .None }
+    let Some((count, table)) = pointer(d, after, count_encoding, p.address.wrapping_add(after), base) else {
+        return .Some(Index { frames, count: std.u64.MAX })
+    }
+    let at = table
+    for _ in 0..count {
+        let Some((start, next)) = pointer(d, at, table_encoding, p.address.wrapping_add(at), base) else { break }
+        let Some((_, after_entry)) = pointer(d, next, table_encoding, p.address.wrapping_add(next), base) else { break }
+        listed.push(start)
+        at = after_entry
+    }
+    .Some(Index { frames, count })
+}
+
+/// Every start the unwind tables list. They are found through the program header, and only if there is none
+/// through the section of that name.
+fn unwind_starts(file: [u8], mem: Mem, headers: Vec<Phdr>, sections: Sections, mut notes: Notes) -> Unwound {
+    let out = Unwound { starts: [], own: [] }
+    let damaged = "the unwind tables are damaged: some function starts may be missing"
+    if header_of(headers, PT_GNU_EH_FRAME) is .Some(p) {
+        let listed: Vec<u64> = []
+        match read_index(mem, p, mut listed) {
+            .Some(index) => {
+                // The search table also lists entries without any code, so it only stands in for what the
+                // records could not tell.
+                if !walk(mem, index.frames, std.u64.MAX, index.count, mut out) {
+                    notes.add(damaged.clone())
+                    for a in listed { out.starts.push(a) }
+                }
+            },
+            .None => notes.add(damaged),
+        }
+    } else if sections.named(file, ".eh_frame") is .Some(s) {
+        if !walk(mem, s.address, s.size, std.u64.MAX, mut out) && s.size > 0 { notes.add(damaged) }
+    } else {
+        notes.add("the file has no unwind tables that can be found: function starts must come from the code")
+    }
+    out.own.sort()
+    out
+}

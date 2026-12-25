@@ -1,0 +1,295 @@
+namespace elf
+
+fn loaded(file: [u8]) -> core.Image {
+    match try load(file) {
+        .Ok(im) => im,
+        .Err(e) => {
+            assert e.reason == "it loads"
+            load(fixture()) ?? empty_image()
+        },
+    }
+}
+
+fn empty_image() -> core.Image {
+    core.Image {
+        arch: core.x86_64(), abi: core.sysv_x86_64(), moved_by: 0, movable: false, entry: .None, segments: [],
+        sections: [], symbols: [], imports: [], relocations: [], listed_starts: [], notes: [],
+    }
+}
+
+fn refusal(file: [u8]) -> str {
+    match try load(file) { .Ok(_) => "", .Err(e) => e.reason.clone() }
+}
+
+fn says(text: view str, part: view str) -> bool {
+    if part.len() > text.len() { return false }
+    for i in 0..text.len() - part.len() + 1 {
+        let same = true
+        for j in 0..part.len() { if text.byte(i + j) != part.byte(j) { same = false } }
+        if same { return true }
+    }
+    false
+}
+
+fn changed(at: u64, bytes: u64, value: u64) -> Vec<u8> {
+    let f = fixture()
+    put(mut f, at, bytes, value)
+    f
+}
+
+fn starts(im: core.Image) -> Vec<u64> { [a.offset for a in im.listed_starts] }
+
+/// The relocation at an address in words: "inside 2048", "import 1+0", "other 37", or "none".
+fn relocation(im: core.Image, at: u64) -> str {
+    for r in im.relocations {
+        if r.at.offset != at { continue }
+        return match r.value {
+            .Inside { to } => "inside ${to.offset}",
+            .Import { import, addend } => "import $import+$addend",
+            .Other { kind } => "other $kind",
+        }
+    }
+    "none"
+}
+
+fn word(im: core.Image, at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8u64 { v = v | ((im.byte(core.Addr.at(at + i)) ?? 0).to_u64() << (8 * i)) }
+    v
+}
+
+test "files that are refused, each with its reason" {
+    assert says(refusal(b"MZ\x90"), "not an ELF")
+    assert says(refusal(b"\x7fELF\x02\x01"), "cut off")
+    assert says(refusal(changed(4, 1, 1)), "32-bit")
+    assert says(refusal(changed(5, 1, 2)), "big-endian")
+    assert says(refusal(changed(18, 2, 183)), "ARM64")
+    assert says(refusal(changed(16, 2, 1)), "object file")
+    assert says(refusal(changed(16, 2, 4)), "core dump")
+    assert says(refusal(changed(56, 2, 0)), "no program headers")
+    assert says(refusal(changed(32, 8, 0xfffffffffffffff0u64)), "outside the file")
+    // The second segment starts inside the first.
+    assert says(refusal(changed(64 + 56 + 16, 8, 0xfff)), "overlap")
+    assert says(refusal(changed(64 + 56 + 16, 8, 0xfffffffffffff000u64)), "impossible address")
+    assert says(refusal(changed(64 + 56 + 40, 8, 0x10)), "more bytes in the file")
+    assert says(refusal(changed(64 + 56 + 32, 8, 0x1001)), "past the end")
+}
+
+test "segments, their zeroed tail and the part that is read-only after relocation" {
+    let im = loaded(fixture())
+    assert im.movable
+    assert im.entry == Option.Some(core.Addr.at(0x800))
+    assert im.segments.len() == 3
+    assert im.segments[0].access == core.Access { read: true, execute: true }
+    assert im.segments[1].start.offset == 0x1000 && im.segments[1].size == 0x1000 && im.segments[1].settled
+    assert im.segments[2].start.offset == 0x2000 && im.segments[2].size == 0x2000 && !im.segments[2].settled
+    assert im.segments[2].bytes.len() == 0
+    assert im.byte(core.Addr.at(0x3fff)) == Option.Some(0u8)
+    assert im.byte(core.Addr.at(0x4000)) is .None
+    assert im.notes.len() == 0
+}
+
+test "a program that relocates itself has nothing read-only after relocation" {
+    // No interpreter and no needed library: the tag becomes one that says nothing.
+    let f = fixture()
+    put(mut f, 64 + 56 * 4, 4, 0)
+    put_dynamic(mut f, 30)
+    let im = loaded(f)
+    assert im.segments.len() == 2
+    assert !im.segments[1].settled
+}
+
+test "relocations are applied and listed" {
+    let im = loaded(fixture())
+    assert relocation(im, 0x1000) == "import 1+0"
+    assert relocation(im, 0x1008) == "inside 2048"
+    assert word(im, 0x1008) == 0x800
+    assert relocation(im, 0x1010) == "inside 2052"
+    assert word(im, 0x1010) == 0x804
+    assert relocation(im, 0x1018) == "other 37"
+    assert relocation(im, 0x1020) == "other 18"
+    assert relocation(im, 0x1040) == "import 0+0"
+    // The packed form: two places, and not the one between.
+    assert relocation(im, 0x1050) == "inside 2048"
+    assert relocation(im, 0x1060) == "inside 2064"
+    assert relocation(im, 0x1058) == "none"
+    // A copied variable of 12 bytes: one entry for all of it.
+    assert relocation(im, 0x1800) == "other 5"
+    for r in im.relocations { if r.at.offset == 0x1800 { assert r.bytes == 12 } }
+    // Six addresses of tables in the dynamic segment, which the loader moves.
+    assert relocation(im, 0x1118) == "other $LOADER_DATA"
+    assert relocation(im, 0x1128) == "none"
+    assert im.relocations.len() == 15
+}
+
+test "a lazy slot is the import's, whatever the file holds there" {
+    let im = loaded(changed(0x1040, 8, 0x706))
+    assert relocation(im, 0x1040) == "import 0+0"
+}
+
+test "what lazy binding fills in without being asked" {
+    // The tag of the init function becomes DT_PLTGOT.
+    let f = fixture()
+    put(mut f, 0x1100 + 16 * 14, 8, 3)
+    put(mut f, 0x1108 + 16 * 14, 8, 0x1080)
+    put(mut f, 0x1090, 8, 0x800)
+    let im = loaded(f)
+    assert relocation(im, 0x1088) == "other $LAZY_BINDING"
+    assert relocation(im, 0x1090) == "other $LAZY_BINDING"
+    assert relocation(im, 0x1080) == "none"
+    assert im.constant(core.Addr.at(0x1090), 8) is .None
+    // With every symbol bound at the start (DT_BIND_NOW) nothing fills them.
+    put(mut f, 0x1100 + 16 * 15, 8, 24)
+    assert relocation(loaded(f), 0x1090) == "none"
+}
+
+test "an address inside is a pointer, and no constant" {
+    let im = loaded(fixture())
+    assert im.pointer(core.Addr.at(0x1008)) == Option.Some(core.Addr.at(0x800))
+    assert im.constant(core.Addr.at(0x1008), 8) is .None
+    assert im.constant(core.Addr.at(0x1040), 8) is .None
+    assert im.constant(core.Addr.at(0x1804), 4) is .None
+}
+
+test "relocations that share bytes become one unknown value" {
+    // The second relocation now lies 4 bytes into the first.
+    let im = loaded(changed(0x498, 8, 0x1004))
+    assert relocation(im, 0x1000) == "other $OVERLAP"
+    for r in im.relocations { if r.at.offset == 0x1000 { assert r.bytes == 12 } }
+    assert relocation(im, 0x1004) == "none"
+    assert word(im, 0x1000) == 0
+    assert im.notes.len() == 1 && says(im.notes[0], "overlap")
+    // The same entry twice is no overlap.
+    let f = fixture()
+    put_rela(mut f, 0x498, 0x1000, 6, 2, 0)
+    let twice = loaded(f)
+    assert relocation(twice, 0x1000) == "import 1+0"
+    assert twice.notes.len() == 0
+}
+
+test "imports, their versions, slots and stubs" {
+    let im = loaded(fixture())
+    assert [i.name.clone() for i in im.imports] == ["puts", "__gmon_start__", "stdout"]
+    assert im.imports[0].version == "GLIBC_2.2.5"
+    assert im.imports[0].kind == core.SymbolKind.Function
+    assert im.imports[0].slot == Option.Some(core.Addr.at(0x1040))
+    assert im.imports[1].version == ""
+    assert im.imports[1].slot == Option.Some(core.Addr.at(0x1000))
+    assert im.imports[2].version == "GLIBC_2.2.5"
+    assert im.imports[2].kind == core.SymbolKind.Object
+    assert im.imports[2].slot is .None
+    // Not the third jump: the unwind tables show a function of 6 bytes there.
+    assert [a.offset for a in im.imports[0].stubs] == [0x700u64, 0x710u64]
+}
+
+test "a jump that something runs into is no stub" {
+    // mov edi, edi and then a jump through the slot, at a multiple of 16.
+    let f = changed(0x72e, 2, 0xff89)
+    put_jump(mut f, 0x730, 0x1040)
+    assert [a.offset for a in loaded(f).imports[0].stubs] == [0x700u64, 0x710u64]
+    // The same after padding is an entry.
+    put(mut f, 0x72e, 2, 0x9090)
+    assert [a.offset for a in loaded(f).imports[0].stubs] == [0x700u64, 0x710u64, 0x730u64]
+}
+
+test "symbols of the program" {
+    let im = loaded(fixture())
+    assert [s.name.clone() for s in im.symbols] == ["own", "stdout"]
+    assert im.symbols[0].at.offset == 0x800 && im.symbols[0].size == 16
+    assert im.symbols[0].kind == core.SymbolKind.Function && im.symbols[0].global
+    assert im.symbols[1].kind == core.SymbolKind.Object
+}
+
+test "function starts from the unwind tables, resolvers and init" {
+    assert starts(loaded(fixture())) == [0x720u64, 0x800u64, 0x810u64, 0x820u64]
+}
+
+test "a damaged unwind table gives fewer starts and a note" {
+    // The first entry points to a common part that is not there.
+    let im = loaded(changed(0x958, 4, 5))
+    assert starts(im) == [0x720u64, 0x800u64, 0x810u64, 0x820u64]
+    assert im.notes.len() == 1 && says(im.notes[0], "unwind")
+    // Without the search table, the entry is really lost.
+    let f = changed(0x958, 4, 5)
+    put(mut f, 0x902, 1, 0xff)
+    let without = loaded(f)
+    assert starts(without) == [0x720u64, 0x810u64, 0x820u64]
+}
+
+test "a file without a single usable table still loads" {
+    let f = fixture()
+    put(mut f, 64 + 56 * 2, 4, 0)
+    put(mut f, 64 + 56 * 5, 4, 0)
+    put(mut f, 40, 8, 0x7fffffff)
+    put(mut f, 60, 2, 9)
+    let im = loaded(f)
+    assert im.imports.len() == 0 && im.relocations.len() == 0 && im.symbols.len() == 0
+    assert im.notes.len() == 2
+}
+
+test "a relocation far inside zeroed memory costs no memory" {
+    let f = changed(64 + 56 + 40, 8, 0x4000000000u64)
+    put(mut f, 0x498, 8, 0x3000000000u64)
+    let im = loaded(f)
+    // The image would have to hold the address there, so without the bytes the value is not known.
+    assert relocation(im, 0x3000000000u64) == "other 8"
+    let held: u64 = 0
+    for s in im.segments { held = held + s.bytes.len() }
+    assert held <= 0x2000
+    assert im.notes.len() == 1 && says(im.notes[0], "zeroed memory")
+}
+
+test "relocations outside memory are dropped with a note" {
+    let im = loaded(changed(0x498, 8, 0x9000))
+    assert im.relocations.len() == 14
+    assert im.notes.len() == 1 && says(im.notes[0], "outside")
+}
+
+test "packed numbers and pointers" {
+    assert leb([0xe5u8, 0x8eu8, 0x26u8], 0, false) == Option.Some((624485u64, 3u64))
+    assert leb([0x7fu8], 0, true) == Option.Some((0xffffffffffffffffu64, 1u64))
+    assert leb([0x80u8, 0x80u8], 0, false) is .None
+    assert leb([0x80u8 for _ in 0..20u64], 0, false) is .None
+    assert pointer([0xfcu8, 0xffu8], 0, 0x1a, 0x100, .None) == Option.Some((0xfcu64, 2u64))
+    assert pointer([4u8, 0u8, 0u8, 0u8], 0, 0x3b, 0, .Some(0x900)) == Option.Some((0x904u64, 4u64))
+    assert pointer([4u8, 0u8, 0u8, 0u8], 0, 0x9b, 0, .None) is .None
+    assert pointer([4u8, 0u8], 0, 0x03, 0, .None) is .None
+}
+
+test "names are counted, so that a small file cannot ask for much memory" {
+    let names = Names { left: 10 }
+    let notes = Notes { list: [] }
+    assert names.read(b"abcdef\0", 0, mut notes) == Option.Some("abcdef")
+    assert names.read(b"abcdef\0", 0, mut notes) is .None
+    assert names.copy_of("abcdefgh", mut notes) == ""
+    assert names.read(b"x", 0, mut notes) is .None
+    assert notes.list.len() == 1
+}
+
+test "a packed table cannot ask for more relocations than the file has room for" {
+    let out = Raws { list: [], most: 100 }
+    let notes = Notes { list: [] }
+    let mem = Mem { pieces: [], spare: 0 }
+    let table = [0xffu8 for _ in 0..800u64]
+    read_relr(mem, table, mut out, mut notes)
+    assert out.list.len() == 100
+}
+
+/// A random change of 1 to 8 bytes, again and again. Whatever comes of it, load returns.
+test "damaged copies load or are refused" (seed: u64) {
+    let state = seed + 1
+    let good = fixture()
+    for _ in 0..500u64 {
+        let f = good.clone()
+        for _ in 0..3u64 {
+            state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            let at = (state >> 20) % (f.len() - 8)
+            let value = if state & 1 == 0 { state.wrapping_mul(state) } else { 0xffffffffffffffffu64 >> ((state >> 3) % 64) }
+            put(mut f, at, 1 + (state >> 9) % 8, value)
+        }
+        match try load(f) {
+            .Ok(im) => assert im.notes.len() <= 40,
+            .Err(e) => assert e.reason.len() > 0,
+        }
+    }
+}

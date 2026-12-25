@@ -1,0 +1,119 @@
+/// Prints what elf.load reads, one tab-separated line for each thing, for compare.py.
+namespace elfdump
+
+priv fn hex(v: u64) -> str {
+    let digits = b"0123456789abcdef"
+    let b = std.bytes.Bytes.new()
+    let shift: u64 = 60
+    while shift > 0 && (v >> shift) == 0 { shift = shift - 4 }
+    while true {
+        b.push_byte(digits[(v >> shift) & 0xf])
+        if shift == 0 { break }
+        shift = shift - 4
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn flag(b: bool) -> str { if b { "1" } else { "0" } }
+
+priv fn rights(a: core.Access) -> str { "${flag(a.read)}\t${flag(a.write)}\t${flag(a.execute)}" }
+
+priv fn kind(k: core.SymbolKind) -> str {
+    match k { .Function => "func", .Object => "object", .Other => "other" }
+}
+
+/// A name from a file may hold anything, also the characters that separate our fields.
+priv fn clean(s: view str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c == 0x09 || c == 0x0a || c == 0x0d { 0x3f } else { c })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// FNV-1a over a segment's bytes, with the relocated ones taken as zero.
+@overflow(wrap) priv fn hash(s: core.Segment, relocations: Vec<core.Relocation>) -> u64 {
+    let skip = [false for _ in 0..s.bytes.len()]
+    for r in relocations {
+        if r.at.offset < s.start.offset { continue }
+        let at = r.at.offset - s.start.offset
+        if at >= s.bytes.len() { continue }
+        for i in 0..std.num.min(r.bytes, s.bytes.len() - at) { skip[at + i] = true }
+    }
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0..s.bytes.len() {
+        let b = if skip[i] { 0u8 } else { s.bytes[i] }
+        h = (h ^ b.to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+priv fn line(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
+    out.push_byte(0x0a)
+}
+
+priv fn memory(im: core.Image, mut out: std.bytes.Bytes) {
+    let entry = match im.entry { .Some(a) => hex(a.offset), .None => "-" }
+    line(mut out, "H\t${flag(im.movable)}\t$entry")
+    for s in im.segments {
+        line(mut out, "G\t${hex(s.start.offset)}\t${hex(s.size)}\t${hex(s.bytes.len())}\t${rights(s.access)}\t${flag(s.settled)}\t${hex(hash(s, im.relocations))}")
+    }
+    for s in im.sections {
+        line(mut out, "S\t${clean(s.name)}\t${hex(s.range.start.offset)}\t${hex(s.range.size)}\t${rights(s.access)}")
+    }
+}
+
+priv fn names(im: core.Image, mut out: std.bytes.Bytes) {
+    for s in im.symbols {
+        line(mut out, "Y\t${hex(s.at.offset)}\t${hex(s.size)}\t${kind(s.kind)}\t${flag(s.global)}\t${clean(s.name)}")
+    }
+    for n in 0..im.imports.len() {
+        let slot = match im.imports[n].slot { .Some(a) => hex(a.offset), .None => "-" }
+        let stubs = ""
+        for a in im.imports[n].stubs { stubs.push("${hex(a.offset)},") }
+        line(mut out, "I\t$n\t${kind(im.imports[n].kind)}\t$slot\t${clean(im.imports[n].version)}\t$stubs\t${clean(im.imports[n].name)}")
+    }
+}
+
+priv fn rest(im: core.Image, mut out: std.bytes.Bytes) {
+    for r in im.relocations {
+        let held: u64 = 0
+        for b in 0..std.num.min(r.bytes, 8) {
+            let at = core.Addr.at(r.at.offset + b)
+            held = held | ((im.byte(at) ?? 0).to_u64() << (8 * b))
+        }
+        let what = match r.value {
+            .Inside { to } => "inside\t${hex(to.offset)}\t0",
+            .Import { import, addend } => "import\t$import\t$addend",
+            .Other { kind } => "other\t$kind\t0",
+        }
+        line(mut out, "R\t${hex(r.at.offset)}\t${r.bytes}\t${hex(held)}\t$what")
+    }
+    for a in im.listed_starts { line(mut out, "F\t${hex(a.offset)}") }
+    for n in im.notes { line(mut out, "N\t${clean(n)}") }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let Some(path) = std.sys.Env.arg(0) else { return 2 }
+    let out = std.bytes.Bytes.new()
+    try {
+        let file = std.sys.Fs.read(path)?
+        try {
+            let im = elf.load(file)?
+            memory(im, mut out)
+            names(im, mut out)
+            rest(im, mut out)
+        } catch {
+            elf.Bad { reason } => line(mut out, "BAD\t$reason"),
+        }
+        std.sys.Stdio.write_out(out.view_of())?
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("elfdump: $e")
+            2
+        },
+    }
+}
