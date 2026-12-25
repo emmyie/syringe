@@ -1,0 +1,239 @@
+/// Tests of the parts that need no process: the facts and their undo, names, circles of calls, the order of the
+/// analysis and the search in the listing.
+namespace host
+
+priv fn at(n: u64) -> core.Addr { core.Addr.at(n) }
+
+priv fn rename(n: u64, name: str) -> proto.Edit { .Rename { what: .Function { at: at(n) }, name: name.clone() } }
+
+priv fn group(mut f: Facts, edits: Vec<proto.Edit>, who: proto.Author) -> u64 {
+    match f.plan(edits, f.version) {
+        .Ok(changes) => {
+            let altered = f.apply(edits.clone(), changes.clone(), who)
+            altered.group
+        }
+        .Err(_) => 0,
+    }
+}
+
+priv fn turned(mut f: Facts, number: Option<u64>, who: proto.Author, undo: bool) -> bool {
+    match f.turn(number, who, undo) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn name(f: Facts, n: u64) -> str { f.value(.Name { at: at(n) }) }
+
+test "undo and redo keep to their author and to what is untouched since" {
+    let f = Facts.new()
+    f.begin(0, 1)
+    let a = group(mut f, [rename(1, "a"), rename(2, "b")], .User)
+    let b = group(mut f, [rename(1, "c")], .Mcp)
+    assert a > 1u64 << 32 && b > a
+    // The user's group gave thing 1 a name that the tool has changed since.
+    assert !turned(mut f, .None, .User, true)
+    assert name(f, 1) == "c" && name(f, 2) == "b"
+    assert turned(mut f, .None, .Mcp, true)
+    assert name(f, 1) == "a"
+    assert turned(mut f, .None, .User, true)
+    assert name(f, 1) == "" && name(f, 2) == ""
+    assert !turned(mut f, .None, .User, true)
+    assert turned(mut f, .None, .User, false)
+    assert turned(mut f, .None, .Mcp, false)
+    assert name(f, 1) == "c" && name(f, 2) == "b"
+    assert !turned(mut f, .None, .Mcp, false)
+}
+
+test "a new edit ends the redoing of what its author had undone, and only the author's" {
+    let f = Facts.new()
+    let _ = group(mut f, [rename(1, "a")], .User)
+    let _ = group(mut f, [rename(2, "b")], .Mcp)
+    assert turned(mut f, .None, .User, true) && turned(mut f, .None, .Mcp, true)
+    let _ = group(mut f, [rename(3, "c")], .User)
+    assert !turned(mut f, .None, .User, false)
+    assert turned(mut f, .None, .Mcp, false)
+}
+
+test "an edit that looked at an older state is outdated, another thing is not" {
+    let f = Facts.new()
+    f.begin(40, 3)
+    let seen = f.version
+    let _ = group(mut f, [rename(1, "a")], .User)
+    let stale = match f.plan([rename(2, "x"), rename(1, "b")], seen) { .Err(.Outdated { .. }) => true, _ => false }
+    let other = match f.plan([rename(2, "x")], seen) { .Ok(_) => true, _ => false }
+    assert stale && other
+    // Versions that were never written down, or never made.
+    let between: Vec<u64> = [41, seen - 1, f.version + 1]
+    for v in between {
+        let lost = match f.plan([rename(2, "x")], v) { .Err(.Outdated { .. }) => true, _ => false }
+        assert lost
+    }
+    let old = match f.plan([rename(2, "x")], 40) { .Ok(_) => true, _ => false }
+    assert old
+}
+
+test "one thing twice in a group is one change, from what it was to the last" {
+    let f = Facts.new()
+    let _ = group(mut f, [rename(1, "was")], .User)
+    let changes = match f.plan([rename(1, "x"), rename(1, "y")], f.version) { .Ok(c) => c.clone(), .Err(_) => [] }
+    assert changes.len() == 1 && changes[0].before == "was" && changes[0].after == "y"
+    let empty = match f.plan([], f.version) { .Err(.Failed { .. }) => true, _ => false }
+    assert empty
+}
+
+test "names of C and names that look made up are refused" {
+    let good: [str; 6] = ["x", "_x", "a9_", "main", "FUN_stuff", "Fun_1000"]
+    for n in good { assert bad_name(n, "") is .None }
+    let bad: [str; 11] = ["9a", "a b", "a-b", "é", "int", "size_t", "__a", "_A", "FUN_1000", "DAT_a", "LAB_0F"]
+    for n in bad { assert bad_name(n, "") is .Some(_) }
+    assert bad_name("FUN_1000", "FUN_1000") is .None
+    assert bad_name(std.text.repeat("a", 200), "") is .None
+    assert bad_name(std.text.repeat("a", 201), "") is .Some(_)
+    assert bad_comment("two\nlines\tand é") is .None
+    assert bad_comment("bell\u{7}") is .Some(_)
+}
+
+test "circles are found, callees before callers, also along a very long chain" {
+    let small: Vec<Vec<u64>> = [[1], [2], [0, 3], [4], [3], [5], []]
+    let found = circles(small)
+    assert found == [[3, 4], [0, 1, 2], [5], [6]]
+    let n: u64 = 300000
+    let chain: Vec<Vec<u64>> = [(if i + 1 < n { [i + 1] } else { [0] }) for i in 0..n]
+    let one = circles(chain)
+    assert one.len() == 1 && one[0].len() == n
+}
+
+priv fn graph(n: u64) -> Index {
+    let status = proto.Status {
+        path: "", arch: "", version: 0, functions: n, lines: 0, entry: .None, notes: [], given_up: [],
+    }
+    let functions: Vec<proto.FunctionRow> = [proto.FunctionRow {
+        at: at(i), name: "f$i", size: 1, from: .Inferred, import: false,
+    } for i in 0..n]
+    let calls: Vec<(core.Addr, core.Addr)> = []
+    for i in 0..n {
+        if i + 1 < n { calls.push((at(i), at(i + 1))) }
+        if i % 7 == 6 { calls.push((at(i), at(i - 4))) }
+        if i % 11 == 3 { calls.push((at(i), at(i))) }
+    }
+    Index.new(move status, move functions, [], calls, [])
+}
+
+priv fn with_params(n: u64) -> core.Signature {
+    let c = core.Carrier { place: .Stack { offset: 0 }, bits: 64 }
+    core.Signature { params: [c for _i in 0..n], result: .None, variadic: false, stops: false, kept: [], origin: .Inferred }
+}
+
+/// An engine of signatures: one less than the callees take, five at the bottom. flips calls itself and takes one or
+/// two by turns, so it never settles.
+priv fn summary(a: Analysis, x: Index, f: u64, flips: u64) -> core.Signature {
+    let n: u64 = if f + 1 == x.functions.len() { 5 } else { f % 3 }
+    for k in a.known(f, x, false).functions {
+        if k.signature is .Some(s) && s.params.len() > 0 { n = std.num.max(n, s.params.len() - 1) }
+    }
+    if f == flips {
+        n = 1
+        for k in a.known(f, x, false).functions {
+            if k.at == at(f) && k.signature is .Some(s) && s.params.len() == 1 { n = 2 }
+        }
+    }
+    with_params(n)
+}
+
+/// Run the whole analysis, taking the answers of up to width jobs in an order made from the seed.
+@overflow(wrap)
+priv fn analysed(x: Index, width: u64, seed: u64) -> Vec<u8> {
+    let a = Analysis.new(x)
+    let random = seed
+    let out: Vec<(u64, core.Signature)> = []
+    let steps: u64 = 0
+    while !a.complete() {
+        while out.len() < width {
+            let Some(f) = a.next() else { break }
+            out.push((f, summary(a, x, f, 25)))
+        }
+        assert out.len() > 0
+        random = random * 6364136223846793005 + 1442695040888963407
+        let pick = (random >> 33) % out.len()
+        let (f, signature) = (out[pick].0, out[pick].1.clone())
+        out[pick] = (out[out.len() - 1].0, out[out.len() - 1].1.clone())
+        out.truncate(out.len() - 1)
+        a.result(f, .Some(move signature), x)
+        steps += 1
+        assert steps < 100000
+    }
+    packed(a.known_all(x))
+}
+
+priv fn Analysis.known_all(a: Analysis, x: Index) -> core.Known {
+    core.Known { functions: [a.known_one(f, x) for f in 0..x.functions.len()] }
+}
+
+test "what is found at the bottom travels round a circle to every member, and a circle that will not settle is left" {
+    let x = graph(60)
+    let a = Analysis.new(x)
+    while !a.complete() {
+        let Some(f) = a.next() else { break }
+        a.result(f, .Some(summary(a, x, f, 25)), x)
+    }
+    assert a.complete()
+    // 59 takes five, so 58 takes four, and so on up: one less for each call.
+    assert params(a, 59) == 5 && params(a, 55) == 1
+    // 20 to 16 call each other in a circle through 20 -> 16; each takes one less than its callee.
+    assert params(a, 20) == 2 && params(a, 19) == 1 && params(a, 16) == 1
+    assert a.unsettled == 1 && params(a, 25) == 99
+}
+
+priv fn params(a: Analysis, f: u64) -> u64 {
+    match a.states[f] { .Value(s) => s.params.len(), .Unknown => 98, .Conflict => 99 }
+}
+
+test "the signatures do not depend on how many jobs run at once or in which order they end" {
+    let x = graph(60)
+    let one = analysed(x, 1, 1)
+    for seed in 2u64..12 { assert analysed(x, 1 + seed % 7, seed * 977) == one }
+    let small = analysed(graph(3), 1, 1)
+    assert small.len() > 0
+}
+
+priv fn line(n: u64) -> proto.Line { proto.Line { at: at(n), tokens: [] } }
+
+test "the line of an address is the first of the last address not after it" {
+    // Two lines for every address 0, 10, 20 and so on, over three pages.
+    let l = Listing.new(300)
+    for page in 0u64..3 {
+        l.want(page)
+        let lines: Vec<proto.Line> = [line((page * PAGE + i) / 2 * 10) for i in 0..l.length(page)]
+        l.put(page, move lines)
+    }
+    let asked: [u64; 6] = [0, 5, 10, 635, 640, 1490]
+    let expected: [u64; 6] = [0, 0, 2, 126, 128, 298]
+    for i in 0u64..6 {
+        let s = Search { at: at(asked[i]), lo: 0, hi: 300 }
+        let found = match l.search(mut s) { .Line(n) => n, _ => 9999 }
+        assert found == expected[i]
+    }
+    let beyond = Search { at: at(100000), lo: 0, hi: 300 }
+    let nothing = match l.search(mut beyond) { .Nothing => true, _ => false }
+    assert nothing
+}
+
+test "a search asks for the page it lacks and goes on from there" {
+    let l = Listing.new(300)
+    let s = Search { at: at(1490), lo: 0, hi: 300 }
+    let asked: Vec<u64> = []
+    let found: u64 = 9999
+    while found == 9999 && asked.len() < 6 {
+        match l.search(mut s) {
+            .Line(n) => found = n,
+            .Nothing => break,
+            .Need(page) => {
+                asked.push(page)
+                let lines: Vec<proto.Line> = [line((page * PAGE + i) / 2 * 10) for i in 0..l.length(page)]
+                l.put(page, move lines)
+            }
+        }
+    }
+    assert found == 298 && asked.len() <= 3
+}

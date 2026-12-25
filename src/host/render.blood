@@ -1,0 +1,114 @@
+/// Putting the user's names into what the engine made, at the moment it is sent: a rename needs no new analysis.
+namespace host
+
+fn address_of(what: core.Entity) -> Option<core.Addr> {
+    match what {
+        .Function { at } | .Global { at } | .Place { at } => .Some(at),
+        _ => .None,
+    }
+}
+
+/// The user's name for what a token stands for, if there is one.
+pub fn user_name(f: Facts, what: core.Entity) -> Option<str> {
+    let thing: Thing = match what {
+        .Function { at } | .Global { at } | .Place { at } => .Name { at },
+        .Local { of, key } => .Local { of, key },
+        .None => return .None,
+    }
+    let name = f.value(thing)
+    if name == "" { .None } else { .Some(name) }
+}
+
+pub fn shown_name(x: Index, f: Facts, i: u64) -> str {
+    let name = f.value(.Name { at: x.functions[i].at })
+    if name == "" { x.functions[i].name.clone() } else { name }
+}
+
+/// Whether a token of this kind carries a name. Addresses and bytes in the listing stay numbers.
+fn names(kind: core.TokenKind) -> bool {
+    match kind {
+        .Function | .Global | .Local | .Label | .Number | .Text => true,
+        _ => false,
+    }
+}
+
+/// The variables a function's C has, under the engine's names.
+pub fn variables_of(of: core.Addr, code: core.Code) -> Variables {
+    let known: Vec<(u64, str)> = []
+    let seen: Set<u64> = Set.new()
+    for t in code.tokens {
+        if t.what is .Local { of: owner, key } && owner == of && seen.insert(key) {
+            known.push((key, t.text.clone()))
+        }
+    }
+    Variables { of, known }
+}
+
+/// Put names into C. A name of the user that the text already uses for something else is shown with the address after
+/// it, and the answer is marked: two things must never look like one.
+pub fn rename_code(f: Facts, mut code: core.Code, at: core.Addr) {
+    // Which entity owns each identifier that keeps its name.
+    let taken: Map<str, core.Entity> = Map.new()
+    for t in code.tokens {
+        if names(t.kind) && t.kind != .Number && t.kind != .Text && user_name(f, t.what) is .None {
+            taken.insert(t.text.clone(), t.what)
+        }
+    }
+    let clashed: Vec<str> = []
+    for i in 0..code.tokens.len() {
+        if !names(code.tokens[i].kind) { continue }
+        let what = code.tokens[i].what
+        let Some(name) = user_name(f, what) else { continue }
+        if taken.get_view_str(name) is .Some(other) && other.to_owned() != what {
+            if !clashed.contains(name) { clashed.push(name.clone()) }
+            let tail: u64 = match what { .Local { key, .. } => key, _ => (address_of(what) ?? core.Addr.at(0)).offset }
+            code.tokens[i].text = "${name}_${hex(tail, 1)}"
+        } else {
+            code.tokens[i].text = name.clone()
+        }
+    }
+    for name in clashed {
+        code.warnings.push(core.Warning { at, text: "the name $name is used here already: it is shown with a number" })
+    }
+    if user_name(f, .Function { at }) is .Some(name) { code.name = name.clone() }
+    for i in 0..code.refs.len() {
+        if user_name(f, .Global { at: code.refs[i].at }) is .Some(name) { code.refs[i].name = name.clone() }
+    }
+}
+
+pub fn rename_tokens(f: Facts, mut tokens: Vec<core.Token>) {
+    for i in 0..tokens.len() {
+        if !names(tokens[i].kind) { continue }
+        if user_name(f, tokens[i].what) is .Some(name) { tokens[i].text = name.clone() }
+    }
+}
+
+/// The comments on the instructions of a function, in address order.
+pub fn comments_for(f: Facts, entry: core.Addr, sources: Vec<Vec<core.Addr>>) -> Vec<(core.Addr, str)> {
+    let found: Vec<core.Addr> = []
+    let seen: Set<u64> = Set.new()
+    if f.value(.Comment { at: entry }) != "" && seen.insert(entry.offset) { found.push(entry) }
+    for set in sources {
+        for a in set {
+            if f.value(.Comment { at: a }) != "" && seen.insert(a.offset) { found.push(a) }
+        }
+    }
+    found.sort_unstable()
+    [(a, f.value(.Comment { at: a })) for a in found]
+}
+
+/// One line of the listing with names and the comment in it. last says that no later line has the same address.
+pub fn render_line(f: Facts, line: proto.Line, last: bool) -> proto.Line {
+    let tokens = line.tokens.clone()
+    rename_tokens(f, mut tokens)
+    if last {
+        let words = f.value(.Comment { at: line.at })
+        if words != "" {
+            tokens.push(core.Token { text: " ", kind: .Space, what: .None, source: 0 })
+            tokens.push(core.Token {
+                text: "; ${std.text.replace(words, "\n", " ")}", kind: .Comment, what: .Place { at: line.at }, source: 0,
+            })
+        }
+    }
+    proto.Line { at: line.at, tokens }
+}

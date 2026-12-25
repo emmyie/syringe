@@ -1,0 +1,200 @@
+/// The host's end of a disk thread (disk.c): requests go out without waiting, replies come back in the same order
+/// with the tag their request was given.
+namespace host
+
+pub const OP_PROBE: u8 = 1
+pub const OP_CREATE: u8 = 2
+pub const OP_OPEN: u8 = 3
+pub const OP_RUN: u8 = 4
+pub const OP_QUERY: u8 = 5
+pub const OP_HASH: u8 = 6
+pub const OP_STAT: u8 = 7
+pub const OP_REMOVE: u8 = 8
+pub const OP_CLOSE: u8 = 9
+
+pub const OPEN_READONLY: u8 = 1
+pub const OPEN_RELAXED: u8 = 2
+pub const OPEN_CREATE: u8 = 4
+
+/// What is at the path of a project file.
+pub const FILE_NONE: u8 = 0
+pub const FILE_OURS: u8 = 1
+pub const FILE_FOREIGN: u8 = 2
+
+pub struct Disk {
+    fd: i32
+    out: std.bytes.Bytes
+    sent: u64
+    inbuf: std.bytes.Bytes
+    /// The tags of the requests that have no reply yet, oldest first.
+    tags: Vec<u64>
+    broken: bool
+}
+
+pub struct DiskReply {
+    tag: u64
+    op: u8
+    /// 0, or what went wrong; body then says it in words.
+    code: i32
+    body: Vec<u8>
+}
+
+pub fn Disk.start() -> Disk needs { Os } {
+    let fd = Os.disk_start()
+    Disk { fd, out: std.bytes.Bytes.new(), sent: 0, inbuf: std.bytes.Bytes.new(), tags: [], broken: fd < 0 }
+}
+
+pub fn Disk.busy(d: Disk) -> bool { d.tags.len() > 0 }
+
+/// Something to hand to the disk thread, being put together.
+pub struct Payload { bytes: std.bytes.Bytes }
+
+pub fn Payload.new() -> Payload { Payload { bytes: std.bytes.Bytes.new() } }
+
+pub fn Payload.path(mut p: Payload, path: str) {
+    p.bytes.push_u32_le(path.len().to_u32())
+    p.bytes.push_str(path)
+}
+
+pub fn Payload.byte(mut p: Payload, b: u8) { p.bytes.push_byte(b) }
+
+/// The SQL of one statement and the number of values that follow it.
+pub fn Payload.statement(mut p: Payload, sql: str, params: u16) {
+    p.bytes.push_u32_le(sql.len().to_u32())
+    p.bytes.push_str(sql)
+    p.bytes.push_u16_le(params)
+}
+
+pub fn Payload.int(mut p: Payload, v: u64) {
+    p.bytes.push_byte(1u8)
+    p.bytes.push_u64_le(v)
+}
+
+pub fn Payload.text(mut p: Payload, s: str) {
+    p.bytes.push_byte(2u8)
+    p.path(s)
+}
+
+pub fn Payload.blob(mut p: Payload, b: [u8]) {
+    p.bytes.push_byte(3u8)
+    p.bytes.push_u32_le(b.len().to_u32())
+    p.bytes.push_bytes(b)
+}
+
+pub fn Disk.send(mut d: Disk, tag: u64, op: u8, payload: Payload) {
+    d.out.push_u32_le((payload.bytes.len() + 1).to_u32())
+    d.out.push_byte(op)
+    d.out.push_bytes(payload.bytes.view_of())
+    d.tags.push(tag)
+}
+
+pub fn Disk.wants_write(d: Disk) -> bool { d.sent < d.out.len() }
+
+/// Write and read what can be without waiting; the replies that are whole.
+pub fn Disk.poll(mut d: Disk) -> Vec<DiskReply> needs { proto.Sys } {
+    let replies: Vec<DiskReply> = []
+    if d.broken { return replies }
+    while d.sent < d.out.len() {
+        let n = proto.Sys.write(d.fd, d.out.view_range(d.sent, d.out.len()))
+        if n <= 0 {
+            if n != -1 { d.broken = true }
+            break
+        }
+        d.sent += n.to_u64()
+    }
+    if d.sent >= d.out.len() {
+        d.out = std.bytes.Bytes.new()
+        d.sent = 0
+    }
+    let chunk: Vec<u8> = Vec.filled(65536, 0u8)
+    while true {
+        let n = proto.Sys.read(d.fd, mut chunk.slice_mut(0, 65536))
+        if n <= 0 {
+            if n != -1 { d.broken = true }
+            break
+        }
+        d.inbuf.push_bytes(chunk.view_of()[0..n.to_u64()])
+    }
+    let at: u64 = 0
+    while d.inbuf.len() - at >= 4 {
+        let n = std.bytes.load_u32_le(d.inbuf.view_of(), at).to_u64()
+        if n < 5 || d.inbuf.len() - at - 4 < n { break }
+        let op = d.inbuf.byte(at + 4)
+        let code = std.bytes.load_u32_le(d.inbuf.view_of(), at + 5).to_i32()
+        let body = d.inbuf.view_range(at + 9, at + 4 + n).to_vec()
+        at += 4 + n
+        if d.tags.len() == 0 {
+            d.broken = true
+            break
+        }
+        let tag = d.tags[0]
+        d.tags = [d.tags[i] for i in 1..d.tags.len()]
+        replies.push(DiskReply { tag, op, code, body })
+    }
+    if at > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(d.inbuf.view_range(at, d.inbuf.len()))
+        d.inbuf = rest
+    }
+    replies
+}
+
+/// What a query gave, value by value. Anything read past the end makes it bad.
+pub struct Rows {
+    data: Vec<u8>
+    at: u64
+    count: u64
+    columns: u64
+    bad: bool
+}
+
+pub fn Rows.new(move data: Vec<u8>) -> Rows {
+    let r = Rows { data, at: 0, count: 0, columns: 0, bad: false }
+    r.count = r.number(4)
+    if r.count > 0 { r.columns = r.number(2) }
+    r
+}
+
+fn Rows.number(mut r: Rows, bytes: u64) -> u64 {
+    if r.bad || r.data.len() - r.at < bytes {
+        r.bad = true
+        return 0
+    }
+    let v: u64 = 0
+    for i in 0..bytes { v = v | (r.data[r.at + i].to_u64() << (8 * i)) }
+    r.at += bytes
+    v
+}
+
+/// The next value as a number, or 0 and bad if it is none.
+pub fn Rows.int(mut r: Rows) -> u64 {
+    if r.number(1) != 1 {
+        r.bad = true
+        return 0
+    }
+    r.number(8)
+}
+
+/// The next value as bytes, whether it is a text or a blob.
+pub fn Rows.bytes(mut r: Rows) -> Vec<u8> {
+    let kind = r.number(1)
+    let n = r.number(4)
+    if r.bad || (kind != 2 && kind != 3) || r.data.len() - r.at < n {
+        r.bad = true
+        return []
+    }
+    let out = r.data.view_of()[r.at..r.at + n].to_vec()
+    r.at += n
+    out
+}
+
+pub fn Rows.text(mut r: Rows) -> str {
+    let b = r.bytes()
+    match text_of(b.view_of()) {
+        .Some(s) => s,
+        .None => {
+            r.bad = true
+            ""
+        }
+    }
+}

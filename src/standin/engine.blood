@@ -1,0 +1,375 @@
+/// An engine for tests. It does not look at machine code: the "program" is a text that says which functions there
+/// are, who calls whom, and how the engine is to misbehave.
+///
+///   syringe-standin 1
+///   f ADDRESS NAME|- [callees=A,B] [args=N] [mode=MODE]
+///   g ADDRESS NAME
+///   u USED AT FUNCTION call|jump|read|write|address
+///   note WORDS
+///   load=crash|hang|refuse|slow|unsorted
+///   lines=short
+///
+/// Addresses are hexadecimal. A function takes args=N registers, or one less than the most that any function it
+/// calls takes, if that is more: so signatures travel along calls. (flip needs a call to itself.) MODE is one of crash, crash-summarise,
+/// crash-decompile, spin, memory, garbage (a signature that cannot be), garbage-code (C that points nowhere), refuse,
+/// slow, flip (it never settles).
+namespace standin
+
+struct Described {
+    at: u64
+    name: str
+    callees: Vec<u64>
+    args: u64
+    mode: str
+}
+
+pub struct Made {
+    functions: Vec<Described>
+    globals: Vec<(u64, str)>
+    uses: Vec<(u64, u64, u64, proto.UseKind)>
+    notes: Vec<str>
+    /// Answers that do not fit their question.
+    unsorted: bool
+    short: bool
+}
+
+fn trap_here(x: u64) {
+    // Not a constant, so that it is left in.
+    assert x == x + 1
+}
+
+/// Use the processor until something ends the process.
+@overflow(wrap)
+fn spin(seed: u64) -> u64 {
+    let x = seed | 1
+    while x != 0 { x = x * 6364136223846793005 }
+    x
+}
+
+fn eat(seed: u64) {
+    let held: Vec<Vec<u8>> = []
+    while true {
+        held.push(Vec.filled(16777216, (seed & 255).to_u8()))
+    }
+}
+
+/// Some tenths of a second of work. Each step needs the one before, so that no compiler can shorten it.
+@overflow(wrap)
+fn burn(seed: u64, rounds: u64) -> u64 {
+    let x: u64 = seed | 1
+    for i in 0..rounds { x = (x ^ (x >> 17)) * 6364136223846793005 + i }
+    x
+}
+
+fn hex_number(s: str) -> u64 {
+    let bytes: [u8] = s
+    let v: u64 = 0
+    for b in bytes {
+        let d: u8 = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { return 0 }
+        if v > 0x0fff_ffff_ffff_ffff { return 0 }
+        v = v * 16 + d.to_u64()
+    }
+    v
+}
+
+fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in std.text.split(line, " ") {
+        if w != "" { out.push(w.clone()) }
+    }
+    out
+}
+
+fn after(word: str, prefix: str) -> Option<str> {
+    if !std.text.starts_with(word, prefix) { return .None }
+    host.text_of(word[prefix.len()..word.len()])
+}
+
+fn function_line(w: Vec<str>) -> Described {
+    let at = hex_number(w[1])
+    let name = if w[2] == "-" { "FUN_${host.hex(at, 1)}" } else { w[2].clone() }
+    let d = Described { at, name, callees: [], args: 0, mode: "" }
+    for i in 3..w.len() {
+        if after(w[i], "callees=") is .Some(list) {
+            for part in std.text.split(list, ",") { d.callees.push(hex_number(part)) }
+        } else if after(w[i], "args=") is .Some(n) {
+            d.args = std.text.parse_u64(n) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        } else if after(w[i], "mode=") is .Some(m) {
+            d.mode = m
+        }
+    }
+    d
+}
+
+fn use_kind(word: str) -> proto.UseKind {
+    if word == "call" { .Call } else if word == "jump" { .Jump } else if word == "read" { .Read }
+    else if word == "write" { .Write } else { .Address }
+}
+
+fn read_program(move bytes: Vec<u8>) -> Result<Made, str> {
+    let Some(text) = host.text_of(bytes.view_of()) else { return .Err("it is not a program of the stand-in") }
+    let lines = std.text.split(text, "\n")
+    if lines.len() == 0 || lines[0] != "syringe-standin 1" { return .Err("it is not a program of the stand-in") }
+    let e = Made { functions: [], globals: [], uses: [], notes: [], unsorted: false, short: false }
+    for line in lines {
+        if line == "load=crash" { trap_here(1) }
+        if line == "load=hang" { let _ = spin(1) }
+        if line == "load=slow" { assert burn(2, 200000000) != 1 }
+        if line == "load=unsorted" { e.unsorted = true }
+        if line == "lines=short" { e.short = true }
+        if line == "load=refuse" { return .Err("this kind of program is not supported yet") }
+        let w = words(line)
+        if w.len() >= 3 && w[0] == "f" {
+            e.functions.push(function_line(w))
+        } else if w.len() == 3 && w[0] == "g" {
+            e.globals.push((hex_number(w[1]), w[2].clone()))
+        } else if w.len() == 5 && w[0] == "u" {
+            e.uses.push((hex_number(w[1]), hex_number(w[2]), hex_number(w[3]), use_kind(w[4])))
+        } else if w.len() >= 2 && w[0] == "note" {
+            e.notes.push(line.clone())
+        }
+    }
+    e.functions.sort_by { a, b => a.at.cmp(b.at) }
+    .Ok(move e)
+}
+
+fn Made.info(x: Made) -> proto.Status {
+    let entry: Option<core.Addr> = if x.functions.len() > 0 { .Some(core.Addr.at(x.functions[0].at)) } else { .None }
+    proto.Status {
+        path: "", arch: "x86-64", version: 0, functions: 0, lines: x.line_count(), entry, notes: x.notes.clone(),
+        given_up: [],
+    }
+}
+
+fn Made.functions(x: Made) -> Vec<proto.FunctionRow> {
+    let rows = x.rows()
+    if x.unsorted && rows.len() > 1 { rows.swap(0, 1) }
+    rows
+}
+
+fn Made.rows(x: Made) -> Vec<proto.FunctionRow> {
+    [proto.FunctionRow {
+        at: core.Addr.at(f.at), name: f.name.clone(), size: 16, from: .Inferred, import: false,
+    } for f in x.functions]
+}
+
+fn Made.globals(x: Made) -> Vec<(core.Addr, str)> { [(core.Addr.at(g.0), g.1.clone()) for g in x.globals] }
+
+fn Made.calls(x: Made) -> Vec<(core.Addr, core.Addr)> {
+    let out: Vec<(core.Addr, core.Addr)> = []
+    for f in x.functions {
+        for c in f.callees { out.push((core.Addr.at(f.at), core.Addr.at(c))) }
+    }
+    out
+}
+
+fn Made.uses(x: Made) -> Vec<(core.Addr, proto.Use)> {
+    let out: Vec<(core.Addr, proto.Use)> = []
+    for u in x.uses {
+        let name: str = match x.find(u.2) { .Some(i) => x.functions[i].name.clone(), .None => "" }
+        out.push((core.Addr.at(u.0), proto.Use {
+            at: core.Addr.at(u.1), function: .Some(core.Addr.at(u.2)), name, how: u.3,
+        }))
+    }
+    out
+}
+
+fn Made.summarise(x: Made, at: core.Addr, known: core.Known) -> Option<core.Signature> {
+    let Some(i) = x.find(at.offset) else { return .None }
+    let mode = x.functions[i].mode.clone()
+    x.misbehave(i, "crash-summarise")
+    if mode == "garbage" { return .Some(signature(1000)) }
+    let n = x.functions[i].args
+    for k in known.functions {
+        if k.signature is .Some(s) && s.params.len() > 0 {
+            n = std.num.max(n, s.params.len() - 1)
+        }
+    }
+    // A function that calls itself and takes one or two by turns: it never settles.
+    if mode == "flip" {
+        n = 1
+        for k in known.functions {
+            if k.at == at && k.signature is .Some(s) && s.params.len() == 1 { n = 2 }
+        }
+    }
+    .Some(signature(std.num.min(n, 16)))
+}
+
+fn Made.decompile(x: Made, at: core.Addr, known: core.Known) -> core.Outcome {
+    let Some(i) = x.find(at.offset) else { return .Refused { reason: "no function starts there" } }
+    x.misbehave(i, "crash-decompile")
+    if x.functions[i].mode == "refuse" { return .Refused { reason: "not supported yet: something made up" } }
+    .Code { code: x.c_of(i, known) }
+}
+
+fn Made.lines(x: Made, from: u64, count: u32) -> Vec<proto.Line> {
+    let out: Vec<proto.Line> = []
+    let total = x.line_count()
+    let at = from
+    while at < total && out.len() < count.to_u64() {
+        out.push(x.line(at))
+        at += 1
+    }
+    if x.short && out.len() > 0 { out.truncate(out.len() - 1) }
+    out
+}
+
+fn Made.find(x: Made, at: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = x.functions.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if x.functions[mid].at < at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < x.functions.len() && x.functions[lo].at == at { .Some(lo) } else { .None }
+}
+
+fn Made.misbehave(x: Made, i: u64, only: str) {
+    let mode = x.functions[i].mode.clone()
+    let at = x.functions[i].at
+    if mode == "crash" || mode == only { trap_here(at) }
+    if mode == "spin" { let _ = spin(at) }
+    if mode == "memory" { eat(at) }
+    if mode == "slow" { assert burn(at, 60000000) != at }
+}
+
+fn register(n: u64) -> core.Carrier {
+    core.Carrier { place: .Register { loc: core.Loc { offset: (n * 8).to_u32(), bits: 64 } }, bits: 64 }
+}
+
+fn signature(args: u64) -> core.Signature {
+    core.Signature {
+        params: [register(i + 1) for i in 0..args], result: .Some(register(0)), variadic: false, stops: false, kept: [],
+        origin: .Inferred,
+    }
+}
+
+fn Made.name_at(x: Made, at: u64) -> (str, core.Entity) {
+    let address = core.Addr.at(at)
+    if x.find(at) is .Some(i) { return (x.functions[i].name.clone(), .Function { at: address }) }
+    for g in x.globals { if g.0 == at { return (g.1.clone(), .Global { at: address }) } }
+    ("DAT_${host.hex(at, 1)}", .Global { at: address })
+}
+
+/// C with a parameter list as long as the signature, one call to each callee with as many arguments as are known,
+/// and one variable. Each line has its own instruction address.
+fn Made.c_of(x: Made, i: u64, known: core.Known) -> core.Code {
+    let f = x.functions[i]
+    let at = core.Addr.at(f.at)
+    let args = f.args
+    for k in known.functions {
+        if k.at == at && k.signature is .Some(s) { args = s.params.len() }
+    }
+    let t: Vec<core.Token> = []
+    let own: core.Entity = .Function { at }
+    t.push(token("int", .Type, .None, 0))
+    t.push(token(" ", .Space, .None, 0))
+    t.push(token(f.name, .Function, own, 0))
+    t.push(token("(", .Punctuation, .None, 0))
+    for p in 0..args {
+        if p > 0 { t.push(token(", ", .Punctuation, .None, 0)) }
+        t.push(token("int ", .Type, .None, 0))
+        t.push(token("a$p", .Local, .Local { of: at, key: p + 1 }, 0))
+    }
+    t.push(token(") {\n", .Punctuation, .None, 0))
+    let v: core.Entity = .Local { of: at, key: 100 }
+    t.push(token("    int ", .Type, .None, 1))
+    t.push(token("v1", .Local, v, 1))
+    t.push(token(" = 0;\n", .Punctuation, .None, 1))
+    let refs: Vec<core.Ref> = []
+    let line: u32 = 2
+    for c in f.callees {
+        let (name, what) = x.name_at(c)
+        t.push(token("    ", .Space, .None, line))
+        t.push(token("v1", .Local, v, line))
+        t.push(token(" += ", .Punctuation, .None, line))
+        t.push(token(name, .Function, what, line))
+        t.push(token("(${argument_count(known, c)});\n", .Punctuation, .None, line))
+        refs.push(core.Ref { name, at: core.Addr.at(c) })
+        line += 1
+    }
+    t.push(token("    return ", .Keyword, .None, line))
+    t.push(token("v1", .Local, v, line))
+    t.push(token(";\n}\n", .Punctuation, .None, line))
+    let sources: Vec<Vec<core.Addr>> = [[core.Addr.at(f.at + k.to_u64())] for k in 0u32..line + 1]
+    if f.mode == "garbage-code" { t[0].source = 999999 }
+    core.Code { name: f.name.clone(), signature: signature(args), tokens: t, refs, warnings: [], sources }
+}
+
+fn argument_count(known: core.Known, at: u64) -> str {
+    for k in known.functions {
+        if k.at.offset == at && k.signature is .Some(s) { return "${s.params.len()}" }
+    }
+    ""
+}
+
+/// Every function has a label line and two instructions.
+fn Made.line_count(x: Made) -> u64 { x.functions.len() * 3 }
+
+fn Made.line(x: Made, n: u64) -> proto.Line {
+    let f = x.functions[n / 3]
+    let part = n % 3
+    let at = core.Addr.at(if part == 2 { f.at + 8 } else { f.at })
+    let tokens: Vec<core.Token> = []
+    if part == 0 {
+        tokens.push(token(f.name, .Function, .Function { at: core.Addr.at(f.at) }, 0))
+        tokens.push(token(":", .Punctuation, .None, 0))
+    } else {
+        tokens.push(token("0x${host.hex(at.offset, 1)}", .Address, .Place { at }, 0))
+        tokens.push(token(" ", .Space, .None, 0))
+        tokens.push(token(if part == 1 { "e8 00 00 00 00" } else { "c3" }, .Bytes, .None, 0))
+        tokens.push(token(" ", .Space, .None, 0))
+        if part == 1 && f.callees.len() > 0 {
+            let (name, what) = x.name_at(f.callees[0])
+            tokens.push(token("call ", .Mnemonic, .None, 0))
+            tokens.push(token(name, .Function, what, 0))
+        } else {
+            tokens.push(token(if part == 1 { "push rbp" } else { "ret" }, .Mnemonic, .None, 0))
+        }
+    }
+    proto.Line { at, tokens }
+}
+
+fn Made.loaded(x: Made) -> proto.Result {
+    let functions = x.functions()
+    let status = x.info()
+    status.functions = functions.len()
+    .Loaded {
+        status: move status, functions: move functions, globals: x.globals(), calls: x.calls(), uses: x.uses(),
+    }
+}
+
+/// One job, given what has been loaded.
+fn answer_job(mut loaded: Vec<Made>, job: proto.Job) -> proto.Result needs { std.sys.Fs } {
+    if job is .Load { path } {
+        let bytes = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            std.sys.IoError { .. } => return .Failed { why: "the program cannot be read" },
+        }
+        return match move read_program(move bytes) {
+            .Ok(e) => {
+                let result = e.loaded()
+                loaded.clear()
+                loaded.push(move e)
+                result
+            }
+            .Err(why) => .Failed { why: why.clone() },
+        }
+    }
+    if loaded.len() == 0 { return .Failed { why: "no program has been loaded" } }
+    match job {
+        .Summarise { at, known } => .Summary { at, signature: loaded[0].summarise(at, known.clone()) },
+        .Decompile { at, known } => .Decompiled { at, outcome: loaded[0].decompile(at, known.clone()) },
+        .Lines { from, count } => .Lines { from, lines: loaded[0].lines(from, count) },
+        .Load { .. } => .Failed { why: "loaded already" },
+    }
+}
+
+/// The worker process of the stand-in.
+fn worker(args: Vec<str>) -> u8 needs { host.Os, proto.Sys, std.sys.Fs } {
+    let desk = host.Desk.start(args)
+    let loaded: Vec<Made> = []
+    while desk.next() is .Some(job) { desk.reply(answer_job(mut loaded, job)) }
+    desk.status()
+}

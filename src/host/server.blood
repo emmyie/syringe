@@ -1,0 +1,346 @@
+/// The host of one project: one loop on one thread that waits for nothing but its sockets. Disks are used by other
+/// threads, work is done by other processes.
+namespace host
+
+const MOST_CLIENTS: u64 = 64
+const MOST_REQUEST: u64 = 1048576
+/// A client that does not read is not read from, and one that lets this much pile up is dropped.
+const SLOW: u64 = 33554432
+const TOO_SLOW: u64 = 134217728
+const TURN: u64 = 64
+const LOOK_MS: u64 = 2000
+const CLOSING_MS: u64 = 5000
+
+pub struct Peer {
+    conn: proto.Conn
+    serial: u64
+    who: proto.Author
+    greeted: bool
+    watching: bool
+    closing: bool
+    /// The version of this client's latest change, and a Close that waits for it to be on disk.
+    version: u64
+    close: Option<u64>
+    /// Requests of this client that are held back.
+    held: u64
+    /// Whole requests may still be waiting.
+    more: bool
+}
+
+/// A request that came before the program was read.
+pub struct Parked { serial: u64, id: u64, ask: proto.Ask }
+
+pub struct Interest { serial: u64, f: u64 }
+
+/// A question about the listing that waits for pages.
+pub enum Pending {
+    Lines { serial: u64, id: u64, from: u64, count: u64 }
+    Place { serial: u64, id: u64, search: Search }
+}
+
+pub struct Host {
+    config: Config
+    peers: Vec<Peer>
+    next_serial: u64
+    parked: Vec<Parked>
+    project: Project
+    facts: Facts
+    cache: Cache
+    cache_opened: bool
+    /// The hash of the program that is running, taken before the loop starts.
+    build: Option<str>
+    pool: Pool
+    pool_started: bool
+    index: Index
+    loaded: bool
+    /// Why the program cannot be analysed; empty if it can.
+    cannot: str
+    analysis: Analysis
+    listing: Listing
+    bad_pages: Set<u64>
+    /// Deaths of workers by job: by its own doing, and by someone else's.
+    deaths: Map<u64, u64>
+    outside: Map<u64, u64>
+    given_up: Vec<u64>
+    /// Who waits for better C of which function.
+    interests: Vec<Interest>
+    /// Decompilations to make: with all signatures in, and with what is known now.
+    wanted: Queue
+    wanted_now: Queue
+    asked: Set<u64>
+    asked_now: Set<u64>
+    pending: Vec<Pending>
+    /// Names of variables that the latest C of their function does not have.
+    orphans: Map<u64, Vec<u64>>
+    progress_ms: u64
+    progress_done: u64
+    quiet_since: u64
+    look_ms: u64
+    closing_since: u64
+}
+
+pub fn Host.new(move config: Config, now: u64) -> Host needs { Os } {
+    let project = Project.open(config.program)
+    Host {
+        config: move config, peers: [], next_serial: 1, parked: [], project: move project, facts: Facts.new(),
+        cache: Cache.off(), cache_opened: false, build: build_id(), pool: Pool.none(), pool_started: false, index: Index.empty(),
+        loaded: false, cannot: "", analysis: Analysis.empty(), listing: Listing.new(0), bad_pages: Set.new(),
+        deaths: Map.new(), outside: Map.new(), given_up: [], interests: [], wanted: Queue.new(),
+        wanted_now: Queue.new(), asked: Set.new(), asked_now: Set.new(), pending: [], orphans: Map.new(),
+        progress_ms: 0, progress_done: 0, quiet_since: now, look_ms: now, closing_since: 0,
+    }
+}
+
+/// Be the host of the program in config until no client has been there for a while.
+pub fn serve(move config: Config) -> u8 needs { Os, proto.Sys, std.sys.Stdio } {
+    proto.Sys.ignore_signals()
+    let Some(program) = proto.canonical(config.program) else {
+        std.sys.Stdio.eprintln("there is no such file: ${config.program}")
+        return 2
+    }
+    config.program = program
+    match proto.listen(config.program) {
+        .Ready(listener) => {
+            let h = Host.new(move config, proto.Sys.now_ms())
+            h.run(move listener)
+            0
+        }
+        .Taken => 0,
+        .Failed(why) => {
+            std.sys.Stdio.eprintln(why)
+            1
+        }
+    }
+}
+
+fn Host.run(mut h: Host, move listener: proto.Listener) needs { Os, proto.Sys } {
+    while true {
+        h.wait(listener)
+        let now = proto.Sys.now_ms()
+        h.accept(listener)
+        for i in 0..h.peers.len() { h.hear(i) }
+        h.disks(now)
+        h.workers(now)
+        h.advance(now)
+        h.project.flush(now)
+        h.cache.flush()
+        h.drop_peers()
+        if h.over(now) { break }
+    }
+    listener.stop()
+    h.pool.stop()
+}
+
+fn Host.wait(h: Host, listener: proto.Listener) needs { proto.Sys } {
+    // While closing, newcomers are left waiting: they find the next host.
+    let fds: Vec<i32> = [listener.fd]
+    let want: Vec<u32> = [if h.closing_since == 0 { 1u32 } else { 0u32 }]
+    let nap: i32 = 100
+    for p in h.peers {
+        if p.conn.closed { continue }
+        fds.push(p.conn.fd)
+        let read: u32 = if p.conn.pending() > SLOW { 0u32 } else { 1u32 }
+        want.push(if p.conn.pending() > 0 { read | 2u32 } else { read })
+        if p.more { nap = 0 }
+    }
+    watch_disk(h.project.disk, mut fds, mut want)
+    watch_disk(h.cache.disk, mut fds, mut want)
+    if h.pool.spawner >= 0 {
+        fds.push(h.pool.spawner)
+        want.push(1u32)
+    }
+    for w in h.pool.workers {
+        if w.gone {
+            nap = std.num.min(nap, 5)
+            continue
+        }
+        fds.push(w.conn.fd)
+        want.push(if w.conn.pending() > 0 { 3u32 } else { 1u32 })
+    }
+    if h.loaded && h.cache_opened && h.cache.loaded && h.analysis.waiting() > 0 && (h.pool.idle() is .Some(_)) { nap = 0 }
+    let got: Vec<u32> = Vec.filled(fds.len(), 0u32)
+    let n = got.len()
+    let _ = proto.Sys.poll(fds.view_of(), want.view_of(), mut got.slice_mut(0, n), nap)
+}
+
+fn watch_disk(d: Disk, mut fds: Vec<i32>, mut want: Vec<u32>) {
+    if d.broken { return }
+    fds.push(d.fd)
+    want.push(if d.wants_write() { 3u32 } else { 1u32 })
+}
+
+fn Host.accept(mut h: Host, listener: proto.Listener) needs { proto.Sys } {
+    if h.closing_since != 0 { return }
+    while listener.accept() is .Some(fd) {
+        let conn = proto.Conn.new(fd, MOST_REQUEST)
+        if h.peers.len() >= MOST_CLIENTS {
+            conn.shut()
+            continue
+        }
+        h.peers.push(Peer {
+            conn: move conn, serial: h.next_serial, who: .User, greeted: false, watching: false, closing: false,
+            version: 0, close: .None, held: 0, more: false,
+        })
+        h.next_serial += 1
+    }
+}
+
+fn Host.hear(mut h: Host, i: u64) needs { Os, proto.Sys } {
+    if h.peers[i].conn.pending() > SLOW { return }
+    h.peers[i].more = false
+    h.peers[i].conn.fill(MOST_REQUEST)
+    if !h.peers[i].greeted && !h.greet(i) { return }
+    let handled: u64 = 0
+    while !h.peers[i].closing && h.peers[i].close is .None {
+        if handled >= TURN {
+            h.peers[i].more = true
+            break
+        }
+        let next: proto.Take<proto.Request> = h.peers[i].conn.take()
+        match move next {
+            .Got(r) => {
+                let proto.Request { id, ask } = move r
+                h.dispatch(i, id, move ask)
+                handled += 1
+            }
+            .More => break
+            .Bad(_) => {
+                h.peers[i].conn.shut()
+                break
+            }
+        }
+    }
+}
+
+fn Host.greet(mut h: Host, i: u64) -> bool needs { proto.Sys } {
+    let hello: proto.Take<proto.Hello> = h.peers[i].conn.take()
+    match hello {
+        .Got(x) => {
+            h.peers[i].greeted = true
+            h.peers[i].who = x.who
+            let _ = h.peers[i].conn.send(proto.Hello { version: proto.VERSION, who: .Engine })
+            if x.version != proto.VERSION { h.peers[i].closing = true }
+            x.version == proto.VERSION
+        }
+        .More => false,
+        .Bad(_) => {
+            h.peers[i].conn.shut()
+            false
+        }
+    }
+}
+
+pub fn Host.peer(h: Host, serial: u64) -> Option<u64> {
+    for i in 0..h.peers.len() { if h.peers[i].serial == serial { return .Some(i) } }
+    .None
+}
+
+pub fn Host.reply(mut h: Host, serial: u64, id: u64, move answer: proto.Answer) {
+    let Some(i) = h.peer(serial) else { return }
+    let message: proto.Message = .Reply { id, answer: move answer }
+    if !h.peers[i].conn.send(message) {
+        let small: proto.Message = .Reply { id, answer: .Failed { why: "the answer is too large to send" } }
+        let _ = h.peers[i].conn.send(small)
+    }
+}
+
+pub fn Host.failed(mut h: Host, serial: u64, id: u64, why: str) {
+    h.reply(serial, id, .Failed { why: why.clone() })
+}
+
+/// Tell the clients that watch, or all of them.
+pub fn Host.broadcast(mut h: Host, event: proto.Event, all: bool) {
+    let message: proto.Message = .Event { event: event.clone() }
+    for i in 0..h.peers.len() {
+        if h.peers[i].greeted && (all || h.peers[i].watching) { let _ = h.peers[i].conn.send(message) }
+    }
+}
+
+fn Host.drop_peers(mut h: Host) needs { proto.Sys } {
+    let gone: Vec<u64> = []
+    for i in 0..h.peers.len() {
+        h.peers[i].conn.flush()
+        if h.peers[i].closing && h.peers[i].conn.pending() == 0 { h.peers[i].conn.shut() }
+        if h.peers[i].conn.pending() > TOO_SLOW { h.peers[i].conn.shut() }
+        if h.peers[i].conn.closed && !h.peers[i].more {
+            h.peers[i].conn.shut()
+            gone.push(h.peers[i].serial)
+        }
+    }
+    if gone.len() == 0 { return }
+    h.peers.retain { p => !gone.contains(p.serial) }
+    h.parked.retain { p => !gone.contains(p.serial) }
+    h.interests.retain { x => !gone.contains(x.serial) }
+    h.pending.retain { x => !gone.contains(x.serial()) }
+}
+
+fn Pending.serial(p: Pending) -> u64 {
+    match p { .Lines { serial, .. } => serial, .Place { serial, .. } => serial }
+}
+
+fn Host.disks(mut h: Host, now: u64) needs { proto.Sys } {
+    let replies = h.project.disk.poll()
+    for r in replies {
+        let saved: Vec<Saved> = []
+        h.project.step(r, mut h.facts, now, mut saved)
+        for s in saved { h.saved(s) }
+    }
+    if h.project.disk.broken && h.project.broken() is .None { h.project.stage = .Broken("the disk thread has ended") }
+    let results = h.cache.disk.poll()
+    for r in results {
+        let reply = DiskReply { tag: r.tag, op: r.op, code: r.code, body: r.body.clone() }
+        h.cache.step(reply)
+    }
+    if h.cache.on && h.cache.disk.broken {
+        h.cache.on = false
+        h.cache.loaded = true
+    }
+    if now - h.look_ms >= LOOK_MS && h.peers.len() > 0 {
+        h.look_ms = now
+        h.project.look()
+    }
+}
+
+fn Host.saved(mut h: Host, s: Saved) {
+    match s {
+        .OnDisk(version) => {
+            h.broadcast(.OnDisk { version }, true)
+            for i in 0..h.peers.len() {
+                if h.peers[i].close is .Some(id) && h.peers[i].version <= version {
+                    let serial = h.peers[i].serial
+                    h.peers[i].close = .None
+                    h.peers[i].closing = true
+                    h.reply(serial, id, .Done)
+                }
+            }
+        }
+        .Failed(why) => {
+            h.broadcast(.SaveFailed { why: why.clone() }, true)
+            for i in 0..h.peers.len() {
+                if h.peers[i].close is .Some(id) {
+                    let serial = h.peers[i].serial
+                    h.peers[i].close = .None
+                    h.peers[i].closing = true
+                    h.failed(serial, id, "not saved: $why")
+                }
+            }
+        }
+    }
+}
+
+/// The host ends when nobody has been there for a while, everything is on disk and the files are closed.
+fn Host.over(mut h: Host, now: u64) -> bool {
+    if h.peers.len() > 0 {
+        h.quiet_since = now
+        if h.closing_since == 0 { return false }
+    }
+    if h.closing_since == 0 {
+        if now - h.quiet_since < h.config.idle_ms || (h.project.ready() && h.project.unsaved()) { return false }
+        h.closing_since = now
+        h.project.disk.send(0, OP_CLOSE, Payload.new())
+        if h.cache.on { h.cache.disk.send(0, OP_CLOSE, Payload.new()) }
+        return false
+    }
+    let done = (h.project.disk.broken || !h.project.disk.busy()) && (h.cache.disk.broken || !h.cache.disk.busy())
+    done || now - h.closing_since > CLOSING_MS
+}

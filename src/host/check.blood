@@ -1,0 +1,72 @@
+/// Everything a worker sends is looked at before it is used: a worker reads hostile files and may have been taken
+/// over by one. A wrong but well-formed answer cannot be told from a right one.
+namespace host
+
+pub const MOST_FUNCTIONS: u64 = 2000000
+pub const MOST_LINES: u64 = 100000000
+const MOST_PAIRS: u64 = 20000000
+const MOST_TEXT: u64 = 4000
+const MOST_TOKENS: u64 = 2000000
+
+fn short(s: str, most: u64) -> bool { s.len() <= most }
+
+pub fn loaded_fits(status: proto.Status, functions: Vec<proto.FunctionRow>, globals: Vec<(core.Addr, str)>,
+    calls: Vec<(core.Addr, core.Addr)>, uses: Vec<(core.Addr, proto.Use)>) -> bool {
+    if functions.len() > MOST_FUNCTIONS || globals.len() > MOST_PAIRS { return false }
+    if calls.len() > MOST_PAIRS || uses.len() > MOST_PAIRS || status.lines > MOST_LINES { return false }
+    if !short(status.arch, 64) || status.notes.len() > 200 { return false }
+    for n in status.notes { if !short(n, MOST_TEXT) { return false } }
+    for i in 0..functions.len() {
+        if !short(functions[i].name, MOST_TEXT) { return false }
+        if i > 0 && functions[i].at <= functions[i - 1].at { return false }
+    }
+    for g in globals { if !short(g.1, MOST_TEXT) { return false } }
+    for u in uses { if !short(u.1.name, MOST_TEXT) { return false } }
+    true
+}
+
+fn place_fits(c: core.Carrier) -> bool {
+    if c.bits == 0 || c.bits > 512 { return false }
+    match c.place {
+        .Register { loc } => loc.bits > 0 && loc.bits <= 512 && loc.offset < 65536,
+        .Stack { offset } => offset < 1048576,
+    }
+}
+
+pub fn signature_fits(s: core.Signature) -> bool {
+    if s.params.len() > 128 || s.kept.len() > 256 { return false }
+    for p in s.params { if !place_fits(p) { return false } }
+    match s.result { .Some(r) => place_fits(r), .None => true }
+}
+
+pub fn outcome_fits(o: core.Outcome) -> bool {
+    match o {
+        .Refused { reason } => short(reason, MOST_TEXT),
+        .Code { code } => code_fits(code),
+    }
+}
+
+fn code_fits(c: core.Code) -> bool {
+    if !short(c.name, MOST_TEXT) || !signature_fits(c.signature) { return false }
+    if c.tokens.len() > MOST_TOKENS || c.sources.len() > MOST_TOKENS { return false }
+    if c.refs.len() > 100000 || c.warnings.len() > 1000 { return false }
+    for t in c.tokens {
+        if !short(t.text, 65536) || t.source.to_u64() >= std.num.max(c.sources.len(), 1) { return false }
+    }
+    for r in c.refs { if !short(r.name, MOST_TEXT) { return false } }
+    for w in c.warnings { if !short(w.text, MOST_TEXT) { return false } }
+    let addresses: u64 = 0
+    for s in c.sources { addresses += s.len() }
+    addresses <= MOST_TOKENS
+}
+
+/// Lines asked for from position from: exactly as many as there are, in address order.
+pub fn lines_fit(lines: Vec<proto.Line>, expected: u64) -> bool {
+    if lines.len() != expected { return false }
+    for i in 0..lines.len() {
+        if i > 0 && lines[i].at < lines[i - 1].at { return false }
+        if lines[i].tokens.len() > 4096 { return false }
+        for t in lines[i].tokens { if !short(t.text, 65536) { return false } }
+    }
+    true
+}

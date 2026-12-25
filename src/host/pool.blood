@@ -1,0 +1,313 @@
+/// The worker processes: starting them, giving each one job at a time, noticing when one dies or hangs, and saying
+/// which job that was. A worker has one job at most, so there is never a doubt about which one it took with it.
+namespace host
+
+@derive(Copy, Eq, Show)
+pub enum Work {
+    Load
+    Summarise { f: u64 }
+    /// last: the signatures it is told will not change any more.
+    Decompile { f: u64, last: bool }
+    Lines { page: u64 }
+}
+
+pub struct Assignment {
+    work: Work
+    /// The packed Known that went with the job, by which the answer is kept.
+    known: Vec<u8>
+}
+
+struct Worker {
+    id: u64
+    /// 0 until the spawner has reported it.
+    pid: i64
+    conn: proto.Conn
+    greeted: bool
+    /// Has answered its Load, so it can be given other jobs.
+    loaded: bool
+    job: Option<Assignment>
+    sent_ms: u64
+    cpu_at_sent: u64
+    /// Why the host ended it: 0 it did not, 1 hung, 2 broke the protocol.
+    killed: u8
+    /// Its socket is closed; the process still has to be collected.
+    gone: bool
+    gone_ms: u64
+}
+
+pub enum PoolEvent {
+    Answered { work: Work, known: Vec<u8>, result: proto.Result, worker: u64 }
+    /// A worker ended with a job it had not answered. own: by the job's doing, not by someone else's kill.
+    Died { work: Work, own: bool }
+}
+
+pub struct Pool {
+    workers: Vec<Worker>
+    spawner: i32
+    /// The command of a worker, each argument ended by a zero byte, and the program it reads.
+    command: std.bytes.Bytes
+    program: i32
+    next_id: u64
+    most: u64
+    reports: std.bytes.Bytes
+    /// Starts that failed in a row, and when to try again.
+    failed: u64
+    retry_ms: u64
+}
+
+pub fn Pool.none() -> Pool {
+    Pool {
+        workers: [], spawner: -1, command: std.bytes.Bytes.new(), program: -1, next_id: 1, most: 0,
+        reports: std.bytes.Bytes.new(), failed: 0, retry_ms: 0,
+    }
+}
+
+pub fn Pool.start(command: Vec<str>, program: i32, most: u64) -> Pool needs { Os } {
+    let p = Pool.none()
+    p.spawner = Os.spawner_start()
+    for a in command {
+        p.command.push_str(a)
+        p.command.push_byte(0u8)
+    }
+    p.program = program
+    p.most = std.num.clamp(most, 1, 64)
+    p
+}
+
+pub fn Pool.broken(p: Pool) -> bool { p.failed >= 8 }
+
+pub fn Pool.alive(p: Pool) -> u64 {
+    let n: u64 = 0
+    for w in p.workers { if !w.gone { n += 1 } }
+    n
+}
+
+/// Workers that will be ready for a job without another one being started.
+pub fn Pool.free(p: Pool) -> u64 {
+    let n: u64 = 0
+    for w in p.workers {
+        if !w.gone && (!w.loaded || w.job is .None) { n += 1 }
+    }
+    n
+}
+
+pub fn Pool.busy(p: Pool) -> u64 {
+    let n: u64 = 0
+    for w in p.workers { if !w.gone && w.job is .Some(_) { n += 1 } }
+    n
+}
+
+/// Start one more worker, which first reads the program.
+pub fn Pool.grow(mut p: Pool, now: u64) needs { Os, proto.Sys } {
+    if p.program < 0 || p.alive() >= p.most || p.workers.len() >= p.most * 2 + 4 || now < p.retry_ms { return }
+    let id = p.next_id
+    p.next_id += 1
+    let fd = Os.spawn(id, p.command.view_of(), p.program)
+    if fd < 0 {
+        p.start_failed(now)
+        return
+    }
+    let conn = proto.Conn.new(fd, proto.LONGEST.to_u64())
+    let _ = conn.send(proto.Hello { version: proto.VERSION, who: .Engine })
+    let _ = conn.send(proto.Job.Load { path: "/proc/self/fd/4" })
+    conn.flush()
+    p.workers.push(Worker {
+        id, pid: 0, conn, greeted: false, loaded: false,
+        job: .Some(Assignment { work: .Load, known: [] }), sent_ms: now, cpu_at_sent: 0, killed: 0, gone: false,
+        gone_ms: 0,
+    })
+}
+
+fn Pool.start_failed(mut p: Pool, now: u64) {
+    p.failed += 1
+    p.retry_ms = now + 100 * p.failed
+}
+
+/// The position of a worker that can take a job now.
+pub fn Pool.idle(p: Pool) -> Option<u64> {
+    for i in 0..p.workers.len() {
+        if !p.workers[i].gone && p.workers[i].loaded && p.workers[i].job is .None { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Pool.give(mut p: Pool, i: u64, job: proto.Job, move assignment: Assignment, now: u64) needs { Os, proto.Sys } {
+    let _ = p.workers[i].conn.send(job)
+    p.workers[i].conn.flush()
+    p.workers[i].job = .Some(move assignment)
+    p.workers[i].sent_ms = now
+    p.workers[i].cpu_at_sent = if p.workers[i].pid > 0 { Os.cpu_ms(p.workers[i].pid) } else { 0 }
+}
+
+/// End a worker whose answer cannot be used: it may have been taken over.
+pub fn Pool.distrust(mut p: Pool, worker: u64, now: u64) needs { Os, proto.Sys } {
+    for i in 0..p.workers.len() {
+        if p.workers[i].id == worker { p.end(i, 2u8, now) }
+    }
+}
+
+fn Pool.end(mut p: Pool, i: u64, why: u8, now: u64) needs { Os, proto.Sys } {
+    if p.workers[i].killed == 0 { p.workers[i].killed = why }
+    if p.workers[i].pid > 0 { Os.kill(p.workers[i].pid) }
+    p.workers[i].conn.shut()
+    if !p.workers[i].gone {
+        p.workers[i].gone = true
+        p.workers[i].gone_ms = now
+    }
+}
+
+/// What the spawner says: pairs of worker number and process number.
+pub fn Pool.hear_spawner(mut p: Pool, now: u64) needs { Os, proto.Sys } {
+    let chunk: Vec<u8> = Vec.filled(1024, 0u8)
+    while true {
+        let n = proto.Sys.read(p.spawner, mut chunk.slice_mut(0, 1024))
+        if n <= 0 { break }
+        p.reports.push_bytes(chunk.view_of()[0..n.to_u64()])
+    }
+    let at: u64 = 0
+    while p.reports.len() - at >= 16 {
+        let id = std.bytes.load_u64_le(p.reports.view_of(), at)
+        let pid = std.bytes.load_u64_le(p.reports.view_of(), at + 8).to_i64()
+        at += 16
+        for i in 0..p.workers.len() {
+            if p.workers[i].id != id { continue }
+            if pid <= 0 {
+                p.start_failed(now)
+                p.workers[i].pid = -1
+                p.end(i, 0u8, now)
+            } else {
+                p.workers[i].pid = pid
+                // It was to be ended before we knew which process it is.
+                if p.workers[i].killed != 0 { Os.kill(pid) }
+            }
+        }
+    }
+    if at > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(p.reports.view_range(at, p.reports.len()))
+        p.reports = rest
+    }
+}
+
+/// Read what a worker has sent. Answers are handed out even if it has died since.
+pub fn Pool.hear(mut p: Pool, i: u64, now: u64, mut events: Vec<PoolEvent>) needs { Os, proto.Sys } {
+    if p.workers[i].gone { return }
+    p.workers[i].conn.fill(67108864)
+    if !p.workers[i].greeted {
+        let hello: proto.Take<proto.Hello> = p.workers[i].conn.take()
+        match hello {
+            .Got(h) => {
+                if h.version != proto.VERSION {
+                    p.end(i, 2u8, now)
+                    return
+                }
+                p.workers[i].greeted = true
+            }
+            .More => {
+                p.closed(i, now)
+                return
+            }
+            .Bad(_) => {
+                p.end(i, 2u8, now)
+                return
+            }
+        }
+    }
+    while !p.workers[i].gone {
+        let next: proto.Take<proto.Result> = p.workers[i].conn.take()
+        match move next {
+            .Got(result) => {
+                // Nothing was asked, or two answers to one question.
+                if p.workers[i].job is .None {
+                    p.end(i, 2u8, now)
+                    return
+                }
+                let job = std.mem.replace(mut p.workers[i].job, .None)
+                if job is .Some(a) {
+                    if a.work == Work.Load {
+                        p.workers[i].loaded = true
+                        p.failed = 0
+                    }
+                    events.push(.Answered { work: a.work, known: a.known.clone(), result: move result,
+                        worker: p.workers[i].id })
+                }
+            }
+            .More => {
+                p.closed(i, now)
+                break
+            }
+            .Bad(_) => p.end(i, 2u8, now)
+        }
+    }
+    if !p.workers[i].gone { p.workers[i].conn.flush() }
+}
+
+fn Pool.closed(mut p: Pool, i: u64, now: u64) needs { proto.Sys } {
+    if p.workers[i].conn.closed {
+        p.workers[i].conn.shut()
+        p.workers[i].gone = true
+        p.workers[i].gone_ms = now
+    }
+}
+
+/// Collect the dead without waiting for any.
+pub fn Pool.reap(mut p: Pool, now: u64, mut events: Vec<PoolEvent>) needs { Os, proto.Sys } {
+    let i: u64 = 0
+    while i < p.workers.len() {
+        if !p.workers[i].gone || p.workers[i].pid == 0 {
+            i += 1
+            continue
+        }
+        let pid = p.workers[i].pid
+        let status: i64 = if pid > 0 { Os.wait(pid) } else { -2 }
+        if status == -1 {
+            // The socket is closed and the process stays: it is of no use any more.
+            if now - p.workers[i].gone_ms > 1000 { Os.kill(pid) }
+            i += 1
+            continue
+        }
+        let killed = p.workers[i].killed
+        let job = std.mem.replace(mut p.workers[i].job, .None)
+        p.workers = p.without(i)
+        if job is .Some(a) && pid > 0 {
+            // Signal 9 that the host did not send is someone else's doing and says nothing about the job.
+            let own = killed != 0 || status != 1009
+            events.push(.Died { work: a.work, own })
+        } else if job is .Some(a) {
+            events.push(.Died { work: a.work, own: false })
+        }
+    }
+}
+
+fn Pool.without(mut p: Pool, i: u64) -> Vec<Worker> {
+    let all = std.mem.take(mut p.workers)
+    let out: Vec<Worker> = []
+    let n: u64 = 0
+    for w in move all {
+        if n != i { out.push(move w) }
+        n += 1
+    }
+    out
+}
+
+/// Kill the hung. Time alone does not say it, since on a busy machine a healthy worker may wait long for a
+/// processor: it must also have used that much processor time, unless it has been so long that it sleeps for good.
+pub fn Pool.check_hung(mut p: Pool, now: u64, job_ms: u64, hard_ms: u64) needs { Os, proto.Sys } {
+    for i in 0..p.workers.len() {
+        if p.workers[i].gone || p.workers[i].pid <= 0 { continue }
+        let Some(job) = p.workers[i].job else { continue }
+        // Reading a whole program takes longer than any one question about it.
+        let budget = if job.work == Work.Load { job_ms * 4 } else { job_ms }
+        let age = now - std.num.min(now, p.workers[i].sent_ms)
+        if age <= budget { continue }
+        let used = Os.cpu_ms(p.workers[i].pid)
+        if age > budget + hard_ms || used - std.num.min(used, p.workers[i].cpu_at_sent) > budget { p.end(i, 1u8, now) }
+    }
+}
+
+pub fn Pool.stop(mut p: Pool) needs { Os, proto.Sys } {
+    for i in 0..p.workers.len() {
+        if p.workers[i].pid > 0 { Os.kill(p.workers[i].pid) }
+        p.workers[i].conn.shut()
+    }
+}

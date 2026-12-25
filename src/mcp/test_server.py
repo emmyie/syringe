@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Drive `syringe mcp` over standard input and output, with a client that shares no code with it.
 
-usage: python3 tools/build.py build syringe proto
+usage: python3 tools/build.py build syringe standin
        python3 src/mcp/test_server.py [-v]
 
-SYRINGE names the program (default build/bin/syringe), STANDIN_HOST the stand-in host (default build/bin/proto).
+SYRINGE names the program (default build/bin/syringe), STANDIN_HOST the stand-in host (default build/bin/standin).
 The host of each test is that stand-in: a made-up program, the same socket and messages as the real one.
 """
 import json
@@ -23,7 +23,7 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SYRINGE = os.environ.get("SYRINGE", str(ROOT / "build" / "bin" / "syringe"))
 MODERN, HANDSHAKE = "2026-07-28", ("2025-11-25", "2025-06-18")
-STANDIN = os.environ.get("STANDIN_HOST", str(ROOT / "build" / "bin" / "proto"))
+STANDIN = os.environ.get("STANDIN_HOST", str(ROOT / "build" / "bin" / "standin"))
 MAIN, PUTS, FUNCTION_9, DATA = "0x401000", "0x401080", "0x401480", "0x500000"
 REFUSED = "0x402c80"        # function 57: the stand-in refuses it
 FIRST = 4294967296          # the stand-in's first version does not fit in 32 bits
@@ -195,7 +195,7 @@ class Base(unittest.TestCase):
 
     def start_host(self, program, *options, runtime=None):
         runtime = runtime or self.runtime
-        process = subprocess.Popen([STANDIN, "--idle", "60", *options, "host", str(program)],
+        process = subprocess.Popen([STANDIN, "fake", "--idle", "60", *options, "host", str(program)],
                                    env=dict(os.environ, XDG_RUNTIME_DIR=str(runtime)))
         self.addCleanup(self.stop, process)
         path = runtime / "syringe" / socket_name(program)

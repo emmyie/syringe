@@ -1,0 +1,289 @@
+/// What the host does with each question of a client.
+namespace host
+
+const MOST_HELD: u64 = 256
+const MOST_ROWS: u64 = 5000
+const MOST_LISTED: u64 = 2000
+const MOST_USES: u64 = 10000
+const MOST_GROUPS: u64 = 1000
+
+/// Why nothing can be answered, if nothing can.
+fn Host.refusal(h: Host) -> Option<str> {
+    if h.project.broken() is .Some(why) { return .Some(why.clone()) }
+    if h.cannot != "" { .Some(h.cannot.clone()) } else { .None }
+}
+
+pub fn Host.ready(h: Host) -> bool { h.project.ready() && h.loaded }
+
+pub fn Host.dispatch(mut h: Host, i: u64, id: u64, move ask: proto.Ask) {
+    let serial = h.peers[i].serial
+    match ask {
+        .Watch => {
+            h.peers[i].watching = true
+            h.reply(serial, id, .Done)
+        }
+        // After all that was asked before: what is held back comes first.
+        .Close if h.peers[i].held > 0 && !h.ready() && h.refusal() is .None => h.hold(i, id, move ask)
+        .Close => h.close(i, id)
+        _ => {
+            if h.refusal() is .Some(why) {
+                h.failed(serial, id, why)
+            } else if !h.ready() {
+                h.hold(i, id, move ask)
+            } else {
+                h.answer(serial, id, move ask)
+            }
+        }
+    }
+}
+
+/// Keep a question until the program has been read.
+fn Host.hold(mut h: Host, i: u64, id: u64, move ask: proto.Ask) {
+    let serial = h.peers[i].serial
+    if h.peers[i].held >= MOST_HELD {
+        h.failed(serial, id, "too many questions are waiting for the program to be read")
+    } else {
+        h.peers[i].held += 1
+        h.parked.push(Parked { serial, id, ask: move ask })
+    }
+}
+
+fn Host.close(mut h: Host, i: u64, id: u64) {
+    let serial = h.peers[i].serial
+    if h.peers[i].version > h.project.durable && h.project.save_error != "" {
+        h.peers[i].closing = true
+        h.failed(serial, id, "not saved: ${h.project.save_error}")
+    } else if h.peers[i].version > h.project.durable {
+        h.peers[i].close = .Some(id)
+    } else {
+        h.peers[i].closing = true
+        h.reply(serial, id, .Done)
+    }
+}
+
+/// Answer what was held back, or refuse it if it turns out that nothing can be answered.
+pub fn Host.release(mut h: Host) {
+    if h.parked.len() == 0 { return }
+    let refusal = h.refusal()
+    if refusal is .None && !h.ready() { return }
+    let parked = std.mem.take(mut h.parked)
+    for p in move parked {
+        let Parked { serial, id, ask } = move p
+        let Some(i) = h.peer(serial) else { continue }
+        h.peers[i].held -= std.num.min(h.peers[i].held, 1)
+        if ask == .Close {
+            h.close(i, id)
+        } else if refusal is .Some(why) {
+            h.failed(serial, id, why)
+        } else {
+            h.answer(serial, id, move ask)
+        }
+    }
+}
+
+fn Host.answer(mut h: Host, serial: u64, id: u64, move ask: proto.Ask) {
+    let Some(i) = h.peer(serial) else { return }
+    let who = h.peers[i].who
+    match move ask {
+        .Open { path } => h.open(serial, id, path)
+        .Status => h.reply(serial, id, .Status { status: h.status() })
+        .Functions { filter, from, count } => h.functions(serial, id, filter, from, count.to_u64())
+        .Listing { from, count } => {
+            let n = std.num.min(count.to_u64(), MOST_LISTED)
+            h.ask_pages(.Lines { serial, id, from, count: n })
+        }
+        .At { at } => {
+            let search = Search { at, lo: 0, hi: h.listing.total }
+            h.ask_pages(.Place { serial, id, search: move search })
+        }
+        .Decompile { at } => h.decompile(serial, id, at)
+        .Uses { of } => h.uses(serial, id, of)
+        .Edit { edits, seen } => h.edit(serial, id, move edits, seen, who)
+        .Undo { group } => h.turn(serial, id, group, who, true)
+        .Redo => h.turn(serial, id, .None, who, false)
+        .History { from, count } => {
+            let groups = h.facts.history(from, std.num.min(count.to_u64(), MOST_GROUPS))
+            h.reply(serial, id, .History { total: h.facts.groups.len(), groups: move groups })
+        }
+        // Handled before.
+        .Watch | .Close => {}
+    }
+}
+
+/// A client may only open the program this host is for.
+fn Host.open(mut h: Host, serial: u64, id: u64, path: str) {
+    if path == h.config.program {
+        h.reply(serial, id, .Status { status: h.status() })
+    } else {
+        h.failed(serial, id, "this host is for ${h.config.program}")
+    }
+}
+
+pub fn Host.status(h: Host) -> proto.Status {
+    let notes = h.index.status.notes.clone()
+    for n in h.project.notes { notes.push(n.clone()) }
+    if h.project.changed_on_disk {
+        notes.push("the program's file has changed since it was read: close the project and open it again")
+    }
+    if h.project.save_error != "" { notes.push(h.project.save_error.clone()) }
+    if h.analysis.unsettled > 0 {
+        notes.push("${h.analysis.unsettled} groups of functions that call each other would not settle: nothing is assumed about their signatures")
+    }
+    h.orphan_notes(mut notes)
+    let given_up: Vec<core.Addr> = [h.index.functions[f].at for f in h.given_up]
+    given_up.sort_unstable()
+    proto.Status {
+        path: h.config.program.clone(), arch: h.index.status.arch.clone(), version: h.facts.version,
+        functions: h.index.functions.len(), lines: h.listing.total, entry: h.index.status.entry, notes: move notes,
+        given_up: move given_up,
+    }
+}
+
+/// Names whose variable is gone are kept, and said here.
+fn Host.orphan_notes(h: Host, mut notes: Vec<str>) {
+    let found: Vec<(core.Addr, u64)> = []
+    for thing in h.facts.things.keys_view() {
+        match thing {
+            .Local { of, key } => {
+                if h.facts.value(thing) == "" { continue }
+                let gone = match h.index.find(of) {
+                    .None => true,
+                    .Some(f) => match h.orphans.get_view(f) { .Some(keys) => keys.contains(key), .None => false },
+                }
+                if gone { found.push((of, key)) }
+            }
+            _ => {}
+        }
+    }
+    found.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) }
+    let shown: u64 = 0
+    for (of, key) in found {
+        if shown == 20 {
+            notes.push("and ${found.len() - 20} more names of variables that are not there")
+            break
+        }
+        let name = h.facts.value(.Local { of, key })
+        notes.push("the name $name of a variable of the function at 0x${hex(of.offset, 1)} has no variable any more: it is kept")
+        shown += 1
+    }
+}
+
+fn Host.functions(mut h: Host, serial: u64, id: u64, filter: str, from: u64, count: u64) {
+    let wanted = std.text.lower(filter)
+    let most = std.num.min(count, MOST_ROWS)
+    let rows: Vec<proto.FunctionRow> = []
+    let total: u64 = 0
+    for i in 0..h.index.functions.len() {
+        let name = shown_name(h.index, h.facts, i)
+        if wanted != "" && !std.text.contains(std.text.lower(name), wanted) { continue }
+        if total >= from && rows.len() < most {
+            let row = h.index.functions[i].clone()
+            if name != row.name {
+                row.name = name
+                row.from = .User
+            }
+            rows.push(move row)
+        }
+        total += 1
+    }
+    h.reply(serial, id, .Functions { total, functions: move rows })
+}
+
+fn Host.uses(mut h: Host, serial: u64, id: u64, of: core.Addr) {
+    let out: Vec<proto.Use> = []
+    let i = h.index.first_use(of)
+    while i < h.index.uses.len() && h.index.uses[i].0 == of && out.len() < MOST_USES {
+        let u = h.index.uses[i].1.clone()
+        if u.function is .Some(at) && h.index.find(at) is .Some(f) { u.name = shown_name(h.index, h.facts, f) }
+        out.push(move u)
+        i += 1
+    }
+    h.reply(serial, id, .Uses { uses: move out })
+}
+
+/// Answer a question about the listing now, or keep it until its pages are there.
+fn Host.ask_pages(mut h: Host, move p: Pending) {
+    let Some(i) = h.peer(p.serial()) else { return }
+    match h.try_pages(move p) {
+        .None => {}
+        .Some(waiting) => {
+            if h.peers[i].held >= MOST_HELD {
+                let (serial, id) = waiting.ids()
+                h.failed(serial, id, "too many questions about the listing are waiting")
+            } else {
+                h.peers[i].held += 1
+                h.pending.push(move waiting)
+            }
+        }
+    }
+}
+
+fn Pending.ids(p: Pending) -> (u64, u64) {
+    match p { .Lines { serial, id, .. } => (serial, id), .Place { serial, id, .. } => (serial, id) }
+}
+
+/// Answer, or ask for the pages that are missing and give the question back.
+fn Host.try_pages(mut h: Host, move p: Pending) -> Option<Pending> {
+    match move p {
+        .Lines { serial, id, from, count } => h.try_lines(serial, id, from, count),
+        .Place { serial, id, search } => {
+            // What the search has found out so far is kept while it waits.
+            let s = Search { at: search.at, lo: search.lo, hi: search.hi }
+            let found = h.listing.search(mut s)
+            match found {
+                .Line(n) => h.reply(serial, id, .Position { line: n })
+                .Nothing => h.failed(serial, id, "nothing is at this address")
+                .Need(page) => {
+                    if h.bad_pages.contains(page) {
+                        h.failed(serial, id, "the listing around this address cannot be made")
+                    } else {
+                        h.listing.want(page)
+                        return .Some(.Place { serial, id, search: move s })
+                    }
+                }
+            }
+            .None
+        }
+    }
+}
+
+fn Host.try_lines(mut h: Host, serial: u64, id: u64, from: u64, count: u64) -> Option<Pending> {
+    let total = h.listing.total
+    if from >= total || count == 0 {
+        h.reply(serial, id, .Listing { total, lines: [] })
+        return .None
+    }
+    let end = from + std.num.min(count, total - from)
+    // One line past the end, to know where the lines of an address stop.
+    let last = std.num.min(end, total - 1) / PAGE
+    let missing = false
+    for page in from / PAGE..last + 1 {
+        if h.bad_pages.contains(page) {
+            h.failed(serial, id, "this part of the listing cannot be made")
+            return .None
+        }
+        if !h.listing.has(page) {
+            h.listing.want(page)
+            missing = true
+        }
+    }
+    if missing { return .Some(.Lines { serial, id, from, count }) }
+    let lines: Vec<proto.Line> = []
+    for n in from..end {
+        let Some(line) = h.listing.line(n) else { break }
+        let final_one = match h.listing.line(n + 1) { .Some(next) => next.at != line.at, .None => true }
+        lines.push(render_line(h.facts, line, final_one))
+    }
+    h.reply(serial, id, .Listing { total, lines: move lines })
+    .None
+}
+
+/// Try the questions that wait for pages again.
+pub fn Host.retry_pages(mut h: Host) {
+    let waiting = std.mem.take(mut h.pending)
+    for p in move waiting {
+        let Some(i) = h.peer(p.serial()) else { continue }
+        h.peers[i].held -= std.num.min(h.peers[i].held, 1)
+        h.ask_pages(move p)
+    }
+}

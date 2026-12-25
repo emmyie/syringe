@@ -1,0 +1,104 @@
+/// Lines of the listing that workers have made, kept a page at a time.
+namespace host
+
+pub const PAGE: u64 = 128
+const MOST_PAGES: u64 = 4096
+
+pub struct Listing {
+    total: u64
+    pages: Map<u64, Vec<proto.Line>>
+    /// Pages in the order they came, the oldest first, so that the oldest is dropped.
+    order: Queue
+    wanted: Queue
+    asked: Set<u64>
+}
+
+pub fn Listing.new(total: u64) -> Listing {
+    Listing { total, pages: Map.new(), order: Queue.new(), wanted: Queue.new(), asked: Set.new() }
+}
+
+pub fn Listing.has(l: Listing, page: u64) -> bool { l.pages.contains(page) }
+
+pub fn Listing.want(mut l: Listing, page: u64) {
+    if !l.pages.contains(page) && l.asked.insert(page) { l.wanted.push(page) }
+}
+
+/// A page that was being made has been lost with its worker.
+pub fn Listing.again(mut l: Listing, page: u64) {
+    if l.asked.contains(page) { l.wanted.push(page) }
+}
+
+pub fn Listing.length(l: Listing, page: u64) -> u64 {
+    let from = page * PAGE
+    if from >= l.total { 0 } else { std.num.min(PAGE, l.total - from) }
+}
+
+pub fn Listing.put(mut l: Listing, page: u64, move lines: Vec<proto.Line>) {
+    let _ = l.asked.remove(page)
+    l.pages.insert(page, move lines)
+    l.order.push(page)
+    while l.pages.len() > MOST_PAGES {
+        let Some(old) = l.order.pop() else { break }
+        let _ = l.pages.remove(old)
+    }
+}
+
+pub fn Listing.line(l: Listing, n: u64) -> Option<proto.Line> {
+    match l.pages.get_view(n / PAGE) {
+        .Some(lines) => {
+            let at = n % PAGE
+            if at < lines.len() { .Some(lines[at].clone()) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+/// The search for the line that shows an address: the one with the largest address not after it, the first of those.
+pub struct Search { at: core.Addr, lo: u64, hi: u64 }
+
+pub enum Found {
+    Line(u64)
+    Nothing
+    /// Search again once this page is there.
+    Need(u64)
+}
+
+/// lo lines are known to be before the address; hi and all after it are beyond.
+pub fn Listing.search(l: Listing, mut s: Search) -> Found {
+    while s.lo < s.hi {
+        let page = (s.lo + (s.hi - s.lo) / 2) / PAGE
+        if !l.pages.contains(page) { return .Need(page) }
+        let start = std.num.max(page * PAGE, s.lo)
+        let end = std.num.min(page * PAGE + l.length(page), s.hi)
+        let lo = start
+        let hi = end
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if l.address(mid) <= s.at { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == start { s.hi = start } else if lo == end { s.lo = end } else {
+            s.lo = lo
+            s.hi = lo
+        }
+    }
+    if s.lo == 0 { return .Nothing }
+    // The last line not after the address; go back to the first line of the same address.
+    let n = s.lo - 1
+    while true {
+        if !l.pages.contains(n / PAGE) { return .Need(n / PAGE) }
+        if n == 0 { break }
+        if !l.pages.contains((n - 1) / PAGE) { return .Need((n - 1) / PAGE) }
+        if l.address(n - 1) != l.address(n) { break }
+        n -= 1
+    }
+    let found = l.address(n)
+    // Beyond the last line there is nothing to show.
+    if found.space != s.at.space || (s.lo == l.total && s.at.offset - found.offset > 16) { .Nothing } else { .Line(n) }
+}
+
+fn Listing.address(l: Listing, n: u64) -> core.Addr {
+    match l.pages.get_view(n / PAGE) {
+        .Some(lines) => if n % PAGE < lines.len() { lines[n % PAGE].at } else { core.Addr.at(std.u64.MAX) },
+        .None => core.Addr.at(std.u64.MAX),
+    }
+}

@@ -1,0 +1,409 @@
+/// The project file: finding it, making it, reading it, and writing changes to it in order. It is an SQLite
+/// database that only one host has open. All of this happens on a disk thread; step takes its replies.
+namespace host
+
+/// The version of the file's layout. A higher one is from a newer program and is left alone.
+pub const LAYOUT: u64 = 1
+const RETRY_MS: u64 = 1000
+
+const T_HASH: u64 = 1
+const T_BESIDE: u64 = 2
+const T_ASIDE: u64 = 3
+const T_CREATE: u64 = 4
+const T_OPEN: u64 = 5
+const T_CHECK: u64 = 6
+const T_META: u64 = 7
+const T_GROUPS: u64 = 8
+const T_FACTS: u64 = 9
+const T_SAVE: u64 = 10
+const T_STAT: u64 = 11
+
+pub enum Stage {
+    Opening
+    /// The number of this run is being written; no version of it may be given out before that is over.
+    Stamping
+    /// Facts are read and edits can be made.
+    Ready
+    Broken(str)
+}
+
+struct Spot { path: str, state: u8, version: u64, writable: bool }
+
+pub struct Project {
+    disk: Disk
+    stage: Stage
+    program: str
+    /// Next to the program, and in the user's data folder.
+    beside: Spot
+    aside: Spot
+    path: str
+    readonly: bool
+    /// The program as it was read: a copy that workers share, its SHA-256, and the file's size and time.
+    program_fd: i32
+    hash: Vec<u8>
+    size: u64
+    mtime: u64
+    changed_on_disk: bool
+    notes: Vec<str>
+    meta_version: u64
+    epoch: u64
+    stored_hash: Vec<u8>
+    /// Statements not yet handed to the disk thread, and the version they bring the file to.
+    pending: Payload
+    pending_version: u64
+    inflight: Payload
+    inflight_version: u64
+    durable: u64
+    /// Empty while writing works.
+    save_error: str
+    retry_ms: u64
+}
+
+pub enum Saved {
+    /// Everything up to this version is on disk.
+    OnDisk(u64)
+    /// Writing has just stopped working.
+    Failed(str)
+}
+
+fn base_name(path: str) -> str {
+    let bytes: [u8] = path
+    let start: u64 = 0
+    for i in 0..bytes.len() { if bytes[i] == '/' { start = i + 1 } }
+    let tail = std.bytes.Bytes.new()
+    tail.push_bytes(bytes[start..bytes.len()])
+    std.text.from_utf8_lossy(tail.view_of())
+}
+
+pub fn Project.open(program: str) -> Project needs { Os } {
+    let aside: str = match user_dir(0u32) {
+        .Some(dir) => "$dir/${hex(proto.path_hash(program), 16)}-${base_name(program)}.syringe",
+        .None => "",
+    }
+    let p = Project {
+        disk: Disk.start(), stage: .Opening, program: program.clone(),
+        beside: Spot { path: "$program.syringe", state: 0, version: 0, writable: false },
+        aside: Spot { path: move aside, state: 0, version: 0, writable: false },
+        path: "", readonly: false, program_fd: -1, hash: [], size: 0, mtime: 0, changed_on_disk: false, notes: [],
+        meta_version: 0, epoch: 0, stored_hash: [], pending: Payload.new(), pending_version: 0, inflight: Payload.new(),
+        inflight_version: 0, durable: 0, save_error: "", retry_ms: 0,
+    }
+    if p.disk.broken { p.stage = .Broken("the host cannot start its disk thread") }
+    let hash = Payload.new()
+    hash.path(program)
+    p.disk.send(T_HASH, OP_HASH, hash)
+    p
+}
+
+pub fn Project.ready(p: Project) -> bool { match p.stage { .Ready => true, _ => false } }
+
+/// Why nothing can be done with this project, if nothing can.
+pub fn Project.broken(p: Project) -> Option<str> {
+    match p.stage { .Broken(why) => .Some(why.clone()), _ => .None }
+}
+
+pub fn Project.unsaved(p: Project) -> bool { p.pending.bytes.len() > 0 || p.inflight.bytes.len() > 0 }
+
+/// Ask whether the program's file is still the one that was read.
+pub fn Project.look(mut p: Project) {
+    if p.hash.len() == 0 { return }
+    let at = Payload.new()
+    at.path(p.program)
+    p.disk.send(T_STAT, OP_STAT, at)
+}
+
+fn Project.fail(mut p: Project, why: str) { p.stage = .Broken(why.clone()) }
+
+/// Act on what the disk thread said.
+pub fn Project.step(mut p: Project, reply: DiskReply, mut f: Facts, now: u64, mut saved: Vec<Saved>) {
+    let tag = reply.tag
+    if tag == T_SAVE {
+        p.written(reply, now, mut saved)
+        return
+    }
+    if tag == T_STAT {
+        if reply.code == 0 {
+            let size = le64(reply.body.view_of(), 0)
+            let time = le64(reply.body.view_of(), 8)
+            p.changed_on_disk = size != p.size || time != p.mtime
+        }
+        return
+    }
+    if p.stage is .Broken(_) { return }
+    let why = std.text.from_utf8_lossy(reply.body.view_of())
+    if tag == T_HASH {
+        if reply.code != 0 {
+            p.fail("${p.program} cannot be read: $why")
+            return
+        }
+        p.hashed(reply.body.view_of())
+    } else if tag == T_BESIDE || tag == T_ASIDE {
+        let state = if reply.code == 0 && reply.body.len() == 6 { reply.body[0] } else { 3u8 }
+        let version: u64 = if state == FILE_OURS { le32(reply.body.view_of(), 1) } else { 0 }
+        let writable = reply.code == 0 && reply.body.len() == 6 && reply.body[5] != 0
+        if tag == T_BESIDE {
+            p.beside.state = state
+            p.beside.version = version
+            p.beside.writable = writable
+        } else {
+            p.aside.state = state
+            p.aside.version = version
+            p.aside.writable = writable
+            p.choose()
+        }
+    } else if tag == T_CREATE {
+        if reply.code == 0 {
+            p.start_open(OPEN_CREATE)
+        } else if p.path == p.beside.path && p.aside.state == FILE_NONE && p.aside.path != "" {
+            p.notes.push("the project could not be made next to the program ($why): it is in ${p.aside.path}")
+            p.create(p.aside.path.clone())
+        } else {
+            p.fail("the project file ${p.path} cannot be made: $why")
+        }
+    } else if tag == T_OPEN {
+        p.opened(reply.code, why)
+    } else {
+        if reply.code != 0 {
+            p.damaged(why)
+            return
+        }
+        p.read(tag, reply.body.clone(), mut f)
+    }
+}
+
+fn le32(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+
+fn le64(b: [u8], at: u64) -> u64 { std.bytes.load_u64_le(b, at) }
+
+/// The reply to hashing: descriptor, size, time, hash. Then look where a project may be.
+fn Project.hashed(mut p: Project, body: [u8]) {
+    if body.len() != 52 {
+        p.fail("${p.program} cannot be read")
+        return
+    }
+    p.program_fd = std.bytes.load_u32_le(body, 0).to_i32()
+    p.size = le64(body, 4)
+    p.mtime = le64(body, 12)
+    p.hash = body[20..52].to_vec()
+    let beside = Payload.new()
+    beside.path(p.beside.path)
+    p.disk.send(T_BESIDE, OP_PROBE, beside)
+    let aside = Payload.new()
+    aside.path(if p.aside.path == "" { p.beside.path } else { p.aside.path })
+    p.disk.send(T_ASIDE, OP_PROBE, aside)
+}
+
+/// Which file is the project: ours next to the program, else ours in the data folder, else a new one, never over
+/// anything that is not ours.
+fn Project.choose(mut p: Project) {
+    let beside = p.beside.state
+    if p.aside.path == "" { p.aside.state = FILE_FOREIGN }
+    if beside == 3 {
+        p.fail("${p.beside.path} cannot be read, so it is not known whether it is this program's project")
+    } else if beside == FILE_OURS {
+        p.use_file(p.beside.path.clone(), p.beside.version)
+    } else {
+        if beside == FILE_FOREIGN {
+            p.notes.push("${p.beside.path} is not a Syringe project and is left alone")
+        }
+        if p.aside.state == FILE_OURS {
+            p.use_file(p.aside.path.clone(), p.aside.version)
+        } else if beside == FILE_NONE && p.beside.writable {
+            p.create(p.beside.path.clone())
+        } else if p.aside.state == FILE_NONE {
+            p.create(p.aside.path.clone())
+        } else {
+            p.fail("there is no place for the project: ${p.aside.path} is not a Syringe project either")
+        }
+    }
+    if p.path == p.aside.path && p.path != "" { p.notes.push("the project is in ${p.path}") }
+}
+
+fn Project.use_file(mut p: Project, path: str, version: u64) {
+    p.path = path.clone()
+    if version > LAYOUT {
+        p.fail("$path was written by a newer version of Syringe (layout $version, this one knows $LAYOUT): it is left alone")
+        return
+    }
+    p.start_open(0u8)
+}
+
+fn Project.create(mut p: Project, path: str) {
+    p.path = path.clone()
+    let script = Payload.new()
+    script.path(path)
+    script.statement("CREATE TABLE meta(key TEXT PRIMARY KEY, value BLOB NOT NULL)", 0u16)
+    script.statement("CREATE TABLE groups(number INTEGER PRIMARY KEY, body BLOB NOT NULL, sum INTEGER NOT NULL)", 0u16)
+    script.statement("CREATE TABLE facts(thing BLOB PRIMARY KEY, body BLOB NOT NULL, sum INTEGER NOT NULL)", 0u16)
+    script.statement("INSERT INTO meta VALUES('program', ?)", 1u16)
+    script.blob(p.hash.view_of())
+    script.statement("INSERT INTO meta VALUES('epoch', 0), ('version', 0)", 0u16)
+    script.statement("PRAGMA user_version = 1", 0u16)
+    p.disk.send(T_CREATE, OP_CREATE, script)
+}
+
+fn Project.start_open(mut p: Project, flags: u8) {
+    let at = Payload.new()
+    at.byte(flags)
+    at.path(p.path)
+    p.disk.send(T_OPEN, OP_OPEN, at)
+}
+
+fn Project.query(mut p: Project, tag: u64, sql: str) {
+    let q = Payload.new()
+    q.statement(sql, 0u16)
+    p.disk.send(tag, OP_QUERY, q)
+}
+
+fn Project.opened(mut p: Project, code: i32, why: str) {
+    // SQLite's codes: the low byte says what kind of trouble it is. 5 busy, 8 read only, 14 cannot open.
+    let kind = code & 255
+    if code == 0 {
+        p.query(T_CHECK, "PRAGMA quick_check(1)")
+    } else if kind == 5 {
+        p.fail("another host has ${p.path} open")
+    } else if (kind == 8 || kind == 14) && !p.readonly {
+        p.readonly = true
+        p.notes.push("${p.path} cannot be written: it is used read only")
+        p.start_open(OPEN_READONLY)
+    } else {
+        p.damaged(why)
+    }
+}
+
+fn Project.damaged(mut p: Project, why: str) {
+    p.fail("the project file ${p.path} is damaged or cannot be read ($why). It has not been changed.")
+}
+
+fn Project.read(mut p: Project, tag: u64, move body: Vec<u8>, mut f: Facts) {
+    let rows = Rows.new(move body)
+    if tag == T_CHECK {
+        if rows.count == 0 || rows.text() != "ok" {
+            p.damaged("its own check fails")
+            return
+        }
+        p.query(T_META, "SELECT key, value FROM meta")
+    } else if tag == T_META {
+        for _i in 0..rows.count {
+            let key = rows.text()
+            if key == "program" { p.stored_hash = rows.bytes() }
+            else if key == "epoch" { p.epoch = rows.int() }
+            else { p.meta_version = rows.int() }
+        }
+        if rows.bad || rows.columns != 2 { p.damaged("its table of settings") } else {
+            p.query(T_GROUPS, "SELECT number, body, sum FROM groups ORDER BY number")
+        }
+    } else if tag == T_GROUPS {
+        for _i in 0..rows.count {
+            let number = rows.int()
+            let body = rows.bytes()
+            let sum = rows.int()
+            let group: Option<GroupRecord> = unpacked(body.view_of())
+            let good = match group {
+                .Some(g) => !rows.bad && g.number == number && sum == checksum(number, body.view_of()),
+                .None => false,
+            }
+            if !good {
+                p.damaged("group $number of its history")
+                return
+            }
+            if group is .Some(g) { f.groups.push(g.clone()) }
+        }
+        p.query(T_FACTS, "SELECT thing, body, sum FROM facts")
+    } else {
+        p.read_facts(mut rows, mut f)
+    }
+}
+
+fn Project.read_facts(mut p: Project, mut rows: Rows, mut f: Facts) {
+    for _i in 0..rows.count {
+        let key = rows.bytes()
+        let body = rows.bytes()
+        let sum = rows.int()
+        let thing: Option<Thing> = unpacked(key.view_of())
+        let fact: Option<Fact> = unpacked(body.view_of())
+        let good = !rows.bad && sum == checksum(checksum(0, key.view_of()), body.view_of())
+        if !good || thing is .None || fact is .None {
+            p.damaged("a name or comment in it")
+            return
+        }
+        if thing is .Some(t) && fact is .Some(v) { f.things.insert(t, v.clone()) }
+    }
+    if p.stored_hash != p.hash {
+        p.notes.push("the program has changed since this project was made: names and comments may sit at other places now")
+    }
+    p.epoch += 1
+    f.begin(p.meta_version, p.epoch)
+    p.durable = p.meta_version
+    p.stage = if p.readonly { .Ready } else { .Stamping }
+    if !p.readonly {
+        // This run's versions are used by no other run: the number is written before any of them is used.
+        let s = Payload.new()
+        s.statement("UPDATE meta SET value = ? WHERE key = 'epoch'", 1u16)
+        s.int(p.epoch)
+        p.add(s, p.durable)
+    }
+}
+
+/// Queue statements that together with those before them bring the file to this version.
+fn Project.add(mut p: Project, statements: Payload, version: u64) {
+    p.pending.bytes.push_bytes(statements.bytes.view_of())
+    p.pending_version = version
+}
+
+/// Write down a change that has been made to the facts.
+pub fn Project.record(mut p: Project, f: Facts, altered: Altered) {
+    let s = Payload.new()
+    for i in altered.groups {
+        let body = packed(f.groups[i])
+        s.statement("INSERT OR REPLACE INTO groups VALUES(?, ?, ?)", 3u16)
+        s.int(f.groups[i].number)
+        s.blob(body.view_of())
+        s.int(checksum(f.groups[i].number, body.view_of()))
+    }
+    for thing in altered.things {
+        let key = packed(thing)
+        let body = match f.things.get_view(thing) {
+            .Some(v) => packed(v),
+            .None => packed(Fact { value: "", setter: 0, changed: 0 }),
+        }
+        s.statement("INSERT OR REPLACE INTO facts VALUES(?, ?, ?)", 3u16)
+        s.blob(key.view_of())
+        s.blob(body.view_of())
+        s.int(checksum(checksum(0, key.view_of()), body.view_of()))
+    }
+    s.statement("UPDATE meta SET value = ? WHERE key = 'version'", 1u16)
+    s.int(altered.version)
+    p.add(s, altered.version)
+}
+
+/// Hand what is queued to the disk thread, one batch at a time: a batch that fails is tried again before any later
+/// one, so that what is on disk is always everything up to some version.
+pub fn Project.flush(mut p: Project, now: u64) {
+    if p.inflight.bytes.len() > 0 || p.pending.bytes.len() == 0 || now < p.retry_ms { return }
+    p.inflight = std.mem.replace(mut p.pending, Payload.new())
+    p.inflight_version = p.pending_version
+    let copy = Payload.new()
+    copy.bytes.push_bytes(p.inflight.bytes.view_of())
+    p.disk.send(T_SAVE, OP_RUN, copy)
+}
+
+fn Project.written(mut p: Project, reply: DiskReply, now: u64, mut saved: Vec<Saved>) {
+    // Well or not: if it could not be written, edits are refused until it can.
+    let stamp = p.stage is .Stamping
+    if stamp { p.stage = .Ready }
+    let batch = std.mem.replace(mut p.inflight, Payload.new())
+    if reply.code == 0 {
+        p.durable = p.inflight_version
+        p.save_error = ""
+        // The number of the run changes nothing that a client can have seen.
+        if !stamp { saved.push(.OnDisk(p.durable)) }
+        return
+    }
+    let later = std.mem.replace(mut p.pending, batch)
+    p.pending.bytes.push_bytes(later.bytes.view_of())
+    p.retry_ms = now + RETRY_MS
+    let why = "the project file cannot be written: ${std.text.from_utf8_lossy(reply.body.view_of())}"
+    if p.save_error == "" { saved.push(.Failed(why.clone())) }
+    p.save_error = why
+}

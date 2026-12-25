@@ -1,0 +1,382 @@
+/// Deriving signatures, C and listing lines: which job a free worker gets next, what is done with its answer, and
+/// what follows when it dies over it.
+namespace host
+
+/// A job that has ended its worker this often is given up.
+const MOST_DEATHS: u64 = 3
+/// Kills from outside say nothing about a job, but a job cannot be retried for ever.
+const MOST_OUTSIDE: u64 = 20
+const TURN_JOBS: u64 = 2000
+const PROVISIONAL: str = "provisional: the functions it calls are still being looked at"
+
+pub fn Host.workers(mut h: Host, now: u64) needs { Os, proto.Sys } {
+    if !h.pool_started {
+        if h.project.program_fd < 0 || h.project.broken() is .Some(_) { return }
+        let command = h.config.worker_command.clone()
+        command.push("--memory")
+        command.push("${h.config.memory_mb}")
+        let cores = Os.cores().to_u64()
+        let most = if h.config.workers > 0 { h.config.workers } else { std.num.clamp(cores - 1, 1, 8) }
+        h.pool = Pool.start(command, h.project.program_fd, most)
+        h.pool_started = true
+    }
+    h.pool.hear_spawner(now)
+    let events: Vec<PoolEvent> = []
+    for i in 0..h.pool.workers.len() { h.pool.hear(i, now, mut events) }
+    h.pool.reap(now, mut events)
+    h.pool.check_hung(now, h.config.job_ms, h.config.hard_ms)
+    for e in move events { h.worker_event(move e, now) }
+    if h.pool.broken() && h.cannot == "" { h.cannot = "the program cannot be analysed: workers cannot be started" }
+}
+
+/// Everything that moves on without a client asking.
+pub fn Host.advance(mut h: Host, now: u64) needs { Os, proto.Sys } {
+    if !h.cache_opened && h.project.ready() {
+        h.cache_opened = true
+        // Without knowing the build, nothing stored could be trusted: then there is no cache.
+        if user_dir(1u32) is .Some(dir) && h.build is .Some(build) {
+            h.cache = Cache.open("$dir/${hex_of(h.project.hash.view_of())}.cache", build)
+        }
+    }
+    h.release()
+    h.schedule(now)
+    h.finished()
+    h.retry_pages()
+    h.progress(now)
+}
+
+fn work_key(work: Work) -> u64 {
+    match work {
+        .Load => 0,
+        .Summarise { f } => (1u64 << 60) | f,
+        .Decompile { f, .. } => (1u64 << 60) | f,
+        .Lines { page } => (2u64 << 60) | page,
+    }
+}
+
+fn count(mut map: Map<u64, u64>, key: u64) -> u64 {
+    let n: u64 = match map.get_view(key) { .Some(v) => v.to_owned() + 1, .None => 1 }
+    map.insert(key, n)
+    n
+}
+
+fn Host.worker_event(mut h: Host, move e: PoolEvent, now: u64) needs { Os, proto.Sys } {
+    match move e {
+        .Died { work, own } => h.blame(work, own)
+        .Answered { work, known, result, worker } => {
+            if !h.take_result(work, move known, move result) {
+                h.pool.distrust(worker, now)
+                h.blame(work, true)
+            }
+        }
+    }
+}
+
+/// A worker is gone and its job is not done: try again, or give it up.
+fn Host.blame(mut h: Host, work: Work, own: bool) {
+    let key = work_key(work)
+    let given_up = if own { count(mut h.deaths, key) >= MOST_DEATHS } else { count(mut h.outside, key) >= MOST_OUTSIDE }
+    match work {
+        .Load => {
+            if given_up && h.loaded {
+                // More workers cannot be had: go on with one.
+                h.pool.most = 1
+            } else if given_up && h.cannot == "" {
+                h.cannot = "the program cannot be analysed: reading it ends the worker every time"
+            }
+        }
+        .Summarise { f } => {
+            if given_up { h.give_up(f) } else { h.analysis.again(f) }
+        }
+        .Decompile { f, last } => {
+            if given_up { h.give_up(f) } else if last { h.wanted.push(f) } else { h.wanted_now.push(f) }
+        }
+        .Lines { page } => {
+            if given_up {
+                let _ = h.bad_pages.insert(page)
+                let _ = h.listing.asked.remove(page)
+            } else {
+                h.listing.again(page)
+            }
+        }
+    }
+}
+
+fn Host.give_up(mut h: Host, f: u64) {
+    if !h.given_up.contains(f) { h.given_up.push(f) }
+    h.analysis.result(f, .None, h.index)
+    h.tell_interested(f)
+    h.interests.retain { x => x.f != f }
+}
+
+/// False if the answer is not one to the job: the worker is not to be trusted.
+fn Host.take_result(mut h: Host, work: Work, move known: Vec<u8>, move result: proto.Result) -> bool {
+    match work {
+        .Load => h.take_load(move result),
+        .Summarise { f } => match move result {
+            .Summary { at, signature } => {
+                let fits = match signature { .Some(s) => signature_fits(s), .None => true }
+                if at != h.index.functions[f].at || !fits { return false }
+                h.cache.put(at, KIND_SUMMARY, move known, packed(signature))
+                h.analysis.result(f, signature.clone(), h.index)
+                true
+            }
+            .Failed { .. } => {
+                h.analysis.result(f, .None, h.index)
+                true
+            }
+            _ => false,
+        },
+        .Decompile { f, last } => match move result {
+            .Decompiled { at, outcome } => {
+                if at != h.index.functions[f].at || !outcome_fits(outcome) { return false }
+                h.cache.put(at, KIND_CODE, move known, packed(outcome))
+                h.decompiled(f, last)
+                true
+            }
+            .Failed { why } => {
+                let outcome: core.Outcome = .Refused { reason: why.clone() }
+                h.cache.put(h.index.functions[f].at, KIND_CODE, move known, packed(outcome))
+                h.decompiled(f, last)
+                true
+            }
+            _ => false,
+        },
+        .Lines { page } => match move result {
+            .Lines { from, lines } => {
+                if from != page * PAGE || !lines_fit(lines, h.listing.length(page)) { return false }
+                h.listing.put(page, lines.clone())
+                true
+            }
+            .Failed { .. } => {
+                let _ = h.bad_pages.insert(page)
+                let _ = h.listing.asked.remove(page)
+                true
+            }
+            _ => false,
+        },
+    }
+}
+
+fn Host.take_load(mut h: Host, move result: proto.Result) -> bool {
+    match move result {
+        .Loaded { status, functions, globals, calls, uses } => {
+            if !loaded_fits(status, functions, globals, calls, uses) { return false }
+            if !h.loaded {
+                let lines = status.lines
+                h.index = Index.new(status.clone(), functions.clone(), globals.clone(), calls.clone(), uses.clone())
+                h.analysis = Analysis.new(h.index)
+                h.listing = Listing.new(lines)
+                h.loaded = true
+            }
+            true
+        }
+        .Failed { why } => {
+            // Another worker has read it: this one is at fault.
+            if h.loaded { return false }
+            if h.cannot == "" { h.cannot = "the program cannot be analysed: $why" }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn Host.tell_interested(mut h: Host, f: u64) {
+    let message: proto.Message = .Event {
+        event: .Decompiled { at: h.index.functions[f].at, version: h.facts.version },
+    }
+    for x in h.interests {
+        if x.f != f { continue }
+        if h.peer(x.serial) is .Some(i) { let _ = h.peers[i].conn.send(message) }
+    }
+}
+
+/// New C of a function is in the cache.
+fn Host.decompiled(mut h: Host, f: u64, last: bool) {
+    if last { let _ = h.asked.remove(f) } else { let _ = h.asked_now.remove(f) }
+    h.look_for_orphans(f)
+    h.tell_interested(f)
+    if last { h.interests.retain { x => x.f != f } }
+}
+
+fn Host.look_for_orphans(mut h: Host, f: u64) {
+    let at = h.index.functions[f].at
+    let keys: Vec<u64> = []
+    for thing in h.facts.things.keys_view() {
+        if thing is .Local { of, key } && of == at { keys.push(key) }
+    }
+    if keys.len() == 0 { return }
+    let Some(code) = h.stored_code(at) else { return }
+    let have = variables_of(at, code.clone())
+    let missing: Vec<u64> = []
+    for k in keys {
+        let found = false
+        for v in have.known { if v.0 == k { found = true } }
+        if !found { missing.push(k) }
+    }
+    h.orphans.insert(f, move missing)
+}
+
+/// Functions whose signatures have settled: those waited for get their final C now.
+fn Host.finished(mut h: Host) {
+    if h.analysis.finished.len() == 0 { return }
+    let circles = std.mem.take(mut h.analysis.finished)
+    for c in circles {
+        for f in h.analysis.circles[c].members {
+            let waited = false
+            for x in h.interests { if x.f == f { waited = true } }
+            if waited && h.asked.insert(f) { h.wanted.push(f) }
+        }
+    }
+}
+
+fn Host.progress(mut h: Host, now: u64) {
+    if !h.loaded || h.analysis.done == h.progress_done { return }
+    if now - h.progress_ms < 200 && !h.analysis.complete() { return }
+    h.progress_ms = now
+    h.progress_done = h.analysis.done
+    h.broadcast(.Progress { done: h.analysis.done, of: h.analysis.total() }, false)
+}
+
+/// The known signatures for a job about f, as they are sent and as the cache keys them.
+fn Host.known_for(h: Host, f: u64, with_self: bool) -> (core.Known, Vec<u8>) {
+    let known = h.analysis.known(f, h.index, with_self)
+    let bytes = packed(known)
+    (move known, move bytes)
+}
+
+fn Host.schedule(mut h: Host, now: u64) needs { Os, proto.Sys } {
+    if h.cannot != "" || !h.pool_started { return }
+    if !h.loaded {
+        if h.pool.alive() == 0 { h.pool.grow(now) }
+        return
+    }
+    // Not before the cache is there, or what it holds would be made again.
+    if !h.cache_opened || !h.cache.loaded { return }
+    let turns: u64 = 0
+    while turns < TURN_JOBS && h.next_job(now) { turns += 1 }
+    let waiting = h.wanted.len() + h.wanted_now.len() + h.listing.wanted.len() + h.analysis.waiting()
+    let tried: u64 = 0
+    while waiting > h.pool.free() && h.pool.alive() < h.pool.most && tried < 8 {
+        h.pool.grow(now)
+        tried += 1
+    }
+}
+
+/// Give the most urgent job to a worker, or settle it from the cache. False if nothing can be done now.
+fn Host.next_job(mut h: Host, now: u64) -> bool needs { Os, proto.Sys } {
+    let idle = h.pool.idle()
+    if h.wanted.len() > 0 && idle is .Some(w) { return h.start_decompile(w, true, now) }
+    if h.wanted_now.len() > 0 && idle is .Some(w) { return h.start_decompile(w, false, now) }
+    if h.listing.wanted.len() > 0 && idle is .Some(w) {
+        let Some(page) = h.listing.wanted.pop() else { return false }
+        let job: proto.Job = .Lines { from: page * PAGE, count: h.listing.length(page).to_u32() }
+        h.pool.give(w, job, Assignment { work: .Lines { page }, known: [] }, now)
+        return true
+    }
+    let Some(f) = h.analysis.next() else { return false }
+    if h.given_up.contains(f) {
+        h.analysis.result(f, .None, h.index)
+        return true
+    }
+    let (known, bytes) = h.known_for(f, false)
+    let at = h.index.functions[f].at
+    if h.cache.get(at, KIND_SUMMARY, bytes.view_of()) is .Some(value) {
+        let signature: Option<Option<core.Signature>> = unpacked(value.view_of())
+        if signature is .Some(s) && (match s { .Some(x) => signature_fits(x), .None => true }) {
+            h.analysis.result(f, s.clone(), h.index)
+            return true
+        }
+    }
+    let Some(w) = idle else {
+        h.analysis.again(f)
+        return false
+    }
+    h.pool.give(w, .Summarise { at, known: move known }, Assignment { work: .Summarise { f }, known: move bytes }, now)
+    true
+}
+
+fn Host.start_decompile(mut h: Host, w: u64, last: bool, now: u64) -> bool needs { Os, proto.Sys } {
+    let next = if last { h.wanted.pop() } else { h.wanted_now.pop() }
+    let Some(f) = next else { return false }
+    // A function that has settled gets its final C instead.
+    if h.given_up.contains(f) || (!last && h.analysis.settled(f)) {
+        if !last { let _ = h.asked_now.remove(f) }
+        return true
+    }
+    let (known, bytes) = h.known_for(f, true)
+    let at = h.index.functions[f].at
+    if h.cache.get(at, KIND_CODE, bytes.view_of()) is .Some(_) {
+        h.decompiled(f, last)
+        return true
+    }
+    h.pool.give(w, .Decompile { at, known: move known },
+        Assignment { work: .Decompile { f, last }, known: move bytes }, now)
+    true
+}
+
+/// The C of a function: final if all signatures it depends on are in, else what there is, and an event later.
+pub fn Host.decompile(mut h: Host, serial: u64, id: u64, at: core.Addr) {
+    let Some(f) = h.index.find(at) else {
+        h.failed(serial, id, "no function starts at this address")
+        return
+    }
+    if h.given_up.contains(f) {
+        let why = "the analysis of this function has ended its worker process $MOST_DEATHS times: it is left alone"
+        h.reply(serial, id, .Decompiled {
+            at, version: h.facts.version, outcome: .Refused { reason: why }, comments: [],
+        })
+        return
+    }
+    if h.analysis.settled(f) {
+        let (_known, bytes) = h.known_for(f, true)
+        if h.cache.get(at, KIND_CODE, bytes.view_of()) is .Some(value) {
+            h.send_code(serial, id, f, value.view_of(), false)
+            return
+        }
+        h.interested(serial, f)
+        if h.asked.insert(f) { h.wanted.push(f) }
+    } else {
+        h.interested(serial, f)
+        h.analysis.hurry(f, h.index)
+    }
+    if h.cache.last(at, KIND_CODE) is .Some(value) {
+        h.send_code(serial, id, f, value.view_of(), true)
+        return
+    }
+    if !h.analysis.settled(f) && h.asked_now.insert(f) { h.wanted_now.push(f) }
+    h.reply(serial, id, .Working)
+}
+
+fn Host.interested(mut h: Host, serial: u64, f: u64) {
+    for x in h.interests { if x.serial == serial && x.f == f { return } }
+    h.interests.push(Interest { serial, f })
+}
+
+fn Host.send_code(mut h: Host, serial: u64, id: u64, f: u64, bytes: [u8], provisional: bool) {
+    let at = h.index.functions[f].at
+    let outcome: Option<core.Outcome> = unpacked(bytes)
+    match move outcome {
+        .Some(o) if outcome_fits(o) => {
+            let comments: Vec<(core.Addr, str)> = []
+            let shown: core.Outcome = match o {
+                .Refused { reason } => {
+                    if provisional {
+                        h.reply(serial, id, .Working)
+                        return
+                    }
+                    .Refused { reason: reason.clone() }
+                }
+                .Code { code } => {
+                    let c = code.clone()
+                    rename_code(h.facts, mut c, at)
+                    if provisional { c.warnings.push(core.Warning { at, text: PROVISIONAL }) }
+                    comments = comments_for(h.facts, at, c.sources)
+                    .Code { code: move c }
+                }
+            }
+            h.reply(serial, id, .Decompiled { at, version: h.facts.version, outcome: move shown, comments: move comments })
+        }
+        _ => h.failed(serial, id, "what was stored for this function cannot be used: delete the cache"),
+    }
+}

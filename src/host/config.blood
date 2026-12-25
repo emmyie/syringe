@@ -1,0 +1,47 @@
+/// What a host is told when it starts.
+namespace host
+
+pub struct Config {
+    /// The program, any path to it.
+    program: str
+    /// Most workers at once; 0 for one less than there are processors, at most 8.
+    workers: u64
+    /// What a worker may allocate, in megabytes.
+    memory_mb: u32
+    /// How long the host stays after the last client has gone.
+    idle_ms: u64
+    /// A worker is hung when a job has taken this long and as much processor time, or this long and hard_ms more.
+    job_ms: u64
+    hard_ms: u64
+    /// The command that starts a worker: it has to end up in host.Desk. "--memory N" is added.
+    worker_command: Vec<str>
+}
+
+pub fn Config.new(program: str) -> Config {
+    Config {
+        program: program.clone(), workers: 0, memory_mb: 2048,
+        idle_ms: 60000, job_ms: 20000, hard_ms: 100000, worker_command: ["/proc/self/exe", "worker"],
+    }
+}
+
+pub fn number_after(args: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..args.len() {
+        if args[i] == name && i + 1 < args.len() {
+            let n: Option<u64> = .Some(std.text.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None,
+            })
+            return n
+        }
+    }
+    .None
+}
+
+/// Take the options a user can give: --workers N, --idle SECONDS, --memory MEGABYTES, --job-seconds N and
+/// --hard-seconds N.
+pub fn Config.apply(mut c: Config, args: Vec<str>) {
+    if number_after(args, "--workers") is .Some(n) { c.workers = std.num.min(n, 64) }
+    if number_after(args, "--idle") is .Some(n) { c.idle_ms = std.num.min(n, 31536000) * 1000 }
+    if number_after(args, "--memory") is .Some(n) { c.memory_mb = std.num.clamp(n, 64, 1048576).to_u32() }
+    if number_after(args, "--job-seconds") is .Some(n) { c.job_ms = std.num.clamp(n, 1, 86400) * 1000 }
+    if number_after(args, "--hard-seconds") is .Some(n) { c.hard_ms = std.num.min(n, 86400) * 1000 }
+}
