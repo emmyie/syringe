@@ -1,0 +1,69 @@
+/// The test whether two stretches of memory overlap, as compilers put it before a loop that works on several
+/// elements at once: the start and the end of the one against the start and the end of the other. Where one side is
+/// an array of the program that the function writes, the number that stands for its end is often where the next
+/// variable begins, and nothing but the test tells which is meant.
+namespace opt
+
+/// One comparison of such a test: a number of the program on one side, something computed on the other.
+@derive(Copy)
+struct Half {
+    number_left: bool
+    source: u64
+    number: u64
+    other: core.OpId
+}
+
+priv fn half_of(f: core.Func, g: Graph, v: core.OpId) -> Option<Half> {
+    let id = v
+    if f.ops[id.index()].kind is .ZeroExtend { id = f.ops[id.index()].args[0] }
+    let .Compare { op } = f.ops[id.index()].kind else { return .None }
+    if op != .LessUnsigned && op != .LessEqualUnsigned { return .None }
+    let left = source_at(g, id, 0)
+    let right = source_at(g, id, 1)
+    if left is .Some(_) && right is .Some(_) { return .None }
+    let source = left ?? (right?)
+    let number_left = left is .Some(_)
+    let other = f.ops[id.index()].args[if number_left { 1 } else { 0 }]
+    .Some(Half { number_left, source, number: g.sources[source].at, other })
+}
+
+/// Whether v is that many elements on from start.
+priv fn on_from(f: core.Func, v: core.OpId, start: core.OpId) -> bool {
+    binary(f, v) is .Some((op, a, b)) && op == .Add && (a == start || b == start)
+}
+
+/// Whether the function writes through a number that was taken for the start of what lies at start.
+priv fn writes_through(f: core.Func, found: Vec<Reach>, starts: Vec<u64>, start: u64) -> bool {
+    for r in found {
+        if r.at == start && starts[r.source] == start && f.ops[r.via.index()].kind is .Store { .. } { return true }
+    }
+    false
+}
+
+/// Names the end of an array after the array, where a test for overlap puts it beside the array's start. From a
+/// start and an end of one thing to the start and the end of another: the end of the computed one is compared with
+/// the array's start, and its start with the array's end.
+priv fn overlap_ends(im: core.Image, order: Vec<u32>, f: core.Func, g: Graph, found: Vec<Reach>,
+    mut starts: Vec<u64>, mut settled: Vec<u64>) {
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let Some((op, a, c)) = binary(f, id) else { continue }
+            if op != .Or && op != .And { continue }
+            let Some(x) = half_of(f, g, a) else { continue }
+            let Some(y) = half_of(f, g, c) else { continue }
+            if x.number_left == y.number_left { continue }
+            for pair in [(x, y), (y, x)] {
+                let (first, last) = pair
+                // first compares the array's start with the other one's end, last its end with the other's start.
+                if !on_from(f, first.other, last.other) { continue }
+                let (from, to) = (first.number, last.number)
+                if to <= from || to - from >= 0x100_0000 { continue }
+                if object_at(im, order, from) is .Some(object) && object.size > 0
+                    && (object.start != from || object.start + object.size != to) { continue }
+                if !writes_through(f, found, starts, from) { continue }
+                starts[last.source] = from
+                settled.push(to)
+            }
+        }
+    }
+}

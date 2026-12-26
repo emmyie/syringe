@@ -127,7 +127,11 @@ priv fn unanswered_comparison(im: core.Image, order: Vec<u32>, f: core.Func, g: 
     if f.ops[id.index()].kind is .Compare { op } && (op == .Equal || op == .NotEqual)
         && stays_put(f, known, f.ops[id.index()].args[1 - k]) { return }
     // A walk down ends a whole step in front of its array.
-    let reach = std.num.max(BEFORE_AT_MOST, std.num.min(step_down(f, known, f.ops[id.index()].args[1 - k]), STEP_AT_MOST))
+    let step = step_of(f, known, f.ops[id.index()].args[1 - k])
+    let reach = match step {
+        .Some(by) => std.num.max(BEFORE_AT_MOST, if by < 0 { (0 - by).to_u64() } else { 0 })
+        .None => BEFORE_AT_MOST
+    }
     for one in this.into {
         if !(one.offset.lo is .Some(lo) && lo >= 0) { continue }
         let i = one.source.to_u64()
@@ -140,25 +144,33 @@ priv fn unanswered_comparison(im: core.Image, order: Vec<u32>, f: core.Func, g: 
         // With an index added to the number only what begins behind it is in doubt.
         if !exact && front is .Some(_) { continue }
         let behind: Option<u64> = if front is .None { begins_behind(im, order, n, reach) } else { .None }
-        if front is .None && behind is .None { continue }
+        // Without the sizes of objects any address may be where what lies before it ends, for a pointer that moves
+        // and comes from somewhere unknown.
+        let walks_unknown = step is .Some(_) && other.other && size_untold(im, order, n)
+        if front is .None && behind is .None && !walks_unknown { continue }
         // It walks what begins here, or cannot be where the array in front ends.
-        if one_start(other, starts) is .Some(t) && t == n { continue }
+        if !walks_unknown && one_start(other, starts) is .Some(t) && t == n { continue }
         if never_in(other, starts, front) { continue }
         let beside = front ?? (behind ?? n)
-        if said.len() < MOST_ADDRESS_WARNINGS {
-            let choice = Choice { start: n, guessed: true, other: beside, border: false }
-            said.push(warning_about(f, id, n, choice))
+        if said.len() >= MOST_ADDRESS_WARNINGS { continue }
+        if front is .None && behind is .None {
+            let number = core.Bits.from_u64(n, 64).hex()
+            let text = "the number $number may stand for the data that ends there or for what lies at $number; it is kept as it stands"
+            said.push(core.Warning { at: place_in_code(f, id), text })
+            continue
         }
+        let choice = Choice { start: n, guessed: true, other: beside, border: false }
+        said.push(warning_about(f, id, n, choice))
     }
 }
 
 /// The largest step of a walk that is looked for.
 const STEP_AT_MOST: u64 = 256
 
-/// How far the value goes down each time: by what is taken from the variable or phi it is, before it is put back.
-/// Nothing if it does not.
+/// What the value moves by each time: what is added to the variable or phi it is, before it is put back, as a
+/// number with a sign. Nothing if it is not moved by a fixed step.
 @overflow(wrap)
-priv fn step_down(f: core.Func, known: Indexes, v: core.OpId) -> u64 {
+priv fn step_of(f: core.Func, known: Indexes, v: core.OpId) -> Option<i64> {
     let o = f.ops[v.index()]
     let kept: Vec<core.OpId> = [v]
     match o.kind {
@@ -181,11 +193,20 @@ priv fn step_down(f: core.Func, known: Indexes, v: core.OpId) -> u64 {
     for value in kept {
         let Some((op, a, c)) = binary(f, value) else { continue }
         let Some(n) = const_of(f, c) else { continue }
-        let down: u64 = if op == .Subtract { n } else if op == .Add { 0 - n } else { continue }
-        // What is compared may already be a step down from the variable.
-        if down > 0 && down <= STEP_AT_MOST && (value == v || same_place(f, a, v)) { return down }
+        let by: u64 = if op == .Add { n } else if op == .Subtract { 0 - n } else { continue }
+        let size = if by < 1 << 63 { by } else { 0 - by }
+        // What is compared may already be a step on from the variable.
+        if size > 0 && size <= STEP_AT_MOST && (value == v || same_place(f, a, v)) {
+            return .Some(if by < 1 << 63 { size.to_i64() } else { 0 - size.to_i64() })
+        }
     }
-    0
+    .None
+}
+
+/// Whether nothing says how large what lies at the number is, or what lies just in front of it.
+priv fn size_untold(im: core.Image, order: Vec<u32>, n: u64) -> bool {
+    !(object_at(im, order, n - 1) is .Some(before) && before.size > 0)
+        && !(object_at(im, order, n) is .Some(here) && here.size > 0)
 }
 
 /// Whether two values are the same one, or read from the same variable.
