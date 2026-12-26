@@ -2,7 +2,7 @@
 """Look for C that Syringe writes wrongly, with programs from Csmith.
 
 usage: fuzz.py run [--seconds N] [--first SEED] [--programs N] [--jobs N] [--builds N] [--engine PATH] [--name NAME]
-                   [--source csmith|shapes|walks]
+                   [--source csmith|shapes|walks|places]
        fuzz.py report [--name NAME] [--list KIND]
        fuzz.py again [--name NAME] [--jobs N] [--engine PATH]       the failures of a run once more, into NAME-again
        fuzz.py one SEED BUILD [--engine PATH]       one program in one build, e.g. one 7 gcc-O2-fixed-named
@@ -217,7 +217,7 @@ def main():
     p.add_argument("--engine", default=str(ROOT / "build" / "bin" / "syringe"))
     p.add_argument("--name", default="run")
     p.add_argument("--list")
-    p.add_argument("--source", choices=("csmith", "shapes", "walks", "library", "gaps", "common"))
+    p.add_argument("--source", choices=("csmith", "shapes", "walks", "library", "gaps", "common", "places"))
     options = p.parse_args()
     out = STATE / options.name
     if options.command == "report":

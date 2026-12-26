@@ -9,6 +9,7 @@ import subprocess
 import common
 import gaps
 import library
+import places
 import shapes
 import walks
 from setup_tools import CSMITH, CLANG, HERE, STATE, pycparser
@@ -173,9 +174,9 @@ class Calls:
     """Calls of the functions from main(), with arguments of their own: most functions of a program never run, or run
     with one value. What a pointer points to is a variable made for this call."""
 
-    def __init__(self, tree, r, length):
-        """length: how many elements a pointer parameter gets; it points to the middle one, or to the first."""
-        self.walker, self.r, self.length = Walker(tree), r, length
+    def __init__(self, tree, r, length, at):
+        """length: how many elements a pointer parameter gets; it points to the one at `at`."""
+        self.walker, self.r, self.length, self.at = Walker(tree), r, length, at
         self.objects = []       # (name, type, initializer), in the order they must be declared
         self.calls = []         # (function, [argument, ...])
 
@@ -183,7 +184,7 @@ class Calls:
         arguments = []
         for p in parameters(function):
             if isinstance(p.type, c_ast.PtrDecl):
-                arguments.append(f"&{self.object(p.type.type, self.length)}[{1 if self.length == 3 else 0}]")
+                arguments.append(f"&{self.object(p.type.type, self.length)}[{self.at}]")
             elif integer(p.type):
                 arguments.append(number(self.r))
             else:
@@ -285,22 +286,24 @@ class Program:
 
     @classmethod
     def generate(cls, seed, kind=None):
-        """kind: csmith, shapes, walks, library, gaps or common; by default the odd seeds are shapes and the even seeds csmith."""
+        """kind: csmith, shapes, walks, library, gaps, common or places; by default the odd seeds are shapes and the even seeds csmith."""
         kind = kind or ("shapes" if seed % 2 else "csmith")
         if kind == "csmith":
             tree = prune(parse(csmith(seed)))
         else:
             tree = parse(preprocess({"shapes": shapes, "walks": walks, "library": library, "gaps": gaps,
-                                     "common": common}[kind].source(seed)))
+                                     "common": common, "places": places}[kind].source(seed)))
         r = random.Random(f"choices {seed}")
         # walks stay as small as they are written. gaps leave open in which order a C compiler makes calls, and how often
         # the library calls a comparison, so the order of what is announced means nothing there.
-        notes = r.random() < 0.6 and kind not in ("walks", "gaps", "common")
+        notes = r.random() < 0.6 and kind not in ("walks", "gaps", "common", "places")
         # A weak function is neither put into its callers nor looked into by them.
-        weak = sorted(name for name in functions(tree) if r.random() < 0.8)
+        # What places asks is what a caller believes of a callee that it cannot look into.
+        weak = sorted(name for name in functions(tree) if r.random() < 0.8 or kind == "places")
         if notes:
             announce(tree)
-        driver = Calls(tree, r, shapes.BUFFER if kind == "shapes" else 3)
+        length, at = {"shapes": (shapes.BUFFER, 0), "places": (places.BUFFER, places.AT)}.get(kind, (3, 1))
+        driver = Calls(tree, r, length, at)
         for name, function in functions(tree).items():
             if name != "func_1" and not name.startswith("fzx_"):
                 for _ in range(3):

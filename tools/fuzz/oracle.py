@@ -114,8 +114,10 @@ def judged(d, engine, oracle, arguments=None, wanted=None, bits=None):
             continue
         path = f"{name}.ir"
         (d / path).write_bytes(stage.stdout)
+        machine = swap.run([engine, "stage", "machine", "input", f"{address:#x}"], d, check=False)
+        (d / f"{name}.machine").write_bytes(machine.stdout)
         inputs = ",".join(map(str, (arguments or {}).get(name, [])))
-        words.append(f"{path}:{inputs}:{(bits or {}).get(name.split('.')[0], 64)}")
+        words.append(f"{path}:{inputs}:{(bits or {}).get(name.split('.')[0], 64)}:{name}.machine")
         about[path] = (name, answer.get("warnings", []))
     if words:
         done = swap.run([oracle, "oracle", "input", "named", *words], d, timeout=600, check=False)
@@ -181,7 +183,7 @@ def confirm(source, out, engine, jobs):
 
 
 def test(engine, oracle):
-    """It has to see three known cases, say which of them is the kind A1, and pass what is right."""
+    """It has to see the known cases, say which of them are the kind A1, and pass what is right."""
     cases = ROOT / "src" / "lab" / "causes" / "programs"
     right = ("#include <stdio.h>\nlong one[4] = {1, 2, 3, 4};\nlong two[4] = {5, 6, 7, 8};\n"
              "__attribute__((noinline)) long f(unsigned i) { return one[i % 4] + two[(i + 1) % 4]; }\n"
@@ -189,7 +191,17 @@ def test(engine, oracle):
     behind = ("#include <stdio.h>\nlong a[4] = {1, 2, 3, 4};\nlong b[4] = {5, 6, 7, 8};\n"
               "__attribute__((noinline)) long f(long i) { return b[i - 4]; }\n"
               "int main(void) { printf(\"%ld\\n\", f(5)); return 0; }\n")
+    # The second and third time round, the number in the instruction lies in p, before z; the engine writes it as the
+    # start of `at` and 16 less. A Global at the start of a variable, but not the number that the code holds.
+    rebased = ("#include <stdio.h>\nlong one = 1;\nlong *p[4] = {&one, &one, &one, &one};\nlong z = 3;\n"
+               "long **at = &p[0];\nunsigned long m[7] = {1, 2, 3, 4, 5, 6, 7};\n"
+               "__attribute__((noinline)) unsigned long f(unsigned long n) {\n"
+               "    for (unsigned long i = 0; i < (n & 7) / 2; i++) {\n        unsigned long t = m[i];\n"
+               "        m[i] = m[(n & 7) - 1 - i];\n        m[(n & 7) - 1 - i] = t;\n    }\n"
+               "    return m[0] * 100 + m[1] * 10 + m[5] + (at != 0) + z;\n}\n"
+               "int main(void) { printf(\"%lu\\n\", f(6)); return 0; }\n")
     expected = [("a right one", right, "f", "gcc-O2-fixed-named", "ok", False),
+                ("a number that lies elsewhere", rebased, "f", "clang-O3-fixed-named", "FAIL", False),
                 ("an index from behind", behind, "f", "gcc-O2-fixed-named", "FAIL", True),
                 ("a reversal", (cases / "reversal_keeps_an_address_as_a_number.c").read_text(), "turn",
                  "gcc-O2-fixed-named", "FAIL", False),
@@ -202,8 +214,8 @@ def test(engine, oracle):
             d = pathlib.Path(d)
             (d / "p.c").write_text(text)
             config = swap.Config.read(build)
-            cc = str(swap.GCC)
-            swap.run([cc, f"-O{config.opt}", "-w", "-fno-pie", "-no-pie", "-fno-toplevel-reorder", "p.c", "-o", "named"], d)
+            cc = [swap.GCC, "-fno-toplevel-reorder"] if config.compiler == "gcc" else [swap.CLANG]
+            swap.run([str(cc[0]), *cc[1:], f"-O{config.opt}", "-w", "-fno-pie", "-no-pie", "p.c", "-o", "named"], d)
             shutil.copy2(d / "named", d / "input")
             # Only what the source allows: another argument would itself read a neighbour.
             rows = judged(d, engine, oracle, {"f": [4, 5, 7]} if "from behind" in title else None, {function},

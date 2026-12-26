@@ -1,6 +1,7 @@
 /// How far a function reads and writes through each of its parameters. The answer is an upper bound, built so that
 /// whatever is not understood comes out as unknown: an address that is stored, returned, handed on to something of
-/// which nothing is known or changed in a way that is not followed.
+/// which nothing is known or changed in a way that is not followed. An address that may only come back as it is, as
+/// the result, is told apart: see core.Reach.apart_from_result.
 namespace reach
 
 /// Parameters beyond this many are not told.
@@ -110,7 +111,8 @@ pub fn explain(im: core.Image, f: core.Func, signature: core.Signature, known: c
 fn lacks_bound(f: Finding) -> bool {
     if f.why == .Unbounded || f.why == .TextFurtherOn { return true }
     let r = f.reach
-    r.read.before && r.read.extent != .Unknown || r.write.before && r.write.extent != .Unknown
+    let (read, write) = match r.apart_from_result { .Some(a) => (a.read, a.write), .None => (r.read, r.write) }
+    read.before && read.extent != .Unknown || write.before && write.extent != .Unknown
 }
 
 /// The nodes that the events speak of, and all that these are made of, in the order in which they were made.
@@ -122,7 +124,7 @@ fn asked(values: Values) -> Vec<u32> {
                 open.push(address)
                 if count != NONE { open.push(count); open.push(backwards) }
             },
-            .Escape { value, .. } => open.push(value),
+            .Escape { value, .. } | .GivenBack { value } => open.push(value),
             .Handed { value, read, write } => {
                 open.push(value)
                 if read.count != NONE { open.push(read.count) }
@@ -154,12 +156,27 @@ struct Side {
     fronts: Vec<(u32, Lin)> = []
 }
 
-struct Total { read: Side, write: Side, used: bool = false, why: Why = .Told, out: Option<Out> = .None }
+struct Total {
+    read: Side
+    write: Side
+    used: bool = false
+    why: Why = .Told
+    out: Option<Out> = .None
+    /// The address comes back as the result, and it got out in another way.
+    given_back: bool = false
+    got_out: bool = false
+}
 
 fn Total.add(mut t: Total, read: bool, write: bool, touch: core.Touch, why: Why) {
     if read { t.read.touch = t.read.touch.union(touch) }
     if write { t.write.touch = t.write.touch.union(touch) }
     if touch.extent == .Unknown && t.why == .Told { t.why = why }
+}
+
+fn Total.let_out(mut t: Total, by: Out) {
+    if t.why == .Told { t.out = Option.Some(by) }
+    t.lose(true, true, .GetsOut)
+    t.got_out = true
 }
 
 fn Total.lose(mut t: Total, read: bool, write: bool, why: Why) {
@@ -320,6 +337,8 @@ fn used_as_number(values: Values, needed: [u32], s: Sums, view: View) -> core.Co
             },
             // Whoever gets it may compare it.
             .Escape { value, .. } => if view.of(value).involved() { out = out.union(.Unknown) },
+            // Coming back as it is, is no use as a number: whoever is given it is told of it.
+            .GivenBack { value } => if view.of(value).involved() && !itself(g, view, value) { out = out.union(.Unknown) },
             .Number { value, how } => if view.of(value).involved() { out = out.union(how) },
             .Handed { value, read, write } => {
                 for d in [read, write] { if d.count != NONE && view.of(d.count).involved() { out = .Yes } }
@@ -343,6 +362,25 @@ fn used_as_number(values: Values, needed: [u32], s: Sums, view: View) -> core.Co
     // A comparison says nothing by itself about who is compared; that is seen above.
     for d in values.decides { if d != NONE && view.of(d).involved() { out = .Yes } }
     out
+}
+
+/// Whether on every way the value is the parameter's address unchanged, or something that is not made of it.
+fn itself(g: Graph, view: View, value: u32) -> bool {
+    let open: Vec<u32> = [value]
+    let seen: Vec<bool> = Vec.filled(g.nodes.len(), false)
+    while (try open.pop()) is .Ok(n) {
+        if seen[n.to_u64()] { continue }
+        seen[n.to_u64()] = true
+        match g.node(n) {
+            .Param { .. } => {},
+            .Select { a, b, .. } => { open.push(a); open.push(b) },
+            .Phi { .. } => if g.phis.get_view(n) is .Some(args) {
+                for a in args[0..args.len()] { if a != NONE { open.push(a) } }
+            },
+            _ => if view.of(n).involved() { return false },
+        }
+    }
+    true
 }
 
 /// Not what an address is moved or rounded with.
@@ -422,10 +460,13 @@ fn answer(im: core.Image, values: Values, needed: [u32], s: Sums, view: View, si
             },
             .Escape { value, by } => {
                 let t = view.of(value)
-                if t.reached && (t.depends() || t.piece) {
-                    if total.why == .Told { total.out = Option.Some(by) }
-                    total.lose(true, true, .GetsOut)
-                }
+                if t.reached && (t.depends() || t.piece) { total.let_out(by) }
+            },
+            .GivenBack { value } => {
+                let t = view.of(value)
+                if !t.involved() { continue }
+                if itself(values.g, view, value) { total.given_back = true }
+                else { total.let_out(.Returned) }
             },
             .Handed { value, read, write } => {
                 let t = view.of(value)
@@ -446,6 +487,12 @@ fn answer(im: core.Image, values: Values, needed: [u32], s: Sums, view: View, si
     if read.extent != .Unknown && write.extent != .Unknown && total.why != .Told { total.why = .Told }
     let place = signature.params[param.to_u64()].place
     let counts = used_as_number(values, needed, s, view)
-    let reach = core.Reach { place, read, write, counts }
+    let apart = core.Apart { read, write, counts }
+    // Whoever does not follow the result must be told nothing of an address that may be in it.
+    let reach = if !total.given_back { core.Reach { place, read, write, counts } }
+        else if !total.got_out && !apart.says_nothing() { core.Reach.given_back(place, apart) }
+        else {
+            core.Reach { counts: counts.union(.Unknown), ..core.Reach.unknown(place) }
+        }
     Finding { reach, used: total.used, why: total.why, out: total.out }
 }

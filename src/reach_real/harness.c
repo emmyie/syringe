@@ -22,7 +22,8 @@ typedef long (*Under)(unsigned char *, unsigned char *, long, long);
 struct Entry { const char *name; Under under; };
 extern struct Entry table[];
 
-struct Claim { int read_sort; long read; int write_sort; long write; int before; int counts; };
+/* back: the function may give the address back; the rest is what it does apart from that. */
+struct Claim { int read_sort; long read; int write_sort; long write; int before; int counts; int back; };
 
 static unsigned char *region[2];
 static unsigned char *given[2];
@@ -92,6 +93,12 @@ static void call(Under under, int mode, long n, long m, long length, unsigned lo
 static unsigned long outcome(Under under, long n, long m, long length, unsigned long seed, struct Claim *claim) {
     for (int i = 0; i < 2; i++) given[i] = place(i, 0, claim[i], length, seed);
     unsigned long sum = under(given[0], given[1], n, m);
+    /* An address that is said to come back is the same wherever it lies. */
+    for (int i = 0; i < 2; i++)
+        if (claim[i].back && sum == (unsigned long)given[i]) {
+            sum = 0x9e3779b9 + i;
+            break;
+        }
     for (int i = 0; i < 2; i++) {
         const unsigned char *data = region[slot[i]] + GUARD;
         for (long k = 0; k < DATA; k++) sum = (sum ^ data[k]) * 1099511628211UL;
@@ -142,8 +149,8 @@ int main(int argc, char **argv) {
     long ran = 0, crashed = 0, moved = 0;
     while (fscanf(cases, "%31s %ld %ld %ld %lu", name, &n, &m, &length, &seed) == 5) {
         for (int i = 0; i < 2; i++)
-            if (fscanf(cases, "%d %ld %d %ld %d %d", &claim[i].read_sort, &claim[i].read, &claim[i].write_sort,
-                       &claim[i].write, &claim[i].before, &claim[i].counts) != 6) return 2;
+            if (fscanf(cases, "%d %ld %d %ld %d %d %d", &claim[i].read_sort, &claim[i].read, &claim[i].write_sort,
+                       &claim[i].write, &claim[i].before, &claim[i].counts, &claim[i].back) != 7) return 2;
         Under under = 0;
         for (struct Entry *e = table; e->name; e++)
             if (!strcmp(e->name, name)) under = e->under;

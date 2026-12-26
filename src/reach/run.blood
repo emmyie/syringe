@@ -227,7 +227,7 @@ fn Walk.block(mut w: Walk, mut st: State, im: core.Image, f: core.Func, signatur
                 if value == NONE { value = w.g.unknown(id, 0, op.bits) }
             },
             .Intrinsic { index } => value = w.intrinsic(mut st, f, job, id, index),
-            .Return => w.leave(st, f, signature, job, id),
+            .Return => w.leave(st, im, f, signature, job, id),
             .Branch | .Switch { .. } => w.decides[block.to_u64()] = w.arg_value(op, 0),
             .Jump | .Stop | .Dead => {},
             // Where it goes is not known: the function is given up before.
@@ -255,21 +255,33 @@ fn Walk.intrinsic(mut w: Walk, mut st: State, f: core.Func, job: Job, id: u32, i
     if op.bits == 0 { NONE } else { w.g.unknown(id, 0, op.bits) }
 }
 
-/// What the function gives back goes to its callers.
-fn Walk.leave(mut w: Walk, st: State, f: core.Func, signature: core.Signature, job: Job, id: u32) {
+/// What the function gives back goes to its callers. They can follow it if it is all of one address and nothing is
+/// given back beside it.
+fn Walk.leave(mut w: Walk, st: State, im: core.Image, f: core.Func, signature: core.Signature, job: Job, id: u32) {
+    let whole = signature.second is .None && comes_in_first(im, signature)
     if job.ssa {
         let op = f.ops[id.to_u64()]
-        for i in 0..op.args.len() { w.escape(w.arg_value(op, i), .Returned) }
+        for i in 0..op.args.len() {
+            if i == 0 && whole { w.give_back(w.arg_value(op, i)) } else { w.escape(w.arg_value(op, i), .Returned) }
+        }
         return
     }
     for result in [signature.result, signature.second] {
         if result is .Some(c) {
             if c.place is .Register { loc } {
-                let whole = w.get(st, loc)
-                w.escape(w.fitted(whole, std.num.min(c.bits, loc.bits)), .Returned)
+                let held = w.get(st, loc)
+                let value = w.fitted(held, std.num.min(c.bits, loc.bits))
+                if whole { w.give_back(value) } else { w.escape(value, .Returned) }
             }
         }
     }
+}
+
+/// Whether the function has a result of the size of an address, in the first register for one.
+fn comes_in_first(im: core.Image, s: core.Signature) -> bool {
+    let Some(c) = s.result else { return false }
+    let .Register { loc } = c.place else { return false }
+    c.bits == 64 && !im.abi.integer_results.is_empty() && loc == im.abi.integer_results[0]
 }
 
 fn Walk.entry_state(mut w: Walk, signature: core.Signature, job: Job) -> State {

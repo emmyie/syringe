@@ -1,0 +1,50 @@
+/// reach_oracle BINARY SYMBOLS [NAME:ADDR ...]: run each function of BINARY in our own interpreter, with a piece of
+/// memory of its own behind every parameter that can be an address, and hold each access against what reach claims of
+/// it. The claims are those that a whole run of the analysis over BINARY ends with. The functions that are called run
+/// too, on the same memory, and their claims are held against what they and theirs do.
+///
+/// For a claim that the address is not used as a number, the piece is moved elsewhere and the run made again: what
+/// comes back, what is written, which accesses are made and how many operations run must be the same, apart from the
+/// addresses themselves. An address that is found in memory outside the frame, or that comes back, must be claimed
+/// Unknown both ways.
+///
+/// One line for each claim that is broken, and one line of counts at the end. The driver is tools/fuzz/reach_oracle.py.
+namespace reach_oracle
+
+fn run(path: str, wanted: [str]) needs { std.sys.Fs, std.sys.Stdio, core.Cpu } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read $path"); return }
+    }
+    let im = try { elf.load(bytes.clone())? } catch { _ => { std.sys.Stdio.eprintln("cannot load $path"); return } }
+    let p = try { engine.load(bytes)? } catch {
+        engine.Unreadable { .. } => { std.sys.Stdio.eprintln("the engine cannot read $path"); return }
+    }
+    let index = host.Index.new(p.status(), p.rows(), p.globals(), p.calls(), p.references())
+    let analysis = host.Analysis.new(index)
+    while analysis.next() is .Some(g) {
+        let known = analysis.known(g, index, false)
+        analysis.result(g, p.summarise(index.functions[g].at, known), index)
+    }
+    let world = World.new(im, p, index, analysis)
+    let tally = Tally.new()
+    for item in wanted {
+        let parts = item.split(":")
+        if parts.len() != 2 { continue }
+        let address = std.num.parse_u64(parts[1u64]) catch { _ => continue }
+        world.check(parts[0u64].clone(), address, mut tally)
+    }
+    for line in tally.broken { std.sys.Stdio.eprintln(line.clone()) }
+    std.sys.Stdio.eprintln(tally.line())
+}
+
+fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let words = std.os.args()
+    if words.len() < 1 {
+        std.sys.Stdio.eprintln("usage: reach_oracle BINARY NAME:ADDR ...")
+        return 2
+    }
+    provide { std.Unsafe, x86.Zx, x86.Cpu } {
+        run(words[0].clone(), words[1..words.len()])
+    }
+    0
+}

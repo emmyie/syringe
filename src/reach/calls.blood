@@ -132,22 +132,38 @@ fn Walk.escape_more(mut w: Walk, st: State, im: core.Image, job: Job, h: Handove
     w.escape_outgoing(st, h.sp.wrapping_sub(job.pushes).wrapping_add(next.to_i64()))
 }
 
-/// What is known of one of the program's own functions.
+/// What is known of one of the program's own functions. The answer is what the result register holds, where the
+/// callee may give one of the addresses back.
 fn Walk.own_call(mut w: Walk, mut st: State, im: core.Image, job: Job, mut h: Handover, s: core.Signature,
-    reach: [core.Reach]) {
+    reach: [core.Reach]) -> Option<u32> {
     w.listed(st, job, mut h, s)
+    let back: Vec<u32> = []
+    let follows = comes_in_first(im, s)
     for i in 0..s.params.len() {
         let value = h.values[i]
         // Part of an address is no use to the callee, and what it does with it is not said.
         if s.params[i].bits < 64 { w.escape(value, .Narrow); continue }
         let r = core.reach_at(reach, s.params[i].place)
-        let read = w.demanded(st, job, h, r.read)
-        let write = w.demanded(st, job, h, r.write)
-        if r.counts != .No && w.g.may_carry(value) { w.note(.Number { value, how: r.counts }) }
+        // One that may come back: what is done apart from that, and the result may be it from here on.
+        let said = match r.apart_from_result {
+            .Some(a) if follows => { back.push(value); a },
+            _ => core.Apart { read: r.read, write: r.write, counts: r.counts },
+        }
+        let read = w.demanded(st, job, h, said.read)
+        let write = w.demanded(st, job, h, said.write)
+        if said.counts != .No && w.g.may_carry(value) { w.note(.Number { value, how: said.counts }) }
         // An address of which the callee says that it is no number does not get out there.
-        w.hand(value, read, write, r.counts != .No)
+        w.hand(value, read, write, said.counts != .No)
     }
     if s.variadic || s.more || h.operands.len() > s.params.len() { w.escape_more(st, im, job, h) }
+    if back.is_empty() { return .None }
+    // Any of them, or something else.
+    let result = w.g.unknown(h.op, 0x1_0000, 64)
+    for k in 0..back.len() {
+        let when = w.g.unknown(h.op, 0x1_0001 + k.to_u32(), 1)
+        result = w.g.select(when, back[k], result)
+    }
+    .Some(result)
 }
 
 /// What the registers hold after a call.
@@ -157,8 +173,12 @@ fn Walk.after_call(mut w: Walk, mut st: State, im: core.Image, job: Job, h: Hand
     w.clobber(mut st, job, preserved)
     let n: u32 = 0
     for loc in result_locs(im) {
-        let value = if n == 0 && result is .Some(v) { v } else { w.g.unknown(h.op, 0x100 + n, loc.bits) }
-        w.put(mut st, loc, value)
+        // A register that the callee keeps holds what it held, also one that could carry a result: compilers leave
+        // addresses in them across a call.
+        if !preserved.any({ p => p.offset <= loc.offset && loc.offset + loc.bytes() <= p.offset + p.bytes() }) {
+            let value = if n == 0 && result is .Some(v) { v } else { w.g.unknown(h.op, 0x100 + n, loc.bits) }
+            w.put(mut st, loc, value)
+        }
         n += 1
     }
 }
@@ -196,7 +216,7 @@ fn Walk.call(mut w: Walk, mut st: State, im: core.Image, f: core.Func, known: co
             if known.find(at) is .Some(k) {
                 if k.signature is .Some(s) {
                     for l in s.kept { preserved.push(l) }
-                    w.own_call(mut st, im, job, mut h, s, k.reach)
+                    result = w.own_call(mut st, im, job, mut h, s, k.reach)
                     handled = true
                 }
             }
