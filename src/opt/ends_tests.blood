@@ -184,3 +184,40 @@ test "a walk down that ends a whole step in front of an array is said" {
     // A step of four cannot come to the number from what lies sixteen bytes behind it.
     assert !walked_down(4, GLOBALS)
 }
+
+/// A test for overlap of front with what a parameter points at, and then a write into front or not.
+priv fn overlap_test(written: bool, end: u64) -> str {
+    let store = if written { "  store v4 v1\n" } else { "" }
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = const 1\n  v2:64 = add v0 v1\n  v4:64 = global $GLOBALS\n  v29:1 = lessequ v2 v4\n  v32:64 = global $end\n  v56:1 = lessequ v32 v0\n  v61:1 = or v56 v29\n  branch v61 b1 b2\nb1:\n$store  jump b2\nb2: preds b0 b1\n  v3:64 = zext v61\n  return v3\n"
+}
+
+@timeout(ms: 600000)
+test "where a test for overlap has the start of an array beside the number, the number is its end" {
+    let out = checked_with(overlap_test(true, GLOBALS + 16), Rules.all(), neighbours(true), 100)
+    assert naming(out.f, GLOBALS + 16) == 0 && out.f.warnings.len() == 0
+    // Without a write into the array nothing shows that it is the one that is worked on.
+    let read = checked_with(overlap_test(false, GLOBALS + 16), Rules.all(), neighbours(true), 100)
+    assert read.f.warnings.len() > 0
+    // The end of something else than front.
+    let other = checked_with(overlap_test(true, GLOBALS + 24), Rules.all(), neighbours(true), 100)
+    assert naming(other.f, GLOBALS + 24) == 1
+}
+
+/// What a walk was warned about that starts at what a variable of the program holds, moves on by by and stops at
+/// the number.
+priv fn walked_on(by: u64, number: u64, symbols: bool) -> bool {
+    let kept = GLOBALS + 64
+    let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v5:64 = global $kept\n  v6:64 = load v5\n  v1:64 = global $number\n  v2:64 = const $by\n  jump b2\nb1: preds b2\n  v11:64 = add v10 v2\n  jump b2\nb2: preds b0 b1\n  v10:64 = phi v6 v11\n  v3:1 = ne v10 v1\n  branch v3 b1 b3\nb3: preds b2\n  return v0\n"
+    let out = checked_with(text, Rules.all(), neighbours(symbols), 100)
+    for w in out.f.warnings { if std.text.contains(w.text.clone(), "may stand for") { return true } }
+    false
+}
+
+@timeout(ms: 600000)
+test "without the sizes of objects a moving pointer from somewhere unknown is warned about at any address" {
+    assert walked_on(4, GLOBALS + 24, false)
+    // One that does not move is no walk that ends there.
+    assert !walked_on(0, GLOBALS + 24, false)
+    // Where the sizes are known, the middle of an object is no end.
+    assert !walked_on(4, GLOBALS + 24, true)
+}
