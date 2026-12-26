@@ -50,6 +50,24 @@ priv fn callee_of(p: Program, im: core.Image, insn: core.Insn) -> core.Callee {
     callee_through(p, im, slot)
 }
 
+/// The function of this program that the loader puts into a slot of the global offset table: how a library calls
+/// what it gives to others itself. Another library put in front of it may take its place, and has to behave like it.
+priv fn bound_within(im: core.Image, slot: u64) -> Option<u64> {
+    let at = core.Addr.at(slot)
+    if !(im.sections.any { s => (s.name == ".got" || s.name == ".got.plt") && s.range.holds(at) }) { return .None }
+    let lo: u64 = 0
+    let hi = im.relocations.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if im.relocations[mid].at < at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= im.relocations.len() || im.relocations[lo].at != at { return .None }
+    match im.relocations[lo].value {
+        .Inside { to } => if to.space == core.MEMORY && im.executable(to) { .Some(to.offset) } else { .None }
+        _ => .None
+    }
+}
+
 /// Who is called through the pointer at this address.
 priv fn callee_through(p: Program, im: core.Image, slot: u64) -> core.Callee {
     if p.slot(slot) is .Some(index) { return .Import { index } }

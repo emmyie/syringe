@@ -54,6 +54,8 @@ struct Search_ {
     reaches: Vec<(u64, u64)>
     /// Starts of functions that jump to places that are not known.
     open: Vec<u64>
+    /// Where conditional branches lead.
+    branched: std.Set<u64>
 }
 
 fn Search_.add(mut s: Search_, a: u64, guess: bool) -> u64 {
@@ -172,6 +174,7 @@ fn Search_.visit(mut s: Search_, mut p: Program, im: core.Image, i: u64) needs {
             if insn.flow == .Call { calls.push(t.offset) }
             if insn.flow == .Jump { s.jumps.push((start, t.offset)) }
             if insn.flow == .Jump || insn.flow == .Branch { s.reaches.push((start, t.offset)) }
+            if insn.flow == .Branch { let _ = s.branched.insert(t.offset) }
         }
         for o in insn.operands {
             if named_address(im, insn, o) is .Some(n) && im.executable(core.Addr.at(n.0)) { s.pointers.push(n.0) }
@@ -235,10 +238,17 @@ fn is_libc_start(p: Program, im: core.Image, to: core.Callee) -> bool {
 /// Every function start of the program, in address order.
 pub fn functions(im: core.Image) -> Vec<Found> needs { core.Cpu } {
     let p = laid_out(im, core.Known.none())
+    let entries = own_entries(im)
+    p.add_starts(entries.clone())
     let s = Search_ {
-        found: [], at: Map.new(), work: [], pointers: [], spans: [], jumps: [], reaches: [], open: []
+        found: [], at: Map.new(), work: [], pointers: [], spans: [], jumps: [], reaches: [], open: [],
+        branched: std.Set.new()
     }
     s.seed(p, im)
+    for a in entries {
+        let i = s.add(a, false)
+        s.found[i].from.listed = true
+    }
     if im.entry is .Some(a) && a.space == core.MEMORY && find_main(mut p, im, a.offset) is .Some(main) {
         let i = s.add(main, false)
         s.found[i].from.main = true
@@ -268,16 +278,43 @@ fn Search_.drain(mut s: Search_, mut p: Program, im: core.Image) needs { core.Cp
 /// how the last thing one does is often a jump to a neighbour that nothing calls.
 fn Search_.guess_jumped(mut s: Search_, mut p: Program, im: core.Image) needs { core.Cpu } {
     let starts = s.starts()
+    // The instructions that have been walked, by where they end.
+    let ends: Vec<(u64, u64)> = [(span.1, span.0) for span in s.spans]
+    ends.sort_unstable_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering =>
+        match a.0.cmp(b.0) { .Equal => a.1.cmp(b.1), x => x }
+    }
     for j in s.jumps.clone() {
         let (from, to) = j
         // What lies in a piece split off a function is that function's code, so no other one starts there.
         if s.at.contains(to) || p.in_fragment(to) || !im.executable(core.Addr.at(to)) { continue }
         let between = first_from(starts, std.num.min(from, to) + 1)
         if between >= starts.len() || starts[between] >= std.num.max(from, to) || !conventional(im, to) { continue }
+        // A function is jumped to from a distance; the middle of one is also come to otherwise. A part of a function
+        // that lies apart, as for what seldom happens, jumps back into it.
+        if s.branched.contains(to) || runs_into(im, ends, to) { continue }
         let i = s.add(to, true)
         s.found[i].from.jumped = true
         s.drain(mut p, im)
     }
+}
+
+/// Whether an instruction that does something runs on into the address. A call does not count: it may never return
+/// and have the next function behind it.
+priv fn runs_into(im: core.Image, ends: Vec<(u64, u64)>, to: u64) -> bool needs { core.Cpu } {
+    let lo: u64 = 0
+    let hi = ends.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ends[mid].0 < to { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < ends.len() && ends[lo].0 == to {
+        if fetch(im, ends[lo].1) is .Some(insn) {
+            let runs_on = insn.flow == .Next || insn.flow == .System || insn.flow == .Branch
+            if runs_on && !pads(im, insn) { return true }
+        }
+        lo += 1
+    }
+    false
 }
 
 /// The starts found so far, sorted.
@@ -332,14 +369,18 @@ fn Search_.guess(mut s: Search_, mut p: Program, im: core.Image) needs { core.Cp
     }
     let open = merged(move open)
     let align = std.num.max(im.arch.code_align, 1).to_u64()
+    // Where the instructions begin that the guessed functions have been found to hold.
+    let taken: std.Set<u64> = std.Set.new()
     for a in pointers {
-        if a % align != 0 || s.at.contains(a) || inside(covered, a) || inside(open, a) || p.in_fragment(a)
-            || !in_code(im, a) || fetch(im, a) is .None {
+        if a % align != 0 || s.at.contains(a) || inside(covered, a) || taken.contains(a) || inside(open, a)
+            || p.in_fragment(a) || !in_code(im, a) || fetch(im, a) is .None {
             continue
         }
         let i = s.add(a, true)
         s.found[i].from.pointer = true
+        let before = s.spans.len()
         s.drain(mut p, im)
+        for k in before..s.spans.len() { let _ = taken.insert(s.spans[k].0) }
     }
 }
 

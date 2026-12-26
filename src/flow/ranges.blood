@@ -48,6 +48,54 @@ priv fn low_bits(v: Values, node: u32) -> (u32, u64) {
     (n, kept)
 }
 
+/// Parts looked at when the lower bits of two values are compared.
+priv const MOST_ALIKE: u64 = 64
+
+/// The value with what does not change its lower so many bits taken off: a change of width, a mask that keeps them
+/// all, and adding a number that has none of them.
+priv fn unwrapped(v: Values, node: u32, bits: u16) -> u32 {
+    let n = node
+    loop {
+        let t = v.term(n)
+        if t.a == NONE || v.width(t.a) < bits { break }
+        match t.kind {
+            .ZeroExtend | .SignExtend => {}
+            .Extract { from } => { if from != 0 { break } }
+            .Binary { op } => {
+                let Some(k) = v.number(t.b) else { break }
+                let low = k & mask(bits)
+                let same = (op == .And && low == mask(bits))
+                    || ((op == .Add || op == .Or || op == .Xor) && low == 0)
+                if !same { break }
+            }
+            _ => break
+        }
+        n = t.a
+    }
+    n
+}
+
+/// Whether the lower so many bits of the two values are the same number by how they are made: a part of a register is
+/// checked in its own width, on a value that the same steps give in that width.
+priv fn same_low(v: Values, first: u32, second: u32, bits: u16, mut left: u64) -> bool {
+    if left == 0 { return false }
+    left -= 1
+    let a = unwrapped(v, first, bits)
+    let b = unwrapped(v, second, bits)
+    if a == b { return true }
+    if v.number(a) is .Some(x) { return v.number(b) is .Some(y) && x & mask(bits) == y & mask(bits) }
+    let s = v.term(a)
+    let t = v.term(b)
+    match s.kind {
+        .Binary { op } => {
+            // Only the lower bits of the parts make the lower bits of these.
+            let closed = op == .Add || op == .Subtract || op == .And || op == .Or || op == .Xor || op == .Multiply
+            closed && s.kind == t.kind && same_low(v, s.a, t.a, bits, mut left) && same_low(v, s.b, t.b, bits, mut left)
+        }
+        _ => false
+    }
+}
+
 /// What a set of values of base says about var: the same, if base is var, var extended to more bits, or the same
 /// bits of the same value.
 priv fn about(v: Values, base: u32, var: u32, move set: Set) -> Option<Set> {
@@ -57,6 +105,13 @@ priv fn about(v: Values, base: u32, var: u32, move set: Set) -> Option<Set> {
         let same = low_bits(v, base)
         if same == low_bits(v, var) && same.1 < mask(width) {
             return .Some(set.intersect(Set.between(0, same.1, v.width(base))))
+        }
+        // A check of the lower bits counts for the whole where nothing is above them.
+        let narrow = v.width(base)
+        let most = low_bits(v, var).1
+        let left = MOST_ALIKE
+        if narrow < width && narrow > 0 && most <= mask(narrow) && same_low(v, base, var, narrow, mut left) {
+            return .Some(set.intersect(Set.between(0, most, narrow)))
         }
     }
     let t = v.term(base)

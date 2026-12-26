@@ -811,16 +811,30 @@ fn Solver.table(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, mut m:
     for k in 0..tried.len() {
         let x = tried[k].node
         let checked = tried[k].checked
-        let Some(values) = tried[k].values.values(MOST_VALUES) else { return .Err("the table is too long") }
-        if values.is_empty() { return .Ok(.Never) }
+        let size = tried[k].values.size()
+        if size > MOST_VALUES { return .Err("the table is too long") }
+        if size == 0 { return .Ok(.Never) }
         let words: Vec<u64> = []
         let targets: Vec<u64> = []
-        let done = work_out(p, im, m.values, parts, x, target, values, mut words, mut targets)
+        // A few numbers first: often one of them shows that this is no index of the table. Where nothing bounds the
+        // index, most of the numbers are far behind the table, and more are tried only until what the program refers
+        // to shows the end.
+        let many = std.num.min(16u64, size)
+        let values = tried[k].values.first(many)
+        let done = work_out(p, im, m.values, parts, x, target, values.clone(), mut words, mut targets)
+        while done is .Ok(_) && many < size
+            && !(open && (stride(words) is .None || p.entries_before_the_next(words) is .Some(_))) {
+            many = if open { std.num.min(many * 4, size) } else { size }
+            values = tried[k].values.first(many)
+            words.clear()
+            targets.clear()
+            done = work_out(p, im, m.values, parts, x, target, values.clone(), mut words, mut targets)
+        }
         // A byte with no check at all, and not every byte has an entry: the compiler knows more of the value than can
         // be seen here, and the table ends where the next thing begins that the program refers to. So with a wider
         // index that nothing bounds.
-        let all = targets.len() == values.len() && targets.all { t => plausible(p, im, c, s.start, t) }
-        let cut: Option<u64> = if !checked && (values.len() == 256 || open) && !all {
+        let all = targets.len() == size && targets.all { t => plausible(p, im, c, s.start, t) }
+        let cut: Option<u64> = if !checked && (size == 256 || open) && !all {
             match p.entries_before_the_next(words) {
                 .Some(n) => if n <= targets.len() && (!open || n >= 2) { .Some(n) } else { .None },
                 .None => .None

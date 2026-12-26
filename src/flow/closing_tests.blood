@@ -134,3 +134,168 @@ test "a call at the end of a section of code ends the function" {
         std.test.assert_eq("one warning", f.warnings.len(), 1u64)
     }
 }
+
+// A library calls what it gives to others through the same kind of entry as what it takes from them: a jump through
+// a slot that the loader binds, here to a function of its own that gives up.
+test "a function behind the library's own table of entries never returns where what it leads to does not" {
+    provide { Toy } {
+        for bound in [true, false] {
+            let a = Asm.new()
+            let call = a.bytes.len()
+            a.with_number(CALL, [], 0)
+            a.label(9)
+            a.with_number(SET, [0u8], 1)
+            a.byte(RET)
+            a.label(1)
+            a.with_number(JMPM, [], DATA)
+            a.label(2)
+            a.byte(HALT)
+            let code = a.finish()
+            for k in 0..4u64 { code[call + 1 + k] = (a.address(1) >> (8 * k)).to_u8() }
+            let im = toy_image(code, words([0u64]))
+            im.segments[1].access.write = true
+            im.sections = [core.Section {
+                name: ".got", range: core.Range { start: core.Addr.at(DATA), size: 8 },
+                access: core.Access { read: true, write: true }
+            }]
+            if bound {
+                let to = core.Addr.at(a.address(2))
+                im.relocations = [core.Relocation { at: core.Addr.at(DATA), bytes: 8, value: .Inside { to } }]
+            }
+            im.listed_starts = [core.Addr.at(CODE), core.Addr.at(a.address(1)), core.Addr.at(a.address(2))]
+            let f = build(im, core.Addr.at(CODE), core.Known.none())?
+            let behind = core.Addr.at(a.address(9))
+            std.test.assert_eq("bound: $bound", f.ranges.any { r => r.holds(behind) }, !bound)
+        }
+    }
+}
+
+// An entry of that table that leads to a function of the library's own is a function itself, as one that leads to
+// an import is: what jumps to it ends there.
+test "an entry of the table for a function of the library's own is a function" {
+    provide { Toy } {
+        for own in [true, false] {
+            let table: str = if own { ".plt" } else { ".text" }
+            let a = Asm.new()
+            a.jump(JMP, [], .None, 1)
+            a.label(1)
+            a.with_number(JMPM, [], DATA)
+            a.label(2)
+            a.byte(HALT)
+            let code = a.finish()
+            let im = toy_image(code, words([0u64]))
+            im.segments[1].access.write = true
+            let access = core.Access { read: true, execute: true }
+            im.sections = [
+                core.Section { name: table.clone(), range: core.Range { start: core.Addr.at(a.address(1)), size: 8 }, access },
+                core.Section { name: ".got", range: core.Range { start: core.Addr.at(DATA), size: 8 }, access }
+            ]
+            let to = core.Addr.at(a.address(2))
+            im.relocations = [core.Relocation { at: core.Addr.at(DATA), bytes: 8, value: .Inside { to } }]
+            let entry = core.Addr.at(a.address(1))
+            std.test.assert_eq("listed: $table", functions(im).any { f => f.at == entry }, own)
+            let f = build(im, core.Addr.at(CODE), core.Known.none())?
+            std.test.assert_eq("taken in: $table", f.ranges.any { r => r.holds(entry) }, !own)
+        }
+    }
+}
+
+// What the headers of the C++ library declare never to return does not, so that the code behind a call of it, here
+// more than padding, is not part of the function. Only a name that comes with a version of that library counts.
+test "what the C++ library declares never to return is not passed" {
+    provide { Toy } {
+        let cases: Vec<(str, str, bool)> = [
+            ("_ZSt20__throw_length_errorPKc", "GLIBCXX_3.4", true),
+            ("_ZSt9terminatev", "GLIBCXX_3.4", true),
+            ("_Z9qBadAllocv", "Qt_6", true),
+            ("_ZSt9terminatev", "", false),
+            ("_Z9qBadAllocv", "GLIBCXX_3.4", false),
+            ("_ZSt4cout", "GLIBCXX_3.4", false),
+            ("_ZN3foo7__throw_Ev", "GLIBCXX_3.4", false)
+        ]
+        for k in 0..cases.len() {
+            let name = cases[k].0.clone()
+            let a = Asm.new()
+            a.with_number(CALLM, [], DATA)
+            a.label(9)
+            a.byte(RET)
+            let code = a.finish()
+            let im = toy_image(code, words([0u64]))
+            im.imports = [core.Import {
+                name: name.clone(), version: cases[k].1.clone(), kind: .Function, slot: .Some(core.Addr.at(DATA)),
+                stubs: []
+            }]
+            let f = build(im, core.Addr.at(CODE), core.Known.none())?
+            let behind = core.Addr.at(a.address(9))
+            std.test.assert_eq("returns from $name, case $k", f.ranges.any { r => r.holds(behind) }, !cases[k].2)
+        }
+    }
+}
+
+// What handles an exception is reached by the unwinder alone. It is not built, and a warning says that code of the
+// function is missing.
+test "code of a function that only the unwinder leads to is named" {
+    provide { Toy } {
+        for way in 0..3u64 {
+            let a = Asm.new()
+            a.byte(RET)
+            a.label(1)
+            // In the last way nothing but padding is left.
+            if way == 2 {
+                a.byte(HALT)
+            } else {
+                a.with_number(SET, [0u8], 1)
+                a.byte(RET)
+            }
+            a.label(2)
+            a.byte(RET)
+            let code = a.finish()
+            let im = toy_image(code, words([0u64]))
+            if way != 0 {
+                im.sections = [core.Section {
+                    name: ".gcc_except_table", range: core.Range { start: core.Addr.at(DATA), size: 8 },
+                    access: core.Access { read: true }
+                }]
+            }
+            im.listed_starts = [core.Addr.at(CODE), core.Addr.at(a.address(2))]
+            let f = build(im, core.Addr.at(CODE), core.Known.none())?
+            let named = f.warnings.any { w => w.at == core.Addr.at(a.address(1)) }
+            std.test.assert_eq("named in way $way", named, way == 1)
+        }
+    }
+}
+
+// So in a piece of the function that lies apart and is run into.
+test "code left out of a piece that lies apart is named" {
+    provide { Toy } {
+        for left in [true, false] {
+            let a = Asm.new()
+            // The piece is jumped to with the stack in use, as a piece of the function and no other function is.
+            a.op(SUBSP, [8u8])
+            a.jump(JMP, [], .None, 2)
+            a.label(1)
+            a.byte(RET)
+            a.label(2)
+            a.byte(RET)
+            a.label(3)
+            if left {
+                a.with_number(SET, [0u8], 1)
+                a.byte(RET)
+            } else {
+                a.byte(HALT)
+            }
+            let code = a.finish()
+            let im = toy_image(code, words([0u64]))
+            im.sections = [core.Section {
+                name: ".gcc_except_table", range: core.Range { start: core.Addr.at(DATA), size: 8 },
+                access: core.Access { read: true }
+            }]
+            let piece = core.Addr.at(a.address(2))
+            im.listed_starts = [core.Addr.at(CODE), core.Addr.at(a.address(1)), piece]
+            let f = build(im, core.Addr.at(CODE), core.Known.none())?
+            std.test.assert_eq("taken in: $left", f.ranges.any { r => r.holds(piece) }, true)
+            let named = f.warnings.any { w => w.at == core.Addr.at(a.address(3)) }
+            std.test.assert_eq("named: $left ${f.warnings.len()} ${[w.text.clone() for w in f.warnings]} ${a.address(3)}", named, left)
+        }
+    }
+}
