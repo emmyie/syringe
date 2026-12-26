@@ -222,6 +222,39 @@ narrow:
 	ret
 	.size narrow, . - narrow
 
+# A number of 32 bits that nothing bounds: with something referred to behind the table, and without.
+	.globl number
+	.type number,@function
+number:
+	mov (%rdi),%eax
+	jmp *.Lnumber_table(,%rax,8)
+.Lnumber0:
+	mov $10,%eax
+	ret
+.Lnumber1:
+	mov $11,%eax
+	ret
+.Lnumber2:
+	mov $12,%eax
+	ret
+	.size number, . - number
+
+	.globl alone
+	.type alone,@function
+alone:
+	mov (%rdi),%eax
+	jmp *.Lalone_table(,%rax,8)
+.Lalone0:
+	mov $10,%eax
+	ret
+.Lalone1:
+	mov $11,%eax
+	ret
+.Lalone2:
+	mov $12,%eax
+	ret
+	.size alone, . - alone
+
 	.globl main
 	.type main,@function
 main:
@@ -253,6 +286,8 @@ main:
 	.quad .Lmasked0, .Lmasked1, .Lmasked2, .Lmasked3
 .Lnarrow_table:
 	.quad .Lnarrow0, .Lnarrow1, .Lnarrow2
+.Lnumber_table:
+	.quad .Lnumber0, .Lnumber1, .Lnumber2
 .Lbehind:
 	.asciz "behind the table of the byte"
 	.align 8
@@ -266,6 +301,9 @@ main:
 .Llone_table:
 	.quad .Llone0, .Llone1, .Llone2
 	.asciz "nothing refers to what stands here"
+.Lalone_table:
+	.quad .Lalone0, .Lalone1, .Lalone2
+	.asciz "nothing refers to what stands here either"
 	.data
 	.quad .Lpointed_at
 	.section .note.GNU-stack,"",@progbits
