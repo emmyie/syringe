@@ -24,6 +24,10 @@ pub struct Uses {
     calls: Vec<CallEdge>
     /// What the instructions say about addresses, one entry for each address, for `places`.
     direct: Vec<core.Referred>
+    /// Every (address, instruction that names it), also from code that no function covers, for `places`.
+    named: Vec<(u64, u64)>
+    /// Code that was followed leads to bytes that are no instruction known here, which may name anything.
+    unread: bool
 }
 
 /// Where the use of to starts in all, or would.
@@ -95,12 +99,22 @@ pub fn uses(im: core.Image, found: Vec<Found>) -> Uses needs { core.Cpu } {
     let calls: Vec<CallEdge> = []
     let direct: Vec<core.Referred> = []
     let sections = sections_of(im)
+    let named: Vec<(u64, u64)> = []
+    // The instructions that were read, as (start, end).
+    let read: Vec<(u64, u64)> = []
+    // Where they go on or jump to.
+    let goes: Vec<u64> = [f.at.offset for f in found]
     for f in found {
         let start = f.at.offset
         let first = all.len()
         let walked = walk(mut p, im, start)
         for insn in move walked.insns {
             places_of(im, sections, insn, mut direct)
+            names_in(im, insn, mut named)
+            let end = insn.at.offset.wrapping_add(insn.length.to_u64())
+            read.push((insn.at.offset, end))
+            if insn.flow == .Next || insn.flow == .System || insn.flow == .Branch { goes.push(end) }
+            if insn.flow != .Call && insn.target is .Some(t) && t.space == core.MEMORY { goes.push(t.offset) }
             uses_of(p, im, start, insn, mut all)
         }
         for i in first..all.len() {
@@ -109,6 +123,8 @@ pub fn uses(im: core.Image, found: Vec<Found>) -> Uses needs { core.Cpu } {
             if to is .Some(t) { calls.push(CallEdge { from: f.at, to: core.Addr.at(t) }) }
         }
     }
+    let unread = cannot_be_read(im, move goes, read)
+    names_unseen(im, move read, mut named)
     for r in im.relocations {
         if r.value is .Inside { to } { all.push(Use { at: r.at, function: .None, to, how: .Address }) }
     }
@@ -119,7 +135,7 @@ pub fn uses(im: core.Image, found: Vec<Found>) -> Uses needs { core.Cpu } {
     }
     calls.dedup_by { a, b => a == b }
     // Put together at once: most addresses are named many times.
-    Uses { all, calls, direct: by_place(move direct) }
+    Uses { all, calls, direct: by_place(move direct), named, unread }
 }
 
 priv fn use_order(a: Use, b: Use) -> std.Ordering {

@@ -1,0 +1,147 @@
+namespace flow
+
+// Which texts one place alone names. Each text of the toy program below is named in its own way.
+
+/// The data: texts of at most seven letters, eight bytes apart, and then words.
+priv fn data_of(texts: Vec<str>, then: Vec<u64>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for t in texts {
+        for k in 0..8u64 { out.push(if k < t.len() { t.byte(k) } else { 0 }) }
+    }
+    let rest = words(then)
+    for i in 0..rest.len() { out.push(rest[i]) }
+    out
+}
+
+priv fn text_at(n: u64) -> u64 { DATA + 8 * n }
+
+priv fn once_of(p: core.Places, a: u64) -> str {
+    match p.find(core.Addr.at(a)) {
+        .Some(r) => if r.once { "once" } else { "not once" },
+        .None => "not referred to"
+    }
+}
+
+priv fn places_of_toy(im: core.Image) -> core.Places needs { core.Cpu } {
+    let found = functions(im)
+    places(im, uses(im, found))
+}
+
+/// A load from each address, then a return.
+priv fn naming_code(mut a: Asm, addresses: Vec<u64>) {
+    for x in addresses { a.with_number(LDX, [0u8, 1], x) }
+    a.byte(RET)
+}
+
+test "a text is named once only if one place alone names any address in it" {
+    provide { Toy } {
+        let a = Asm.new()
+        // 0 once, 1 twice, 2 and its end by two places, 3 by code and by code that nothing leads to,
+        // 4 by that code alone, 5 under a symbol that others see, 6 by code and by a word of the data.
+        naming_code(mut a, [text_at(0), text_at(1), text_at(1), text_at(2), text_at(2) + 1, text_at(3),
+            text_at(5), text_at(6)])
+        naming_code(mut a, [text_at(3), text_at(4)])
+        let data = data_of(["ab", "cd", "xyz", "e", "f", "g", "h"], [text_at(6)])
+        let im = toy_image(a.finish(), data)
+        im.symbols.push(core.Symbol {
+            name: "g", at: core.Addr.at(text_at(5) + 1), size: 0, kind: .Object, global: true
+        })
+        let p = places_of_toy(im)
+        std.test.assert_eq("one instruction", once_of(p, text_at(0)), "once")
+        std.test.assert_eq("two instructions", once_of(p, text_at(1)), "not once")
+        std.test.assert_eq("its end is named elsewhere", once_of(p, text_at(2)), "not once")
+        std.test.assert_eq("and that end, which is the tail of it", once_of(p, text_at(2) + 1), "not once")
+        std.test.assert_eq("also by code that no function covers", once_of(p, text_at(3)), "not once")
+        std.test.assert_eq("under a symbol", once_of(p, text_at(5)), "not once")
+        std.test.assert_eq("also by the data", once_of(p, text_at(6)), "not once")
+    }
+}
+
+test "a word of the data and a table of distances count as places" {
+    provide { Toy } {
+        let a = Asm.new()
+        // The table stands behind the texts and the one word of the data.
+        let table = DATA + 8 * 4
+        naming_code(mut a, [text_at(1), table])
+        // Two distances from the start of the table, back to texts 1 and 2.
+        let near: u64 = (text_at(1).wrapping_sub(table) & 0xFFFF_FFFF)
+        let far: u64 = (text_at(2).wrapping_sub(table) & 0xFFFF_FFFF)
+        let im = toy_image(a.finish(), data_of(["ab", "cd", "ef"], [text_at(0), near | (far << 32)]))
+        im.relocations.push(core.Relocation {
+            at: core.Addr.at(DATA + 8 * 3), bytes: 8, value: .Inside { to: core.Addr.at(text_at(0)) }
+        })
+        let p = places_of_toy(im)
+        std.test.assert_eq("a word of the data alone", once_of(p, text_at(0)), "once")
+        std.test.assert_eq("an instruction and a distance", once_of(p, text_at(1)), "not once")
+        std.test.assert_eq("nothing is said of what only a table names", once_of(p, text_at(2)),
+            "not referred to")
+    }
+}
+
+test "nothing is said of what may change, has no end, or lies in a program that computes its addresses" {
+    provide { Toy } {
+        let a = Asm.new()
+        naming_code(mut a, [text_at(0), text_at(1)])
+        let data = data_of(["ab"], [])
+        for k in 0..8u64 { data.push("cdefghij".byte(k)) }
+        let code = a.finish()
+        let fixed = toy_image(code.clone(), data.clone())
+        std.test.assert_eq("as it is", once_of(places_of_toy(fixed), text_at(0)), "once")
+        std.test.assert_eq("without a 0", once_of(places_of_toy(fixed), text_at(1)), "not once")
+        let written = toy_image(code.clone(), data.clone())
+        written.segments[1].access = core.Access { read: true, write: true }
+        std.test.assert_eq("may change", once_of(places_of_toy(written), text_at(0)), "not once")
+        written.segments[1].settled = true
+        std.test.assert_eq("written by the loader only", once_of(places_of_toy(written), text_at(0)), "once")
+        // Without an index the address stands in the instruction wherever the program lies.
+        let b = Asm.new()
+        b.with_number(CALLM, [], text_at(0))
+        b.byte(RET)
+        let short = toy_image(b.finish(), data)
+        short.movable = true
+        std.test.assert_eq("movable", once_of(places_of_toy(short), text_at(0)), "once")
+        short.arch.pointer_bits = 32
+        std.test.assert_eq("of 32 bits and movable", once_of(places_of_toy(short), text_at(0)), "not once")
+    }
+}
+
+// Every address that may begin a table is read on from. Where that comes to more than the program has words to
+// spare, nothing is said at all.
+test "too many tables to read leave nothing said" {
+    provide { Toy } {
+        for many in [1u64, 200] {
+            let a = Asm.new()
+            // Distances of 4 lead to a place in the data from everywhere in them.
+            let data = data_of(["ab"], [])
+            for _ in 0..1000u64 { for b in [4u8, 0, 0, 0] { data.push(b) } }
+            let at: Vec<u64> = [text_at(0)]
+            for i in 0..many { at.push(text_at(1) + 4 * i) }
+            naming_code(mut a, at)
+            let p = places_of_toy(toy_image(a.finish(), data))
+            std.test.assert_eq("$many", once_of(p, text_at(0)), if many == 1 { "once" } else { "not once" })
+        }
+    }
+}
+
+test "a tail of a text that is named is not once, though one place alone names it" {
+    provide { Toy } {
+        let a = Asm.new()
+        naming_code(mut a, [text_at(0), text_at(0) + 2, text_at(1)])
+        let p = places_of_toy(toy_image(a.finish(), data_of(["unread", "ab"], [])))
+        std.test.assert_eq("the whole text", once_of(p, text_at(0)), "not once")
+        std.test.assert_eq("its tail", once_of(p, text_at(0) + 2), "not once")
+        std.test.assert_eq("the next text", once_of(p, text_at(1)), "once")
+    }
+}
+
+test "nothing is said where code that is followed cannot be decoded" {
+    provide { Toy } {
+        for last in [RET, 0u8] {
+            let a = Asm.new()
+            a.with_number(LDX, [0u8, 1], text_at(0))
+            a.byte(last)
+            let p = places_of_toy(toy_image(a.finish(), data_of(["ab"], [])))
+            std.test.assert_eq("$last", once_of(p, text_at(0)), if last == RET { "once" } else { "not once" })
+        }
+    }
+}
