@@ -1,25 +1,31 @@
 namespace cgen
 
-// Variables of the C library that the code reaches through a place where the loader writes their address: always in shared
-// libraries, and in programs built that way. Loading from such a place gives &stderr, whatever the file has there.
+// Variables and functions of other libraries that the code reaches through a place where the loader writes their address:
+// always in shared libraries, and in programs built that way. Loading from such a place gives &stderr, whatever the file
+// has there.
+//
+// The loader starts no program in which one of them is missing, unless the name is weak: then the address is 0. C allows
+// that only if the declaration says weak too. Without it a compiler drops the test and calls the function at 0.
 
-/// A variable outside the program. Its address is not known, so in the function an address stands for it that nothing has.
-priv struct Outside { name: str, slot: core.Addr }
+/// Something outside the program. Its address is not known, so in the function an address stands for it that nothing has.
+priv struct Outside { name: str, slot: core.Addr, import: u32, code: bool, weak: bool }
 
 const FIRST_STAND_IN: u64 = 0xffff_f000_0000_0000
+const NO_WIDTH: u16 = 0xffff
 
-/// Put the variable's address where the code loads it. Only for variables whose type is known here, only if the program
-/// cannot change the place, and only if every use takes the variable as a whole or hands its address on. Anything else
-/// stays a load from the place, which is right too.
+/// Put the address where the code loads it. Only for functions and for variables whose type is known here or that may be
+/// missing, only if the program cannot change the place, and only if every use takes the variable as a whole or hands its
+/// address on. Anything else stays a load from the place, which is right too.
 priv fn outside_variables(im: core.Image, mut f: core.Func) -> Map<u64, Outside> {
     let out: Map<u64, Outside> = Map.new()
-    let names: Map<u64, str> = Map.new()
+    let names: Map<u64, u32> = Map.new()
     for r in im.relocations {
         let .Import { import, addend: 0 } = r.value else { continue }
         if r.bytes != 8 || r.at.space != core.MEMORY || import.to_u64() >= im.imports.len() { continue }
         let i = im.imports[import.to_u64()]
-        if i.kind is .Function || core.library_variable(i.name).is_none() || !is_settled(im, r.at) { continue }
-        let _ = names.insert(r.at.offset, legal(i.name))
+        let known = is_function(i) || i.weak || core.library_variable(i.name).is_some()
+        if !known || !is_settled(im, r.at) { continue }
+        let _ = names.insert(r.at.offset, import)
     }
     if names.len() == 0 { return out }
     let loads: Vec<(u64, u64)> = []
@@ -39,11 +45,38 @@ priv fn outside_variables(im: core.Image, mut f: core.Func) -> Map<u64, Outside>
     }
     let from: Map<u64, u64> = Map.new()
     for (i, at) in loads { let _ = from.insert(i, at) }
+    let used: Set<u64> = Set.new()
+    for op in f.ops { if op.kind is .Load { .. } | .Store { .. } { if from.lookup(op.args[0].index()) is .Some(at) { let _ = used.insert(at) } } }
+    let widths: Map<u64, u16> = Map.new()
     for i in 0..f.ops.len() {
         let op = f.ops[i]
         for n in 0..op.args.len() {
             let Some(at) = from.lookup(op.args[n].index()) else { continue }
-            let bits = ty_bits(type_of_shared(core.library_variable(names.lookup(at) ?? "") ?? ""))
+            let of = im.imports[(names.lookup(at) ?? 0).to_u64()]
+            if is_code(of, used.contains(at)) {
+                // Its address is a number like any other. Nobody looks into the code of another library.
+                let inside = match op.kind {
+                    .Load { .. } => true
+                    .Store { .. } => n == 0
+                    .Call { index } => f.calls[index.to_u64()].to is .Value && n == 0
+                    _ => false
+                }
+                if inside { let _ = bad.insert(at) }
+                continue
+            }
+            // Of a variable that is not in the list only the use tells the type: all of them have to say the same.
+            if core.library_variable(of.name).is_none() {
+                let width: u16 = match op.kind {
+                    .Load { .. } => op.bits
+                    .Store { .. } => if n == 0 { f.ops[op.args[1].index()].bits } else { 0 }
+                    .Compare { .. } => 0
+                    _ => NO_WIDTH
+                }
+                if width != 0 && width != (widths.lookup(at) ?? width) || width == NO_WIDTH { let _ = bad.insert(at) }
+                if width != 0 { let _ = widths.insert(at, width) }
+                continue
+            }
+            let bits = ty_bits(type_of_shared(core.library_variable(of.name) ?? ""))
             let fine = match op.kind {
                 .Load { .. } => op.bits == bits
                 .Store { .. } => n == 1 || f.ops[op.args[1].index()].bits == bits
@@ -64,9 +97,18 @@ priv fn outside_variables(im: core.Image, mut f: core.Func) -> Map<u64, Outside>
         if im.segment_of(core.Addr.at(place)).is_some() { continue }
         f.ops[i].kind = .Global { at: core.Addr.at(place) }
         f.ops[i].args = []
-        let _ = out.insert(place, Outside { name: names.lookup(at) ?? "", slot: core.Addr.at(at) })
+        let import = names.lookup(at) ?? 0
+        let of = im.imports[import.to_u64()]
+        let _ = out.insert(place, Outside { name: legal(of.name), slot: core.Addr.at(at), import, code: is_code(of, used.contains(at)), weak: of.weak })
     }
     out
+}
+
+priv fn is_function(i: core.Import) -> bool { i.kind is .Function || i.stubs.len() > 0 }
+
+/// What nobody supplied has no kind in the file. Without an access through it, it is only an address, and a function has one.
+priv fn is_code(i: core.Import, used: bool) -> bool {
+    is_function(i) || (i.kind is .Other && !used && core.library_variable(i.name).is_none())
 }
 
 /// Whether nothing but the loader ever writes there.
@@ -77,4 +119,6 @@ priv fn is_settled(im: core.Image, at: core.Addr) -> bool {
 }
 
 /// The name is the library's own, so nobody has to be told where it is.
-priv fn outside_name(mut n: Names, o: Outside) -> u32 { add_name(mut n, o.name, .Global, .Global { at: o.slot }) }
+priv fn outside_name(im: core.Image, mut n: Names, o: Outside) -> u32 {
+    if o.code { import_name(im, mut n, o.import) } else { add_name(mut n, o.name, .Global, .Global { at: o.slot }) }
+}

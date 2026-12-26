@@ -715,6 +715,32 @@ priv fn doubt_ends(mut m: Maker, ends: Vec<(u32, u32)>) {
     }
 }
 
+/// How far two variables lie from each other, and which of them comes first, is decided anew when the C is compiled.
+priv fn doubt_distances(mut m: Maker) {
+    let doubts: Vec<(core.Addr, u32, u32)> = []
+    for b in m.g.order {
+        for id in m.f.blocks[b.to_u64()].ops {
+            let op = m.f.ops[id.index()]
+            if !m.p.needed[id.index()] || !(op.kind is .Compare { op: .LessUnsigned | .LessEqualUnsigned | .LessSigned | .LessEqualSigned } | .Binary { op: .Subtract }) { continue }
+            let found = false
+            for x in origins(m.f, op.args[0]) {
+                for y in origins(m.f, op.args[1]) {
+                    let (one, two) = (m.object[x.to_u64()], m.object[y.to_u64()])
+                    if found || one == NONE || two == NONE || one == two { continue }
+                    let s = m.f.sources[op.source.index()]
+                    doubts.push((if s.len() > 0 { s[0] } else { m.f.entry }, one, two))
+                    found = true
+                }
+            }
+        }
+    }
+    for (at, one, two) in doubts {
+        let first = m.names.list[m.objects[one.to_u64()].name.to_u64()].text.clone()
+        let second = m.names.list[m.objects[two.to_u64()].name.to_u64()].text.clone()
+        m.f.warnings.push(core.Warning { at, text: "how $first and $second lie to each other counts here, and may be otherwise in the C" })
+    }
+}
+
 /// Whether something is added to an address on its way here.
 priv fn moves(f: core.Func, op: core.OpId) -> bool {
     let seen: Vec<core.OpId> = [op]
@@ -854,6 +880,7 @@ priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: 
     }
     let place = core.Addr { space: core.MEMORY, offset: g.start }
     let code = g.data.len() == 0 && !g.stack && size == 0 && im.executable(place)
+    if m.outside.lookup(g.start) is .Some(o) { code = o.code }
     // What the library's headers say about it.
     let known_word = if g.stack || g.data.len() > 0 { "" } else if m.outside.lookup(g.start) is .Some(o) { core.library_variable(o.name) ?? "" }
         else if g.symbol == NONE { "" } else { shared_word(im, im.symbols[g.symbol.to_u64()]) }
@@ -879,7 +906,7 @@ priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: 
     let array = !g.list && (g.data.len() > 0 || !plain || many || (g.size > size && g.size > 0) || (passed && size == 0)
         || (!own && g.size == 0 && known_word.len() == 0 && (g.handed || reach.write > size || (write && reach.read > size))))
     let name = if g.list { list_name(mut n, m.f.entry, g.start.to_i64()) } else if g.stack { stack_name(mut n, m.f.entry, g.start.to_i64(), array) } else {
-        if code { function_name(im, known, mut n, place) } else if g.data.len() > 0 { table_name(mut n, place) } else if m.outside.lookup(g.start) is .Some(o) { outside_name(mut n, o) } else { global_name(im, mut n, place, g.symbol) }
+        if m.outside.lookup(g.start) is .Some(o) { outside_name(im, mut n, o) } else if code { function_name(im, known, mut n, place) } else if g.data.len() > 0 { table_name(mut n, place) } else { global_name(im, mut n, place, g.symbol) }
     }
     let word = if kept || !plain || array { "" } else { known_word }
     // C can say that a place is a multiple of 16, but not that it is 8 more than one.
@@ -889,7 +916,7 @@ priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: 
     Object {
         word, start: g.start, stack: g.stack, size: g.size, elem, array, code, cleared: g.stack && read && !write && !passed, name,
         aligned: if own && (counts && (!plain || shown > size) || g.stack && !plain && size > 1) { shown } else { 0 },
-        list: g.list, outside: g.outside, data: g.data.clone(), entries: g.entries.clone(), words: g.words.clone(), shape: .Words, only_read: !passed, why,
+        list: g.list, weak: if m.outside.lookup(g.start) is .Some(o) { o.weak } else { false }, outside: g.outside, data: g.data.clone(), entries: g.entries.clone(), words: g.words.clone(), shape: .Words, only_read: !passed, why,
     }
 }
 

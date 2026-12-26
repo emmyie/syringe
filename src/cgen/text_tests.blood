@@ -40,7 +40,10 @@ fn c_with(im: core.Image, text: str, options: Options) -> str {
     let c: Result<core.Code, core.Refused> = try { .Ok(write_with(im, f.clone(), core.Known.none(), core.Places.none(), options)?) } catch { e => .Err(e) }
     let out = ""
     match c {
-        .Ok(code) => { for t in code.tokens { out.push(t.text) } }
+        .Ok(code) => {
+            for t in code.tokens { out.push(t.text) }
+            for w in code.warnings { out.push("WARNING ${w.text}\n") }
+        }
         .Err(e) => out = "refused: ${e.reason}"
     }
     out
@@ -819,4 +822,22 @@ test "in a program with the library inside only names that C reserves are the li
     assert lacks(own_function("basename", false), ["const char"]) == ""
     // With imports the library is outside, and this is a function of the program.
     assert lacks(own_function("atol", true), ["const char"]) == ""
+}
+
+/// Two variables of the stack, and what is asked about their addresses.
+fn two_places(what: str) -> str { c_of("func 0x401000 ssa
+  signature (rdi:64) -> rax:64
+  slot -16 4
+  slot -32 4
+b0:
+  v0:64 = param 0
+  v1:64 = frame -16
+  v2:64 = frame -32
+  v9 = call 0x500000 (rdi:64, rsi:64) [v1 v2]
+$what") }
+
+test "which of two variables comes first is not known" {
+    assert has(two_places("  v3:1 = lessu v1 v2\n  v4:64 = zext v3\n  return v4\n"), ["WARNING how "]) == ""
+    assert has(two_places("  v3:64 = sub v1 v2\n  return v3\n"), ["WARNING how "]) == ""
+    assert lacks(two_places("  v3:1 = eq v1 v2\n  v4:64 = zext v3\n  return v4\n"), ["WARNING how "]) == ""
 }
