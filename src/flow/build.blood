@@ -71,7 +71,56 @@ priv fn analyse(mut p: Program, im: core.Image, start: u64, c: Code, mut g: Grap
         finish_jump(p, im, c, mut g, h, site, b, solutions[j], used)?
     }
     warn_of_assumptions(mut p, im, c, mut g.f, facts)?
+    // Where a jump was not followed, what it leads to is left out too, and that is said already.
+    if !(solutions.any { s => s is .Unknown { .. } }) { warn_of_unreached(p, im, mut g.f) }
     true
+}
+
+/// Instructions looked at in what a function leaves out.
+priv const MOST_LEFT: u64 = 100_000
+
+/// A program with tables for handling exceptions has code that only the unwinder leads to. None of that is built,
+/// and it is not left out without a word: the first of what the file counts to the function and nothing reaches is
+/// named.
+priv fn warn_of_unreached(p: Program, im: core.Image, mut f: core.Func) needs { core.Cpu } {
+    if !(im.sections.any { s => s.name == ".gcc_except_table" }) { return }
+    // An entry of the procedure linkage table has code behind its jump for the loader's first call.
+    if (im.sections.any { s => std.text.starts_with(s.name, ".plt") && s.range.holds(f.entry) }) { return }
+    // The function, and the pieces that lie elsewhere and are run into, each from where the file says they begin.
+    let begins: Vec<u64> = [f.entry.offset]
+    for r in f.ranges {
+        let a = r.start.offset
+        if a >= f.entry.offset && a < p.surely_ends(f.entry.offset) { continue }
+        let after = first_from(p.listed, a.saturating_add(1))
+        if after > 0 && !begins.contains(p.listed[after - 1]) { begins.push(p.listed[after - 1]) }
+    }
+    for k in 0..begins.len() {
+        if first_left_out(p, im, f, begins[k]) is .Some(a) {
+            let why = "nothing in the function leads there, as to what handles an exception"
+            f.warnings.push(core.Warning { at: core.Addr.at(a), text: "the code at ${hex(a)} is not shown: $why" })
+            return
+        }
+    }
+}
+
+/// The first code from start to where it ends that is not part of the function and is more than padding.
+priv fn first_left_out(p: Program, im: core.Image, f: core.Func, start: u64) -> Option<u64> needs { core.Cpu } {
+    let end = std.num.min(p.surely_ends(start), code_end(im, start))
+    let a = start
+    for _ in 0..MOST_LEFT {
+        if a >= end { break }
+        let at = core.Addr.at(a)
+        let shown: Option<u64> = .None
+        for r in f.ranges { if r.holds(at) { shown = .Some(r.start.offset + r.size) } }
+        if shown is .Some(next) {
+            a = next
+            continue
+        }
+        let Some(insn) = fetch(im, a) else { break }
+        if !pads(im, insn) { return .Some(a) }
+        a += insn.length.to_u64()
+    }
+    .None
 }
 
 /// Say which calls are taken never to return for no other reason than the padding behind them, here or in the

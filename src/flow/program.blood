@@ -112,12 +112,77 @@ priv fn pieces_of(im: core.Image, bounds: Vec<u64>) -> Vec<(u64, u64)> {
 /// Functions of known with a signature are taken at their word on whether they return.
 pub fn prepare(im: core.Image, known: core.Known) -> Program needs { core.Cpu } {
     let p = laid_out(im, known)
+    p.add_starts(own_entries(im))
     let referred = referred_by_data(im)
     p.shown = p.shown_by_callers(im, mut referred)
     referred.sort_unstable()
     referred.dedup()
     p.referred = referred
     p
+}
+
+fn Program.add_starts(mut p: Program, more: Vec<u64>) {
+    if more.is_empty() { return }
+    for a in more {
+        p.starts.push(a)
+        p.listed.push(a)
+    }
+    p.starts = sorted(std.mem.take(mut p.starts))
+    p.listed = sorted(std.mem.take(mut p.listed))
+}
+
+/// Where the entries of the procedure linkage table lie that lead to what this program gives to others itself. Those
+/// that lead to imports are stubs, which the image says.
+priv fn own_entries(im: core.Image) -> Vec<u64> needs { core.Cpu } {
+    let out: Vec<u64> = []
+    for s in im.sections {
+        let name: view str = s.name
+        if !(name == ".plt" || name == ".plt.got" || name == ".plt.sec") || s.range.start.space != core.MEMORY {
+            continue
+        }
+        for k in 0..std.num.min(s.range.size / 8, 100_000) {
+            let a = s.range.start.offset.saturating_add(k * 8)
+            let Some(first) = fetch(im, a) else { continue }
+            // Some begin with a mark for where indirect jumps may land, which does nothing.
+            let at = if first.flow == .Next && pads(im, first) { a.wrapping_add(first.length.to_u64()) } else { a }
+            let Some(jump) = fetch(im, at) else { continue }
+            if jump.flow != .Jump { continue }
+            let Some(slot) = fixed_slot(jump) else { continue }
+            if bound_within(im, slot) is .Some(_) { out.push(a) }
+        }
+    }
+    out
+}
+
+/// The functions of the C++ library and of Qt that their headers declare never to return, by the names they are
+/// linked under. Those with C names are in core's list. A name alone does not say whose function it is: the program
+/// has to ask for it with a version of that library's symbols, as the loader is then held to give it that one.
+priv fn cpp_gives_up(name: view str, version: view str) -> bool {
+    if std.text.starts_with(version, "Qt_") {
+        // QMessageLogger::fatal, in all its forms.
+        if std.text.starts_with(name, "_ZNK14QMessageLogger5fatal") { return true }
+        // qt_assert, qt_assert_x, qt_check_pointer, qBadAlloc.
+        let names = [
+            "_Z9qt_assertPKcS0_i", "_Z11qt_assert_xPKcS0_S0_i", "_Z16qt_check_pointerPKci", "_Z9qBadAllocv"
+        ]
+        for k in 0..names.len() { if name == names[k] { return true } }
+        return false
+    }
+    if !(std.text.starts_with(version, "GLIBCXX_") || std.text.starts_with(version, "CXXABI_")) { return false }
+    // std::__throw_length_error and its like: _ZSt, the length of the name, the name.
+    if std.text.starts_with(name, "_ZSt") {
+        let after = std.text.skip_bytes(name, 4, |b| b >= 48 && b <= 57)
+        if std.text.matches_at(name, after, "__throw_") { return true }
+    }
+    // std::terminate, std::unexpected, std::rethrow_exception, std::__glibcxx_assert_fail.
+    let names = [
+        "_ZSt9terminatev", "_ZSt10unexpectedv", "_ZSt17rethrow_exceptionNSt15__exception_ptr13exception_ptrE",
+        "_ZSt21__glibcxx_assert_failPKciS0_S0_",
+        "__cxa_throw_bad_array_length", "__cxa_throw_bad_array_new_length", "__cxa_call_terminate",
+        "__cxa_call_unexpected"
+    ]
+    for k in 0..names.len() { if name == names[k] { return true } }
+    false
 }
 
 /// The same without the look at all the code, which only build_in has a use for.
@@ -140,7 +205,9 @@ fn laid_out(im: core.Image, known: core.Known) -> Program {
     if im.entry is .Some(a) && a.space == core.MEMORY { starts.push(a.offset) }
     let stopping: Vec<bool> = []
     for i in 0..im.imports.len() {
-        stopping.push(if core.library(im.imports[i].name) is .Some(f) { f.stops } else { false })
+        let name: view str = im.imports[i].name
+        let cpp = cpp_gives_up(name, im.imports[i].version)
+        stopping.push(cpp || (core.library(name) is .Some(f) && f.stops))
     }
     let stubs: Vec<(u64, u32)> = []
     let slots: Vec<(u64, u32)> = []

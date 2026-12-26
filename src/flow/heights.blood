@@ -404,15 +404,19 @@ priv fn reaches_return(im: core.Image, f: core.Func, id: core.OpId, v: i64, numb
     let size = ((each.to_u32() + 7) / 8).to_i64()
     if !(o.kind is .FillMemory || o.kind is .CopyMemory { .. }) { return v < pushes && v > 0 - size }
     // (to, value or from, count, backwards)
-    let Some(n) = numbers.get_view(o.args[2].raw) else { return true }
-    let n = n.to_owned()
-    if n == 0 { return false }
-    if n > 0x1000_0000 { return true }
-    let length = n.to_i64() * size
     let backwards: Option<u64> = match numbers.get_view(o.args[3].raw) {
         .Some(b) => .Some(b.to_owned()),
         .None => .None
     }
+    let Some(n) = numbers.get_view(o.args[2].raw) else {
+        // A count that only the running program knows is that of a buffer being filled, as by a loop, which a
+        // compiler does not let reach the return address. What begins in it, or may run down to it, does.
+        return v > 0 - size && (v < pushes || backwards != .Some(0u64))
+    }
+    let n = n.to_owned()
+    if n == 0 { return false }
+    if n > 0x1000_0000 { return true }
+    let length = n.to_i64() * size
     // Not knowing the direction, both count.
     let forward = backwards != .Some(1u64) && v < pushes && v.saturating_add(length) > 0
     let back = backwards != .Some(0u64) && v > 0 - size && v.saturating_sub(length - size) < pushes
