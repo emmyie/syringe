@@ -195,13 +195,12 @@ class Build:
         at = next(a for a, _, _, name in symbols if name == function)
         got = run(syringe, 'decompile', self.stripped, hex(at), timeout=30)
         code, told = got.stdout, []
-        for made in sorted(set(re.findall(r'\b(?:fn|data|at)_[0-9a-f]+\b', code))):
-            kind, address = made.split('_')
-            address = int(address, 16)
+        for made in sorted(set(re.findall(r'\b[a-zA-Z]\w*_[0-9a-f]+\b', code))):
+            address = int(made.rsplit('_', 1)[1], 16)
             for start, size, type_, name in symbols:
-                if kind == 'fn' and start == address and type_ in 'Tt':
+                if start == address and type_ in 'Tt':
                     code = re.sub(rf'\b{made}\b', name, code)
-                elif kind != 'fn' and type_ in 'BDRG' and start <= address < start + size:
+                elif type_ in 'BDRG' and start <= address < start + size:
                     told.append(f'-Wl,--defsym={made}={name}+{address - start}')
         return got, code, told
 
@@ -217,7 +216,8 @@ class Build:
         return outcome(self.work / 'stopped') != self.wanted
 
     def declared(self, syringe, function, obj):
-        """{name: label} for the constants that the C only declares: which data of the original stands at their address."""
+        """{name: (label, offset)} for the constants that the C only declares: which data of the original stands at their
+        address, or around it."""
         known = {line.split()[-1] for o in self.objects for line in must('nm', '-g', o).splitlines()}
         missing = {line.split()[-1] for line in must('nm', '-u', obj).splitlines()} - known
         if not missing or not self.places:
@@ -232,11 +232,16 @@ class Build:
         before, after = [labels(o) for o in self.labelled], [labels(o) for o in self.objects]
         found = {}
         for name in sorted(missing & set(refs)):
-            for label in self.places.get(int(refs[name], 16), []):
-                # The same data under the same name in one object, or it is not known to be the same.
-                owners = [n for n in range(len(after)) if label in after[n]]
-                if len(owners) == 1 and before[owners[0]].get(label) == after[owners[0]][label]:
-                    found[name] = label
+            address = int(refs[name], 16)
+            # What begins there comes first, then what begins closest in front of it and goes on beyond it.
+            for start in sorted((a for a in self.places if a <= address), reverse=True):
+                for label in self.places[start]:
+                    # The same data under the same name in one object, or it is not known to be the same.
+                    owners = [n for n in range(len(after)) if label in after[n]]
+                    if len(owners) == 1 and before[owners[0]].get(label) == after[owners[0]][label] \
+                            and address - start < max(len(after[owners[0]][label]), 1):
+                        found.setdefault(name, (label, address - start))
+                if name in found or address - start > 0x10000:
                     break
         return found
 
@@ -278,8 +283,8 @@ class Build:
             found = self.declared(syringe, function, new)
             for layout in self.layouts if found else ():
                 for weak in weakened[layout]:
-                    must('objcopy', *(f'--globalize-symbol={label}' for label in found.values()), weak)
-            names = names + [f'-Wl,--defsym={name}={label}' for name, label in found.items()]
+                    must('objcopy', *(f'--globalize-symbol={label}' for label, _ in found.values()), weak)
+            names = names + [f'-Wl,--defsym={name}={label}+{off}' for name, (label, off) in found.items()]
             for layout, (_, told) in self.layouts.items():
                 second = self.work / 'second'
                 second.unlink(missing_ok=True)

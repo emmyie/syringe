@@ -5,6 +5,7 @@ program's data as linked and once with every variable on a place of its own.
 
 usage: oracle.py [--source common|tables|shapes|walks|library|gaps] [--first SEED] [--programs N] [--seconds N]
                  [--jobs N] [--name NAME] [--engine PATH] [--oracle PATH]
+       oracle.py --confirm --source S --name NAME   build the C for what NAME found, run it, and say which it was
        oracle.py --test      does it see the known cases, and nothing where there is nothing?
 
 Build the oracle first: tools/build.py build syringe lab. Every program is built at -O0, -O1, -O2, -O3 and -Os, each
@@ -13,7 +14,12 @@ that are wrong without a warning ("silent"), and among these the ones of the kin
 exactly the start of a variable and its index is scaled by the access: no analysis of the number can tell. They are in
 build/fuzz/NAME/silent.txt and a1.txt, one line each: source, seed, function, build.
 
-Only data moves (not code), so a function is judged only as far as some of the arguments 0 to 100 let it return."""
+The oracle judges the engine's last stage, not the C, and the C can still be right where the stage is not (the end of
+an array written as the start of the next one is turned back into the first one's name). --confirm settles that.
+
+Only data moves (not code), so a function is judged only as far as some of the arguments 0 to 100 let it return. An
+argument that the source does not allow reads a neighbour in the program itself and looks like a fault of the kind A1:
+read the source before believing one."""
 import argparse
 import collections
 import concurrent.futures
@@ -26,6 +32,7 @@ import subprocess
 import tempfile
 import time
 
+import fuzz
 import programs
 import swap
 import tables
@@ -75,7 +82,20 @@ def compiled(texts, config, d):
         swap.run(["strip", "--strip-all", "input"], d)
 
 
-def judged(d, engine, oracle, arguments=None, wanted=None):
+def widths(texts):
+    """{function: bits of its result}, read off the line that begins its definition."""
+    of = {"void": 0, "_Bool": 8, "bool": 8, "char": 8, "int8_t": 8, "uint8_t": 8, "short": 16, "int16_t": 16,
+          "uint16_t": 16, "int": 32, "unsigned": 32, "int32_t": 32, "uint32_t": 32}
+    found = {}
+    for text in texts.values():
+        text = re.sub(r"__attribute__\(\(\w+\)\) ", "", text)
+        for head, name in re.findall(r"^([A-Za-z_][\w \t*]*?[\s*])(\w+)\([^;{]*\)\s*\{?$", text, re.M):
+            words = head.replace("*", " * ").split()
+            found[name] = 64 if "*" in words else of.get(words[-1], 64)
+    return found
+
+
+def judged(d, engine, oracle, arguments=None, wanted=None, bits=None):
     """[(function, "ok" | "FAIL" | "skip" | "refused", what the oracle says, warnings)]"""
     found = [(n, a) for a, _, kind, n in swap.symbols("named", d) if kind in "tT" and not n.startswith(SKIPPED)]
     if wanted:
@@ -94,8 +114,8 @@ def judged(d, engine, oracle, arguments=None, wanted=None):
             continue
         path = f"{name}.ir"
         (d / path).write_bytes(stage.stdout)
-        inputs = (arguments or {}).get(name)
-        words.append(path + (":" + ",".join(map(str, inputs)) if inputs else ""))
+        inputs = ",".join(map(str, (arguments or {}).get(name, [])))
+        words.append(f"{path}:{inputs}:{(bits or {}).get(name.split('.')[0], 64)}")
         about[path] = (name, answer.get("warnings", []))
     if words:
         done = swap.run([oracle, "oracle", "input", "named", *words], d, timeout=600, check=False)
@@ -121,7 +141,7 @@ def one(source, seed, engine, oracle, folder):
             try:
                 compiled(texts, config, d)
                 rows = judged(d, engine, oracle, arguments,
-                              {f"f_{n}" for n in range(tables.FUNCTIONS)} if source == "tables" else None)
+                              {f"f_{n}" for n in range(tables.FUNCTIONS)} if source == "tables" else None, widths(texts))
             except Exception as e:
                 out.append({"seed": seed, "build": str(config), "kind": "harness", "detail": str(e)[:300]})
                 continue
@@ -139,15 +159,40 @@ def a1(row):
     return silent(row) and " A1 " in row["detail"]
 
 
+def confirm(source, out, engine, jobs):
+    """Each silent finding once more the whole way: the C in the function's place, run in three layouts."""
+    found = collections.defaultdict(list)
+    for line in (out / "silent.txt").read_text().splitlines() if (out / "silent.txt").is_file() else []:
+        _, seed, function, build = line.split()
+        found[(int(seed), build)].append(function)
+    said = collections.Counter()
+    with concurrent.futures.ProcessPoolExecutor(jobs) as pool, open(out / "confirmed.txt", "w") as to:
+        running = {pool.submit(fuzz.one_program, seed, 1, engine, str(out), [swap.Config.read(build)], source):
+                   (seed, build, names) for (seed, build), names in found.items()}
+        for future in concurrent.futures.as_completed(running):
+            seed, build, names = running[future]
+            rows = {r.get("function"): r for r in future.result()}
+            for name in names:
+                row = rows.get(name.split(".")[0])
+                kind = "not run" if row is None else "silent" if fuzz.silent(row) else row["kind"]
+                said[kind] += 1
+                to.write(f"{source} {seed} {name} {build} {kind}\n")
+    print(f"{sum(said.values())} findings built and run: " + ", ".join(f"{n} {kind}" for kind, n in said.most_common()))
+
+
 def test(engine, oracle):
-    """It has to see two known cases and pass what is right."""
+    """It has to see three known cases, say which of them is the kind A1, and pass what is right."""
     cases = ROOT / "src" / "lab" / "causes" / "programs"
     right = ("#include <stdio.h>\nlong one[4] = {1, 2, 3, 4};\nlong two[4] = {5, 6, 7, 8};\n"
              "__attribute__((noinline)) long f(unsigned i) { return one[i % 4] + two[(i + 1) % 4]; }\n"
              "int main(void) { printf(\"%ld\\n\", f(1)); return 0; }\n")
+    behind = ("#include <stdio.h>\nlong a[4] = {1, 2, 3, 4};\nlong b[4] = {5, 6, 7, 8};\n"
+              "__attribute__((noinline)) long f(long i) { return b[i - 4]; }\n"
+              "int main(void) { printf(\"%ld\\n\", f(5)); return 0; }\n")
     expected = [("a right one", right, "f", "gcc-O2-fixed-named", "ok", False),
+                ("an index from behind", behind, "f", "gcc-O2-fixed-named", "FAIL", True),
                 ("a reversal", (cases / "reversal_keeps_an_address_as_a_number.c").read_text(), "turn",
-                 "gcc-O2-fixed-named", "FAIL", True),
+                 "gcc-O2-fixed-named", "FAIL", False),
                 ("a descending loop", (cases / "unrolled_descending_loop_named_as_neighbour.c").read_text(), "f",
                  "gcc-O3-fixed-named", "FAIL", False)]
     bad = 0
@@ -160,11 +205,13 @@ def test(engine, oracle):
             cc = str(swap.GCC)
             swap.run([cc, f"-O{config.opt}", "-w", "-fno-pie", "-no-pie", "-fno-toplevel-reorder", "p.c", "-o", "named"], d)
             shutil.copy2(d / "named", d / "input")
-            rows = judged(d, engine, oracle, wanted={function})
+            # Only what the source allows: another argument would itself read a neighbour.
+            rows = judged(d, engine, oracle, {"f": [4, 5, 7]} if "from behind" in title else None, {function},
+                          widths({"p.c": text}))
         name, got, detail, warnings = rows[0]
         # A case that the engine has learnt since is not the oracle's fault: a warning says so as well.
         learnt = kind == "FAIL" and got == "ok"
-        fine = got == kind and (not kind_a1 or " A1 " in detail) or learnt
+        fine = got == kind and (" A1 " in detail) == kind_a1 or learnt
         bad += not fine
         print(f"{'ok ' if fine else 'BAD'} {title}: {got} {detail}" + (" (the engine gets it right now)" if learnt else ""))
     return bad
@@ -181,6 +228,7 @@ def main():
     p.add_argument("--engine", default=str(ROOT / "build" / "bin" / "syringe"))
     p.add_argument("--oracle", default=str(ROOT / "build" / "bin" / "lab"))
     p.add_argument("--test", action="store_true")
+    p.add_argument("--confirm", action="store_true")
     options = p.parse_args()
     if options.test:
         raise SystemExit(1 if test(options.engine, options.oracle) else 0)
@@ -190,6 +238,8 @@ def main():
     engine, oracle = out / "engine", out / "oracle"
     shutil.copy2(options.engine, engine)
     shutil.copy2(options.oracle, oracle)
+    if options.confirm:
+        return confirm(options.source, out, str(engine), options.jobs)
     log_path = out / "results.jsonl"
     done = [json.loads(line)["seed"] for line in log_path.read_text().splitlines()] if log_path.is_file() else []
     seed = options.first if options.first is not None else max(done, default=-1) + 1
