@@ -47,9 +47,10 @@ priv fn second_of(im: core.Image, f: core.Func, r: Renamer, ends: Ends, all: Vec
     for d in 0..r.definitions.len() {
         if !given[d] { continue }
         if all[d].result { if r.definitions[d].by is .Lost { op } { out.whole = out.whole || calls.contains(op.raw) } }
-        if !all[d].only_here { continue }
         let .Written { op } = r.definitions[d].by else { continue }
-        if cleared.contains(f.ops[op.index()].source.raw) { continue }
+        let source = f.ops[op.index()].source.raw
+        if !all[d].only_here && !(all[d].beside && (ends.swaps.lookup(source) ?? Swap.Memory) == Swap.Results) { continue }
+        if cleared.contains(source) || (ends.swaps.lookup(source) ?? Swap.Results) == Swap.Memory { continue }
         // What a call was offered, on this way or on another, may have been put there for the call.
         if blind || passed[d] { out.unclear = true } else { out.clear = true }
     }
@@ -65,6 +66,41 @@ priv fn behind(f: core.Func, r: Renamer, start: Vec<u32>) -> Vec<bool> {
         out[d.to_u64()] = true
         let .Joined { block, first } = r.definitions[d.to_u64()].by else { continue }
         for k in 0..f.blocks[block.to_u64()].preds.len() { work.push(r.joined[first + k]) }
+    }
+    out
+}
+
+/// What an instruction does that fills more than one place at once.
+@derive(Copy, Eq)
+priv enum Swap {
+    /// It writes memory as well: the old number comes along whether anybody wants it or not.
+    Memory
+    /// It exchanges the two registers for results, and so fills both on purpose. A division fills them too, but has no choice.
+    Results
+}
+
+/// The instructions that do either, by their source. Only before registers become values.
+priv fn swaps_of(im: core.Image, f: core.Func) -> Map<u32, Swap> {
+    let out = Map.new<u32, Swap>()
+    let (one, two) = (im.abi.integer_results[0], im.abi.integer_results[1])
+    // Which of the two registers got what was in the other.
+    let crossed = Map.new<u32, u32>()
+    for b in f.blocks {
+        for id in b.ops {
+            let source = f.ops[id.index()].source
+            if source == core.NO_SOURCE { continue }
+            match f.ops[id.index()].kind {
+                .Store { .. } | .Atomic { .. } | .CompareExchange { .. } => out.insert(source.raw, .Memory)
+                .Put { loc } => {
+                    let from = f.ops[f.ops[id.index()].args[0].index()].kind
+                    let bit: u32 = if loc == one && from == (core.Kind.Get { loc: two }) { 1 } else if loc == two && from == (core.Kind.Get { loc: one }) { 2 } else { 0 }
+                    if bit == 0 { continue }
+                    crossed.insert(source.raw, (crossed.lookup(source.raw) ?? 0) | bit)
+                    if crossed.lookup(source.raw) == .Some(3) && !out.contains(source.raw) { out.insert(source.raw, .Results) }
+                }
+                _ => {}
+            }
+        }
     }
     out
 }
@@ -117,6 +153,11 @@ priv fn asks_of(im: core.Image, f: core.Func, plans: Vec<Plan>, pushed: Set<u32>
     }
     out.sort()
     out
+}
+
+/// Whether it is computed with after a call through a pointer.
+priv fn asks_through_pointers(im: core.Image, f: core.Func, plans: Vec<Plan>, pushed: Set<u32>) -> bool {
+    wants_both(im, f, plans, pushed, { call => if f.ops[call.index()].kind is .Call { index } { f.calls[index.to_u64()].to is .Value } else { false } }).len() > 0
 }
 
 /// The calls of this sort after which the second register for results is computed with.

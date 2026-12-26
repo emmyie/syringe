@@ -9,7 +9,7 @@ A frame is a 32-bit little-endian length and that many bytes.
 import struct
 
 LONGEST = 64 * 1024 * 1024
-VERSION = 7
+VERSION = 8
 
 
 class Bad(Exception):
@@ -187,7 +187,7 @@ Touch = record(("extent", Extent), ("before", boolean))
 Counts = enum("No", "Yes", "Unknown")
 Reach = record(("place", Place), ("read", Touch), ("write", Touch), ("counts", Counts))
 KnownFunction = record(("at", Addr), ("name", text), ("signature", opt(Signature)), ("reach", vec(Reach)))
-Known = record(("functions", vec(KnownFunction)), ("asked", boolean))
+Known = record(("functions", vec(KnownFunction)), ("asked", boolean), ("unseen", boolean))
 
 # proto
 Author = enum("User", "Mcp", "Script", "Plugin", "Engine")
@@ -200,7 +200,8 @@ Ask = enum(("Open", ("path", text)), "Status", ("Functions", ("filter", text), (
 Request = record(("id", u64), ("ask", Ask))
 Status = record(("path", text), ("arch", text), ("version", u64), ("functions", u64), ("lines", u64),
                 ("entry", opt(Addr)), ("notes", vec(text)), ("given_up", vec(Addr)))
-FunctionRow = record(("at", Addr), ("name", text), ("size", u64), ("from", Origin), ("import", boolean))
+Reached = enum("Calls", "Pointers", "Outside")
+FunctionRow = record(("at", Addr), ("name", text), ("size", u64), ("from", Origin), ("import", boolean), ("reached", Reached))
 Line = record(("at", Addr), ("tokens", vec(Token)))
 UseKind = enum("Call", "Jump", "Read", "Write", "Address")
 Use = record(("at", Addr), ("function", opt(Addr)), ("name", text), ("how", UseKind))

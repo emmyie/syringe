@@ -20,7 +20,7 @@ pub fn study(im: core.Image, f: core.Func, known: core.Known) -> core.Summary fa
     let Some(s) = std.mem.take(mut work.signature) else { fail core.Refused { reason: "the function has no signature" } }
     if told.certain is .Some(list) && !s.variadic { s.params = list.clone() }
     if open { leave_open(im, work, mut s) }
-    core.Summary { signature: move s, asks: told.asks.clone(), passes_on: told.passes_on.clone(), has_more: told.has_more }
+    core.Summary { signature: move s, asks: told.asks.clone(), passes_on: told.passes_on.clone(), has_more: told.has_more, asks_pointers: told.asks_pointers }
 }
 
 /// For each of the calls of a converted function, how many low bits of the result are looked at.
@@ -62,6 +62,7 @@ priv struct Told {
     asks: Vec<core.Addr> = []
     passes_on: Vec<core.Addr> = []
     has_more: bool = false
+    asks_pointers: bool = false
 }
 
 /// brief: only the signature is wanted. Then a function with a variable number of arguments gets it and stays as it is.
@@ -94,7 +95,7 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
     // There if it does not hand a list of its arguments on.
     let quiet: Option<Quiet> = .None
     if given.is_none() { variadic = variadic_signature(im, mut f, plans, offered, ends, frame, kept)? } else if given is .Some(s) { variadic = s.variadic }
-    if variadic && brief { return Told { asks: asks_of(im, f, plans, frame.pushed) } }
+    if variadic && brief { return Told { asks: asks_of(im, f, plans, frame.pushed), asks_pointers: asks_through_pointers(im, f, plans, frame.pushed) } }
     if variadic {
         if given.is_none() { own = f.signature.clone() }
         if own is .Some(s) { quiet = take_lists(im, mut f, s)? }
@@ -109,8 +110,8 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
     if own is .Some(s) {
         given_back = answer_of(ends, s)
         // Only for what it has to say.
-        if s.origin is .Inferred && !is_main { let _ = decide_result(im, mut f, plans, offered, ends, frame, known.asked) }
-    } else if decide_result(im, mut f, plans, offered, ends, frame, known.asked) is .Some(c) {
+        if s.origin is .Inferred && !is_main { let _ = decide_result(im, mut f, plans, offered, ends, frame, known) }
+    } else if decide_result(im, mut f, plans, offered, ends, frame, known) is .Some(c) {
         given_back = chosen_answer(ends, c)
         told.has_more = c.has_more
     }
@@ -154,7 +155,7 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
     }
     tidy(im, mut f, tree)
     // Only now is gone what nobody wants.
-    if brief { told.asks = asks_of(im, f, plans, frame.pushed) }
+    if brief { told = Told { asks: asks_of(im, f, plans, frame.pushed), asks_pointers: asks_through_pointers(im, f, plans, frame.pushed), ..told } }
     finish_results(im, mut f, plans, signature, frame.pushed)
     report_doubts(im, mut f, known, frame)
     name_owners(im, mut f, mut frame)
@@ -233,7 +234,7 @@ priv fn variadic_signature(im: core.Image, mut f: core.Func, plans: Vec<Plan>, o
         if counted { fail core.Refused { reason: "the function takes a variable number of arguments, and which are fixed is not clear" } }
         return false
     }
-    let given_back = if decide_result(im, mut f, plans, offered, ends, frame, false) is .Some(c) { chosen_answer(ends, c) } else { Answer {} }
+    let given_back = if decide_result(im, mut f, plans, offered, ends, frame, core.Known.none()) is .Some(c) { chosen_answer(ends, c) } else { Answer {} }
     let params = only_fixed(im, decide_params(im, f, need, frame), fixed)
     // If the lists cannot be read, the function is refused when it is its turn. Its callers can still use what is known.
     let starts = try { starts_of(im, f, fixed)? } catch { core.Refused { .. } => [] }

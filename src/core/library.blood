@@ -68,26 +68,33 @@ fn find_large_file(name: view str) -> Option<LibraryFunction> {
     .None
 }
 
+/// The declaration of this name. The list is searched as one text, since this is asked for every call in a program.
 fn find_declared(name: view str) -> Option<LibraryFunction> {
     if name.len == 0 { return .None }
-    let header: str = ""
     let list: str = DECLARATIONS.clone()
-    for line in std.text.lines_views(list) {
-        if line.len == 0 { continue }
-        if std.text.starts_with(line, "#") {
-            header = line[1..line.len].clone()
-            continue
+    let bytes: [u8] = list
+    let wanted: str = "$name("
+    let from: u64 = 0
+    loop {
+        let at = std.text.find_from(list, wanted, from) catch { _ => return .None }
+        from = at + 1
+        if at > 0 && is_name_byte(bytes[at - 1]) { continue }
+        let start = at
+        while start > 0 && bytes[start - 1] != 10u8 { start -= 1 }
+        let end = at
+        while end < bytes.len() && bytes[end] != 10u8 { end += 1 }
+        let Some(d) = read_declaration(list[start..end]) else { continue }
+        // A parameter that is a function can have a name in front of a parenthesis too.
+        if d.name != name { continue }
+        let out = move d
+        // The nearest line above that begins with "#".
+        if std.bytes.rfind(bytes[0..start], b"\n#") is .Some(mark) {
+            let stop = mark + 2
+            while bytes[stop] != 10u8 { stop += 1 }
+            out.header = list[mark + 2..stop].clone()
         }
-        if !std.text.contains(line, name) { continue }
-        if read_declaration(line) is .Some(d) {
-            if d.name == name {
-                let out = move d
-                out.header = header
-                return .Some(out)
-            }
-        }
+        return .Some(out)
     }
-    .None
 }
 
 /// Variables of the C library with their C types, from POSIX and the documentation of the GNU library. Only those that
