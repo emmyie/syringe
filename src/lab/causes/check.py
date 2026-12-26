@@ -195,13 +195,13 @@ class Build:
         at = next(a for a, _, _, name in symbols if name == function)
         got = run(syringe, 'decompile', self.stripped, hex(at), timeout=30)
         code, told = got.stdout, []
-        for made in sorted(set(re.findall(r'\b(?:fn|data)_[0-9a-f]+\b', code))):
+        for made in sorted(set(re.findall(r'\b(?:fn|data|at)_[0-9a-f]+\b', code))):
             kind, address = made.split('_')
             address = int(address, 16)
             for start, size, type_, name in symbols:
                 if kind == 'fn' and start == address and type_ in 'Tt':
                     code = re.sub(rf'\b{made}\b', name, code)
-                elif kind == 'data' and type_ in 'BDRG' and start <= address < start + size:
+                elif kind != 'fn' and type_ in 'BDRG' and start <= address < start + size:
                     told.append(f'-Wl,--defsym={made}={name}+{address - start}')
         return got, code, told
 
