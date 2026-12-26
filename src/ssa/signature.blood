@@ -138,20 +138,27 @@ priv fn gives(e: Evidence) -> bool { (e.bits > 0 && (e.meant || (e.perhaps && !e
 
 /// Positions in Ends.reads, and the widths.
 @derive(Copy)
-priv struct Chosen { place: u64, bits: u16, second: Option<(u64, u16)> }
+priv struct Chosen {
+    place: u64
+    bits: u16
+    second: Option<(u64, u16)>
+    /// The function leaves a number in the second register whichever way it takes, and nothing here says what for.
+    has_more: bool = false
+}
 
 /// The function's result, decided, with a warning if the code speaks for two answers. ends has the places that were
-/// looked at.
-priv fn decide_result(im: core.Image, mut f: core.Func, plans: Vec<Plan>, offered: Offered, ends: Ends, frame: Frame) -> Option<Chosen> {
+/// looked at. asked: a caller computes with the second part, so there is one if the code puts it there.
+priv fn decide_result(im: core.Image, mut f: core.Func, plans: Vec<Plan>, offered: Offered, ends: Ends, frame: Frame, asked: bool) -> Option<Chosen> {
     let unset = Set.new<u32>()
     for id in frame.unwritten { let _ = unset.insert(id.raw) }
     let returns = f.blocks.filter { b => f.ops[b.ops[b.ops.len() - 1].index()].kind == core.Kind.Return }
     if returns.len() == 0 { return .None }
     let last = returns[0].ops[returns[0].ops.len() - 1]
-    let given = all_given(im, f, plans)
+    let given = all_given(im, f, plans, wants_both(im, f, plans, frame.pushed, { call => is_anybody(f, plans, call) }))
     let integer = if ends.integer is .Some(k) { evidence(f, offered, given, unset, k) } else { Evidence {} }
     let float = if ends.float is .Some(k) { evidence(f, offered, given, unset, k) } else { Evidence {} }
     let second: Option<(u64, u16)> = .None
+    let has_more = false
     // No number is as wide as this register. Vector code works in it and leaves there what it stored: that is no result.
     if !float.meant && float.extent > 64 { float = Evidence { nothing: true } }
     if ends.second is .Some(k) {
@@ -162,8 +169,11 @@ priv fn decide_result(im: core.Image, mut f: core.Func, plans: Vec<Plan>, offere
         if (e.meant || offered.second.whole) && !e.gone && gives(integer) {
             if offered.second.clear || offered.second.whole {
                 second = .Some((k, e.width()))
-            } else if offered.second.unclear { warn(mut f, e.value ?? last, "the function may return more than one register") }
+            } else if offered.second.unclear && !asked { warn(mut f, e.value ?? last, "the function may return more than one register") }
         }
+        // Most functions that use the register for something of their own leave a number there. Only a caller can tell.
+        has_more = second.is_none() && gives(integer) && e.bits > 0 && (e.meant || e.perhaps) && !e.nothing && !e.gone && !e.murky
+        if has_more && asked { second = .Some((k, e.width())) }
     }
     if float.meant && !float.nothing && integer.meant && !integer.nothing { warn(mut f, last, "the function may return more than one register") }
     if gives(float) && gives(integer) && !float.meant && !integer.meant { warn(mut f, last, "the function may return a floating-point number instead") }
@@ -180,7 +190,7 @@ priv fn decide_result(im: core.Image, mut f: core.Func, plans: Vec<Plan>, offere
     if e.nothing { warn(mut f, last, "on some paths the function returns nothing that it has set") }
     if e.murky { warn(mut f, last, "what the function returns is made from something that nothing has set") }
     if chosen != ends.integer { second = .None }
-    .Some(Chosen { place: k, bits: if e.bits > 0 { e.width() } else { std.num.min(ends.reads[k].bits, im.arch.pointer_bits) }, second })
+    .Some(Chosen { place: k, bits: if e.bits > 0 { e.width() } else { std.num.min(ends.reads[k].bits, im.arch.pointer_bits) }, second, has_more: has_more && chosen == ends.integer })
 }
 
 /// Whether a function is the one that C's library calls: int main(int argc, char **argv, char **envp). The library hands

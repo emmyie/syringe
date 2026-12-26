@@ -48,6 +48,68 @@ pub struct Func {
     ranges: Vec<Range>
     /// Doubts that the user has to see: an answer with one of these is marked.
     warnings: Vec<Warning>
+    /// How far accesses with an index can reach, where that is shown. An access without an entry may touch anything.
+    bounds: Vec<Bound>
+}
+
+/// A claim about one access: a load, store, fill_memory, copy_memory, atomic or compare_exchange whose address has
+/// exactly one Global as a summand (Func.bounded_address). Every time it runs, it touches only the bytes from that
+/// Global's address on and in front of the address + count. The interpreter holds a run to it.
+@derive(Copy, Eq, Show)
+pub struct Bound {
+    access: OpId
+    count: u64
+}
+
+/// The most additions and values looked at to find the Global in an address.
+const MOST_SUMMANDS: u64 = 32
+
+/// The Global that is added to get the address, through any number of additions and of subtractions from it. .None
+/// if there is none, more than one, or the sum is too large to look through.
+pub fn Func.global_in(f: Func, address: OpId) -> Option<OpId> {
+    let found: Option<OpId> = .None
+    let todo: Vec<OpId> = [address]
+    let looked: u64 = 0
+    while todo.try_pop() is .Some(id) {
+        looked += 1
+        if looked > MOST_SUMMANDS || id.index() >= f.ops.len() { return .None }
+        let o = f.ops[id.index()]
+        match o.kind {
+            .Global { .. } => {
+                if found is .Some(_) { return .None }
+                found = .Some(id)
+            }
+            .Binary { op } => if op == .Add && o.args.len() == 2 {
+                todo.push(o.args[0])
+                todo.push(o.args[1])
+            } else if op == .Subtract && o.args.len() == 2 {
+                todo.push(o.args[0])
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Which operand of the access a Bound speaks of, and the Global in it. .None if the operation can have no Bound:
+/// it is no such access, or no address of it, or both, has a Global in it.
+pub fn Func.bounded_address(f: Func, access: OpId) -> Option<(u64, OpId)> {
+    if access.index() >= f.ops.len() { return .None }
+    let o = f.ops[access.index()]
+    let addresses: u64 = match o.kind {
+        .Load { .. } | .Store { .. } | .FillMemory | .Atomic { .. } | .CompareExchange { .. } => 1
+        .CopyMemory { .. } => 2
+        _ => 0
+    }
+    let found: Option<(u64, OpId)> = .None
+    for k in 0..addresses {
+        if k >= o.args.len() { return .None }
+        if f.global_in(o.args[k]) is .Some(global) {
+            if found is .Some(_) { return .None }
+            found = .Some((k, global))
+        }
+    }
+    found
 }
 
 @derive(Eq, Show, bind.Pack)
@@ -300,7 +362,7 @@ pub const NO_SOURCE: SourceId = SourceId { raw: 0 }
 pub fn Func.new(entry: Addr) -> Func {
     Func {
         entry, stage: .Machine, ops: [], blocks: [], sources: [[]],
-        calls: [], switches: [], intrinsics: [], wide: [], signature: .None, slots: [], ranges: [], warnings: [],
+        calls: [], switches: [], intrinsics: [], wide: [], signature: .None, slots: [], ranges: [], warnings: [], bounds: [],
     }
 }
 

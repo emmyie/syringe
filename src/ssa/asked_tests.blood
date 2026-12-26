@@ -1,0 +1,118 @@
+namespace ssa
+
+// What a function has to say about second parts of results before anybody knows of one, and what being asked for it changes.
+
+/// 0x9100 gives a number in rax, and nothing is known of a second part. 0x9200 takes one in rdx as
+/// well, and 0x9300 one in rdi and one on the stack.
+fn gives_one() -> core.Known {
+    let first = core.Carrier { place: .Register { loc: test_image().abi.integer_results[0] }, bits: 64 }
+    let s = core.Signature { params: [], result: .Some(first), variadic: false, stops: false, kept: [], origin: .Inferred }
+    let third = core.Signature { params: [core.Carrier { place: .Register { loc: test_image().abi.integer_args[2] }, bits: 64 }], ..s.clone() }
+    let above = core.Signature { params: [core.Carrier { place: .Register { loc: test_image().abi.integer_args[0] }, bits: 64 }, core.Carrier { place: .Stack { offset: 8 }, bits: 64 }], ..s.clone() }
+    core.Known { functions: [core.KnownFunction { at: core.Addr.at(0x9100), name: "one", signature: .Some(s) }, core.KnownFunction { at: core.Addr.at(0x9200), name: "third", signature: .Some(third) },
+        core.KnownFunction { at: core.Addr.at(0x9300), name: "above", signature: .Some(above) }] }
+}
+
+/// What the function says that does this: whom it asks, to whom it hands the question on, and whether it has a second part.
+fn says(lines: str) -> str needs { std.test.Asserts } {
+    let f = read_func("func 0x1000 machine\nb0:\n$lines")
+    match (try study(test_image(), f, gives_one())) {
+        .Ok(s) => {
+            let out = ""
+            for a in s.asks { out = "$out asks ${a.offset}" }
+            for a in s.passes_on { out = "$out passes ${a.offset}" }
+            if s.has_more { out = "$out more" }
+            if s.signature.second.is_some() { out = "$out both" }
+            out
+        }
+        .Err(e) => e.reason.clone()
+    }
+}
+
+const ONE: str = "  call 0x9100 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n"
+const ONE_IS: str = "37120"
+
+test "who computes with the second register after a call asks for it" {
+    let kept = "  v1:64 = get rdx\n  v2:64 = global 0x600000\n"
+    std.test.assert_eq("stored", says("$ONE$kept  store v2 v1\n  return\n"), " asks $ONE_IS passes $ONE_IS")
+    std.test.assert_eq("added", says("$ONE  v1:64 = get rdx\n  v2:64 = get rax\n  v3:64 = add v1 v2\n  put rax v3\n  return\n"), " asks $ONE_IS passes $ONE_IS")
+    std.test.assert_eq("another place", says("$ONE  v1:64 = get rdx\n  put rdi v1\n  call 0x9000 (rdi:64) keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  return\n"), " asks $ONE_IS")
+    // Nothing is done with it, or nothing comes of it.
+    std.test.assert_eq("left there", says("$ONE  return\n"), " passes $ONE_IS")
+    std.test.assert_eq("gone", says("$ONE  v1:64 = const 0\n  put rdx v1\n  put rax v1\n  return\n"), " both")
+    std.test.assert_eq("no use", says("$ONE  v1:64 = get rdx\n  v2:64 = const 3\n  v3:64 = add v1 v2\n  put rcx v3\n  return\n"), " passes $ONE_IS")
+    // It still stands where the next one takes its third argument.
+    let next = "  v1:64 = get rdx\n  call 0x9200 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  return\n"
+    std.test.assert_eq("third argument", says("$ONE$next"), " passes 37376")
+    // It is moved up, and only what comes in below it is looked at.
+    let round = "  v1:64 = get rdx\n  v2:64 = const 3\n  v3:64 = add v1 v2\n  v4:64 = const 8\n  v5:64 = shl v3 v4\n  put rcx v5\n  v6:8 = get cl\n  v7:64 = global 0x600000\n  store v7 v6\n  return\n"
+    std.test.assert_eq("moved up", says("$ONE$round"), " passes $ONE_IS")
+    // It is pushed to make room for a call.
+    let room = "  v1:64 = get rdx\n  v2:64 = get rsp\n  v3:64 = const -8\n  v4:64 = add v2 v3\n  put rsp v4 @1\n  store v4 v1 @1\n"
+    let taken = "  v5:64 = get rsp\n  v6:64 = const 8\n  v7:64 = add v5 v6\n  put rsp v7\n"
+    let f = "$ONE$room  call 0x7000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n$taken  return\n"
+    std.test.assert_eq("pushed for room", says(f), "")
+    // The same above an argument that is pushed after it, for a function that gets an address in the frame.
+    let argument = "  v11:64 = const 5\n  v12:64 = get rsp\n  v14:64 = add v12 v3\n  put rsp v14 @2\n  store v14 v11 @2\n  v9:64 = global 0x600000\n  v8:64 = load v9\n  v15:64 = add v12 v8\n  put rdi v15\n  call 0x9300 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n"
+    let padded = "$ONE$room$argument  v5:64 = get rsp\n  v6:64 = const 16\n  v7:64 = add v5 v6\n  put rsp v7\n  return\n"
+    std.test.assert_eq("pushed above an argument", says(padded), " passes 37632")
+}
+
+/// Leaves a number in rdx that it needed itself: how long a word is, say.
+const COUNTS: str = "  v0:64 = get rsi\n  put rdx v0\n  v1:64 = get rdx\n  v2:64 = global 0x600000\n  store v2 v1\n  v3:64 = get rdi\n  put rax v3\n"
+
+test "a function that leaves a number there has more to give, and gives it if it is asked" {
+    std.test.assert_eq("counts", says("$COUNTS  return\n"), " more")
+    let f = read_func("func 0x1000 machine\nb0:\n$COUNTS  return\n")
+    let quiet = must_convert(test_image(), f, gives_one())
+    assert quiet.signature is .Some(s) && s.second.is_none() && quiet.warnings.is_empty()
+    let known = gives_one()
+    known.asked = true
+    let what = trouble(test_image(), f, known, [], 10, 1)
+    if what != "" { std.test.fail_msg(what) }
+    let g = must_convert(test_image(), f, known)
+    assert g.signature is .Some(s) && s.second is .Some(c) && c.bits == 64 && g.warnings.is_empty()
+    // It has that signature already when its C is made.
+    if g.signature is .Some(s) {
+        let again = f.clone()
+        let refused = try { convert(test_image(), mut again, known, .Some(s.clone()))?
+            "" } catch { e => e.reason.clone() }
+        assert refused == "" && again.warnings.is_empty()
+        assert again.signature is .Some(t) && t.second.is_some()
+    }
+}
+
+test "who is asked and does not set the register whichever way it takes says so" {
+    let missing = "callers use a second part of the result, which is not found here"
+    let known = gives_one()
+    known.asked = true
+    // Left alone on one way, destroyed by a call, never touched.
+    let way = "  v1:64 = get rdi\n  v2:64 = const 0\n  v3:1 = eq v1 v2\n  put rax v1\n  branch v3 b1 b2\nb1: preds b0\n$COUNTS  jump b2\nb2: preds b0 b1\n  return\n"
+    for lines in [way.replace("v0", "v10").replace("  v1:64 = get rdx\n", "  v11:64 = get rdx\n").replace("store v2 v1", "store v12 v11").replace("v2:64 = global", "v12:64 = global").replace("v3:64 = get rdi\n  put rax v3", "v13:64 = get rdi\n  put rax v13"),
+        "$COUNTS$ONE  return\n", "  v1:64 = get rdi\n  put rax v1\n  return\n"] {
+        let f = read_func("func 0x1000 machine\nb0:\n$lines")
+        assert !must_convert(test_image(), f, gives_one()).warnings.any({ w => w.text == missing })
+        let g = must_convert(test_image(), f, known)
+        assert g.warnings.any({ w => w.text == missing })
+        assert g.signature is .Some(s) && s.second.is_none()
+    }
+}
+
+/// Whether the call has two parts in a function that calls what it was given and then does this, and what is warned about.
+fn parts_of_unknown(then: str) -> str needs { std.test.Asserts } {
+    let f = read_func("func 0x1000 machine\n  source 1 = 0x1005\nb0:\n  v0:64 = get rdi\n  call v0 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n$then")
+    let g = must_convert(test_image(), f, core.Known.none())
+    let two = g.calls.any { c => if c.signature is .Some(s) { s.second.is_some() } else { false } }
+    let set = if g.warnings.any({ w => w.text.contains("nothing has set") || w.text.contains("left in rdx") }) { ", warned" } else { "" }
+    "${if two { "two" } else { "one" }}$set"
+}
+
+test "a call of which nobody knows what it gives has two parts if both are computed with" {
+    let both = "  v1:64 = get rax\n  v2:64 = get rdx\n  v3:64 = add v1 v2\n  put rax v3\n  return\n"
+    std.test.assert_eq("both", parts_of_unknown(both), "two")
+    std.test.assert_eq("only the second", parts_of_unknown("  v2:64 = get rdx\n  v3:64 = global 0x600000\n  store v3 v2\n  return\n"), "two")
+    std.test.assert_eq("the first", parts_of_unknown("  v1:64 = get rax\n  v3:64 = add v1 v1\n  put rax v3\n  return\n"), "one")
+    std.test.assert_eq("left there", parts_of_unknown("  return\n"), "one")
+    // A byte is put into the register, and nobody looks above it.
+    std.test.assert_eq("a byte", parts_of_unknown("  v1:8 = const 1\n  put dl v1\n  v2:8 = get dl\n  put al v2\n  return\n"), "one")
+}

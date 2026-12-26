@@ -11,10 +11,15 @@ import os
 import pathlib
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src/host/harness"))
+from client import addr, provisional  # noqa: E402
+from lab import Lab  # noqa: E402
+
 SYRINGE = os.environ.get("SYRINGE", str(ROOT / "build" / "bin" / "syringe"))
 
 MAIN = r"""
@@ -29,6 +34,24 @@ __attribute__((noinline)) int doubt(int (*f)(int), int a) { return f(a + 1) + 2;
 int main(int n, char **v) { puts(v[0]); return helper(n, 2) + vector(n) + twin(n) + given() + odd(n) + doubt(helper == 0 ? 0 : odd, n); }
 """
 OTHER = "__attribute__((noinline)) static int twin(int a) { return a | 64; }\nunsigned given(void) { return twin(3); }\n"
+
+# span counts in the second register for results and leaves the number there. Only `sum` shows that this is a part of what it
+# gives, and between them is one that jumps on. Nobody asks `other` for the same thing. `spoilt` is asked and has none.
+PAIRS = r"""
+struct two { long first, second; };
+struct two over(const char *);
+struct two spoilt(const char *);
+long other(const char *);
+__asm__(".text\n.type span,@function\nspan: mov %rdi,%rax\nxor %edx,%edx\n1: cmpb $0,(%rdi,%rdx)\nje 2f\ninc %rdx\njmp 1b\n2: ret\n.size span,.-span\n"
+        ".globl over\n.type over,@function\nover: inc %rdi\njmp span\n.size over,.-over\n"
+        ".globl other\n.type other,@function\nother: mov %rdi,%rax\nmov $9,%edx\n1: cmp %rsi,%rdx\nje 2f\ndec %rdx\njne 1b\n2: ret\n.size other,.-other\n"
+        ".globl spoilt\n.type spoilt,@function\nspoilt: push %rbx\nmov %rdi,%rbx\ncall getpid\nmov %rbx,%rax\npop %rbx\nret\n.size spoilt,.-spoilt\n");
+__attribute__((noinline)) long sum(const char *s) { struct two t = over(s); return t.first + t.second * 3; }
+__attribute__((noinline)) long half(const char *s) { return over(s).first + 1; }
+__attribute__((noinline)) long deep(const char *s) { return half(s) + other(s); }
+__attribute__((noinline)) long wrong(const char *s) { struct two t = spoilt(s); return t.first ^ t.second; }
+int main(int n, char **v) { return sum(v[0]) + deep(v[0]) + wrong(v[0]) + n; }
+"""
 
 
 class Cli(unittest.TestCase):
@@ -141,6 +164,57 @@ class Cli(unittest.TestCase):
             done = self.run_it("answer", request)
             self.assertEqual((done.returncode, done.stdout), (2, ""), text)
         self.assertEqual(self.run_it("answer", "/nowhere/at/all").returncode, 2)
+
+    def answers(self, program, functions):
+        request = os.path.join(self.folder, "pairs.json")
+        pathlib.Path(request).write_text(json.dumps({"protocol": 1, "program": program, "functions": functions}))
+        found = json.loads(self.run_it("answer", request).stdout)["results"]
+        return [(r.get("code"), r.get("warnings"), r.get("reason")) for r in found]
+
+    def test_alone_and_together(self):
+        """A function gets the same C whether it is asked for alone, with others, or from a host that has just been started."""
+        program = os.path.join(self.folder, "pairs")
+        pathlib.Path(self.folder, "pairs.c").write_text(PAIRS)
+        subprocess.run(["gcc", "-O2", "-fno-inline", "-fno-ipa-ra", "-no-pie", "-o", program, program + ".c"], check=True)
+        rows = [line.split("\t") for line in self.run_it("functions", program).stdout.splitlines()]
+        named = {row[3]: row[0] for row in rows if row[2] == "function"}
+        all_c = self.run_it("decompile", program)
+        together = dict(zip(named, self.answers(program, list(named.values()))))
+        backwards = dict(zip(reversed(named), self.answers(program, list(reversed(named.values())))))
+        self.assertEqual(together, backwards)
+        for name in ("span", "over"):
+            self.assertRegex(together[name][0], r"(?m)^struct pair \w+\(.*\{$", name)
+            self.assertEqual(together[name][1], [], name)
+        self.assertNotIn("struct", together["other"][0])
+        self.assertEqual(together["sum"][1:], ([], None))
+        self.assertIn("second part", " ".join(together["spoilt"][1]))
+        self.assertIn("rdx", " ".join(together["wrong"][1]))
+        for name, at in named.items():
+            self.assertEqual(self.answers(program, [at])[0], together[name], name)
+            one = self.run_it("decompile", program, at)
+            self.assertIn(one.stdout.strip("\n"), all_c.stdout, name)
+            for line in one.stderr.splitlines():
+                self.assertIn(line, all_c.stderr.splitlines(), name)
+            if together[name][0] is None:
+                continue
+            lab = Lab(SYRINGE)
+            try:
+                _, c = lab.open(program)
+                c.ask("Watch")
+                got = c.decompile(addr(int(at, 16)))
+                self.assertFalse(provisional(got))
+                self.assertEqual(self.text_of(got), together[name][0], name)
+                c.event(lambda e: e["_"] == "Progress" and e["done"] == e["of"])
+                got = c.decompile(addr(int(at, 16)))
+                self.assertEqual(self.text_of(got), together[name][0], name)
+                texts = [w["text"] for w in got["outcome"]["code"]["warnings"]]
+                self.assertEqual(texts, [w.split(": ", 1)[1] for w in together[name][1]], name)
+            finally:
+                lab.close()
+
+    @staticmethod
+    def text_of(answer):
+        return "".join(t["text"] for t in answer["outcome"]["code"]["tokens"])
 
     def test_stage(self):
         for stage in ("machine", "ssa", "simple"):
