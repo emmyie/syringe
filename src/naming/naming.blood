@@ -295,9 +295,10 @@ priv fn run_by_loader(im: core.Image) -> Vec<(u64, u32)> {
 }
 
 /// What a short function is called. A function that only goes on to another is left for later.
-priv fn short_label(w: World_, named: Vec<Label>, shape: Shape_) -> Label {
+/// Nothing for those that are named after another function: that one may come later.
+priv fn short_label(w: World_, shape: Shape_) -> Label {
     match shape {
-        .Thunk { .. } | .ThunkImport { .. } => nothing(),
+        .Thunk { .. } | .ThunkImport { .. } | .ReturnsAddress { .. } => nothing(),
         .Nothing => label(.DoesNothing, ""),
         .Returns { value } => {
             let negative = if value >= 0xffff_ffff_ffff_ff00 { 0u64.wrapping_sub(value) }
@@ -307,15 +308,6 @@ priv fn short_label(w: World_, named: Vec<Label>, shape: Shape_) -> Label {
             else { nothing() }
         }
         .ReturnsArgument { number } => label(.Returns, "arg${number + 1}"),
-        .ReturnsAddress { at } => {
-            if w.text(at) is .Some(t) {
-                let words = w.texts[t].words.clone()
-                label(.Returns, if words == "" { "str" } else { "str_$words" })
-            } else {
-                let words = w.thing_words(named, at)
-                label(.Returns, if words == "data" { "address" } else { "addr_$words" })
-            }
-        }
         .Gets { at } => label(.Gets, w.variable_words(at)),
         .GetsField { add } => if add < 0x10000 { label(.Gets, field_words(add)) } else { nothing() },
         .Sets { at, clears } => label(if clears { .Clears } else { .Sets }, w.variable_words(at)),
@@ -324,6 +316,16 @@ priv fn short_label(w: World_, named: Vec<Label>, shape: Shape_) -> Label {
             else { nothing() }
         }
     }
+}
+
+/// The name of a function that gives back an address. named has the names of all functions but such ones.
+priv fn address_label(w: World_, named: Vec<Label>, at: u64) -> Label {
+    if w.text(at) is .Some(t) {
+        let words = w.texts[t].words.clone()
+        return label(.Returns, if words == "" { "str" } else { "str_$words" })
+    }
+    let words = w.thing_words(named, at)
+    label(.Returns, if words == "data" { "address" } else { "addr_$words" })
 }
 
 fn World_.variable_words(w: World_, at: u64) -> str {
@@ -423,10 +425,16 @@ priv fn function_labels(mut w: World_, im: core.Image, found: Vec<flow.Found>, r
             else if lookup(loader, at) is .Some(before) {
                 label(if before == 1 { .Init } else { .Fini }, "")
             }
-            else if shape is .Some(s) { short_label(w, named, s) }
+            else if shape is .Some(s) { short_label(w, s) }
             else { described(w, facts[i], (try never.binary_search(found[i].at)) is .Ok(_)) }
         named.push(move l)
     }
+    let after: Vec<(u64, Label)> = []
+    for i in 0..found.len() {
+        if !found[i].name.is_empty() || named[i].form is .Some(_) { continue }
+        if shapes[i] is .Some(.ReturnsAddress { at }) { after.push((i, address_label(w, named, at))) }
+    }
+    for (i, l) in after { named[i] = l.clone() }
     for i in 0..found.len() {
         if !found[i].name.is_empty() || shapes[i] is .None | .Some(.Nothing) { continue }
         if !(shapes[i] is .Some(.Thunk { .. }) | .Some(.ThunkImport { .. })) { continue }

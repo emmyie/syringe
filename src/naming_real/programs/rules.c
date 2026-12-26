@@ -9,6 +9,9 @@
 
 #define KEEP __attribute__((noinline))
 
+// Comes last of all, so it has no name yet when the function that gives back its address is met.
+int comes_last(void);
+
 struct box { long a, b, c, d; };
 
 // Numbers in the data: a flag, a counter, and three that are neither.
@@ -77,6 +80,7 @@ KEEP void many_texts(int n) {
 // What a function gives back that lies in the program, and a function that only goes on to another of ours.
 KEEP const char *fixed_answer(void) { return "a fixed answer"; }
 KEEP long *where_kept(void) { return &kept_value; }
+KEEP void *where_first(void) { return (void *)comes_last; }
 KEEP void spin(void) { for (;;) __asm__ volatile(""); }
 
 // The name of a source file that two functions share, one of a header, and a file that one function opens.
@@ -129,6 +133,8 @@ const char *const colours[] = { "red colour", "green colour", "blue colour" };
 void (*const steps[])(void) = { flag_on, flag_off, count_hit };
 const char *const banner = "welcome to the tool";
 
+KEEP int comes_last(void) { return getppid() + 3; }
+
 int main(int argc, char **argv) {
     struct box b = { 0 };
     char room[64];
@@ -144,6 +150,7 @@ int main(int argc, char **argv) {
     printf("%d %d %d\n", makes_socket(), lists_folder("."), forward_socket());
     printf("%s %p\n", fixed_answer(), (void *)where_kept());
     part_one(argc); part_two(argc); header_one(argc); header_two(argc); makes_file(); twice_one(); twice_two();
+    printf("%d\n", ((int (*)(void))where_first())());
     if (argc == 8) spin();
     if (argc == 7) just_stop();
     if (argc == 6) die_broken();
