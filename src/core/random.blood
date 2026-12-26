@@ -32,6 +32,8 @@ pub struct RandomOptions {
     /// Divisions that may fault, stores to read-only memory, loads through pointers that may point anywhere. A pass
     /// that is allowed to drop a fault of a value nobody uses wants this off.
     faults: bool = true
+    /// Results in two registers, and parameters that are not read.
+    pairs: bool = false
 }
 
 pub fn RandomOptions.default() -> RandomOptions { RandomOptions {} }
@@ -100,6 +102,20 @@ fn Maker.register_width(mut m: Maker) -> u16 {
     all[m.roll(all.len())]
 }
 
+/// The second part of a result, if the first is a whole register.
+fn Maker.second_part(mut m: Maker, result: Option<Carrier>) -> Option<Carrier> {
+    if !m.o.pairs { return .None }
+    let Some(r) = result else { return .None }
+    if r.bits != 64 || !m.chance(50) { return .None }
+    .Some(Carrier { place: .Register { loc: Loc { offset: 16, bits: 64 } }, bits: m.register_width() })
+}
+
+/// Say of some parameters in front of another one that nothing reads them.
+fn Maker.leave_unread(mut m: Maker, mut params: Vec<Carrier>) {
+    if !m.o.pairs { return }
+    for i in 1..std.num.max(params.len(), 1) { if m.chance(20) { params[i - 1].unread = true } }
+}
+
 fn make_signature(mut m: Maker) {
     let params: Vec<Carrier> = []
     for i in 0..m.roll(5) {
@@ -117,8 +133,10 @@ fn make_signature(mut m: Maker) {
     } else {
         .None
     }
+    let second = m.second_part(result)
+    m.leave_unread(mut params)
     m.f.signature = .Some(Signature {
-        params, result, variadic: false, stops: false, origin: .Inferred, kept: [],
+        params, result, second, variadic: false, stops: false, origin: .Inferred, kept: [],
     })
 }
 
@@ -153,8 +171,10 @@ fn make_callees(mut m: Maker) {
             _ => Callee.Function { at: Addr.at(0x50_0000 + 16 * k) },
         }
         let stops = m.chance(5)
+        let second: Option<Carrier> = if stops { .None } else { m.second_part(result) }
+        m.leave_unread(mut params)
         let signature = Signature {
-            params, result: if stops { .None } else { result }, variadic: m.chance(20), stops, origin: .Inferred,
+            params, result: if stops { .None } else { result }, second, variadic: m.chance(20), stops, origin: .Inferred,
             kept: [],
         }
         m.callees.push(Callsite { to, signature })
@@ -576,6 +596,7 @@ fn call_step(mut m: Maker) -> bool {
         args.push(m.argument(w))
     }
     let result = signature.result
+    let second = signature.second
     let stops = signature.stops
     let preserved = m.abi.preserved.clone()
     m.f.calls.push(Call { to, signature: .Some(move signature), preserved, extra: extra.to_u32() })
@@ -587,6 +608,12 @@ fn call_step(mut m: Maker) -> bool {
     if result is .Some(c) {
         if m.chance(85) {
             let loc = Loc { offset: 0, bits: c.bits }
+            let _ = m.emit(.After { loc }, c.bits, [call])
+        }
+    }
+    if second is .Some(c) {
+        if m.chance(85) {
+            let loc = Loc { offset: 16, bits: c.bits }
             let _ = m.emit(.After { loc }, c.bits, [call])
         }
     }
@@ -631,7 +658,8 @@ fn intrinsic_step(mut m: Maker) {
 fn make_entry(mut m: Maker) {
     let count = match m.f.signature { .Some(s) => s.params.len(), .None => 0 }
     for i in 0..count {
-        let bits = match m.f.signature { .Some(s) => s.params[i].bits, .None => 64 }
+        let (bits, unread) = match m.f.signature { .Some(s) => (s.params[i].bits, s.params[i].unread), .None => (64u16, false) }
+        if unread { continue }
         let id = m.emit(.Param { index: i.to_u32() }, bits, [])
         if bits == 64 { m.pointers.push(id) }
     }
@@ -663,7 +691,14 @@ fn make_return(mut m: Maker) {
         .Some(w) => {
             let n = 6 + m.roll(12)
             let v = mixed(mut m, w, n)
-            let _ = m.emit(.Return, 0, [v])
+            let second: Option<Carrier> = match m.f.signature { .Some(s) => s.second, .None => .None }
+            if second is .Some(c) {
+                let k = 6 + m.roll(12)
+                let u = mixed(mut m, c.bits, k)
+                let _ = m.emit(.Return, 0, [v, u])
+            } else {
+                let _ = m.emit(.Return, 0, [v])
+            }
         },
         .None => {
             if m.o.memory {

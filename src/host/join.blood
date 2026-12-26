@@ -4,6 +4,20 @@
 /// that swap their answers back and forth agree this way.
 namespace host
 
+/// The same for all that is known. Memory is used through a parameter if one answer says so, or if one cannot tell.
+fn joined_summary(old: core.Summary, new: core.Summary) -> Option<core.Summary> {
+    let signature = joined(old.signature, new.signature)?
+    let through: Option<Vec<core.Place>> = .None
+    if old.through is .Some(a) && new.through is .Some(b) {
+        let all = a.clone()
+        for p in b { if !all.contains(p) { all.push(p) } }
+        // In one order, whichever answer came first.
+        all.sort_by_key { p => rank(p) }
+        through = .Some(move all)
+    }
+    .Some(core.Summary { signature, through })
+}
+
 /// None if the two together take more than any answer may.
 fn joined(old: core.Signature, new: core.Signature) -> Option<core.Signature> {
     let params = joined_params(old.params, new.params)
@@ -12,8 +26,9 @@ fn joined(old: core.Signature, new: core.Signature) -> Option<core.Signature> {
     for l in old.kept {
         if new.kept.contains(l) { kept.push(l) }
     }
+    let result = joined_result(old.result, new.result)
     .Some(core.Signature {
-        params: move params, result: joined_result(old.result, new.result),
+        params: move params, result, second: joined_second(result, old.second, new.second),
         variadic: old.variadic || new.variadic, more: old.more || new.more, stops: old.stops && new.stops,
         kept: move kept, origin: new.origin,
     })
@@ -28,6 +43,8 @@ fn joined_params(old: [core.Carrier], new: [core.Carrier]) -> Vec<core.Carrier> 
         for c in list {
             if at.lookup(c.place) is .Some(i) {
                 all[i].bits = std.num.max(all[i].bits, c.bits)
+                // Read if one of them reads it.
+                all[i].unread = all[i].unread && c.unread
             } else {
                 at.insert(c.place, all.len())
                 all.push(c)
@@ -58,6 +75,13 @@ fn joined_result(old: Option<core.Carrier>, new: Option<core.Carrier>) -> Option
     let Some(b) = new else { return old }
     if a.place == b.place { return .Some(core.Carrier { place: a.place, bits: std.num.max(a.bits, b.bits) }) }
     if rank(a.place) <= rank(b.place) { .Some(a) } else { .Some(b) }
+}
+
+/// The second part goes with the first: not one that lies where the first is now.
+fn joined_second(result: Option<core.Carrier>, old: Option<core.Carrier>, new: Option<core.Carrier>) -> Option<core.Carrier> {
+    let first = result?
+    let second = joined_result(old, new)?
+    if second.place == first.place { .None } else { .Some(second) }
 }
 
 fn rank(p: core.Place) -> u64 {

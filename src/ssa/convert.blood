@@ -109,6 +109,7 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
     }
     if frame.doubtful && result.is_none() { warn_return(mut f, "the function may return the argument that it pushes") }
     keep_result(im, mut f, place, result)
+    if place is .Some(k) { forget_untouched(im, mut f, ends.reads[k]) }
     settle_halves(mut f, cut)
     drop_unread(im, mut f, tree)
 
@@ -228,6 +229,7 @@ priv fn returns(f: core.Func) -> bool { f.blocks.any { b => f.ops[b.ops[b.ops.le
 
 /// Whether the function looks at the count of vector registers that only variadic functions get.
 priv fn counts_vectors(im: core.Image, f: core.Func, need: Vec<u16>) -> bool {
+    if !calculates_count(im, f) { return false }
     let Some(l) = im.abi.variadic_count else { return false }
     for id in f.blocks[0].ops {
         if f.ops[id.index()].kind is .Entry { loc } { if loc.offset == l.offset && need[id.index()] > 0 { return true } }
@@ -291,6 +293,35 @@ priv fn keep_result(im: core.Image, mut f: core.Func, place: Option<u64>, result
         f.blocks[b].ops = std.mem.take(mut at.out)
         f.ops[id.index()].args.push(v)
     }
+}
+
+/// On a way on which the function never touched the register of its result, it gives back what was there before. No caller
+/// has put anything there, so that is no value, and nothing that the function needs from its caller.
+priv fn forget_untouched(im: core.Image, mut f: core.Func, l: core.Loc) {
+    if im.abi.integer_args.any({ a => a.overlaps(l) }) || im.abi.float_args.any({ a => a.overlaps(l) }) { return }
+    let users = Users.of(f)
+    for id in f.blocks[0].ops {
+        let .Entry { loc } = f.ops[id.index()].kind else { continue }
+        if loc.offset == l.offset && only_returned(f, users, id) { f.ops[id.index()].kind = .Undefined }
+    }
+}
+
+/// Whether a value only gets to returns, as a whole or in part.
+priv fn only_returned(f: core.Func, users: Users, v: core.OpId) -> bool {
+    let work: Vec<core.OpId> = [v]
+    let seen = Set.new<u32>()
+    while work.try_pop() is .Some(x) {
+        if !seen.insert(x.raw) { continue }
+        for n in users.first[x.index()]..users.first[x.index() + 1] {
+            let u = users.list[n.to_u64()]
+            match f.ops[u.to_u64()].kind {
+                .Return => {}
+                .Phi | .ZeroExtend | .Extract { .. } => work.push(core.OpId.of(u.to_u64()))
+                _ => return false
+            }
+        }
+    }
+    true
 }
 
 /// Write down what each call takes. Calls of the function to itself get exactly what the function turned out to take.

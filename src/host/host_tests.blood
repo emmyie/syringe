@@ -184,11 +184,16 @@ priv fn analysed(x: Index, width: u64, seed: u64, grows: bool) -> Vec<u8> {
         let (f, signature) = (out[pick].0, out[pick].1.clone())
         out[pick] = (out[out.len() - 1].0, out[out.len() - 1].1.clone())
         out.truncate(out.len() - 1)
-        a.result(f, .Some(move signature), x)
+        a.takes(f, .Some(move signature), x)
         steps += 1
         assert steps < 100000
     }
     packed(a.known_all(x))
+}
+
+/// An answer that says nothing about what is done with the parameters.
+priv fn Analysis.takes(mut a: Analysis, f: u64, signature: Option<core.Signature>, x: Index) {
+    a.result(f, match signature { .Some(s) => .Some(core.Summary { signature: s.clone() }), .None => .None }, x)
 }
 
 priv fn Analysis.known_all(a: Analysis, x: Index) -> core.Known {
@@ -200,7 +205,7 @@ test "what is found at the bottom travels round a circle to every member, and tw
     let a = Analysis.new(x)
     while !a.complete() {
         let Some(f) = a.next() else { break }
-        a.result(f, .Some(summary(a, x, f, 25)), x)
+        a.takes(f, .Some(summary(a, x, f, 25)), x)
     }
     assert a.complete()
     // 59 takes five, so 58 takes four, and so on up: one less for each call.
@@ -219,7 +224,7 @@ test "two functions that take each other's answers agree instead of swapping for
     while a.next() is .Some(f) {
         let taken = told(a, x, f, 1 - f)
         if taken.len() == 0 { taken.push(on_stack(f)) }
-        a.result(f, .Some(of_params(move taken)), x)
+        a.takes(f, .Some(of_params(move taken)), x)
         steps += 1
         assert steps < 100
     }
@@ -238,7 +243,7 @@ test "a circle that has had its work leaves those members that still change, and
     let a = Analysis.new(x)
     let steps = 0u64
     while a.next() is .Some(f) {
-        a.result(f, .Some(growing(a, x, f)), x)
+        a.takes(f, .Some(growing(a, x, f)), x)
         steps += 1
         assert steps < 1000
     }
@@ -256,7 +261,7 @@ test "what is found at one end of a long circle reaches the other within its wor
     while a.next() is .Some(f) {
         // The last one takes 100, every other one less than the one it calls.
         let taken = told(a, x, f, (f + 1) % n).len()
-        a.result(f, .Some(with_params(if f + 1 == n { 100 } else if taken > 0 { taken - 1 } else { 0 })), x)
+        a.takes(f, .Some(with_params(if f + 1 == n { 100 } else if taken > 0 { taken - 1 } else { 0 })), x)
     }
     assert a.complete() && a.unsettled == 0
     assert params(a, n - 2) == 99 && params(a, n - 100) == 1 && params(a, n - 101) == 0
@@ -283,14 +288,14 @@ priv fn handed(x: Index, width: u64, seed: u64) -> Analysis {
         let (f, signature) = (out[pick].0, out[pick].1.clone())
         out[pick] = (out[out.len() - 1].0, out[out.len() - 1].1.clone())
         out.truncate(out.len() - 1)
-        a.result(f, move signature, x)
+        a.takes(f, signature, x)
         steps += 1
         assert steps < 1000
     }
     a
 }
 
-priv fn says_more(a: Analysis, f: u64) -> bool { if a.states[f] is .Value(s) { s.more } else { false } }
+priv fn says_more(a: Analysis, f: u64) -> bool { if a.states[f] is .Value(s) { s.signature.more } else { false } }
 
 test "what a circle only hands around nobody takes, but if one of it is refused all callers hear of it" {
     // 0 to 3 in a circle: nobody outside, nobody refused.
@@ -339,8 +344,57 @@ test "joined answers hold the arguments of both, whole numbers first, and only w
     assert joined(with_params(100), many) is .None
 }
 
+test "joined answers keep the second part of a result, and what one of them reads is read" {
+    let idle = core.Carrier { unread: true, ..whole(56, 64) }
+    let old = core.Signature { result: .Some(whole(0, 64)), second: .Some(whole(16, 8)), ..of_params([idle, whole(48, 64)]) }
+    let new = core.Signature { result: .Some(whole(0, 32)), second: .None, ..of_params([idle, whole(48, 64), whole(16, 64)]) }
+    let both = match joined(old, new) { .Some(s) => s.clone(), .None => with_params(0) }
+    assert both.second == .Some(whole(16, 8)) && both.result == .Some(whole(0, 64))
+    assert both.params == [idle, whole(48, 64), whole(16, 64)]
+    let reads = of_params([whole(56, 32)])
+    assert joined(old, reads) is .Some(s) && !s.params[0].unread
+    assert joined(reads, old) is .Some(s) && !s.params[0].unread
+    // The first part cannot also be the second.
+    let other = core.Signature { result: .Some(whole(8, 64)), second: .Some(whole(0, 64)), ..with_params(0) }
+    assert joined(other, new) is .Some(s) && s.result == .Some(whole(0, 32)) && s.second is .None
+}
+
+test "what a function does with its parameters goes to its callers, and joined answers cannot take it back" {
+    let x = called(2, [(at(1), at(0))])
+    let places: Vec<core.Place> = [whole(56, 64).place]
+    let a = Analysis.new(x)
+    assert a.next() == .Some(0)
+    a.result(0, .Some(core.Summary { signature: with_params(2), through: .Some(places.clone()) }), x)
+    let known = a.known(1, x, false)
+    assert known.functions.len() == 1 && known.functions[0].through == .Some(places.clone())
+
+    let first = core.Summary { signature: with_params(2), through: .Some(places.clone()) }
+    let second = core.Summary { signature: with_params(2), through: .Some([whole(48, 64).place]) }
+    let silent = core.Summary { signature: with_params(2) }
+    assert joined_summary(first, second) is .Some(s) && s.through == .Some([whole(48, 64).place, whole(56, 64).place])
+    assert joined_summary(second, first) == joined_summary(first, second)
+    // Whoever cannot tell may do anything.
+    assert joined_summary(first, silent) is .Some(s) && s.through is .None
+    assert joined_summary(silent, first) is .Some(s) && s.through is .None
+    // A change of it alone is news.
+    let b = Analysis.new(x)
+    assert b.take(0, .Some(first.clone()), false)
+    assert !b.take(0, .Some(first), false)
+    assert b.take(0, .Some(second), false)
+}
+
+test "a second part of a result without the first is no answer, nor are too many places" {
+    let good = core.Signature { result: .Some(whole(0, 64)), second: .Some(whole(16, 64)), ..with_params(0) }
+    assert signature_fits(good)
+    assert !signature_fits(core.Signature { result: .None, ..good.clone() })
+    assert !signature_fits(core.Signature { second: .Some(whole(16, 0)), ..good.clone() })
+    assert summary_fits(core.Summary { signature: good.clone(), through: .Some([]) })
+    let many: Vec<core.Place> = [core.Place.Stack { offset: k * 8 } for k in 0u32..200]
+    assert !summary_fits(core.Summary { signature: good.clone(), through: .Some(move many) })
+}
+
 priv fn params(a: Analysis, f: u64) -> u64 {
-    match a.states[f] { .Value(s) => s.params.len(), .Unknown => 98, .Conflict => 99 }
+    match a.states[f] { .Value(s) => s.signature.params.len(), .Unknown => 98, .Conflict => 99 }
 }
 
 test "the signatures do not depend on how many jobs run at once or in which order they end" {
