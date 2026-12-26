@@ -151,6 +151,7 @@ priv fn declarations(mut p: Page, m: Maker, later: Vec<core.Token>) {
             new_line(mut outside, 0)
             continue
         }
+        if o.through != NONE { through_text(mut outside, m, o); continue }
         keyword(mut outside, "extern")
         space(mut outside)
         if o.outside { keyword(mut outside, "const"); space(mut outside) }
@@ -161,6 +162,7 @@ priv fn declarations(mut p: Page, m: Maker, later: Vec<core.Token>) {
         if o.code { mark(mut outside, "()") } else if o.array { mark(mut outside, "[]") }
         if o.weak { space(mut outside); say(mut outside, WEAK, .Keyword) }
         semicolon(mut outside)
+        if o.note.len() > 0 { space(mut outside); say(mut outside, o.note, .Comment) }
         new_line(mut outside, 0)
     }
     for i in 1..m.externs.len() {
@@ -193,7 +195,40 @@ priv fn declarations(mut p: Page, m: Maker, later: Vec<core.Token>) {
     if p.tokens.len() > 0 { new_line(mut p, 0) }
 }
 
-/// The types and the function that the text itself brings, those that are used in one of the two parts.
+/// extern uint8_t at_404028[];
+/// static u32 *volatile data_404028 = (u32 *)at_404028;
+///
+/// Compilers take two globals for two pieces of memory, and hold that no pointer comes from in front of one: after
+/// p[1] = 0 even an extern u32 x[] has the value it had, although p may be &x - 4. What a volatile variable holds they
+/// have to read, and then the pointer leads anywhere. Not in a local variable: gcc knows what that was given.
+priv fn through_text(mut p: Page, m: Maker, o: Object) {
+    keyword(mut p, "extern")
+    space(mut p)
+    say(mut p, elem_text(BYTE), .Type)
+    space(mut p)
+    name(mut p, m, o.name)
+    mark(mut p, "[]")
+    if o.weak { space(mut p); say(mut p, WEAK, .Keyword) }
+    semicolon(mut p)
+    new_line(mut p, 0)
+    keyword(mut p, "static")
+    space(mut p)
+    say(mut p, elem_text(o.elem), .Type)
+    space(mut p)
+    mark(mut p, "*")
+    keyword(mut p, "volatile")
+    space(mut p)
+    name(mut p, m, o.through)
+    space(mut p)
+    mark(mut p, "=")
+    space(mut p)
+    if o.elem != BYTE { mark(mut p, "("); say(mut p, elem_text(o.elem), .Type); space(mut p); mark(mut p, "*)") }
+    name(mut p, m, o.name)
+    semicolon(mut p)
+    new_line(mut p, 0)
+}
+
+/// The types that the text itself brings, those that are used in one of the two parts.
 priv fn own_types(mut p: Page, m: Maker, first: Vec<core.Token>, later: Vec<core.Token>) {
     for bits in LOOSE_BITS {
         for s in [false, true] {
@@ -224,18 +259,6 @@ priv fn own_types(mut p: Page, m: Maker, first: Vec<core.Token>, later: Vec<core
         mark(mut p, " ${PAIR_PARTS[0]}, ${PAIR_PARTS[1]}; };")
         new_line(mut p, 0)
     }
-    if m.hider != NONE {
-        let start: Vec<(str, core.TokenKind)> = [("static", .Keyword), (" ", .Space), ("void", .Type), (" *", .Punctuation)]
-        for (text, kind) in start { say(mut p, text, kind) }
-        name(mut p, m, m.hider)
-        let rest: Vec<(str, core.TokenKind)> = [
-            ("(", .Punctuation), ("const", .Keyword), (" ", .Space), ("volatile", .Keyword), (" ", .Space), ("void", .Type), (" *p) { ", .Punctuation),
-            ("const", .Keyword), (" ", .Space), ("volatile", .Keyword), (" ", .Space), ("void", .Type), (" *", .Punctuation), ("volatile", .Keyword),
-            (" q = p; ", .Punctuation), ("return", .Keyword), (" (", .Punctuation), ("void", .Type), (" *)q; }", .Punctuation),
-        ]
-        for (text, kind) in rest { say(mut p, text, kind) }
-        new_line(mut p, 0)
-    }
 }
 
 /// Whether a value is only handed to parameters that nobody reads: they are there so that the others keep their places.
@@ -254,6 +277,9 @@ priv fn only_keeps_places(f: core.Func, k: Facts, id: u32) -> bool {
     true
 }
 
+/// What the body calls it.
+priv fn shown_name(m: Maker, o: Object) -> str { m.names.list[(if o.through != NONE { o.through } else { o.name }).to_u64()].text.clone() }
+
 priv fn add_warnings(m: Maker, mut out: Vec<core.Warning>) {
     for b in m.g.order {
         for id in m.f.blocks[b.to_u64()].ops {
@@ -266,11 +292,11 @@ priv fn add_warnings(m: Maker, mut out: Vec<core.Warning>) {
     }
     for o in m.objects {
         if o.why.len > 0 {
-            let what = m.names.list[o.name.to_u64()].text
+            let what = shown_name(m, o)
             out.push(core.Warning { at: m.f.entry, text: if o.outside { "$what ${o.why}" } else { "$what: ${o.why}" } })
         }
         if o.cleared {
-            let what = m.names.list[o.name.to_u64()].text
+            let what = shown_name(m, o)
             out.push(core.Warning { at: m.f.entry, text: "reads $what, which nothing has written; it is 0 here" })
         }
     }

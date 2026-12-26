@@ -205,7 +205,7 @@ b0:
     let im = image()
     named(mut im, "a", 0x60_0000, 16)
     named(mut im, "b", 0x60_0010, 32)
-    assert has(c_with(im, text, Options {}), ["extern volatile u32 a[];", "extern volatile u32 b[];"]) == ""
+    assert has(c_with(im, text, Options {}), ["extern uint8_t a[];", "static u32 *volatile p_a = (u32 *)a;", "static u32 *volatile p_b = (u32 *)b;", "p_a["]) == ""
 }
 
 /// A number from an array, read one element in front of $at with an index from 1.
@@ -368,10 +368,15 @@ b0:
   return v4
 "
     let c = c_of(wide)
-    assert has(c, ["extern uint8_t data_600100[];", "data_600100[0]"]) == ""
-    // Nothing is wider than what the variable is known to hold.
-    let same = c_of(std.text.replace(wide, "v1:32", "v1:8"))
-    assert has(same, ["extern uint8_t data_600100;"]) == ""
+    assert has(c, ["extern uint8_t at_600100[];", "static uint8_t *volatile data_600100 = at_600100;", "data_600100[0]"]) == ""
+    // No wider, but a1 may come from in front of the variable all the same.
+    assert has(c_of(std.text.replace(wide, "v1:32", "v1:8")), ["extern uint8_t at_600100[];"]) == ""
+    // Where nothing is written, or nothing through a pointer, it is a plain variable.
+    let reads = std.text.replace(std.text.replace(wide, "  store v0 v1\n", ""), "v1:32 = const 0", "v1:32 = load v0")
+    assert has(reads, ["  v1:32 = load v0"]) == ""
+    assert has(c_of(reads), ["extern uint8_t data_600100;"]) == ""
+    let alone = std.text.replace(std.text.replace(wide, "  store v0 v1\n", ""), "  v4:64", "  store v2 v3\n  v4:64")
+    assert has(c_of(alone), ["extern uint8_t data_600100;"]) == ""
     // A symbol says how large it is.
     let im = image()
     named(mut im, "flag", 0x60_0100, 1)
@@ -394,7 +399,7 @@ b0:
   v5:64 = load v4
   return v5
 ", Options {})
-    assert has(c, ["extern volatile u64 first[];", "extern volatile u64 second[];"]) == ""
+    assert has(c, ["static u64 *volatile p_first = (u64 *)first;", "static u64 *volatile p_second = (u64 *)second;"]) == ""
 }
 
 test "the compiler's own function for counting ones is an operation" {
@@ -725,7 +730,7 @@ b0:
     assert has(told(image(), std.text.replace(call, "rdi:64 unread", "rdi:64"), []), ["WARNING uses a value that the processor leaves open"]) == ""
 }
 
-test "memory that may have two names is written with volatile, whatever the width" {
+test "memory that may have two names is reached through pointers that nobody can follow, whatever the width" {
     // Read with an index from 0x600100, which may lead into what lies at 0x600110.
     let shared = "  v1:64 = global 0x600100
   v2:64 = add v1 v0
@@ -744,15 +749,15 @@ b0:
   v8:8 = load v2
   return v8
 ")
-    assert lacks(fill, ["memset", "refused"]) == ""
-    assert has(fill, ["extern volatile"]) == ""
+    assert lacks(fill, ["refused", "extern volatile"]) == ""
+    assert has(fill, ["memset(data_600110, 0, 64);", "= (u64 *)at_600110;"]) == ""
     let odd = c_of("$head$shared  v5:24 = const 0x123456
   store v4 v5
   v8:8 = load v2
   return v8
 ")
-    assert lacks(odd, ["memcpy", "refused"]) == ""
-    assert has(odd, ["((volatile uint8_t *)part_2)[2] = "]) == ""
+    assert lacks(odd, ["refused"]) == ""
+    assert has(odd, ["memcpy(data_600110, &", "static uint8_t *volatile data_600110 = at_600110;"]) == ""
 }
 
 /// One variable read at a fixed place or with an index, and one handed to memset, without names.
@@ -785,8 +790,7 @@ test "of a variable without a name nothing is claimed that is not known" {
   v8:64 = sub v7 v3
   return v8
 ")
-    assert has(row, ["extern volatile", " data_600100[];", "extern volatile uint8_t data_60010a[];", "memset(may_overlap(data_60010a), 0, a1);",
-        "static void *may_overlap(const volatile void *p) { const volatile void *volatile q = p; return (void *)q; }"]) == ""
+    assert has(row, ["extern uint8_t at_60010a[];", "static uint8_t *volatile data_60010a = at_60010a;", "memset(data_60010a, 0, a1);"]) == ""
     // Accesses whose ends are known, far from each other, stay what they are.
     let far = beside("  v1:64 = global 0x600100
   v3:64 = load v1
@@ -798,7 +802,7 @@ test "of a variable without a name nothing is claimed that is not known" {
   v8:64 = sub v7 v3
   return v8
 ")
-    assert lacks(far, ["volatile", "may_overlap"]) == ""
+    assert lacks(far, ["volatile"]) == ""
 }
 
 /// A call of a function of the program that has this name.

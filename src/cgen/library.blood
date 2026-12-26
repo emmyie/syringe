@@ -193,7 +193,7 @@ priv fn find_texts(im: core.Image, places: core.Places, mut m: Maker) {
         for id in m.f.blocks[b.to_u64()].ops.clone() {
             let i = id.index()
             let .Global { at } = m.f.ops[i].kind else { continue }
-            if !m.p.needed[i] || m.text_of[i] != NONE || !is_nameless(im, at) { continue }
+            if !m.p.needed[i] || m.text_of[i] != NONE || !is_nameless(im, at) || is_counted(m, id.raw) { continue }
             match extent_of_address(m.f, m.k, m.reads, id.raw) {
                 .Passed => {
                     let Some(end) = section_end(im, at) else { continue }
@@ -204,6 +204,10 @@ priv fn find_texts(im: core.Image, places: core.Places, mut m: Maker) {
                     let size = text_size(im, at.offset) ?? 0
                     let empty = count == 1 && im.constant(at, 1) is .Some(0)
                     if !empty && (size < 2 || (count != size && count + 1 != size)) { continue }
+                }
+                .Within { count } => if count > (text_size(im, at.offset) ?? 0) {
+                    let Some(end) = section_end(im, at) else { continue }
+                    if !stretch_from(im, places, at.offset, end).literal { continue }
                 }
                 _ => continue
             }
@@ -222,11 +226,13 @@ priv fn text_at(im: core.Image, at: core.Addr) -> Option<Vec<u8>> {
         let Some(v) = im.constant(core.Addr { space: at.space, offset: at.offset.wrapping_add(out.len()) }, 1) else { return .None }
         let c = v.to_u8()
         if c == 0 { return .Some(out) }
-        if !(c >= 0x20 && c < 0x7f) && !(c >= 7 && c <= 13) && c != 0x1b && c < 0x80 { return .None }
+        if !is_letter_of_text(c) { return .None }
         out.push(c)
     }
     .None
 }
+
+priv fn is_letter_of_text(c: u8) -> bool { (c >= 0x20 && c != 0x7f) || (c >= 7 && c <= 13) || c == 0x1b }
 
 /// A type as the library's table writes it, word by word.
 priv fn word_text(mut p: Page, word: view str) {
