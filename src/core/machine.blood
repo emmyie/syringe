@@ -196,6 +196,8 @@ pub struct Machine {
     /// Empty if the function is fit to run.
     priv problem: str
     priv moving: Vec<u64>
+    /// For each operation, the count of its Bound, 0 without one; empty if the function has none.
+    priv limits: Vec<u64>
 }
 
 /// A machine for this function, with the frame mapped, reset with seed 0.
@@ -211,6 +213,7 @@ pub fn Machine.new(f: Func, arch: Arch) -> Machine {
     let slots: Vec<Vec<u64>> = if problem.len() == 0 { pred_slots(f) } else { [] }
     let flags = [r.loc.offset for r in arch.registers if r.loc.bits == 1]
     let frame = entry_stack_pointer(arch)
+    let limits = limits_of(f, problem.len() == 0)
     let m = Machine {
         big_endian: arch.big_endian, stack: arch.stack, call_pushes: arch.call_pushes.to_u64(), frame, flags,
         calls: 0,
@@ -218,11 +221,31 @@ pub fn Machine.new(f: Func, arch: Arch) -> Machine {
         memory: Memory { regions: [], index: Map.new(), pages: [], keys: [] },
         seed: 0, steps: 0, place, values: Vec.filled(words, 0u64), block: 0, index: 0, running: .AtStart,
         pointer_bits: arch.pointer_bits, done: 0,
-        slots, problem, moving: [],
+        slots, problem, moving: [], limits,
     }
     let _ = m.map(MEMORY, frame - FRAME_BELOW, FRAME_BELOW + FRAME_ABOVE, true, .Seeded)
     m.reset(0)
     m
+}
+
+fn limits_of(f: Func, fit: bool) -> Vec<u64> {
+    if !fit || f.bounds.is_empty() { return [] }
+    let out = Vec.filled(f.ops.len(), 0u64)
+    for bound in f.bounds { out[bound.access.index()] = bound.count }
+    out
+}
+
+/// .Some if operand k of the access is the one its Bound speaks of, and size bytes at the address are not all
+/// within it. That is no fault of the run but of the function, which claims what is not so.
+fn Machine.beyond(m: Machine, f: Func, id: OpId, k: u64, at: u64, size: u64) -> Option<Stop> {
+    let i = id.index()
+    if i >= m.limits.len() || m.limits[i] == 0 { return .None }
+    let count = m.limits[i]
+    let .Some((which, global)) = f.bounded_address(id) else { return .None }
+    if which != k { return .None }
+    let offset = at.wrapping_sub(m.word(global)) & low_mask(m.pointer_bits)
+    if offset < count && size <= count - offset { return .None }
+    .Some(.NotSupported { why: "v$i touches $size bytes at $offset from its Global, beyond its bound of $count" })
 }
 
 /// The n-th time block s stands among the targets of b belongs to the n-th time b stands among the preds of s.
@@ -541,6 +564,7 @@ fn Machine.step(mut m: Machine, f: Func, id: OpId) -> Option<Stop> {
         },
         .Load { space } => {
             let at = Addr { space, offset: m.word(f.ops[i].args[0]) }
+            if m.beyond(f, id, 0, at.offset, bits.to_u64() / 8) is .Some(stop) { return .Some(stop) }
             match m.read(at, bits.to_u64() / 8) {
                 .Some(v) => m.keep(f, i, v),
                 .None => return .Some(.Fault { op: id, fault: .Load { at } }),
@@ -549,6 +573,8 @@ fn Machine.step(mut m: Machine, f: Func, id: OpId) -> Option<Stop> {
         .Store { space } => {
             let at = Addr { space, offset: m.word(f.ops[i].args[0]) }
             let value = m.operand(f, f.ops[i].args[1])
+            let size = (f.ops[f.ops[i].args[1].index()].bits.to_u64() + 7) / 8
+            if m.beyond(f, id, 0, at.offset, size) is .Some(stop) { return .Some(stop) }
             if !m.put_bytes(at, value, true) { return .Some(.Fault { op: id, fault: .Store { at } }) }
         },
         .FillMemory | .CopyMemory { .. } => return m.move_block(f, id),
@@ -556,6 +582,7 @@ fn Machine.step(mut m: Machine, f: Func, id: OpId) -> Option<Stop> {
         .Atomic { space, op } => {
             let at = Addr { space, offset: m.word(f.ops[i].args[0]) }
             let count = bits.to_u64() / 8
+            if m.beyond(f, id, 0, at.offset, count) is .Some(stop) { return .Some(stop) }
             let .Some(old) = m.read(at, count) else { return .Some(.Fault { op: id, fault: .Load { at } }) }
             let new = eval_atomic(op, old.low(), m.word(f.ops[i].args[1]), bits)
             if !m.put_bytes(at, Bits.from_u64(new, bits), true) {
@@ -566,6 +593,7 @@ fn Machine.step(mut m: Machine, f: Func, id: OpId) -> Option<Stop> {
         .CompareExchange { space } => {
             let at = Addr { space, offset: m.word(f.ops[i].args[0]) }
             let count = bits.to_u64() / 8
+            if m.beyond(f, id, 0, at.offset, count) is .Some(stop) { return .Some(stop) }
             let .Some(old) = m.read(at, count) else { return .Some(.Fault { op: id, fault: .Load { at } }) }
             // Written in either case, as processors do.
             let new = if old.low() == m.word(f.ops[i].args[1]) { m.word(f.ops[i].args[2]) } else { old.low() }
@@ -631,6 +659,7 @@ fn Machine.move_block(mut m: Machine, f: Func, id: OpId) -> Option<Stop> {
     let moved = step.wrapping_mul(m.done)
     let value = if f.ops[i].kind is .CopyMemory { .. } {
         let from = m.word(f.ops[i].args[1]).wrapping_add(moved) & mask
+        if m.beyond(f, id, 1, from, size) is .Some(stop) { return .Some(stop) }
         match m.read_around(from, size, mask) {
             .Some(v) => v,
             .None => return .Some(.Fault { op: id, fault: .Load { at: Addr.at(from) } }),
@@ -639,6 +668,7 @@ fn Machine.move_block(mut m: Machine, f: Func, id: OpId) -> Option<Stop> {
         m.word(f.ops[i].args[1])
     }
     let to = m.word(f.ops[i].args[0]).wrapping_add(moved) & mask
+    if m.beyond(f, id, 0, to, size) is .Some(stop) { return .Some(stop) }
     if !m.write_around(to, value, size, mask) {
         return .Some(.Fault { op: id, fault: .Store { at: Addr.at(to) } })
     }

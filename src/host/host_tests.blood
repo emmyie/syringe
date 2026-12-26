@@ -606,3 +606,165 @@ test "a warning speaks of a function by the name that the user gave it" {
     assert code.warnings[1].text == "blue, red, taken_3 and taken, but not fn_12"
     assert code.warnings[2].text == "the name taken is used here already: it is shown with a number"
 }
+
+/// An engine that says who asks whom for the second part of a result, and what comes of it: pairs[n] = (who, whom). A
+/// function in more has a second part if it is asked. One that hands on has one as soon as the callee has.
+struct Asking { asks: Vec<(u64, u64)>, passes_on: Vec<(u64, u64)>, more: Vec<u64>, restless: bool, growing: Vec<u64> = [] }
+
+priv fn part(k: u64) -> core.Carrier { core.Carrier { place: .Register { loc: core.Loc { offset: k.to_u32() * 8, bits: 64 } }, bits: 64 } }
+
+priv fn known_with_two(known: core.Known, g: u64) -> bool { if known.find(at(g)) is .Some(k) { if k.signature is .Some(s) { return s.second.is_some() } }
+    false
+}
+
+priv fn Asking.answer(e: Asking, a: Analysis, x: Index, f: u64) -> core.Summary {
+    let known = a.known(f, x, false)
+    let s = core.Summary { signature: with_params(f % 3) }
+    // One argument more than the other one of the two takes.
+    if e.growing.contains(f) {
+        let other = if known.find(at(if e.growing[0] == f { e.growing[1] } else { e.growing[0] })) is .Some(k) { k.signature.clone() } else { Option<core.Signature>.None }
+        if other is .Some(o) { s.signature = with_params(o.params.len() + 1) }
+    }
+    s.signature.result = .Some(part(0))
+    if e.more.contains(f) { if known.asked { s.signature.second = .Some(part(1)) } else { s.has_more = true } }
+    for p in e.asks { if p.0 == f { if !(known_with_two(known, p.1)) { s.asks.push(at(p.1)) } } }
+    for p in e.passes_on { if p.0 == f { if known_with_two(known, p.1) { s.signature.second = .Some(part(1)) } else { s.passes_on.push(at(p.1)) } } }
+    // The next one is only asked for once this one is.
+    if e.restless && known.asked && f + 1 < x.functions.len() { s.asks.push(at(f + 1)) }
+    s
+}
+
+/// Everything done, by up to width workers whose answers come in an order made from the seed. Also how many answers.
+priv fn asked_all(e: Asking, x: Index, width: u64, seed: u64) -> (Analysis, u64) needs { std.test.Asserts } {
+    let a = Analysis.new(x)
+    let out: Vec<(u64, core.Summary)> = []
+    let steps: u64 = 0
+    while !a.complete() {
+        while out.len() < width {
+            let Some(f) = a.next() else { break }
+            out.push((f, e.answer(a, x, f)))
+        }
+        assert out.len() > 0
+        let pick = core.noise(seed, steps, 2) % out.len()
+        let (f, summary) = (out[pick].0, out[pick].1.clone())
+        out[pick] = (out[out.len() - 1].0, out[out.len() - 1].1.clone())
+        out.truncate(out.len() - 1)
+        a.result(f, .Some(move summary), x)
+        steps += 1
+        assert steps < 100000
+    }
+    (move a, steps)
+}
+
+priv fn gives_two(a: Analysis, f: u64) -> bool { if a.states[f] is .Value(s) { s.signature.second.is_some() } else { false } }
+
+test "a question goes down a chain of any length at once, and the answer up again" {
+    // 0 asks 1, and each hands it on to the next. The last one has something to give.
+    let n = 2000u64
+    let x = called(n, [(at(i), at(i + 1)) for i in 0..n - 1])
+    let e = Asking { asks: [(0, 1)], passes_on: [(i, i + 1) for i in 1..n - 1], more: [n - 1], restless: false }
+    let (a, steps) = asked_all(e, x, 1, 1)
+    assert a.passes == 1 && steps == 2 * n
+    assert !gives_two(a, 0) && !a.asked[0]
+    for f in 1..n { assert gives_two(a, f) && a.asked[f] }
+    // Nobody asks: nothing is done twice, and nobody hears of it.
+    let quiet = Asking { asks: [], ..e }
+    let (b, once) = asked_all(quiet, x, 1, 1)
+    assert b.passes == 0 && once == n && !b.asked.any { v => v }
+    // The last one has nothing: they are told, and nothing is done again.
+    let (c, still) = asked_all(Asking { asks: [(0, 1)], passes_on: [(i, i + 1) for i in 1..n - 1], more: [], restless: false }, x, 1, 1)
+    assert c.passes == 0 && still == n && c.asked[n - 1] && !gives_two(c, n - 1)
+}
+
+test "only what a question changes is done again, whoever answers first" {
+    // 60 functions with circles in them. 7 asks 30, 3 asks 41, 41 hands on to 42, and 50 could give more but nobody asks.
+    let calls: Vec<(core.Addr, core.Addr)> = [(at(7), at(30)), (at(3), at(41))]
+    let base = graph(60)
+    for i in 0u64..60 { for c in base.calls[i] { calls.push((at(i), at(c))) } }
+    calls.sort_by { a, b => a.0.cmp(b.0) }
+    let x = called(60, move calls)
+    let e = Asking { asks: [(7, 30), (3, 41)], passes_on: [(41, 42)], more: [30, 42, 50], restless: false }
+    let (one, steps) = asked_all(e, x, 1, 1)
+    let all = packed(one.known_all(x))
+    assert gives_two(one, 30) && gives_two(one, 41) && gives_two(one, 42) && !gives_two(one, 50) && one.passes == 1
+    assert steps < 400
+    for seed in 2u64..30 {
+        let (b, _s) = asked_all(e, x, 1 + seed % 9, seed)
+        assert packed(b.known_all(x)) == all && b.asked == one.asked && b.passes == one.passes
+        assert b.done == 60 && b.unsettled == one.unsettled
+    }
+}
+
+test "a question changes nothing for those who do not see the answer" {
+    // 1 asks 2, which has more. 0 calls 1, and what 1 takes and gives stays the same.
+    let x = called(3, [(at(0), at(1)), (at(1), at(2))])
+    let (a, steps) = asked_all(Asking { asks: [(1, 2)], passes_on: [], more: [2], restless: false }, x, 1, 1)
+    assert gives_two(a, 2) && a.passes == 1 && steps == 5
+}
+
+test "a question that comes from a circle of calls counts too" {
+    // 0 and 1 call each other, and 1 asks 2. Both answers of 1 are brought together before it counts.
+    let x = called(3, [(at(0), at(1)), (at(1), at(0)), (at(1), at(2))])
+    let (a, _steps) = asked_all(Asking { asks: [(1, 2)], passes_on: [], more: [2], restless: false }, x, 1, 1)
+    assert gives_two(a, 2) && a.asked[2]
+    let (old, new) = (core.Summary { signature: with_params(1) }, core.Summary { signature: with_params(1), asks: [at(7)], passes_on: [at(8)], has_more: true })
+    assert joined_summary(old, new) is .Some(s) && s.asks == [at(7)] && s.passes_on == [at(8)] && s.has_more
+    // The same if nothing comes of the circle: 0 and 1 take one more argument whenever the other does. 3 asks.
+    let y = called(4, [(at(0), at(1)), (at(1), at(0)), (at(1), at(2)), (at(3), at(2))])
+    let (b, _more) = asked_all(Asking { asks: [(3, 2)], passes_on: [], more: [2], restless: false, growing: [0, 1] }, y, 1, 1)
+    assert b.passes == 1 && gives_two(b, 2)
+    let lost: u64 = 0
+    for v in b.states { if v is .Conflict { lost += 1 } }
+    assert lost > 0 && b.unsettled == lost
+}
+
+test "questions that lead to new ones for ever come to an end, and whoever was asked last knows it" {
+    let n = 40u64
+    let x = called(n, [(at(i), at(i + 1)) for i in 0..n - 1])
+    let e = Asking { asks: [(0, 1)], passes_on: [], more: [i for i in 0..n], restless: true }
+    let (a, _steps) = asked_all(e, x, 1, 1)
+    assert a.passes == MOST_PASSES
+    // Each pass gets one further. The one after that is asked and has no second part: its C says so, as do the callers.
+    for f in 1..MOST_PASSES + 1 { assert gives_two(a, f) && a.asked[f] }
+    assert a.asked[MOST_PASSES + 1] && !gives_two(a, MOST_PASSES + 1)
+    assert a.known(MOST_PASSES + 1, x, true).asked
+    assert !a.asked[MOST_PASSES + 2]
+}
+
+test "what is missing for one function is said, and only as long as it is" {
+    // 0 and 1 call 2, which has more to give; 3 calls 2 as well and asks it. 4 has nothing to do with them, nor has 5.
+    let x = called(6, [(at(0), at(2)), (at(1), at(2)), (at(3), at(2)), (at(5), at(4))])
+    let e = Asking { asks: [(3, 2)], passes_on: [], more: [2], restless: false }
+    let a = Analysis.new(x)
+    a.hurry(0, x)
+    while !a.settled(0) {
+        let Some(f) = a.next() else { break }
+        a.result(f, .Some(e.answer(a, x, f)), x)
+    }
+    let first = a.missing(0, x)
+    assert !first.asked && first.matters && first.callers.contains(1) && first.callers.contains(3) && !first.callers.contains(0)
+    a.result(4, .Some(e.answer(a, x, 4)), x)
+    // One that has nothing to give could still be asked, and would say so. That is no other C.
+    assert !a.missing(4, x).matters && a.missing(4, x).callers == [5]
+    a.result(5, .Some(e.answer(a, x, 5)), x)
+    assert a.missing(4, x).callers.is_empty()
+    a.result(3, .Some(e.answer(a, x, 3)), x)
+    assert a.missing(0, x).asked
+    // When 1 is done too, 2 is asked, and those that call it are done again.
+    a.result(1, .Some(e.answer(a, x, 1)), x)
+    assert !a.complete() && !a.settled(0) && a.settled(4)
+    while a.next() is .Some(f) { a.result(f, .Some(e.answer(a, x, f)), x) }
+    assert a.complete() && gives_two(a, 2) && !a.missing(0, x).asked && a.missing(0, x).callers.is_empty()
+    // 1 hands on what 2 leaves there, so whoever calls 1 can ask 2.
+    let y = called(4, [(at(0), at(1)), (at(1), at(2)), (at(3), at(1))])
+    let through = Asking { asks: [(3, 1)], passes_on: [(1, 2)], more: [2], restless: false }
+    let b = Analysis.new(y)
+    for f in [2u64, 1, 0] {
+        b.hurry(f, y)
+        while !b.settled(f) {
+            let Some(g) = b.next() else { break }
+            b.result(g, .Some(through.answer(b, y, g)), y)
+        }
+    }
+    assert b.missing(2, y).callers == [3]
+}

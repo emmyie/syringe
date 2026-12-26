@@ -8,6 +8,7 @@ const MOST_DEATHS: u64 = 3
 const MOST_OUTSIDE: u64 = 20
 const TURN_JOBS: u64 = 2000
 const PROVISIONAL: str = "provisional: the functions it calls are still being looked at"
+const MAY_GAIN: str = "provisional: the functions that call it are still being looked at"
 
 pub fn Host.workers(mut h: Host, now: u64) needs { Os, proto.Sys } {
     if !h.pool_started {
@@ -220,6 +221,7 @@ fn Host.look_for_orphans(mut h: Host, f: u64) {
 /// Functions whose signatures have settled: those waited for get their final C now.
 fn Host.finished(mut h: Host) {
     if h.analysis.finished.len() == 0 { return }
+    h.look_again_at_early()
     let circles = std.mem.take(mut h.analysis.finished)
     for c in circles {
         for f in h.analysis.circles[c].members {
@@ -228,6 +230,33 @@ fn Host.finished(mut h: Host) {
             if waited && h.asked.insert(f) { h.wanted.push(f) }
         }
     }
+}
+
+/// What was sent before its callers were looked at goes to its readers again once nothing can change it any more, if it was
+/// marked as provisional or would come out differently now.
+fn Host.look_again_at_early(mut h: Host) {
+    let complete = h.analysis.complete()
+    for e in std.mem.take(mut h.early) {
+        let marked = !(e.mark is .None)
+        if !complete {
+            let ready = match e.mark { .Caller { f } => h.analysis.settled(f) && h.analysis.settled(e.f), _ => false }
+            let mark = if ready { mark_for(h.analysis.missing(e.f, h.index)) } else { e.mark }
+            if !marked || !(mark is .None) {
+                h.early.push(Early { serial: e.serial, f: e.f, known: e.known.clone(), mark })
+                continue
+            }
+        }
+        let (_known, bytes) = h.known_for(e.f, true)
+        if !marked && bytes == e.known { continue }
+        h.interested(e.serial, e.f)
+        if h.asked.insert(e.f) { h.wanted.push(e.f) }
+    }
+}
+
+fn mark_for(m: Missing) -> Mark {
+    if !m.matters { return .None }
+    // Once somebody asks, all have to be done before it is known what comes of it.
+    if m.asked || m.callers.len() == 0 { .All } else { .Caller { f: m.callers[0] } }
 }
 
 fn Host.progress(mut h: Host, now: u64) {
@@ -299,6 +328,11 @@ fn Host.next_job(mut h: Host, now: u64) -> bool needs { Os, proto.Sys } {
 fn Host.start_decompile(mut h: Host, w: u64, last: bool, now: u64) -> bool needs { Os, proto.Sys } {
     let next = if last { h.wanted.pop() } else { h.wanted_now.pop() }
     let Some(f) = next else { return false }
+    // Somebody was asked for more in the meantime: it comes again when it has settled again.
+    if last && !h.analysis.settled(f) {
+        let _ = h.asked.remove(f)
+        return true
+    }
     // A function that has settled gets its final C instead.
     if h.given_up.contains(f) || (!last && h.analysis.settled(f)) {
         if !last { let _ = h.asked_now.remove(f) }
@@ -331,7 +365,13 @@ pub fn Host.decompile(mut h: Host, serial: u64, id: u64, at: core.Addr) {
     if h.analysis.settled(f) {
         let (_known, bytes) = h.known_for(f, true)
         if h.cache.get(at, KIND_CODE, bytes.view_of()) is .Some(value) {
-            h.send_code(serial, id, f, value.view_of(), false)
+            let missing = h.analysis.missing(f, h.index)
+            for c in missing.callers { h.analysis.hurry(c, h.index) }
+            if !h.analysis.complete() {
+                h.early.retain { e => e.serial != serial || e.f != f }
+                h.early.push(Early { serial, f, known: move bytes, mark: mark_for(missing) })
+            }
+            h.send_code(serial, id, f, value.view_of(), if missing.matters { MAY_GAIN } else { "" })
             return
         }
         h.interested(serial, f)
@@ -341,7 +381,7 @@ pub fn Host.decompile(mut h: Host, serial: u64, id: u64, at: core.Addr) {
         h.analysis.hurry(f, h.index)
     }
     if h.cache.last(at, KIND_CODE) is .Some(value) {
-        h.send_code(serial, id, f, value.view_of(), true)
+        h.send_code(serial, id, f, value.view_of(), PROVISIONAL)
         return
     }
     if !h.analysis.settled(f) && h.asked_now.insert(f) { h.wanted_now.push(f) }
@@ -353,7 +393,7 @@ fn Host.interested(mut h: Host, serial: u64, f: u64) {
     h.interests.push(Interest { serial, f })
 }
 
-fn Host.send_code(mut h: Host, serial: u64, id: u64, f: u64, bytes: [u8], provisional: bool) {
+fn Host.send_code(mut h: Host, serial: u64, id: u64, f: u64, bytes: [u8], provisional: str) {
     let at = h.index.functions[f].at
     let outcome: Option<core.Outcome> = unpacked(bytes)
     match move outcome {
@@ -361,7 +401,7 @@ fn Host.send_code(mut h: Host, serial: u64, id: u64, f: u64, bytes: [u8], provis
             let comments: Vec<(core.Addr, str)> = []
             let shown: core.Outcome = match o {
                 .Refused { reason } => {
-                    if provisional {
+                    if provisional != "" {
                         h.reply(serial, id, .Working)
                         return
                     }
@@ -370,7 +410,7 @@ fn Host.send_code(mut h: Host, serial: u64, id: u64, f: u64, bytes: [u8], provis
                 .Code { code } => {
                     let c = code.clone()
                     rename_code(h.facts, mut c, at)
-                    if provisional { c.warnings.push(core.Warning { at, text: PROVISIONAL }) }
+                    if provisional != "" { c.warnings.push(core.Warning { at, text: provisional.clone() }) }
                     comments = comments_for(h.facts, at, c.sources)
                     .Code { code: move c }
                 }

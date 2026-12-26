@@ -10,6 +10,11 @@
 /// How far parameters are read and written is worked out in the same rounds, from what is assumed about the circle to
 /// what follows from it. Such an answer is only good once no member changes any more, so a circle that is left early
 /// tells no reach at all. The reach has work of its own to spend: what becomes of the signatures does not depend on it.
+///
+/// One thing goes the other way, from the callers down: whether anybody wants the second part of a result. That is only
+/// known when all are done. Then those that are asked and have one are done again, and after them every caller whose
+/// callees have changed, as in the first pass. Most of the time nothing is asked. Being asked is never taken back, so this
+/// ends.
 namespace host
 
 pub enum Sig {
@@ -80,6 +85,15 @@ pub struct Analysis {
     finished: Vec<u64>
     /// Functions about which nothing is assumed because they would not settle.
     unsettled: u64
+    /// Functions of which somebody wants the second part of the result.
+    asked: Vec<bool>
+    /// How often some have been done again because of that.
+    passes: u64
+    /// Circles that this pass begins with. Of the others only those are done again of which a callee has changed.
+    asked_now: Vec<bool>
+    /// What was known before this pass of the functions that are done again, and which of them turned out differently.
+    before: Map<u64, Sig>
+    changed: Set<u64>
 }
 
 /// From this round of a circle on, a new answer is joined with the one before.
@@ -88,12 +102,15 @@ const JOIN_FROM: u64 = 5
 /// member. What is found at one end of a long circle needs a round for each step to the other, with a summary or two in
 /// each, so the work grows with the circle and not with its square.
 const MORE_WORK: u64 = 16
+/// So often functions are done again because they were asked for more. Whoever is asked for the first time after that stays
+/// as it is: the engine says so, there and at the callers.
+const MOST_PASSES: u64 = 8
 const WORK_EACH: u64 = 8
 
 pub fn Analysis.empty() -> Analysis {
     Analysis {
         circles: [], circle_of: [], states: [], queued: [], urgent: Queue.new(), ready: Queue.new(), done: 0,
-        finished: [], unsettled: 0,
+        finished: [], unsettled: 0, asked: [], passes: 0, asked_now: [], before: Map.new(), changed: Set.new(),
     }
 }
 
@@ -103,6 +120,7 @@ pub fn Analysis.new(x: Index) -> Analysis {
     a.circle_of = Vec.filled(n, 0u64)
     a.states = [Sig.Unknown for _i in 0..n]
     a.queued = Vec.filled(n, false)
+    a.asked = Vec.filled(n, false)
     let groups = circles(x.calls)
     for c in 0..groups.len() {
         for m in groups[c] { a.circle_of[m] = c }
@@ -112,6 +130,7 @@ pub fn Analysis.new(x: Index) -> Analysis {
             results: [],
         })
     }
+    a.asked_now = Vec.filled(a.circles.len(), false)
     // Circles come callees first, so the callees of circle c have smaller numbers.
     let last: Vec<u64> = Vec.filled(a.circles.len(), std.u64.MAX)
     for c in 0..a.circles.len() {
@@ -143,13 +162,75 @@ fn Analysis.put(mut a: Analysis, f: u64) {
 fn Analysis.start(mut a: Analysis, c: u64) {
     a.circles[c].started = true
     a.circles[c].round = 1
+    a.circles[c].spent = 0
+    a.circles[c].reach_spent = 0
+    a.circles[c].no_reach = false
     a.circles[c].left = a.circles[c].members.len()
     a.circles[c].counted = a.circles[c].members.len()
     let members = a.circles[c].members.clone()
-    for m in members { a.put(m) }
+    for m in members {
+        if a.passes > 0 {
+            if a.states[m] is .Conflict { a.unsettled -= 1 }
+            a.before.insert(m, std.mem.replace(mut a.states[m], Sig.Unknown))
+        }
+        a.put(m)
+    }
 }
 
+/// Whether all that f calls is known. Only can_gain and the callers can still change something then.
 pub fn Analysis.settled(a: Analysis, f: u64) -> bool { a.circles[a.circle_of[f]].done }
+
+/// What can still change the C of a function whose callees are all known: that somebody asks it, or one that it calls, for the
+/// second part of a result.
+@derive(Show)
+pub struct Missing {
+    /// Somebody does. What comes of it is only known when all functions are done.
+    asked: bool = false
+    /// Those that would have to be looked at to tell.
+    callers: Vec<u64> = []
+    /// It would be other C, and not just a word about a second part that is not found.
+    matters: bool = false
+}
+
+pub fn Analysis.missing(a: Analysis, f: u64, x: Index) -> Missing {
+    let out = Missing {}
+    if a.complete() { return out }
+    let seen: Set<u64> = Set.new()
+    let work: Vec<u64> = x.calls[f].clone()
+    work.push(f)
+    while work.try_pop() is .Some(g) {
+        if !seen.insert(g) { continue }
+        let .Value(s) = a.states[g] else { continue }
+        for list in [s.passes_on, s.asks] { for at in list { if x.find(at) is .Some(h) { work.push(h) } } }
+        if !s.has_more && g != f { continue }
+        if a.may_be_asked(g, x, mut out) && s.has_more { out.matters = true }
+    }
+    out
+}
+
+/// Whether somebody asks g, itself or through one that hands it on, or whether that is still open.
+fn Analysis.may_be_asked(a: Analysis, g: u64, x: Index, mut out: Missing) -> bool {
+    let any = false
+    let seen: Set<u64> = Set.new()
+    let work: Vec<u64> = [g]
+    while work.try_pop() is .Some(h) {
+        if !seen.insert(h) { continue }
+        for c in x.callers[h] {
+            if !a.settled(c) {
+                out.callers.push(c)
+                any = true
+                continue
+            }
+            let .Value(s) = a.states[c] else { continue }
+            if s.asks.contains(x.functions[h].at) {
+                out.asked = true
+                any = true
+            }
+            if s.passes_on.contains(x.functions[h].at) { work.push(c) }
+        }
+    }
+    any
+}
 
 pub fn Analysis.total(a: Analysis) -> u64 { a.states.len() }
 
@@ -233,12 +314,12 @@ fn Analysis.take(mut a: Analysis, f: u64, summary: Option<core.Summary>, join: b
     }
     let news: News = match a.states[f] {
         .Value(old) => match next {
-            .Value(s) => if old == s { .Same } else if old.signature == s.signature { .Reach } else { .Signature },
+            // What it asks of others is news to nobody in this pass.
+            .Value(s) => if old.signature != s.signature { .Signature } else if old.reach != s.reach { .Reach } else { .Same },
             _ => .Signature,
         },
         _ => .Signature,
     }
-    if news == .Same { return .Same }
     if next is .Conflict { a.unsettled += 1 }
     a.states[f] = move next
     news
@@ -275,12 +356,14 @@ fn Analysis.drop_reach(mut a: Analysis, c: u64) {
     let members = a.circles[c].members.clone()
     for m in members {
         let bare: core.Summary = match a.states[m] {
-            .Value(s) => core.Summary { signature: s.signature.clone() },
+            .Value(s) => without_reach(s),
             _ => continue,
         }
         a.states[m] = .Value(move bare)
     }
 }
+
+fn without_reach(s: core.Summary) -> core.Summary { core.Summary { reach: [], ..s.clone() } }
 
 fn Analysis.end_round(mut a: Analysis, c: u64, x: Index) {
     let results = std.mem.take(mut a.circles[c].results)
@@ -292,7 +375,7 @@ fn Analysis.end_round(mut a: Analysis, c: u64, x: Index) {
     for r in results {
         let summary: Option<core.Summary> = match r.1 {
             .Some(s) => if a.circles[c].no_reach {
-                .Some(core.Summary { signature: s.signature.clone() })
+                .Some(without_reach(s))
             } else {
                 .Some(s.clone())
             },
@@ -304,7 +387,7 @@ fn Analysis.end_round(mut a: Analysis, c: u64, x: Index) {
         if news == .Reach { let _ = reached.insert(r.0) }
     }
     if a.circles[c].recursive && a.next_round(c, changed, reached, x) { return }
-    a.finish(c)
+    a.finish(c, x)
 }
 
 /// Ask again for the members that call one that changed. False if the circle is over.
@@ -337,15 +420,82 @@ fn Analysis.next_round(mut a: Analysis, c: u64, changed: Set<u64>, reached: Set<
     true
 }
 
-fn Analysis.finish(mut a: Analysis, c: u64) {
-    a.circles[c].done = true
-    a.done += a.circles[c].members.len()
-    a.finished.push(c)
-    let users = a.circles[c].users.clone()
-    for u in users {
-        a.circles[u].waits -= 1
-        if a.circles[u].waits == 0 { a.start(u) }
+/// Circle c is done, and those that waited for it can go on. If that was the last, look whether somebody is asked for more.
+fn Analysis.finish(mut a: Analysis, c: u64, x: Index) {
+    let over: Vec<u64> = [c]
+    while over.try_pop() is .Some(d) {
+        a.circles[d].done = true
+        a.done += a.circles[d].members.len()
+        a.finished.push(d)
+        let members = a.circles[d].members.clone()
+        for m in members { if a.is_different(m) { let _ = a.changed.insert(m) } }
+        let users = a.circles[d].users.clone()
+        for u in users {
+            a.circles[u].waits -= 1
+            if a.circles[u].waits > 0 { continue }
+            if a.passes == 0 || a.asked_now[u] || a.calls_changed(u, x) { a.start(u) } else { over.push(u) }
+        }
     }
+    if a.done == a.states.len() { a.ask(x) }
+}
+
+/// Whether f has been done again and came out differently for those that call it.
+fn Analysis.is_different(a: Analysis, f: u64) -> bool {
+    let Some(old) = a.before.get_view(f) else { return false }
+    match (old, a.states[f]) {
+        (.Value(o), .Value(n)) => o.signature != n.signature || o.reach != n.reach,
+        (.Unknown, .Unknown) | (.Conflict, .Conflict) => false,
+        _ => true,
+    }
+}
+
+fn Analysis.calls_changed(a: Analysis, c: u64, x: Index) -> bool {
+    for m in a.circles[c].members { for callee in x.calls[m] { if a.changed.contains(callee) { return true } } }
+    false
+}
+
+/// Everything is done: tell the functions of which somebody wants the second part of the result, and begin again with those
+/// that have one. All that was said is looked at together, so it does not matter who said it first.
+fn Analysis.ask(mut a: Analysis, x: Index) {
+    let work: Vec<u64> = []
+    for f in 0..a.states.len() {
+        let .Value(s) = a.states[f] else { continue }
+        for at in s.asks { if x.find(at) is .Some(g) { work.push(g) } }
+        if a.asked[f] { for at in s.passes_on { if x.find(at) is .Some(g) { work.push(g) } } }
+    }
+    let first: Vec<u64> = []
+    while work.try_pop() is .Some(f) {
+        if a.asked[f] { continue }
+        a.asked[f] = true
+        let .Value(s) = a.states[f] else { continue }
+        if s.has_more { first.push(a.circle_of[f]) }
+        for at in s.passes_on { if x.find(at) is .Some(g) { work.push(g) } }
+    }
+    if first.len() == 0 || a.passes >= MOST_PASSES { return }
+    a.passes += 1
+    a.asked_now = Vec.filled(a.circles.len(), false)
+    a.before = Map.new()
+    a.changed = Set.new()
+    for c in first { a.asked_now[c] = true }
+    // They, and all from which they can be reached by calls.
+    let again: Vec<u64> = []
+    let reached = Vec.filled(a.circles.len(), false)
+    let next = first
+    while next.try_pop() is .Some(c) {
+        if reached[c] { continue }
+        reached[c] = true
+        again.push(c)
+        a.circles[c].done = false
+        a.circles[c].waits = 0
+        a.done -= a.circles[c].members.len()
+        for u in a.circles[c].users { next.push(u) }
+    }
+    again.sort_unstable()
+    for c in again {
+        let users = a.circles[c].users.clone()
+        for u in users { a.circles[u].waits += 1 }
+    }
+    for c in again { if a.circles[c].waits == 0 { a.start(c) } }
 }
 
 fn Analysis.known_one(a: Analysis, f: u64, x: Index) -> core.KnownFunction {
@@ -364,7 +514,7 @@ pub fn Analysis.known(a: Analysis, f: u64, x: Index, with_self: bool) -> core.Kn
         list.push(f)
         list.sort_unstable()
     }
-    core.Known { functions: [a.known_one(g, x) for g in list if !a.is_unheard(f, g)] }
+    core.Known { functions: [a.known_one(g, x) for g in list if !a.is_unheard(f, g)], asked: a.asked[f] }
 }
 
 /// Whether g is in the circle of f and nobody has looked at any of its members yet.

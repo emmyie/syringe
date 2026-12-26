@@ -654,3 +654,34 @@ test "an indivisible operation faults where it cannot read or write" {
         assert m.step_until(f, 100) is .Fault { fault: .Load { .. }, .. }
     }
 }
+
+/// The load v4 reads element x & 7 of an array of 8 bytes each, and claims to stay within `count` bytes of it.
+fn bounded_load(count: u64) -> Func {
+    made("func 0x10 ssa\n  signature (rdi:64) -> rax:64\n  bound v4 $count\nb0:\n  v0:64 = param 0\n  v1:64 = const 7\n  v2:64 = and v0 v1\n  v3:64 = const 8\n  v5:64 = mul v2 v3\n  v6:64 = global 0x600000\n  v7:64 = add v5 v6\n  v4:64 = load v7\n  return v4\n")
+}
+
+test "a run that goes beyond a bound is not taken for a run" {
+    let f = bounded_load(40)
+    for index in [4u64, 5] {
+        let m = Machine.new(f, x86_64())
+        assert m.map(MEMORY, 0x600000, 0x100, true, .Zero)
+        set(mut m, "rdi", index)
+        match m.step_until(f, 100) {
+            .Returned { .. } => assert index == 4
+            .NotSupported { why } => {
+                assert index == 5
+                assert why == "v4 touches 8 bytes at 40 from its Global, beyond its bound of 40"
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "a bound is written and read back, and one for no access is refused" {
+    let f = bounded_load(64)
+    let text = show(f, x86_64())
+    assert text.contains("bound v4 64")
+    assert made(text).bounds == f.bounds
+    f.bounds.push(Bound { access: f.blocks[0].ops[1], count: 8 })
+    assert verify(f, x86_64()).len() == 1
+}

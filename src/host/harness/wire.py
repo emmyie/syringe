@@ -9,7 +9,7 @@ A frame is a 32-bit little-endian length and that many bytes.
 import struct
 
 LONGEST = 64 * 1024 * 1024
-VERSION = 6
+VERSION = 7
 
 
 class Bad(Exception):
@@ -187,7 +187,7 @@ Touch = record(("extent", Extent), ("before", boolean))
 Counts = enum("No", "Yes", "Unknown")
 Reach = record(("place", Place), ("read", Touch), ("write", Touch), ("counts", Counts))
 KnownFunction = record(("at", Addr), ("name", text), ("signature", opt(Signature)), ("reach", vec(Reach)))
-Known = record(("functions", vec(KnownFunction)))
+Known = record(("functions", vec(KnownFunction)), ("asked", boolean))
 
 # proto
 Author = enum("User", "Mcp", "Script", "Plugin", "Engine")

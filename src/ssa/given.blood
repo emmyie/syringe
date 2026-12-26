@@ -233,15 +233,15 @@ priv fn joined_parts(high: Given, high_bits: u16, low: Given, low_bits: u16) -> 
 
 /// The operations that only move bits say themselves where those go that are given on some way. In what the others make
 /// from them, all rubbish counts for given on some way.
-priv fn given_by(im: core.Image, f: core.Func, plans: Vec<Plan>, known: Vec<Option<Given>>, id: core.OpId) -> Option<Given> {
-    let g = given_of(im, f, plans, known, id)?
+priv fn given_by(im: core.Image, f: core.Func, plans: Vec<Plan>, both: Vec<core.OpId>, known: Vec<Option<Given>>, id: core.OpId) -> Option<Given> {
+    let g = given_of(im, f, plans, both, known, id)?
     if f.ops[id.index()].kind is .Phi | .Extract { .. } | .Concat | .ZeroExtend { return .Some(g) }
     let sometimes = f.ops[id.index()].args.any { a => if known[a.index()] is .Some(x) { x.either_way != 0 || x.high_either } else { false } }
     if sometimes { .Some(Given { either_way: g.rubbish, high_either: g.high_rubbish, ..g }) } else { .Some(g) }
 }
 
 /// What an operation makes from what is known of its operands. None as long as that is not known of all that it needs.
-priv fn given_of(im: core.Image, f: core.Func, plans: Vec<Plan>, known: Vec<Option<Given>>, id: core.OpId) -> Option<Given> {
+priv fn given_of(im: core.Image, f: core.Func, plans: Vec<Plan>, both: Vec<core.OpId>, known: Vec<Option<Given>>, id: core.OpId) -> Option<Given> {
     let op = f.ops[id.index()]
     let bits = op.bits
     let all = core.low_mask(bits)
@@ -269,7 +269,7 @@ priv fn given_of(im: core.Image, f: core.Func, plans: Vec<Plan>, known: Vec<Opti
             if loc.offset >= ON_STACK || starts_at(im.abi.integer_args, loc) || starts_at(im.abi.float_args, loc) { anything(bits) } else { only_rubbish(bits) }
         }
         .After { loc } => if f.ops[op.args[0].index()].kind is .Call { index } {
-            if plans[index.to_u64()].own { anything(bits) } else { low_part(result_bits(im, plans[index.to_u64()], loc), bits) }
+            if plans[index.to_u64()].own || (in_second_place(im, loc) && both.contains(op.args[0])) { anything(bits) } else { low_part(result_bits(im, plans[index.to_u64()], loc), bits) }
         } else { anything(bits) }
         .Const { value } => {
             let c = just(value, bits)
@@ -342,7 +342,8 @@ priv fn turned_round(v: u64, bits: u16) -> u64 {
 priv const MOST_CHANGES: u8 = 8
 
 /// What is known of every value, to be sure of on every path and after any number of rounds.
-priv fn all_given(im: core.Image, f: core.Func, plans: Vec<Plan>) -> Vec<Given> {
+/// both: calls that give something in the second register for results as well.
+priv fn all_given(im: core.Image, f: core.Func, plans: Vec<Plan>, both: Vec<core.OpId>) -> Vec<Given> {
     let known: Vec<Option<Given>> = Vec.filled(f.ops.len(), .None)
     let changes: Vec<u8> = Vec.filled(f.ops.len(), 0)
     let users = Users.of(f)
@@ -351,7 +352,7 @@ priv fn all_given(im: core.Image, f: core.Func, plans: Vec<Plan>) -> Vec<Given> 
     work.reverse()
     while work.try_pop() is .Some(id) {
         let op = id.index()
-        let Some(g) = given_by(im, f, plans, known, id) else { continue }
+        let Some(g) = given_by(im, f, plans, both, known, id) else { continue }
         if known[op] is .Some(had) {
             // Knowledge only gets less.
             g = either(had, g)

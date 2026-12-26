@@ -56,13 +56,25 @@ priv fn listed(p: Loaded) -> Vec<Entry> {
     [Entry { at: f.at, size: f.size, name: f.name.clone(), import: f.import } for f in p.index.functions]
 }
 
-/// Work out what is known of function f and of those it calls.
+/// Look at the next function.
+priv fn go_on(mut p: Loaded) needs { core.Cpu } fails { Stop } {
+    let Some(g) = p.analysis.next() else { fail Stop { why: "a fault in Syringe: the analysis stopped" } }
+    let known = p.analysis.known(g, p.index, false)
+    p.analysis.result(g, p.program.summarise(p.index.functions[g].at, known), p.index)
+}
+
+/// Work out what is known of function f and of those it calls. Whether a result has a second part, only callers can tell, so
+/// they are looked at too, and the whole program if one of them asks for it: a function gets the same C whether it is asked
+/// for alone or with all others.
 priv fn settle(mut p: Loaded, f: u64) -> core.Known needs { core.Cpu } fails { Stop } {
     p.analysis.hurry(f, p.index)
-    while !p.analysis.settled(f) {
-        let Some(g) = p.analysis.next() else { fail Stop { why: "a fault in Syringe: the analysis stopped" } }
-        let known = p.analysis.known(g, p.index, false)
-        p.analysis.result(g, p.program.summarise(p.index.functions[g].at, known), p.index)
+    while !p.analysis.settled(f) { go_on(mut p)? }
+    loop {
+        let missing = p.analysis.missing(f, p.index)
+        if missing.asked { while !p.analysis.complete() { go_on(mut p)? } }
+        if missing.asked || missing.callers.len() == 0 { break }
+        for c in missing.callers { p.analysis.hurry(c, p.index) }
+        for c in missing.callers { while !p.analysis.settled(c) { go_on(mut p)? } }
     }
     p.analysis.known(f, p.index, true)
 }

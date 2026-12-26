@@ -95,3 +95,116 @@ priv fn clearing_pops(f: core.Func, r: Renamer) -> Set<u32> {
     }
     out
 }
+
+/// The function of the program that is called here, if it is known what it gives and that is no second part.
+priv fn gives_no_second(f: core.Func, plans: Vec<Plan>, call: core.OpId) -> Option<core.Addr> {
+    let .Call { index } = f.ops[call.index()].kind else { return .None }
+    let n = index.to_u64()
+    let .Function { at } = f.calls[n].to else { return .None }
+    if plans[n].own { return .None }
+    if plans[n].signature is .Some(s) && s.second.is_none() { .Some(at) } else { .None }
+}
+
+priv fn in_second_place(im: core.Image, loc: core.Loc) -> bool { im.abi.integer_results.len() > 1 && im.abi.integer_results[1].overlaps(loc) }
+
+/// The functions after whose call the second register for results is computed with, though they are not known to put anything
+/// there. That it is still there when something else is called does not count: it is an argument then only by a guess. Nor
+/// does it count that it is pushed: any register will do to make room, and an argument is one of the call by now.
+priv fn asks_of(im: core.Image, f: core.Func, plans: Vec<Plan>, pushed: Set<u32>) -> Vec<core.Addr> {
+    let out: Vec<core.Addr> = []
+    for call in wants_both(im, f, plans, pushed, { call => gives_no_second(f, plans, call).is_some() }) {
+        if gives_no_second(f, plans, call) is .Some(at) { if !out.contains(at) { out.push(at) } }
+    }
+    out.sort()
+    out
+}
+
+/// The calls of this sort after which the second register for results is computed with.
+priv fn wants_both(im: core.Image, f: core.Func, plans: Vec<Plan>, pushed: Set<u32>, sort: core.OpId -> bool) -> Vec<core.OpId> {
+    let out: Vec<core.OpId> = []
+    let work: Vec<(core.OpId, core.Loc)> = []
+    for b in f.blocks {
+        for id in b.ops {
+            let .After { loc } = f.ops[id.index()].kind else { continue }
+            if in_second_place(im, loc) && sort(f.ops[id.index()].args[0]) { work.push((id, loc)) }
+        }
+    }
+    if work.len() == 0 { return out }
+    let users = Users.of(f)
+    let need = needs(f, [], heights(f, Tree.of(f)))
+    for (id, loc) in work {
+        let call = f.ops[id.index()].args[0]
+        if need[id.index()] > 0 && !out.contains(call) && is_computed_with(f, plans, pushed, users, id, loc) { out.push(call) }
+    }
+    out
+}
+
+/// Whether nobody can say what the function called here gives back.
+priv fn is_anybody(f: core.Func, plans: Vec<Plan>, call: core.OpId) -> bool {
+    let .Call { index } = f.ops[call.index()].kind else { return false }
+    !plans[index.to_u64()].own && plans[index.to_u64()].signature.is_none()
+}
+
+/// If more is computed with than the first register after a call of which nobody can say what it gives back, it gives two.
+priv fn say_both(im: core.Image, mut f: core.Func, plans: Vec<Plan>, pushed: Set<u32>) {
+    let unknown = wants_both(im, f, plans, pushed, { call => is_anybody(f, plans, call) })
+    for call in unknown {
+        let .Call { index } = f.ops[call.index()].kind else { continue }
+        let part = [core.Carrier { place: .Register { loc }, bits: loc.bits } for loc in im.abi.integer_results]
+        let s = f.calls[index.to_u64()].signature.clone()
+        if s is .Some(had) { f.calls[index.to_u64()].signature = .Some(core.Signature { result: .Some(part[0]), second: .Some(part[1]), ..had.clone() }) }
+    }
+}
+
+/// Whether more is done with what a call left in a register than to leave it there.
+priv fn is_computed_with(f: core.Func, plans: Vec<Plan>, pushed: Set<u32>, users: Users, start: core.OpId, loc: core.Loc) -> bool {
+    let seen = Set.new<u32>()
+    let work: Vec<core.OpId> = [start]
+    while work.try_pop() is .Some(v) {
+        if !seen.insert(v.raw) { continue }
+        for n in users.first[v.index()]..users.first[v.index() + 1] {
+            let u = core.OpId { raw: users.list[n.to_u64()] }
+            match f.ops[u.index()].kind {
+                .Phi | .Extract { .. } | .ZeroExtend => work.push(u)
+                // The rest of a register of which a part was written: it can be there because nobody cared.
+                .Concat => {}
+                .Call { index } => {
+                    let front: u64 = if f.calls[index.to_u64()].to is .Value { 1 } else { 0 }
+                    for k in 0..f.ops[u.index()].args.len() {
+                        if f.ops[u.index()].args[k] != v { continue }
+                        if k < front || k - front >= plans[index.to_u64()].takes.len() { return true }
+                        let stays = if plans[index.to_u64()].takes[k - front].place is .Register { loc: at } { at.offset == loc.offset } else { false }
+                        if !stays { return true }
+                    }
+                }
+                .Return | .Dead => {}
+                .Store { .. } if f.ops[u.index()].args[0] != v && pushed.contains(f.ops[u.index()].source.raw) => {}
+                _ => return true
+            }
+        }
+    }
+    false
+}
+
+/// The functions whose second register for results is still there at a return, though they are not known to put anything
+/// there.
+priv fn left_there(im: core.Image, f: core.Func, plans: Vec<Plan>, ends: Ends) -> Vec<core.Addr> {
+    let out: Vec<core.Addr> = []
+    let Some(place) = ends.second else { return out }
+    let work: Vec<core.OpId> = []
+    let seen = Set.new<u32>()
+    for b in f.blocks {
+        let last = b.ops[b.ops.len() - 1].index()
+        if f.ops[last].kind == core.Kind.Return && 1 + place < f.ops[last].args.len() { work.push(f.ops[last].args[1 + place]) }
+    }
+    while work.try_pop() is .Some(v) {
+        if !seen.insert(v.raw) { continue }
+        match f.ops[v.index()].kind {
+            .Phi => for a in f.ops[v.index()].args { work.push(a) }
+            .After { loc } if in_second_place(im, loc) => if gives_no_second(f, plans, f.ops[v.index()].args[0]) is .Some(at) { if !out.contains(at) { out.push(at) } }
+            _ => {}
+        }
+    }
+    out.sort()
+    out
+}
