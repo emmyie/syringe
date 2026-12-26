@@ -1,12 +1,14 @@
 """Programs with what the other generators leave out: structures of two whole numbers by value, pointers to functions
-in tables and in structures, volatile, bit-fields and memory from the heap. A program has one of these kinds, its seed
-says which, so that what fails can be counted by kind.
+in tables and in structures, volatile, bit-fields, memory from the heap, numbers of 8 and 16 bits, and pointers just
+in front of and behind an array. A program has one of these kinds, its seed says which, so that what fails can be counted
+by kind.
 
-Every program has a defined meaning: indices are reduced to their arrays, loops and recursion are bounded, and what
+Every program has a defined meaning (a pointer just in front of an array is made from the address as an integer): indices are reduced to their arrays, loops and recursion are bounded, and what
 main() cannot call with arguments at random is named fzx_."""
 import random
 
-KINDS = ["structs", "pointers", "volatile", "bits", "heap"]
+KINDS = ["structs", "pointers", "volatile", "bits", "heap", "narrow", "edges"]
+NARROW = ["int8_t", "uint8_t", "int16_t", "uint16_t"]
 WHOLE = ["int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t"]
 
 
@@ -344,6 +346,179 @@ class Gaps:
                              f"        {v}[i] = calloc(4, sizeof **{v});\n        {v}[i][(p + i) % 4] = (uint16_t)(p + i + 1);\n    }}\n"
                              f"    for (int i = 0; i < 3; i++) for (int j = 0; j < 4; j++) sum = sum * 31 + {v}[i][j];\n"
                              f"    for (int i = 0; i < 3; i++) free({v}[i]);\n    free({v});")
+        return lines
+
+    # ---- numbers of 8 and 16 bits
+
+    def edge(self, t):
+        bits = 8 if t.endswith("int8_t") else 16
+        top = 1 << bits
+        return self.r.choice([0, 1, 2, top // 2 - 1, top // 2, top // 2 + 1, top - 7, top - 1, top // 3,
+                              self.r.randrange(top), self.r.randrange(top)])
+
+    def narrow_data(self):
+        r = self.r
+        self.getters, self.cells = [], []
+        for n in range(r.randint(3, 6)):
+            t = r.choice(NARROW)
+            if r.random() < 0.5:
+                length = r.choice([2, 4, 8])
+                self.out.append(f"{t} g_a{n}[{length}] = {{{', '.join(f'({t}){self.edge(t)}u' for _ in range(length))}}};")
+                self.cells.append((f"g_a{n}", t, length))
+            else:
+                self.out.append(f"{t} g_s{n} = ({t}){self.edge(t)}u;")
+                self.cells.append((f"g_s{n}", t, 0))
+        for _ in range(r.randint(5, 9)):
+            t, u = r.choice(NARROW), r.choice(NARROW)
+            f, kind = self.name("fz_get"), r.choice(["constant", "either", "sum", "load", "cut", "switch", "test", "through"])
+            if kind == "constant":
+                args, body = [], f"return ({t}){self.edge(t)}u;"
+            elif kind == "either":
+                args, body = ["uint32_t"], f"return a0 & 1 ? ({t}){self.edge(t)}u : ({t}){self.edge(t)}u;"
+            elif kind == "sum":
+                how = r.choice(["a0 + a1", "a0 - a1", "a0 ^ a1", "(uint32_t)a0 * (uint32_t)a1", "a0 | a1",
+                                "a0 > a1 ? a0 : a1", f"a0 + {self.edge(t)}", "(uint32_t)a0 << (a1 & 7)", "a0 >> (a1 & 7)",
+                                "a0 / 7 + a1 % 5", "-a0", "~a0", "a0 < a1"])
+                args, body = [t, u], f"return ({t})({how});"
+            elif kind == "load":
+                name, _, length = r.choice(self.cells)
+                args, body = ["uint32_t"], f"return ({t}){name}{f'[a0 % {length}]' if length else ''};"
+            elif kind == "cut":
+                args, body = ["uint64_t"], f"return ({t})(a0 * {r.choice([1, 31, 1000003])}u + {r.randint(0, 999)}u);"
+            elif kind == "switch":
+                cases = " ".join(f"case {k}: return ({t}){self.edge(t)}u;" for k in range(r.randint(2, 6)))
+                args, body = ["uint32_t"], f"switch (a0 % 8) {{ {cases} }}\n    return ({t}){self.edge(t)}u;"
+            elif kind == "test":
+                args, body = [t, u], (f"if (a0 == ({t}){self.edge(t)}u) return ({t}){self.edge(t)}u;\n"
+                                      f"    if (a1 < ({u}){self.edge(u)}u) return ({t})a1;\n    return a0;")
+            else:
+                args, body = [t], f"return a0;"
+            params = ", ".join(f"{x} a{i}" for i, x in enumerate(args)) or "void"
+            self.helpers.append(f"{t} {f}({params})\n{{\n    {body}\n}}")
+            self.getters.append((f, t, args))
+        for _ in range(r.randint(1, 3)):
+            args = [r.choice(NARROW) for _ in range(r.choice([2, 3, 4, 7, 8, 9]))]
+            f = self.name("fz_take")
+            parts = " + ".join(r.choice([f"(uint64_t)a{i} * {i + 2}", f"(uint64_t)(a{i} < {self.edge(x)})",
+                                         f"(uint64_t)(int64_t)a{i}", f"(uint64_t)(a{i} == ({x}){self.edge(x)}u) * 9",
+                                         f"(uint64_t)((int)a{i} / 3)"]) for i, x in enumerate(args))
+            self.helpers.append(f"uint64_t {f}({', '.join(f'{x} a{i}' for i, x in enumerate(args))})\n{{\n"
+                                f"    return {parts};\n}}")
+            self.getters.append((f, "uint64_t", args))
+
+    def value(self, t, depth=1):
+        r = self.r
+        fitting = [g for g in self.getters if g[1] in NARROW]
+        kind = r.choice(["constant", "call", "call", "cell", "sum"] if depth else ["constant", "cell"])
+        if kind == "constant":
+            return f"({t}){self.edge(t)}u"
+        if kind == "cell":
+            name, _, length = r.choice(self.cells)
+            return f"({t}){name}{f'[sum % {length}]' if length else ''}"
+        if kind == "sum":
+            return f"({t})({self.value(t, 0)} + (p >> {r.randint(0, 9)}))"
+        f, _, args = r.choice(fitting)
+        passed = ", ".join(self.value(x, depth - 1) if x in NARROW else r.choice(["p", "(uint32_t)sum"]) for x in args)
+        return f"({t}){f}({passed})"
+
+    def narrow(self):
+        r = self.r
+        lines = []
+        for _ in range(r.randint(3, 6)):
+            kind = r.choice(["keep", "compare", "pass", "store", "return", "count", "take"])
+            f, t, args = r.choice([g for g in self.getters if g[1] in NARROW])
+            passed = ", ".join(self.value(x) if x in NARROW else r.choice(["p", "(uint32_t)sum"]) for x in args)
+            v = self.name("v")
+            if kind == "keep":
+                u = r.choice(NARROW + [t, t])
+                lines.append(f"{u} {v} = {f}({passed});\n    sum = sum * 31 + (uint64_t){v};")
+            elif kind == "compare":
+                op = r.choice(["==", "!=", "<", ">", "<=", ">="])
+                other = r.choice([str(self.edge(t)), f"(-{r.randint(1, 9)})", f"({t}){self.edge(t)}u", "(int)p"])
+                lines.append(f"if ({f}({passed}) {op} {other}) sum += {r.randint(1, 99)};\n    else sum = sum * 3;")
+            elif kind == "pass":
+                g, _, more = r.choice(self.getters)
+                inner = ", ".join(f"{f}({passed})" if i == 0 and x in NARROW else
+                                  self.value(x, 0) if x in NARROW else "(uint32_t)sum" for i, x in enumerate(more))
+                lines.append(f"sum = sum * 31 + (uint64_t){g}({inner});")
+            elif kind == "store":
+                name, u, length = r.choice(self.cells)
+                x = f"{name}[p % {length}]" if length else name
+                lines.append(f"{x} = ({u}){f}({passed});\n    sum = sum * 31 + (uint64_t){x};")
+            elif kind == "return":
+                lines.append(f"sum = sum * 31 + (uint64_t){f}({passed});")
+            elif kind == "count":
+                lines.append(f"for ({t} {v} = {f}({passed}), i = 0; i < 5; i++) {{ {v}{r.choice(['++', '--'])}; "
+                             f"sum = sum * 7 + (uint64_t){v}; }}")
+            else:
+                g, _, more = r.choice([g for g in self.getters if g[1] == "uint64_t"])
+                lines.append(f"sum = sum * 31 + {g}({', '.join(self.value(x) for x in more)});")
+        return lines
+
+    # ---- just in front of and behind an array, with a write between two reads
+
+    def edges_data(self):
+        r = self.r
+        common = r.choice(WHOLE)
+        for n in range(r.randint(3, 5)):
+            t = common if r.random() < 0.6 else r.choice(WHOLE)
+            length = r.choice([1, 2, 3, 4, 4, 8])
+            start = f" = {{{self.values(length)}}}" if r.random() < 0.75 else ""
+            self.out.append(f"{t} g_a{n}[{length}]{start};")
+            self.records = getattr(self, "records", []) + [(f"g_a{n}", t, length)]
+        self.helpers.append("void fz_look(long *x)\n{\n    (void)x;\n}")
+
+    def edges(self):
+        r = self.r
+        a, t, n = r.choice(self.records)
+        b, u, m = r.choice(self.records)
+        low = r.choice([0, 0, r.randrange(n)])
+        kind = r.choice(["before", "before index", "end variable", "end global", "behind", "down past", "begin variable",
+                         "both ends"])
+        target, value = r.choice([(f"{b}[{r.randrange(m)}] =", f"({u})(sum + 1)"),
+                                  (f"{a}[{r.randrange(n)}] =", f"({t})(sum + 1)"),
+                                  (f"{b}[sum % {m}] =", f"({u})sum"), (f"{a}[sum % {n}] +=", "1")])
+        write = f"{target} {value};"
+        # A walk from a - 1 has no defined meaning, and GCC and Clang do keep what they read before a write that they
+        # can see. Behind a pointer that they cannot see through, they have to read again.
+        if kind in ("before", "before index", "both ends"):
+            put = self.name("fz_put")
+            self.out.append(f"void {put}(uint64_t sum)\n{{\n    {write}\n}}\nvoid (*volatile {put}_call)(uint64_t) = {put};")
+            write = f"{put}_call(sum);"
+
+        def twice(x):
+            return f"sum = sum * 31 + (uint64_t){x}; {write} sum = sum * 31 + (uint64_t){x};"
+        v = self.name("q")
+        # as integers: the same code as a - 1, which C forbids and much real code does
+        before = f"({t} *)((unsigned long){a} - sizeof({t}))"
+        if kind == "before":
+            lines = [f"{t} *{v} = {before};", f"{t} *{v}_end = {a} + {n} - 1;",
+                     f"while ({v} {r.choice(['<', '!='])} {v}_end) {{ ++{v}; {twice('*' + v)} }}"]
+        elif kind == "before index":
+            lines = [f"{t} *{v} = {before};", f"for (long i = {low + 1}; i <= {n}; i++) {{ {twice(f'{v}[i]')} }}"]
+        elif kind == "end variable":
+            lines = [f"{t} *{v}_end = {a} + {n};", f"for ({t} *{v} = {a} + {low}; {v} != {v}_end; {v}++) {{ {twice('*' + v)} }}"]
+        elif kind == "end global":
+            self.out.append(f"{t} *g_{v};")
+            lines = [f"g_{v} = {a} + {n};",
+                     f"for ({t} *{v} = {a} + {low}; {v} < g_{v}; {v}++) {{ {twice('*' + v)} }}\n    g_{v} = {a};"]
+        elif kind == "behind":
+            k = r.randint(1, n)
+            lines = [f"{t} *{v} = {a} + {n};", f"{twice(f'{v}[-{k}]')}",
+                     f"{v}[-1] = ({t})p; sum += (uint64_t){v}[-{k}];"]
+        elif kind == "down past":
+            lines = [f"{t} *{v} = {a} + {n} - 1;", f"{t} *{v}_stop = {a} + {low};",
+                     f"do {{ {twice('*' + v)} }} while ({v}-- != {v}_stop);"]
+        elif kind == "begin variable":
+            lines = [f"{t} *{v}_stop = {a} + {low};", f"{t} *{v} = {a} + {n};",
+                     f"while ({v} {r.choice(['>', '!='])} {v}_stop) {{ --{v}; {twice('*' + v)} }}"]
+        else:
+            lines = [f"{t} *{v} = {before};", f"{t} *{v}_end = {a} + {n};",
+                     f"while (++{v} < {v}_end) {{ {twice('*' + v)} sum += (uint64_t){v}_end[-1]; }}"]
+        if r.random() < 0.5:        # another local, given away, so that the pointers stay in the frame
+            v2 = self.name("w")
+            lines.insert(0, f"long {v2} = p;")
+            lines.insert(1, f"fz_look(&{v2});")
         return lines
 
     def program(self):
