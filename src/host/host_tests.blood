@@ -609,7 +609,7 @@ test "a warning speaks of a function by the name that the user gave it" {
 
 /// An engine that says who asks whom for the second part of a result, and what comes of it: pairs[n] = (who, whom). A
 /// function in more has a second part if it is asked. One that hands on has one as soon as the callee has.
-struct Asking { asks: Vec<(u64, u64)>, passes_on: Vec<(u64, u64)>, more: Vec<u64>, restless: bool, growing: Vec<u64> = [] }
+struct Asking { asks: Vec<(u64, u64)>, passes_on: Vec<(u64, u64)>, more: Vec<u64>, restless: bool, growing: Vec<u64> = [], pointers: Vec<u64> = [] }
 
 priv fn part(k: u64) -> core.Carrier { core.Carrier { place: .Register { loc: core.Loc { offset: k.to_u32() * 8, bits: 64 } }, bits: 64 } }
 
@@ -617,9 +617,53 @@ priv fn known_with_two(known: core.Known, g: u64) -> bool { if known.find(at(g))
     false
 }
 
+/// Which functions leave a number in the second register that somebody unseen may want.
+priv fn unseen(a: Analysis, x: Index) -> Vec<u64> { [f for f in 0..x.functions.len() if a.known(f, x, true).unseen] }
+
+test "who may be called by code that is not seen is told if nobody asks for what is left there" {
+    // 0 calls 1 to 5, and 5 calls through a pointer. Nobody is seen to call 0, 6 and 7.
+    let x = called(8, [(at(0), at(i)) for i in 1..6])
+    x.functions[2].reached = .Pointers
+    x.functions[7].reached = .Pointers
+    x.functions[3].reached = .Outside
+    x.functions[4].reached = .Outside
+    let e = Asking { asks: [], passes_on: [], more: [0, 1, 2, 3, 7], restless: false }
+    let (a, _steps) = asked_all(e, x, 1, 1)
+    // 1 is only called from here, 4 and 6 leave nothing there, and no call through a pointer wants what 2 and 7 may give it.
+    assert unseen(a, x) == [0, 3]
+    // Only the last word about the function itself says it: what is asked for its callers is the same for all.
+    assert !a.known(3, x, false).unseen
+    let some = Asking { pointers: [5], ..e }
+    let (b, _more) = asked_all(some, x, 1, 1)
+    assert unseen(b, x) == [0, 2, 3, 7]
+    // If somebody asks 3, there is no doubt left.
+    let sure = Asking { asks: [(0, 3)], ..some }
+    let (c, _most) = asked_all(sure, x, 1, 1)
+    assert gives_two(c, 3) && unseen(c, x) == [0, 2, 7]
+}
+
+test "whether a call through a pointer wants more is only known when all are done" {
+    let x = called(4, [(at(0), at(1)), (at(0), at(2))])
+    x.functions[1].reached = .Pointers
+    x.functions[2].reached = .Outside
+    let e = Asking { asks: [], passes_on: [], more: [1, 2], pointers: [3], restless: false }
+    let a = Analysis.new(x)
+    for f in [1u64, 2, 0] {
+        a.hurry(f, x)
+        while !a.settled(f) {
+            let Some(g) = a.next() else { break }
+            a.result(g, .Some(e.answer(a, x, g)), x)
+        }
+    }
+    assert !a.complete() && a.missing(1, x).pointers && a.missing(1, x).matters
+    assert !a.missing(2, x).pointers && !a.missing(2, x).matters && !a.missing(0, x).pointers
+    while a.next() is .Some(g) { a.result(g, .Some(e.answer(a, x, g)), x) }
+    assert !a.missing(1, x).pointers && unseen(a, x) == [1, 2]
+}
+
 priv fn Asking.answer(e: Asking, a: Analysis, x: Index, f: u64) -> core.Summary {
     let known = a.known(f, x, false)
-    let s = core.Summary { signature: with_params(f % 3) }
+    let s = core.Summary { signature: with_params(f % 3), asks_pointers: e.pointers.contains(f) }
     // One argument more than the other one of the two takes.
     if e.growing.contains(f) {
         let other = if known.find(at(if e.growing[0] == f { e.growing[1] } else { e.growing[0] })) is .Some(k) { k.signature.clone() } else { Option<core.Signature>.None }

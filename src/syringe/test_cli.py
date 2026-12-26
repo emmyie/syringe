@@ -53,6 +53,21 @@ __attribute__((noinline)) long wrong(const char *s) { struct two t = spoilt(s); 
 int main(int n, char **v) { return sum(v[0]) + deep(v[0]) + wrong(v[0]) + n; }
 """
 
+# Nothing tells whether the second number of `tally` is a part of what it gives: it is called here, and through a pointer.
+# WANTS decides whether any call through a pointer takes two numbers.
+POINTED = r"""
+struct two { long first, second; };
+struct two tally(const char *);
+__asm__(".text\n.type tally,@function\ntally: mov %rdi,%rax\nxor %edx,%edx\n1: cmpb $0,(%rdi,%rdx)\nje 2f\ninc %rdx\njmp 1b\n2: ret\n.size tally,.-tally\n");
+void *volatile table[2] = { tally, 0 };
+__attribute__((noinline)) long direct(const char *s) { return tally(s).first ^ 5; }
+__attribute__((noinline)) long through(const char *s) {
+    struct two t = ((struct two (*)(const char *))table[1])(s);
+    return WANTS ? t.first + t.second * 3 : t.first;
+}
+int main(int n, char **v) { return direct(v[0]) + (n > 5 ? through(v[0]) : 0); }
+"""
+
 
 class Cli(unittest.TestCase):
     @classmethod
@@ -189,6 +204,9 @@ class Cli(unittest.TestCase):
         self.assertEqual(together["sum"][1:], ([], None))
         self.assertIn("second part", " ".join(together["spoilt"][1]))
         self.assertIn("rdx", " ".join(together["wrong"][1]))
+        self.same_alone(program, named, together, all_c)
+
+    def same_alone(self, program, named, together, all_c):
         for name, at in named.items():
             self.assertEqual(self.answers(program, [at])[0], together[name], name)
             one = self.run_it("decompile", program, at)
@@ -215,6 +233,20 @@ class Cli(unittest.TestCase):
     @staticmethod
     def text_of(answer):
         return "".join(t["text"] for t in answer["outcome"]["code"]["tokens"])
+
+    def test_unseen_callers(self):
+        """A number that is left in the second register is warned about if a call through some pointer wants one."""
+        for wants in (0, 1):
+            program = os.path.join(self.folder, f"pointed{wants}")
+            pathlib.Path(self.folder, "pointed.c").write_text(POINTED)
+            subprocess.run(["gcc", "-O1", "-no-pie", f"-DWANTS={wants}", "-o", program, "pointed.c"], cwd=self.folder, check=True)
+            rows = [line.split("\t") for line in self.run_it("functions", program).stdout.splitlines()]
+            named = {row[3]: row[0] for row in rows if row[3] in ("tally", "direct", "through")}
+            self.assertEqual(len(named), 3)
+            together = dict(zip(named, self.answers(program, list(named.values()))))
+            said = " ".join(together["tally"][1])
+            self.assertEqual("leaves a number in rdx at every return" in said, bool(wants), said)
+            self.same_alone(program, named, together, self.run_it("decompile", program))
 
     def test_stage(self):
         for stage in ("machine", "ssa", "simple"):

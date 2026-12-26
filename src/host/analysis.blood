@@ -188,6 +188,9 @@ pub struct Missing {
     asked: bool = false
     /// Those that would have to be looked at to tell.
     callers: Vec<u64> = []
+    /// Its address is taken, and it leaves a number in the second register: whether a call through some pointer computes with
+    /// that is only known when all are done.
+    pointers: bool = false
     /// It would be other C, and not just a word about a second part that is not found.
     matters: bool = false
 }
@@ -195,6 +198,10 @@ pub struct Missing {
 pub fn Analysis.missing(a: Analysis, f: u64, x: Index) -> Missing {
     let out = Missing {}
     if a.complete() { return out }
+    if a.leaves_more(f) && x.functions[f].reached == proto.Reached.Pointers {
+        out.pointers = true
+        out.matters = true
+    }
     let seen: Set<u64> = Set.new()
     let work: Vec<u64> = x.calls[f].clone()
     work.push(f)
@@ -206,6 +213,20 @@ pub fn Analysis.missing(a: Analysis, f: u64, x: Index) -> Missing {
         if a.may_be_asked(g, x, mut out) && s.has_more { out.matters = true }
     }
     out
+}
+
+fn Analysis.leaves_more(a: Analysis, f: u64) -> bool { if a.states[f] is .Value(s) { s.has_more } else { false } }
+
+/// Whether code that is not seen may call f and want the number that it leaves in the second register for results: another
+/// program, somebody of whom there is no trace here, or a call through a pointer, if any in the program wants one.
+fn Analysis.is_unseen(a: Analysis, f: u64, x: Index) -> bool {
+    if !a.leaves_more(f) || a.asked[f] { return false }
+    match x.functions[f].reached {
+        .Outside => true
+        // Most of these have no caller here that is seen.
+        .Pointers => a.states.any({ s => if s is .Value(v) { v.asks_pointers } else { false } })
+        .Calls => x.callers[f].is_empty()
+    }
 }
 
 /// Whether somebody asks g, itself or through one that hands it on, or whether that is still open.
@@ -514,7 +535,7 @@ pub fn Analysis.known(a: Analysis, f: u64, x: Index, with_self: bool) -> core.Kn
         list.push(f)
         list.sort_unstable()
     }
-    core.Known { functions: [a.known_one(g, x) for g in list if !a.is_unheard(f, g)], asked: a.asked[f] }
+    core.Known { functions: [a.known_one(g, x) for g in list if !a.is_unheard(f, g)], asked: a.asked[f], unseen: with_self && a.is_unseen(f, x) }
 }
 
 /// Whether g is in the circle of f and nobody has looked at any of its members yet.

@@ -98,6 +98,51 @@ test "who is asked and does not set the register whichever way it takes says so"
     }
 }
 
+/// What is said about a function with these lines if code that is not seen may call it.
+fn said_if_unseen(lines: str, asked: bool, name: str = "f") -> str needs { std.test.Asserts } {
+    let known = gives_one()
+    known.functions.push(core.KnownFunction { at: core.Addr.at(0x1000), name: name.clone(), signature: .None })
+    known.functions.sort_by_key { k => k.at }
+    known.unseen = true
+    known.asked = asked
+    let f = read_func("func 0x1000 machine\nb0:\n$lines")
+    let g = must_convert(test_image(), f, known)
+    let again = f.clone()
+    // It has its signature already when its C is made, and then the same is said.
+    let refused = try { convert(test_image(), mut again, known, g.signature.clone())?
+        "" } catch { e => e.reason.clone() }
+    if refused != "" || again.warnings != g.warnings { return "not the same twice: $refused" }
+    let out = ""
+    for w in g.warnings { out = "$out${w.text}; " }
+    out
+}
+
+test "a number that is left there is warned about if code that is not seen may want it" {
+    let what = "leaves a number in rdx at every return: if a caller that is not seen here uses it, the function gives back two; "
+    std.test.assert_eq("counts", said_if_unseen("$COUNTS  return\n", false), what)
+    std.test.assert_eq("asked", said_if_unseen("$COUNTS  return\n", true), "")
+    // The library that calls it takes one number.
+    std.test.assert_eq("main", said_if_unseen("$COUNTS  return\n", false, "main"), "")
+    std.test.assert_eq("nothing there", said_if_unseen("  v1:64 = get rdi\n  put rax v1\n  return\n", false), "")
+    std.test.assert_eq("given back", said_if_unseen("  v1:64 = get rdi\n  put rax v1\n  put rdx v1 @1\n  return\n", false), "")
+}
+
+test "a function that computes with the second register after a call through a pointer says so" {
+    let use = "  v1:64 = get rdx\n  v2:64 = global 0x600000\n  store v2 v1\n  return\n"
+    let any = " keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n"
+    assert asks_a_pointer("  v0:64 = get rdi\n  call v0$any$use")
+    assert !asks_a_pointer("  v0:64 = get rdi\n  call v0$any  return\n")
+    assert !asks_a_pointer("  call 0x9100$any$use")
+}
+
+fn asks_a_pointer(lines: str) -> bool needs { std.test.Asserts } {
+    match (try study(test_image(), read_func("func 0x1000 machine\nb0:\n$lines"), gives_one())) {
+        .Ok(s) => s.asks_pointers
+        .Err(e) => { std.test.fail_msg(e.reason)
+            false }
+    }
+}
+
 /// Whether the call has two parts in a function that calls what it was given and then does this, and what is warned about.
 fn parts_of_unknown(then: str) -> str needs { std.test.Asserts } {
     let f = read_func("func 0x1000 machine\n  source 1 = 0x1005\nb0:\n  v0:64 = get rdi\n  call v0 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n$then")

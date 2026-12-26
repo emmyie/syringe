@@ -1,0 +1,49 @@
+namespace ssa
+
+// What was last put into the second register for results and is read by nobody in the function.
+
+/// rdi is given back. The number from rsi is stored, so it is there for something else as well.
+const BEGINS: str = "  v0:64 = get rdi\n  put rax v0\n  v1:64 = get rsi\n  v2:64 = global 0x600000\n  store v2 v1\n"
+const ENDS: str = "  return\n"
+
+test "a number that nobody reads after it was put into the second register is given back" {
+    std.test.assert_eq("copied", says("$BEGINS  put rdx v1 @5\n$ENDS"), " both")
+    // Read again it may be there for the function alone.
+    std.test.assert_eq("read", says("$BEGINS  put rdx v1 @5\n  v3:64 = get rdx\n  v4:64 = global 0x600010\n  store v4 v3\n$ENDS"), " more")
+    // Only the last one counts.
+    std.test.assert_eq("again", says("$BEGINS  put rdx v1 @5\n  v3:64 = get rdx\n  v4:64 = global 0x600010\n  store v4 v3\n  put rdx v0 @6\n$ENDS"), " both")
+    let ways = "  v5:1 = eq v0 v1\n  branch v5 b1 b2\nb1: preds b0\n  v3:64 = get rdx\n  v4:64 = global 0x600010\n  store v4 v3\n  jump b2\nb2: preds b0 b1\n"
+    std.test.assert_eq("on one way", says("$BEGINS  put rdx v1 @5\n$ways$ENDS"), " more")
+    // On the way round, not on the way out.
+    let round = "  jump b1\nb1: preds b0 b1\n  v3:64 = get rdx\n  put rdx v1 @5\n  v5:1 = eq v0 v3\n  branch v5 b1 b2\nb2: preds b1\n"
+    std.test.assert_eq("in a loop", says("$BEGINS  put rdx v0\n$round$ENDS"), " more")
+    // For a call that takes it.
+    let there = " keeps(rbx, rdx, rsp, rbp, r12, r13, r14, r15)\n  put rax v0\n"
+    std.test.assert_eq("for a call", says("$BEGINS  put rdx v1 @5\n  call 0x9200$there$ENDS"), " more")
+}
+
+test "a number that the instruction puts there whether anybody wants it or not is no second part" {
+    // The sum is made for the flag.
+    let sum = "$BEGINS  v3:64 = add v0 v1 @5\n  v4:1 = lessu v3 v0 @5\n  put rdx v3 @5\n  put cf v4 @5\n  v7:64 = global 0x600020\n  store v7 v3\n"
+    let look = "  v5:1 = get cf\n  branch v5 b1 b2\nb1: preds b0\n  v6:64 = global 0x600010\n  store v6 v0\n  jump b2\nb2: preds b0 b1\n"
+    std.test.assert_eq("flag", says("$sum$look$ENDS"), " more")
+    std.test.assert_eq("flag that nobody reads", says("$sum$ENDS"), " both")
+    // A division leaves the rest there.
+    let divided = "$BEGINS  v3:64 = divu v0 v1 @5\n  v4:64 = remu v0 v1 @5\n  put rax v3 @5\n  put rdx v4 @5\n  v7:64 = global 0x600020\n  store v7 v4\n"
+    std.test.assert_eq("division", says("$divided$ENDS"), " more")
+    // Exchanging the two registers.
+    std.test.assert_eq("exchanged", says("$BEGINS  put rdx v1\n  v3:64 = get rdx @5\n  v4:64 = get rax @5\n  put rax v3 @5\n  put rdx v4 @5\n$ENDS"), " both")
+    // Only one of them gets what was in the other, and a third register is filled as well.
+    std.test.assert_eq("half exchanged", says("$BEGINS  v4:64 = get rax @5\n  put rcx v1 @5\n  put rdx v4 @5\n$ENDS"), " more")
+    // Something is taken off the stack.
+    let popped = "$BEGINS  v3:64 = get rsp\n  v4:64 = const -8\n  v5:64 = add v3 v4\n  put rsp v5\n  store v5 v1\n  v6:64 = load v5 @5\n  put rsp v3 @5\n  put rdx v6 @5\n"
+
+    std.test.assert_eq("popped", says("$popped$ENDS"), " both")
+    // Exchanged with memory, added to it, and compared with it.
+    for (name, how) in [("xchg", "atomicexchange v2 v1"), ("xadd", "atomicadd v2 v1"), ("cmpxchg", "cmpxchg v2 v0 v1")] {
+        std.test.assert_eq(name, says("$BEGINS  v3:64 = $how @5\n  put rdx v3 @5\n  v7:64 = global 0x600020\n  store v7 v3\n$ENDS"), " more")
+        std.test.assert_eq("$name, for nothing", says("$BEGINS  v3:64 = $how @5\n  put rdx v3 @5\n$ENDS"), " more")
+    }
+    // Twice as wide it fills both registers.
+    std.test.assert_eq("both filled", says("$BEGINS  v3:64 = load v2 @5\n  v4:64 = load v0 @5\n  store v2 v1 @5\n  put rax v3 @5\n  put rdx v4 @5\n$ENDS"), " more")
+}
