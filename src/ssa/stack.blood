@@ -33,6 +33,8 @@ priv struct Frame {
     lost: Vec<core.OpId>
     /// Returns that find in the second place for results what an instruction popped that only takes room away.
     popped: Set<u32>
+    /// The instructions that make room on the stack, by their source.
+    pushed: Set<u32>
     /// An argument register was pushed that is popped as the function's result, unless that only made room.
     doubtful: bool
 }
@@ -40,12 +42,13 @@ priv struct Frame {
 /// Work out the stack pointer everywhere. It has to be a constant distance from where it started at every call, every
 /// return and every change.
 priv fn frame_of(im: core.Image, mut f: core.Func, r: Renamer, plans: Vec<Plan>, offered: Offered, ends: Ends, own: Option<core.Signature>) -> Frame fails { core.Refused } {
-    let out = Frame { at_call: Vec.filled(f.calls.len(), 0), bottom: 0, apart: [], slots: [], touched: 0, leaves: false, fixed: true, spilled: [], unwritten: [], lost: [], popped: Set.new<u32>(), doubtful: false }
+    let out = Frame { at_call: Vec.filled(f.calls.len(), 0), bottom: 0, apart: [], slots: [], touched: 0, leaves: false, fixed: true, spilled: [], unwritten: [], lost: [], popped: Set.new<u32>(), pushed: Set.new<u32>(), doubtful: false }
     for m in r.moves {
         let .Frame { offset } = f.ops[m.after.index()].kind else {
             fail refusal(f, m.after, "the stack pointer moves by an amount that is not known")
         }
         out.bottom = std.num.min(out.bottom, offset)
+        if f.ops[m.before.index()].kind is .Frame { offset: old } { if offset < old && f.ops[m.by.index()].source != core.NO_SOURCE { let _ = out.pushed.insert(f.ops[m.by.index()].source.raw) } }
     }
     for b in f.blocks {
         for id in b.ops {
@@ -333,9 +336,10 @@ priv fn touches_of(im: core.Image, f: core.Func) -> Vec<Touch> fails { core.Refu
     out
 }
 
-/// Find the pieces that are no part of any object. loaded are the loads that fetch arguments for calls whose signature
-/// is known: what lies there belongs to the callee.
-priv fn find_apart(im: core.Image, f: core.Func, touches: [Touch], arguments: [core.OpId]) -> Vec<(i64, i64)> {
+/// Find the pieces that are no part of any object, and those that may only hold a register for the caller. arguments are
+/// the loads that fetch arguments for calls whose signature is known: what lies there belongs to the callee.
+priv fn find_apart(im: core.Image, f: core.Func, touches: [Touch], arguments: [core.OpId]) -> (Vec<(i64, i64)>, Vec<Save>) {
+    let saves: Vec<Save> = []
     let out: Vec<(i64, i64)> = []
     let fetches = Set.new<u32>()
     for id in arguments { let _ = fetches.insert(id.raw) }
@@ -364,10 +368,16 @@ priv fn find_apart(im: core.Image, f: core.Func, touches: [Touch], arguments: [c
         let stored = false
         for k in n..end { if touches[k].store { stored = true } }
         // What is stored and never loaded here can be a variable that others get the address of.
-        if touches[n].low < 0 && stored && (saved || (passed && fetched)) { out.push((touches[n].low, high)) }
+        if touches[n].low < 0 && stored && (passed && fetched) { out.push((touches[n].low, high)) } else if touches[n].low < 0 && stored && saved {
+            for k in n..end {
+                if !touches[k].store { continue }
+                if f.ops[f.ops[touches[k].op.index()].args[1].index()].kind is .Entry { loc } { saves.push(Save { low: touches[n].low, high, op: touches[k].op, loc }) }
+                break
+            }
+        }
         n = end
     }
-    out
+    (out, saves)
 }
 
 /// The piece of the frame around low .. high in which an object that reaches there can lie, or nothing if it is not in
@@ -412,9 +422,10 @@ priv const ATTEMPTS: u64 = 12
 
 /// Turn as much of the frame into values as can be shown to be right. The rest is listed in frame.slots. quiet is there if
 /// the function takes a variable number of arguments and does not hand a list of them on.
-priv fn memory_to_values(im: core.Image, mut f: core.Func, mut frame: Frame, arguments: [core.OpId], quiet: Option<Quiet>) -> () fails { core.Refused } {
+priv fn memory_to_values(im: core.Image, mut f: core.Func, mut frame: Frame, ends: Ends, arguments: [core.OpId], quiet: Option<Quiet>) -> () fails { core.Refused } {
     let first = touches_of(im, f)?
-    frame.apart = find_apart(im, f, first, arguments)
+    let (apart, saves) = find_apart(im, f, first, arguments)
+    frame.apart = move apart
     // A list of variable arguments is a variable of its own too.
     for l in lists_in(f).items_view() { frame.apart.push((l, l + LIST_SIZE)) }
     if quiet is .Some(q) {
@@ -422,8 +433,10 @@ priv fn memory_to_values(im: core.Image, mut f: core.Func, mut frame: Frame, arg
         let step = im.abi.stack_arg_step.to_i64()
         frame.apart.push((q.fixed.area + q.fixed.integers.to_i64() * step, q.fixed.area + im.abi.integer_args.len().to_i64() * step))
     }
-    frame.apart = united(std.mem.take(mut frame.apart))
     if first.len() > 0 { frame.bottom = std.num.min(frame.bottom, first[0].low) }
+    let kept = real_saves(im, mut f, frame, ends, saves, frame.apart)
+    for x in kept { frame.apart.push(x) }
+    frame.apart = united(std.mem.take(mut frame.apart))
     let doubts = Doubts { never: [], later: Vec.from_fn(ROUNDS) { _ => [] } }
     for attempt in 0..ATTEMPTS {
         // The last attempts take fewer risks, and the very last one none.

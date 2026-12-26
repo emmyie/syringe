@@ -1,0 +1,97 @@
+namespace ssa
+
+// Where a function keeps the registers that it has to give back. Such a place is no variable, so an array in front of it
+// ends there. But a function can also write the same registers into a structure, for somebody who wants to look at them.
+// So the code has to explain the place: at a return the register comes from there again, or it was pushed on a way that
+// never gets to a return, as nobody restores anything then. Everything else is a variable, if an address leads to it.
+
+/// A piece of the frame that only ever gets one register of the caller. op is a store to it.
+@derive(Copy)
+priv struct Save { low: i64, high: i64, op: core.OpId, loc: core.Loc }
+
+priv const MOST_PAIRS: u64 = 1_000_000
+
+/// The places that are nothing but that. others are pieces that are no part of an object for another reason, in order.
+priv fn real_saves(im: core.Image, mut f: core.Func, frame: Frame, ends: Ends, saves: Vec<Save>, others: [(i64, i64)]) -> Vec<(i64, i64)> {
+    let all = [(s.low, s.high) for s in saves]
+    if saves.len() == 0 { return all }
+    let open = [r for r in reaches(im, f) if r.way == Way.Open && r.low < 0]
+    if open.len() == 0 { return all }
+    let restored = restores_of(f, ends)
+    let returning = before_returns(f)
+    let sure: Vec<Save> = []
+    let unsure: Vec<Save> = []
+    for s in saves {
+        let op = f.ops[s.op.index()]
+        let pushed = frame.pushed.contains(op.source.raw) && !returning[op.block.index()]
+        if restored.contains((s.low, s.loc.offset)) || pushed { sure.push(s) } else { unsure.push(s) }
+    }
+    let out: Vec<(i64, i64)> = [(s.low, s.high) for s in sure]
+    for x in others { out.push(x) }
+    let fixed = united(out.clone())
+    let few = open.len() * saves.len() <= MOST_PAIRS
+    for s in unsure {
+        let from = end_below(fixed, frame.bottom, s.low)
+        // Whoever has an address between the last thing that is known to be something else and this can get here.
+        let seen = !few || open.any({ r => r.low < frame.bottom || (r.low < s.high && r.high >= from) })
+        if !seen { out.push((s.low, s.high)) }
+    }
+    if !few { return out }
+    for s in sure {
+        if end_below(fixed, frame.bottom, s.low) == s.low { continue }
+        for r in open {
+            if r.low != s.low || r.high != s.low { continue }
+            let name = im.arch.register_name(s.loc) ?? "a register"
+            warn(mut f, r.op, "the address used here is the end of a variable, or the place where $name is kept")
+            break
+        }
+    }
+    out
+}
+
+/// Where the last of these pieces in front of an address ends.
+priv fn end_below(pieces: Vec<(i64, i64)>, bottom: i64, low: i64) -> i64 {
+    let (k, end) = (0u64, pieces.len())
+    while k < end {
+        let mid = (k + end) / 2
+        if pieces[mid].1 <= low { k = mid + 1 } else { end = mid }
+    }
+    if k == 0 { bottom } else { std.num.max(bottom, pieces[k - 1].1) }
+}
+
+/// Which registers get their value back from which places at some return.
+priv fn restores_of(f: core.Func, ends: Ends) -> Set<(i64, u32)> {
+    let out = Set.new<(i64, u32)>()
+    for b in f.blocks {
+        let last = f.ops[b.ops[b.ops.len() - 1].index()]
+        if last.kind != core.Kind.Return { continue }
+        for k in ends.preserved..ends.reads.len() {
+            let work: Vec<core.OpId> = [last.args[1 + k]]
+            let seen = Set.new<u32>()
+            while work.try_pop() is .Some(v) {
+                if seen.len() > 64 || !seen.insert(v.raw) { continue }
+                match f.ops[v.index()].kind {
+                    .Phi => for a in f.ops[v.index()].args { work.push(a) }
+                    .Load { .. } => if direct(f, v) is .Some(at) { let _ = out.insert((at.0, ends.reads[k].offset)) }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+/// For each block whether a return can come after it.
+priv fn before_returns(f: core.Func) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    let work: Vec<u64> = []
+    for b in 0..f.blocks.len() {
+        if f.ops[f.blocks[b].ops[f.blocks[b].ops.len() - 1].index()].kind == core.Kind.Return { work.push(b) }
+    }
+    while work.try_pop() is .Some(b) {
+        if out[b] { continue }
+        out[b] = true
+        for p in f.blocks[b].preds { work.push(p.index()) }
+    }
+    out
+}

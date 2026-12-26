@@ -1,0 +1,84 @@
+namespace ssa
+
+/// Keeps r12 in the frame at -16 and hands over an address: the one of the array at -40 below it, or the place itself.
+/// back is what happens after the call, before the function returns.
+fn keeps(at: i64, back: str) -> str {
+    r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const 40
+  v2:64 = sub v0 v1
+  put rsp v2
+  v3:64 = const 24
+  v4:64 = add v2 v3
+  v5:64 = get r12
+  store v4 v5
+  v6:64 = const AT
+  v7:64 = add v2 v6
+  put rdi v7
+  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)
+  v8:64 = get rsp
+  v9:64 = add v8 v3
+  v10:64 = load v9
+  BACK
+  v11:64 = add v8 v1
+  put rsp v11
+  return
+"#.replace("AT", "${at + 40}").replace("  BACK\n", back)
+}
+
+fn told_by(text: str) -> str needs { std.test.Asserts } {
+    let g = must_convert(test_image(), read_func(text), core.Known.none())
+    let out = ""
+    for w in g.warnings { if !w.text.contains("is a guess") { out.push("${w.text}\n") } }
+    out
+}
+
+test "a register that the function gives back is kept in a place of its own" {
+    std.test.assert_eq("array below", told_by(keeps(-40, "  put r12 v10\n")), "")
+    // The same address can be the end of the array.
+    std.test.assert_eq("place itself", told_by(keeps(-16, "  put r12 v10\n")), "the address used here is the end of a variable, or the place where r12 is kept\n")
+}
+
+test "a register that is written into a structure is not kept there" {
+    // Nothing brings it back, so whoever gets the address may be meant to read it.
+    std.test.assert_eq("structure", told_by(keeps(-40, "")), "reads r12, which nothing has set\n")
+    std.test.assert_eq("place itself", told_by(keeps(-16, "")), "reads r12, which nothing has set\n")
+    let g = must_convert(test_image(), read_func(keeps(-40, "")), core.Known.none())
+    assert count_ops(g, { k => k is .Store { .. } }) == 1
+    // Another register that gets the number is no reason either.
+    assert told_by(keeps(-40, "  put r13 v10\n")).contains("reads r12, which nothing has set")
+}
+
+/// Pushes rbx, takes room for an array, and hands it to somebody. Then it ends the program, or gives room back and returns.
+fn pushes(last: str) -> str {
+    r#"func 0x1000 machine
+  source 1 = 0x1000
+  source 2 = 0x1001
+  source 3 = 0x1005
+b0:
+  v0:64 = get rbx @1
+  v1:64 = get rsp @1
+  v2:64 = const 8 @1
+  v3:64 = sub v1 v2 @1
+  put rsp v3 @1
+  store v3 v0 @1
+  v4:64 = const 32 @2
+  v5:64 = sub v3 v4 @2
+  put rsp v5 @2
+  put rdi v5 @3
+  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15) @3
+  LAST
+"#.replace("  LAST\n", last)
+}
+
+test "nothing has to come back in a function that never returns" {
+    std.test.assert_eq("stops", told_by(pushes("  stop\n")), "")
+    let over = told_by(pushes("  v6:64 = get rsp\n  v7:64 = const 40\n  v8:64 = add v6 v7\n  put rsp v8\n  return\n"))
+    std.test.assert_eq("returns", over, "reads rbx, which nothing has set\n")
+}
+
+test "but what such a function writes down without a push is for somebody else" {
+    // A function that reports a crash and ends the program.
+    std.test.assert_eq("report", told_by(keeps(-40, "").replace("  return\n", "  stop\n")), "reads r12, which nothing has set\n")
+}
