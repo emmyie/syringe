@@ -11,7 +11,8 @@ on random and boundary inputs beside a stand-in for everything they call. Every 
 memory that its callee can see, the result, the memory left behind and faults have to be what core.Machine saw.
 
 What the generator writes: #M and one line of memory for each of 16 pictures of it; #N ID REASON for a function that
-was refused; #T ID, then S NAME ADDRESS for each name in its C, then runs; L N for the inputs that were left out,
+was refused; #T ID 0, then S NAME ADDRESS for each name in its C, then runs; #A ID N the same with the N variables of the
+function far apart, if they can be moved, and W OFFSET VALUE for words of the constants that lead to them; L N for the inputs that were left out,
 because what happens depends on something that nobody has said; #C ID WAY and C. A run is
   R PICTURE WORD*12                                      registers, then the stack
   C CALLEE (A PLACE BITS VALUE | P PLACE COUNT BYTES)* H MEMORY (X | V RESULT (W PLACE COUNT VALUE)* M OFFSET VALUE)
@@ -46,6 +47,8 @@ PRELUDE = """#include <stdint.h>
 #include <string.h>
 """
 CHUNKS = 2
+# Where the variables are: as in the program, and each on its own page, with something else in every old place.
+LAYOUTS = {"T": "", "A": " apart"}
 # Mistakes to put into cgen: what kind, then file, old text and new text. Each has to be noticed.
 PLANTS = {
     "a part of an address taken for all of it": ("conditions.blood", "if w == 64 && is_pointer(x.ty)", "if is_pointer(x.ty)"),
@@ -58,6 +61,9 @@ PLANTS = {
     "a table with texts of its own though their address counts": ("cells.blood", "let free = !address_counts(m, of, groups, n, texts)", "let free = true"),
     "copied and declared at once": ("tables.blood", "if at.wrapping_sub(g.start) <= g.data.len() { return true }", "if at.wrapping_sub(g.start) <= g.data.len() { return false }"),
     "a text in a table that is declared somewhere else": ("tables.blood", "if at.wrapping_sub(to) <= size { return true }", "if at.wrapping_sub(to) <= size { return false }"),
+    "the place behind an index that may be negative taken for the same object": ("objects.blood", "let claims = !t.moving || t.extent is .Bytes { .. } || t.extent is .Forward { sure: true }", "let claims = true"),
+    "two variables are one if they are near": ("objects.blood", "&& s.start < until))", "&& s.start < until + 8))"),
+    "an address that the pointer can lead to taken for an end": ("objects.blood", "if from.len() > 0 && !leads_there && moves(f, other)", "if from.len() > 0"),
     "a word of a table leads to the start of its object": ("cells.blood", "off: to.wrapping_sub(groups[object].start).to_i64() }", "off: 0 }"),
     "a table leads to the copy of a constant": ("cells.blood", "{ fail refuse(\"$where, which is copied here too\") }\n        if groups[n].start", "{ return n }\n        if groups[n].start"),
     "signed comparison without a sign": ("conditions.blood", "let sign = op == .LessSigned || op == .LessEqualSigned", "let sign = false"),
@@ -138,8 +144,9 @@ def build(plant=None):
 
 
 def split(text):
-    """Memory, {id: runs}, {(id, way): C}, names, refusals."""
-    memory, runs, code, names, refused, left_out = "", {}, {}, {}, {}, 0
+    """Memory, {layout: {id: runs}}, {(id, way): C}, {layout: names}, refusals. T: the variables are where they were, A:
+    each has a page of its own."""
+    memory, runs, code, names, refused, left_out = "", {"T": {}, "A": {}}, {}, {"T": {}, "A": {}}, {}, 0
     for part in re.split(r"^#", text, flags=re.M)[1:]:
         head, _, body = part.partition("\n")
         kind, _, rest = head.partition(" ")
@@ -153,9 +160,9 @@ def split(text):
             code[int(number), way] = body
         else:
             lines = body.splitlines()
-            names |= {l.split()[1]: l.split()[2] for l in lines if l.startswith("S ")}
+            names[kind] |= {l.split()[1]: l.split()[2] for l in lines if l.startswith("S ")}
             left_out += sum(int(l.split()[1]) for l in lines if l.startswith("L "))
-            runs[int(rest)] = "".join(l + "\n" for l in lines if l[0] in "RCZ")
+            runs[kind][int(rest.split()[0])] = f"T {rest}\n" + "".join(l + "\n" for l in lines if l[0] in "WRCZ")
     return memory, runs, code, names, refused, left_out
 
 
@@ -169,7 +176,7 @@ def narrow(code, name):
 
 
 def compile_way(way, folder, parts):
-    """The runner with every function, or None. Warnings are returned as text."""
+    """The runners with every function, {layout: program}, or None. Warnings are returned as text."""
     objects, said = [], ""
     for n in range(parts):
         out = folder / f"{way}-{n}.o"
@@ -178,27 +185,38 @@ def compile_way(way, folder, parts):
         if done.returncode:
             return None, said
         objects.append(str(out))
-    binary = folder / way
-    done = subprocess.run(["gcc", "-no-pie", "-Wl,-Ttext-segment=0x10000000", *objects, str(folder / "runner.o"),
-                           str(folder / "table.o"), str(folder / "names.o"), "-o", str(binary)], capture_output=True, text=True)
-    if done.returncode:
-        return None, said + done.stderr
-    return binary, said
+    made = {}
+    for layout in LAYOUTS:
+        made[layout] = folder / f"{way}-{layout}"
+        done = subprocess.run(["gcc", "-no-pie", "-Wl,-Ttext-segment=0x10000000", *objects, str(folder / "runner.o"), str(folder / "table.o"),
+                               str(folder / f"names{layout}.o"), "-o", str(made[layout])], capture_output=True, text=True)
+        if done.returncode:
+            return None, said + done.stderr
+    return made, said
 
 
 def told(code, line):
-    """Whether the C of the function in this line warns that its constants may not be all."""
-    found = re.match(r"(\d+)([ab]) input ", line)
-    return bool(found) and code[int(found[1]), found[2]].startswith("// open")
+    """Whether the C of the function in this line warns that these very constants may not be all."""
+    found = re.match(r"(\d+)([ab]) input \d+: constant behind the argument ([0-9a-f]+)", line)
+    if not found:
+        return False
+    text, at = code[int(found[1]), found[2]], int(found[3], 16)
+    if not text.startswith("// open"):
+        return False
+    warned = {int(a, 16) for a in re.findall(r"^// (?:open )?\w*?_([0-9a-f]+):", text, re.M)}
+    # Of all constants in the text the last one that begins in front of the address.
+    begins = [int(a, 16) for a in re.findall(rf"^static [^=;]*?\b\w+_([0-9a-f]{{6}})_{found[1]}{found[2]}\[", text, re.M)]
+    return max((a for a in begins if a <= at), default=0) in warned
 
 
-def frame_matters(command, text, line):
+def frame_matters(command, text, code, line, layout):
     """Whether this input depends on where the stack lies, which no program decides: asked of the machine, at 400 places."""
-    found = re.match(r"(\d+)[ab] input (\d+): ", line)
+    found = re.match(r"(\d+)([ab]) input (\d+): ", line)
     if not found or command[1] != "run" or int(found[1]) % 5:
         return False
-    kept = re.findall(r"^I (\d+)$", re.search(rf"^#T {found[1]}\n(.*?)^#", text, re.M | re.S)[1], re.M)
-    said = subprocess.run([str(command[0]), "frame", found[1], kept[int(found[2]) - 1]], check=True, capture_output=True, text=True).stdout
+    bits = "any" if "whose lowest 4 bits are always the same" in code[int(found[1]), found[2]] else "16"
+    kept = re.findall(r"^I (\d+)$", re.search(rf"^#{layout} {found[1]} \d+\n(.*?)^#", text, re.M | re.S)[1], re.M)
+    said = subprocess.run([str(command[0]), "frame", found[1], kept[int(found[3]) - 1], layout, bits], check=True, capture_output=True, text=True).stdout
     return said == "matters\n"
 
 
@@ -209,14 +227,15 @@ def batch(command, ways, totals, folder, without=frozenset()):
         sys.exit(f"the generator ended with {done.returncode}: {done.stderr}")
     text = done.stdout
     memory, runs, code, names, refused, left_out = split(text)
-    runs = {i: r for i, r in runs.items() if i not in without}
+    runs = {k: {i: r for i, r in all.items() if i not in without} for k, all in runs.items()}
     code = {k: c for k, c in code.items() if k[0] not in without}
-    names = {n: a for n, a in names.items() if int(re.search(r"_(\d+)[ab]$", n)[1]) not in without}
+    names = {k: {n: a for n, a in all.items() if int(re.search(r"_(\d+)[ab]$", n)[1]) not in without} for k, all in names.items()}
     before = totals.copy()
-    totals["functions"] += len(runs)
+    totals["functions"] += len(runs["T"])
+    totals["functions with every variable on its own"] += len(runs["A"])
     totals["left out"] += left_out
-    count = sum(("\n" + r).count("\nR ") for r in runs.values())
-    totals["runs"] += count
+    count = {k: sum(r.count("\nR ") for r in all.values()) for k, all in runs.items()}
+    totals["runs"] += sum(count.values())
     for i, why in refused.items():
         if "fault in Syringe" in why:
             print(f"{i}: {why}")
@@ -232,15 +251,20 @@ def batch(command, ways, totals, folder, without=frozenset()):
     (folder / "table.c").write_text("".join(f"extern char {n}[];\n" for n in own) + "char *const table[] = {"
                                     + ",".join(own) + "};\nconst char *const narrow[] = {"
                                     + ",".join(f'"{narrow(code[k], n)}"' for k, n in zip(keys, own)) + "};\n")
-    for n, a in names.items():
+    # A function whose variables cannot be moved is in both programs, but runs only in one of them.
+    names["A"] = names["T"] | names["A"]
+    for layout, n, a in [(k, n, a) for k in LAYOUTS for n, a in names[k].items()]:
         # The second array of each pair of neighbours lies elsewhere: see runner.c.
         i = int(a, 16) - 0x620000
         if 0 <= i < 0x100 and i % 64 // (4 << i // 64) == 1:
-            names[n] = f"{0x630000 + i:x}"
-    (folder / "names.s").write_text("".join(f".globl {n}\n.set {n}, 0x{a}\n" for n, a in names.items() if n not in set(own))
-                                    + '.section .note.GNU-stack,"",@progbits\n')
-    (folder / "cases.txt").write_text(memory + "".join(f"T {i}\n{runs[i]}" for i in sorted(runs)))
-    for source in [HERE / "runner.c", folder / "table.c", folder / "names.s"]:
+            names[layout][n] = f"{0x630000 + i:x}"
+    for k in LAYOUTS:
+        (folder / f"names{k}.s").write_text("".join(f".globl {n}\n.set {n}, 0x{a}\n" for n, a in names[k].items() if n not in set(own))
+                                            + '.section .note.GNU-stack,"",@progbits\n')
+    # The table of the runner has every function, so the order and the number of the cases have to be the same.
+    for k in LAYOUTS:
+        (folder / f"cases{k}.txt").write_text(memory + "".join(runs[k].get(i, f"T {i} 0\n") for i in sorted(runs["T"])))
+    for source in [HERE / "runner.c", folder / "table.c", *(folder / f"names{k}.s" for k in LAYOUTS)]:
         subprocess.run(["gcc", "-O1", "-fno-pie", "-c", str(source), "-o", str(folder / (source.stem + ".o"))], check=True)
     failed = False
     with ThreadPoolExecutor(2) as pool:
@@ -259,33 +283,34 @@ def batch(command, ways, totals, folder, without=frozenset()):
                 print(f"{way} does not compile:\n" + "\n".join(l for l in said.splitlines() if "error" in l or "undefined" in l)[:3000])
                 failed = True
                 continue
-            done = subprocess.run([str(binary), str(folder / "cases.txt"), "ubsan" if "ubsan" in way else way[-2:]], capture_output=True, text=True)
-            ran = [int(l.split()[1]) for l in done.stdout.splitlines() if l.startswith("ran ")]
-            if ran != [2 * count]:
-                print(f"{way}: {ran} runs, not {2 * count}")
-                failed = True
-            wrong = 0
-            for line in done.stdout.splitlines():
-                if line.startswith("ran "):
-                    totals[f"runs of C, {way}"] += int(line.split()[1])
-                    continue
-                if line.startswith("skipped "):
-                    totals[f"faults not compared, {way}"] += int(line.split()[1])
-                elif "constant behind an argument" in line and told(code, line):
-                    totals["constants go on, as the text says"] += 1
-                elif frame_matters(command, text, line):
-                    print(f"{way} {line.split(':')[0]}: depends on where the stack lies: not compared")
-                    totals["depends on where the stack lies"] += 1
-                else:
-                    wrong += 1
-                    if wrong <= 12:
-                        print(way, line)
+            for layout in LAYOUTS:
+                done = subprocess.run([str(binary[layout]), str(folder / f"cases{layout}.txt"), "ubsan" if "ubsan" in way else "O0" if way == "gcc-O0" else "O2"], capture_output=True, text=True)
+                ran = [int(l.split()[1]) for l in done.stdout.splitlines() if l.startswith("ran ")]
+                if ran != [2 * count[layout]]:
+                    print(f"{way}{LAYOUTS[layout]}: {ran} runs, not {2 * count[layout]}")
                     failed = True
-            if wrong > 12:
-                print(f"{way}: {wrong} times wrong")
-            if done.returncode not in (0, 1):
-                print(f"{way}: the runner ended with {done.returncode} {done.stderr[-500:]}")
-                failed = True
+                wrong = 0
+                for line in done.stdout.splitlines():
+                    if line.startswith("ran "):
+                        totals[f"runs of C, {way}"] += int(line.split()[1])
+                        continue
+                    if line.startswith("skipped "):
+                        totals[f"faults not compared, {way}"] += int(line.split()[1])
+                    elif told(code, line):
+                        totals["constants go on, as the text says"] += 1
+                    elif frame_matters(command, text, code, line, layout):
+                        print(f"{way} {line.split(':')[0]}: depends on where the stack lies: not compared")
+                        totals["depends on where the stack lies"] += 1
+                    else:
+                        wrong += 1
+                        if wrong <= 12:
+                            print(f"{way}{LAYOUTS[layout]}", line)
+                        failed = True
+                if wrong > 12:
+                    print(f"{way}{LAYOUTS[layout]}: {wrong} times wrong")
+                if done.returncode not in (0, 1):
+                    print(f"{way}: the runner ended with {done.returncode} {done.stderr[-500:]}")
+                    failed = True
     return failed
 
 

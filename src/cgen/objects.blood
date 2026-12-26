@@ -555,6 +555,9 @@ priv fn may_be_shared(groups: Vec<Group>, n: u64) -> bool {
 
 /// Addresses that are only compared with a pointer into another object, or subtracted from it: the end of an array is also
 /// the start of what lies behind it. Pairs of the operation and one that names the object it is the end of.
+///
+/// Where the pointer can lead to that very address, it is no end: in s = a; if (x) s = b; if (s != b) both are objects of
+/// their own, however near they lie. And a pointer that is only chosen and never moved reaches no end.
 priv fn ends_of(f: core.Func, g: Graph, p: Plan) -> Vec<(u32, u32)> {
     let out: Vec<(u32, u32)> = []
     for b in g.order {
@@ -564,12 +567,33 @@ priv fn ends_of(f: core.Func, g: Graph, p: Plan) -> Vec<(u32, u32)> {
             for n in 0..2u64 {
                 let other = op.args[1 - n]
                 if place_of(f.ops[op.args[n].index()].kind).is_none() || place_of(f.ops[other.index()].kind).is_some() { continue }
+                let at = place_of(f.ops[op.args[n].index()].kind)
                 let from = origins(f, other)
-                if from.len() > 0 { out.push((op.args[n].raw, from[0])) }
+                let leads_there = false
+                for o in from { leads_there = leads_there || place_of(f.ops[o.to_u64()].kind) == at }
+                if from.len() > 0 && !leads_there && moves(f, other) { out.push((op.args[n].raw, from[0])) }
             }
         }
     }
     out
+}
+
+/// Whether something is added to an address on its way here.
+priv fn moves(f: core.Func, op: core.OpId) -> bool {
+    let seen: Vec<core.OpId> = [op]
+    let i: u64 = 0
+    while i < seen.len() && i < 200 {
+        let o = f.ops[seen[i].index()]
+        i += 1
+        let from: Vec<core.OpId> = match o.kind {
+            .Binary { .. } => { return true }
+            .Phi => o.args.clone()
+            .Select => [o.args[1], o.args[2]]
+            _ => []
+        }
+        for a in from { if !seen.contains(a) { seen.push(a) } }
+    }
+    false
 }
 
 /// Sort the touches into objects. ends keeps only those pairs that hold.
@@ -719,12 +743,14 @@ priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: 
         if code { function_name(im, known, mut n, place) } else if g.data.len() > 0 { table_name(mut n, place) } else if m.outside.lookup(g.start) is .Some(o) { outside_name(mut n, o) } else { global_name(im, mut n, place, g.symbol) }
     }
     let word = if kept || !plain || array { "" } else { known_word }
+    // C can say that a place is a multiple of 16, but not that it is 8 more than one.
+    let why = if g.why.len == 0 && g.stack && counts && shown < 16 { "the function calculates with its address, whose lowest 4 bits are always the same in the program and may be others here" } else { g.why.clone() }
     if word.len > 0 && ty_bits(type_of_shared(word)) != elem.bits { word = "" }
     if word.len > 0 { elem.loose = false; if type_of_shared(word) is .Int { signed: s, .. } { elem.signed = s } }
     Object {
         word, start: g.start, stack: g.stack, size: g.size, elem, array, code, cleared: g.stack && read && !write && !passed, name,
         aligned: if own && (counts && (!plain || shown > size) || g.stack && !plain && size > 1) { shown } else { 0 },
-        list: g.list, outside: g.outside, data: g.data.clone(), entries: g.entries.clone(), words: g.words.clone(), shape: .Words, only_read: !passed, why: g.why.clone(),
+        list: g.list, outside: g.outside, data: g.data.clone(), entries: g.entries.clone(), words: g.words.clone(), shape: .Words, only_read: !passed, why,
     }
 }
 

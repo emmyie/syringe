@@ -216,13 +216,144 @@ fn counts_from(places: core.Places, v: u64) -> u64 {
     std.num.min(next, end) - v
 }
 
-fn machine(f: core.Func, im: core.Image, by: i64) -> core.Machine {
+/// Where the variables of a function lie if every one has a page of its own, each filled with something else, the first
+/// one last.
+const APART: u64 = 0x70_0000
+const APART_BY: u64 = 0x1_0000
+const APART_MOST: u64 = 64
+
+/// A variable goes from start up to the start of the next one, and lies by further on.
+@derive(Copy)
+struct Variable { start: u64, by: u64 }
+
+/// The variables that a function names: what symbols hold, and without them what its accesses hold together. An access at a
+/// fixed distance from an address belongs to the variable at that address, and so does everything up to there. None if
+/// they cannot be moved: a number in the function may be one of their addresses, or an address may mean two things.
+fn variables_of(f: core.Func, im: core.Image) -> Option<Vec<Variable>> {
+    let data = core.RANDOM_DATA
+    let ends: Map<u64, u64> = Map.new()
+    for o in f.ops {
+        if o.kind is .Global { at } { if at.offset.wrapping_sub(data) < core.RANDOM_DATA_SIZE { if ends.lookup(at.offset) is .None { let _ = ends.insert(at.offset, at.offset + 1) } } }
+        if o.kind is .Const { value } { if o.bits >= 32 && value >= data && value < data + core.RANDOM_DATA_SIZE { return .None } }
+        let size: u64 = match o.kind { .Load { .. } => (o.bits / 8).to_u64(), .Store { .. } => (f.ops[o.args[1].index()].bits / 8).to_u64(), .Binary { .. } => 0, _ => 8 }
+        if size == 0 { continue }
+        for a in o.args { claim(f, a, size, mut ends) }
+    }
+    let list: Vec<(u64, u64)> = [(at, end) for (at, end) in ends.entries()]
+    list.sort_unstable()
+    let starts: Vec<u64> = []
+    let end: u64 = 0
+    for (at, far) in list {
+        let start = at
+        let named = false
+        for y in im.symbols { if at >= y.at.offset && at < y.at.offset + y.size { start = y.at.offset; named = true } }
+        if named { end = 0 } else {
+            if at < end { end = std.num.max(end, far); continue }
+            end = far
+        }
+        if starts.len() == 0 || starts[starts.len() - 1] != start { starts.push(start) }
+    }
+    if starts.len() > APART_MOST { return .None }
+    let count = starts.len()
+    let out: Vec<Variable> = []
+    for n in 0..count { out.push(Variable { start: starts[n], by: APART + APART_BY * (count - 1 - n) - data }) }
+    if means_two(f, out) { return .None }
+    .Some(out)
+}
+
+/// Whether an address behind the variable that a moving pointer comes from is compared with that pointer: it may be the end
+/// of the one or the start of the next, and no program of numbers says which. Where the pointer can lead there itself, or
+/// never moves, there is no doubt.
+fn means_two(f: core.Func, variables: Vec<Variable>) -> bool {
+    for o in f.ops {
+        if !(o.kind is .Compare { .. } | .Binary { op: .Subtract }) { continue }
+        for n in 0..2u64 {
+            let .Global { at: end } = f.ops[o.args[n].index()].kind else { continue }
+            let list: Vec<core.OpId> = [o.args[1 - n]]
+            let (moving, behind, same) = (false, false, false)
+            let i: u64 = 0
+            while i < list.len() && i < 300 {
+                let x = f.ops[list[i].index()]
+                i += 1
+                match x.kind {
+                    .Global { at } => {
+                        same = same || at == end
+                        behind = behind || (at.offset < end.offset && apart(variables, at.offset).wrapping_sub(at.offset) != apart(variables, end.offset).wrapping_sub(end.offset))
+                    }
+                    .Phi | .Select | .Binary { .. } => {
+                        moving = moving || x.kind is .Binary { .. }
+                        for a in x.args { if !list.contains(a) { list.push(a) } }
+                    }
+                    _ => {}
+                }
+            }
+            if moving && behind && !same { return true }
+        }
+    }
+    false
+}
+
+/// Note for every variable in the address v how far an access of this size reaches.
+fn claim(f: core.Func, v: core.OpId, size: u64, mut ends: Map<u64, u64>) {
+    let work: Vec<(u32, u64)> = [(v.raw, 0)]
+    let steps: u64 = 0
+    while work.try_pop() is .Some((i, more)) {
+        steps += 1
+        if steps > 100 { return }
+        let o = f.ops[i.to_u64()]
+        if o.kind is .Global { at } {
+            let end = at.offset.wrapping_add(more).wrapping_add(size)
+            if at.offset.wrapping_sub(core.RANDOM_DATA) < core.RANDOM_DATA_SIZE && more < 1 << 40 && end > (ends.lookup(at.offset) ?? 0) { let _ = ends.insert(at.offset, end) }
+        }
+        if !(o.kind is .Binary { op: .Add }) && !(o.kind is .Binary { op: .Subtract }) { continue }
+        let plus = o.kind is .Binary { op: .Add }
+        for n in 0..2u64 {
+            let far = if f.ops[o.args[1 - n].index()].kind is .Const { value } { if plus { more.wrapping_add(value) } else { more.wrapping_sub(value) } } else { more }
+            if n == 0 || plus { work.push((o.args[n].raw, far)) }
+        }
+    }
+}
+
+/// Where an address lies then. What is in no variable stays where it was.
+fn apart(variables: Vec<Variable>, at: u64) -> u64 {
+    if at < core.RANDOM_DATA || at >= core.RANDOM_DATA + core.RANDOM_DATA_SIZE { return at }
+    let out = at
+    for v in variables { if v.start <= at { out = at + v.by } }
+    out
+}
+
+/// The words of the constants that hold addresses of variables, and what is in them then: a linker sees to that.
+fn led_apart(variables: Vec<Variable>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if variables.len() == 0 { return out }
+    let at = TABLES_AT
+    for t in tables() {
+        for n in 0..t.words.len() {
+            if t.fields[n % t.fields.len()] == .Where && apart(variables, t.words[n]) != t.words[n] { out.push((at, apart(variables, t.words[n]))) }
+            at += 8
+        }
+    }
+    out
+}
+
+/// The same function with its variables there.
+fn laid_apart(f: core.Func, variables: Vec<Variable>) -> core.Func {
+    let g = f.clone()
+    for i in 0..g.ops.len() { if g.ops[i].kind is .Global { at } { g.ops[i].kind = .Global { at: core.Addr.at(apart(variables, at.offset)) } } }
+    g
+}
+
+fn machine(f: core.Func, im: core.Image, variables: Vec<Variable>, by: i64) -> core.Machine {
     let m = core.Machine.new(f, core.x86_64())
     let bottom = m.entry_stack() - by.to_u64() - core.FRAME_BELOW
     if by > 0x100_0000 { let _ = m.map(core.MEMORY, bottom, core.FRAME_BELOW + core.FRAME_ABOVE, true, .Seeded) }
     let only: Vec<u8> = im.segments[3].bytes.clone()
+    for (at, v) in led_apart(variables) { for k in 0..8u64 { only[at + k] = (v >> (8 * k)).to_u8() } }
     let _ = m.map(core.MEMORY, core.RANDOM_DATA, core.RANDOM_DATA_SIZE, true, .Input)
     let _ = m.map(core.MEMORY, NEIGHBOURS, 0x1000, true, .Input)
+    let pages: u64 = 0
+    for o in f.ops { if o.kind is .Global { at } { if at.offset >= APART && at.offset < APART + APART_BY * APART_MOST { pages = std.num.max(pages, (at.offset - APART) / APART_BY + 1) } } }
+    for n in 0..pages { let _ = m.map(core.MEMORY, APART + APART_BY * n, core.RANDOM_DATA_SIZE, true, .Input) }
     let alone = image(false)
     let kept: Vec<core.Segment> = [core.Segment { bytes: only, ..segment(core.RANDOM_CONSTANTS, core.RANDOM_DATA_SIZE, false, false) }]
     alone.segments = kept
@@ -391,6 +522,7 @@ fn habits(mut f: core.Func, id: u64) {
         if rng.below(2) == 0 { read_table(mut f, b, rng.below(1 << 30)) }
         if rng.below(4) == 0 { compare_table(mut f, b, rng.below(1 << 30)) }
         if rng.below(3) == 0 { read_neighbours(mut f, b, rng.below(1 << 30)) }
+        if rng.below(4) == 0 { choose_neighbour(mut f, b, rng.below(1 << 30)) }
         if rng.below(4) == 0 { hand_table(mut f, b, rng.below(1 << 20)) }
         if rng.below(4) == 0 { part_of_address(mut f, b, rng.below(1000)) }
         if rng.below(4) == 0 { meet_constants(mut f, b, rng.below(1 << 20)) }
@@ -612,6 +744,30 @@ fn read_neighbours(mut f: core.Func, b: u64, dice: u64) {
     }
     let both = push_op(mut f, mut new, .Binary { op: .Subtract }, 64, [got[0], got[1]])
     keep(mut f, mut new, both, 29)
+    before_last(mut f, b, new)
+}
+
+/// A pointer to one of two variables, perhaps moved inside of it, is compared with the address of one of them.
+fn choose_neighbour(mut f: core.Func, b: u64, dice: u64) {
+    let new: Vec<core.OpId> = []
+    let size = 1u64 << (dice / 4 % 4)
+    let first = NEIGHBOURS + 0x40 * (dice / 4 % 4)
+    let second = first + 4 * size
+    if dice % 4 != 0 { first = core.RANDOM_DATA + 0x100 * (dice / 16 % 4); second = first + 0x100 * (1 + dice / 64 % 4) }
+    let place = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + 0x38) }, 64, [])
+    let any = push_op(mut f, mut new, .Load { space: core.MEMORY }, 64, [place])
+    let bit = part_of(mut f, mut new, any, 1)
+    let ends: Vec<core.OpId> = []
+    for at in [first, second, if dice / 256 % 2 == 0 { first } else { second }] { ends.push(push_op(mut f, mut new, .Global { at: core.Addr.at(at) }, 64, [])) }
+    let to = push_op(mut f, mut new, .Select, 64, [bit, ends[0], ends[1]])
+    if dice / 512 % 3 == 0 {
+        let mask = push_op(mut f, mut new, .Const { value: 2 }, 64, [])
+        let step = push_op(mut f, mut new, .Binary { op: .And }, 64, [any, mask])
+        to = push_op(mut f, mut new, .Binary { op: .Add }, 64, [to, step])
+    }
+    let same = push_op(mut f, mut new, .Compare { op: if dice / 1536 % 2 == 0 { .Equal } else { .NotEqual } }, 1, [to, ends[2]])
+    let wide = part_of(mut f, mut new, same, 64)
+    keep(mut f, mut new, wide, 25)
     before_last(mut f, b, new)
 }
 
@@ -951,6 +1107,28 @@ fn moved(f: core.Func, by: i64) -> core.Func {
     g
 }
 
+/// The same function with more room between its variables on the stack. They keep their order and what lies in them.
+fn with_gaps(f: core.Func, seed: u64) -> core.Func {
+    let g = f.clone()
+    let down: Vec<i64> = []
+    for s in f.slots {
+        let by: i64 = 0
+        for n in 0..f.slots.len() { if f.slots[n].offset < 0 && f.slots[n].offset >= s.offset { by += 16 * (core.noise(seed, n, 5) % 8).to_i64() } }
+        down.push(by)
+    }
+    for n in 0..f.slots.len() { g.slots[n].offset -= down[n] }
+    for i in 0..g.ops.len() {
+        let g_kind = f.ops[i].kind
+        if g_kind is .Frame { offset } {
+            for n in 0..f.slots.len() {
+                let s = f.slots[n]
+                if offset >= s.offset && offset < s.offset + s.size.to_i64() { g.ops[i].kind = .Frame { offset: offset - down[n] } }
+            }
+        }
+    }
+    g
+}
+
 /// The same function with one chosen number for everything undefined. The machine takes noise, and noise never is a small
 /// number: x / (undefined | 1) with a small x is 0 every time, and still it is x if the undefined value is 0.
 fn settled(f: core.Func, value: u64) -> core.Func {
@@ -986,7 +1164,8 @@ fn place(s: core.Signature, i: u64) -> u64 {
 fn memory_hash(m: core.Machine) -> u64 {
     let h: u64 = 0
     for (at, v) in m.changes() {
-        if at.space != core.MEMORY || at.offset < core.RANDOM_DATA || at.offset >= core.RANDOM_DATA + core.RANDOM_DATA_SIZE { continue }
+        let own = at.offset >= APART && at.offset < APART + APART_BY * APART_MOST
+        if at.space != core.MEMORY || !own && (at.offset < core.RANDOM_DATA || at.offset >= core.RANDOM_DATA + core.RANDOM_DATA_SIZE) { continue }
         let word = core.noise(m_input(m), core.MEMORY.to_u64(), at.offset >> 3)
         if (word >> (8 * (at.offset & 7))).to_u8() == v { continue }
         let x = (((at.offset - core.RANDOM_DATA) << 8) | v.to_u64()).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
@@ -1010,7 +1189,7 @@ fn slot_of(f: core.Func, m: core.Machine, a: u64) -> Option<u64> {
 }
 
 /// Run once and write down what the outside sees, one line for each event.
-fn trace(mut m: core.Machine, f: core.Func, places: core.Places, input: u64, seed: u64) -> Vec<str> {
+fn trace(mut m: core.Machine, f: core.Func, places: core.Places, variables: Vec<Variable>, input: u64, seed: u64) -> Vec<str> {
     let picture = input % MEMORY_IMAGES
     m.set_input(picture)
     m.reset(seed)
@@ -1022,7 +1201,7 @@ fn trace(mut m: core.Machine, f: core.Func, places: core.Places, input: u64, see
     if f.signature is .Some(s) {
         result = s.result
         for i in 0..s.params.len() {
-            let v = input_value(input, i, s.params[i].bits)
+            let v = apart(variables, input_value(input, i, s.params[i].bits))
             words[place(s, i)] = v
             match s.params[i].place {
                 .Register { loc } => m.set_register(loc, core.Bits.from_u64(v, 64).resize(loc.bits))
@@ -1088,6 +1267,7 @@ fn trace(mut m: core.Machine, f: core.Func, places: core.Places, input: u64, see
                 let where = core.noise(input, calls, 4)
                 let there = if where / 0x100 % 4 == 0 { 0x38 } else { (where % 0x100) * 4 }
                 let what = core.noise(input, calls, 5) & 0xffff_ffff
+                there = apart(variables, core.RANDOM_DATA + there) - core.RANDOM_DATA
                 let _ = m.write(core.Addr.at(core.RANDOM_DATA + there), core.Bits.from_u64(what, 32))
                 line.push(" V ${hex(v)}$after M ${hex(there)} ${hex(what)}")
                 out.push(line)
@@ -1121,6 +1301,7 @@ fn one(mut out: str, id: u64, f: core.Func, im: core.Image, inputs: u64) {
     let made: Vec<str> = []
     let places = places_for(id, f)
     let names = ""
+    let refs: Vec<(str, u64)> = []
     for way in 0..2u64 {
         let tail = "_$id${if way == 0 { "a" } else { "b" }}"
         let r: Result<core.Code, core.Refused> = try { .Ok(cgen.write_with(im, f.clone(), core.Known.none(), places, cgen.Options { only_gotos: way == 0 })?) } catch { e => .Err(e) }
@@ -1128,53 +1309,76 @@ fn one(mut out: str, id: u64, f: core.Func, im: core.Image, inputs: u64) {
             .Err(e) => { out.push("#N $id ${e.reason}\n"); return }
             .Ok(c) => {
                 // Where the text itself says that constants may go on, a difference there is no silent one.
-                let open = false
-                for w in c.warnings { open = open || std.text.contains(w.text, "nothing says how far") || std.text.contains(w.text, "more follows") || std.text.contains(w.text, "an index into it") }
-                made.push(if open { "// open\n${renamed(c, tail)}" } else { renamed(c, tail) })
-                for x in c.refs { names.push("S ${x.name}$tail ${hex(x.at.offset)}\n") }
+                let open = ""
+                for w in c.warnings {
+                    if std.text.contains(w.text, "nothing says how far") || std.text.contains(w.text, "more follows") || std.text.contains(w.text, "an index into it") || std.text.contains(w.text, "lowest 4 bits") { open.push(" ${w.text}\n//") }
+                }
+                made.push(if open.len > 0 { "// open$open\n${renamed(c, tail)}" } else { renamed(c, tail) })
+                for x in c.refs { names.push("S ${x.name}$tail ${hex(x.at.offset)}\n"); refs.push(("${x.name}$tail", x.at.offset)) }
             }
         }
     }
-    out.push("#T $id\n$names")
-    let first = machine(f, im, 0)
+    out.push("#T $id 0\n$names")
+    runs(mut out, id, f, im, places, [], inputs)
+    if variables_of(f, im) is .Some(variables) {
+        out.push("#A $id ${variables.len()}\n")
+        for (name, at) in refs { out.push("S $name ${hex(apart(variables, at))}\n") }
+        for (at, v) in led_apart(variables) { out.push("W ${hex(at)} ${hex(v)}\n") }
+        runs(mut out, id, laid_apart(f, variables), im, places, variables, inputs)
+    }
+    for way in 0..2u64 { out.push("#C $id ${if way == 0 { "a" } else { "b" }}\n${made[way]}") }
+}
+
+/// What the machine does with every input that decides everything.
+fn runs(mut out: str, id: u64, f: core.Func, im: core.Image, places: core.Places, variables: Vec<Variable>, inputs: u64) {
+    let first = machine(f, im, variables, 0)
     let moves: u64 = if id % 5 == 0 { FRAME_MOVES.len() } else { 4 }
     let others: Vec<core.Func> = [moved(f, FRAME_MOVES[k]) for k in 0..moves]
-    let machines: Vec<core.Machine> = [machine(others[k], im, FRAME_MOVES[k]) for k in 0..others.len()]
+    let machines: Vec<core.Machine> = [machine(others[k], im, variables, FRAME_MOVES[k]) for k in 0..others.len()]
     let some = false
     for o in f.ops { if o.kind is .Undefined { some = true } }
     let numbers: Vec<core.Func> = if some { [settled(f, 0), settled(f, u64.MAX), settled(f, 1)] } else { [] }
-    let settlers: Vec<core.Machine> = [machine(g, im, 0) for g in numbers]
+    let settlers: Vec<core.Machine> = [machine(g, im, variables, 0) for g in numbers]
     let left_out: u64 = 0
     for n in 0..inputs {
         let input = core.noise(id, n, 99)
-        let a = trace(mut first, f, places, input, 1)
+        let a = trace(mut first, f, places, variables, input, 1)
         let same = !a[a.len() - 1].starts_with("U")
         // Something undefined can be the same by chance a few times, in one bit half of the time.
         let times: u64 = if options(id).undefined || id % 5 == 0 { 28 } else { others.len() }
-        for k in 0..times { if same { same = a == trace(mut machines[k % others.len()], others[k % others.len()], places, input, 2 + k) } }
-        for k in 0..numbers.len() { if same { same = a == trace(mut settlers[k], numbers[k], places, input, 1) } }
+        for k in 0..times { if same { same = a == trace(mut machines[k % others.len()], others[k % others.len()], places, variables, input, 2 + k) } }
+        for k in 0..numbers.len() { if same { same = a == trace(mut settlers[k], numbers[k], places, variables, input, 1) } }
         if !same { left_out += 1; continue }
         out.push("I $n\n")
         for l in a { out.push(l); out.push("\n") }
     }
     out.push("L $left_out\n")
-    for way in 0..2u64 { out.push("#C $id ${if way == 0 { "a" } else { "b" }}\n${made[way]}") }
 }
 
 /// Whether it matters for this input where the frame lies, as far as many places tell. Linux puts the stack somewhere
 /// else in every run, so then nothing can be said about a difference.
-fn frame_matters(id: u64, n: u64) -> bool {
+fn frame_matters(id: u64, n: u64, own_pages: bool, any: bool) -> bool {
     let f = made(id)
     let im = image(id / 16 % 2 == 1)
     let places = places_for(id, f)
+    let variables = if own_pages { variables_of(f, im) ?? [] } else { [] }
+    let f = laid_apart(f, variables)
     let input = core.noise(id, n, 99)
-    let first = machine(f, im, 0)
-    let a = trace(mut first, f, places, input, 1)
+    let first = machine(f, im, variables, 0)
+    let a = trace(mut first, f, places, variables, input, 1)
+    // Where the text itself says that the lowest bits are not those of the program, also in the middle between two places.
+    let steps: u64 = if any { 0x3f_ffff_fff8 } else { 0x3f_ffff_fff0 }
     for k in 0..400 {
-        let by = 0x200_0000 + (core.noise(id, n, 1000 + k) & 0x3f_ffff_fff0)
+        let by = 0x200_0000 + (core.noise(id, n, 1000 + k) & steps)
         let g = moved(f, by.to_i64())
-        let m = machine(g, im, by.to_i64())
-        if a != trace(mut m, g, places, input, 1) { return true }
+        let m = machine(g, im, variables, by.to_i64())
+        if a != trace(mut m, g, places, variables, input, 1) { return true }
+    }
+    // Nor does a program decide how far its variables lie from each other.
+    for k in 0..100 {
+        let g = with_gaps(f, core.noise(id, n, 2000 + k))
+        let m = machine(g, im, variables, 0)
+        if a != trace(mut m, g, places, variables, input, 1) { return true }
     }
     false
 }
@@ -1210,7 +1414,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } {
     }
     let first = number(args[1])
     if args[0] == "frame" {
-        out.push(if frame_matters(first, number(args[2])) { "matters\n" } else { "does not matter\n" })
+        out.push(if frame_matters(first, number(args[2]), args[3] == "A", args[4] == "any") { "matters\n" } else { "does not matter\n" })
         flush(mut out)
         return
     }

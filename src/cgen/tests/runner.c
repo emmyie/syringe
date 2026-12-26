@@ -12,10 +12,15 @@
 extern char *const table[];
 extern const char *const narrow[];
 
-enum { DATA = 0x600000, CONSTANTS = 0x610000, NEIGHBOURS = 0x620000, APART = 0x630000, CODE = 0x500000, SIZE = 0x1000, PICTURES = 16 };
+enum { OWN = 0x700000, OWN_BY = 0x10000, OWN_MOST = 64, DATA = 0x600000, CONSTANTS = 0x610000, NEIGHBOURS = 0x620000, APART = 0x630000, CODE = 0x500000, SIZE = 0x1000, PICTURES = 16 };
 
 static uint64_t pictures[PICTURES][1024];
 static int picture;
+/* How many variables have a page of their own, and what is in these pages at first. */
+static int pages;
+static int moved;
+static uint64_t places[SIZE / 8], leads[SIZE / 8];
+static uint64_t own[PICTURES][OWN_MOST][512];
 static char *at;                /* the next word of what has to happen */
 static char problem[400];
 static sigjmp_buf out;
@@ -38,6 +43,20 @@ asm(".globl invoke\ninvoke:\n"
     "mov $0x5a5a5a5a5a5a5a5a,%rcx\nmov %rcx,%rdx\nmov %rcx,%rsi\nmov %rcx,%rdi\nmov %rcx,%r8\nmov %rcx,%r9\n"
     "mov %rcx,%r10\nmov %rcx,%r11\nret\n");
 
+/* What the machine fills its memory with: core.noise. */
+static uint64_t mixed(uint64_t z)
+{
+    z = (z ^ z >> 30) * 0xbf58476d1ce4e5b9u;
+    z = (z ^ z >> 27) * 0x94d049bb133111ebu;
+    return z ^ z >> 31;
+}
+
+static uint64_t noise(uint64_t a, uint64_t b, uint64_t c)
+{
+    uint64_t x = mixed(a + 0x9e3779b97f4a7c15u), y = mixed(x ^ (b + 0xbf58476d1ce4e5b9u));
+    return mixed(y ^ (c + 0x94d049bb133111ebu));
+}
+
 static char *word(void)
 {
     while (*at == ' ')
@@ -59,15 +78,16 @@ static void wrong(const char *what, uint64_t is, uint64_t should)
 
 static uint64_t memory_hash(void)
 {
-    const uint64_t *now = (const uint64_t *)DATA;
     uint64_t h = 0;
-    for (int i = 0; i < SIZE / 8; i++) {
-        uint64_t a = now[i], b = pictures[picture][i];
+    for (int n = 0; n < (pages + 1) * (SIZE / 8); n++) {
+        int page = n / (SIZE / 8) - 1, i = n % (SIZE / 8);
+        uint64_t far = page < 0 ? 0 : OWN - DATA + (uint64_t)page * OWN_BY;
+        uint64_t a = ((const uint64_t *)(DATA + far))[i], b = page < 0 ? pictures[picture][i] : own[picture][page][i];
         for (int k = 0; a != b && k < 8; k++) {
             uint64_t v = a >> 8 * k & 255;
             if (v == (b >> 8 * k & 255))
                 continue;
-            uint64_t x = (((uint64_t)(i * 8 + k) << 8 | v) + 1) * 0x9e3779b97f4a7c15u;
+            uint64_t x = (((far + i * 8 + k) << 8 | v) + 1) * 0x9e3779b97f4a7c15u;
             h += (x ^ x >> 29) * 0xbf58476d1ce4e5b9u;
         }
     }
@@ -85,7 +105,15 @@ static void check_memory(void)
 static uint64_t masked(uint64_t v, long bits) { return bits >= 64 ? v : v & (((uint64_t)1 << bits) - 1); }
 
 /* Set while the texts of a table are compared, whose addresses come from the C. */
-static volatile int comparing;
+static volatile uint64_t comparing;
+
+static const char *behind(uint64_t address)
+{
+    static char text[80];
+    snprintf(text, sizeof text, "constant behind the argument %llx", (unsigned long long)address);
+    return text;
+}
+
 static volatile long hung;
 
 uint64_t on_call(uint64_t *registers, uint64_t *stack, unsigned callee)
@@ -107,18 +135,18 @@ uint64_t on_call(uint64_t *registers, uint64_t *stack, unsigned callee)
             uint64_t v = hexadecimal();
             for (long i = 0; is != v && i < bits; i++)
                 if (((volatile unsigned char *)is)[i] != ((unsigned char *)v)[i])
-                    wrong("constant behind an argument", ((unsigned char *)is)[i], ((unsigned char *)v)[i]);
+                    wrong(behind(v), ((unsigned char *)is)[i], ((unsigned char *)v)[i]);
             continue;
         }
         if (*kind == 'T') {
             /* A table: its texts are in the C too and so somewhere else, everything else is the same number. */
             uint64_t v = hexadecimal();
             char *kinds = word();
-            comparing = 1;
+            comparing = v;
             for (long i = 0; is != v && i < bits; i++) {
                 uint64_t there = ((volatile uint64_t *)is)[i], right = ((uint64_t *)v)[i];
                 if (there != right && (kinds[i] != 't' || strcmp((char *)there, (char *)right) != 0))
-                    wrong("constant behind an argument", there, right);
+                    wrong(behind(v), there, right);
             }
             comparing = 0;
             continue;
@@ -164,7 +192,7 @@ static void on_signal(int number)
         hung++;
     if (comparing) {
         /* What stands where a text should be leads nowhere. */
-        snprintf(problem, sizeof problem, "constant behind an argument is no address");
+        snprintf(problem, sizeof problem, "%s is no address", behind(comparing));
         siglongjmp(out, WRONG);
     }
     caught = number;
@@ -189,14 +217,19 @@ static int run(void *function, const char *widen, char *start, const char *way, 
     }
     at++;
     memcpy((void *)DATA, pictures[picture], SIZE);
+    for (int page = 0; page < pages; page++)
+        memcpy((void *)(uint64_t)(OWN + page * OWN_BY), own[picture][page], SIZE);
     mprotect((void *)CONSTANTS, SIZE, PROT_READ | PROT_WRITE);
     memcpy((void *)CONSTANTS, pictures[picture] + 512, SIZE);
+    for (int i = 0; i < moved; i++)
+        memcpy((char *)CONSTANTS + places[i], &leads[i], 8);
     mprotect((void *)CONSTANTS, SIZE, PROT_READ);
     char *end = start;
     while (end[0] != 'Z' && !(end[-1] == '\n' && end[-2] == 'X' && end != start))
         end = strchr(end, '\n') + 1;
     int fault = end[0] == 'Z' && end[2] == 'f';
-    /* A division by 0 or a load from nowhere is undefined in C. Compilers keep it if they do not optimize. */
+    /* A division by 0 or a load from nowhere is undefined in C. Only gcc keeps every one, if it does not optimize: clang
+       leaves out a wide division by a constant 0 even then. */
     if (fault && strcmp(way, "O0")) {
         ++*skipped;
         return 0;
@@ -264,6 +297,14 @@ int main(int count, char **arguments)
         || mmap((void *)NEIGHBOURS, SIZE, prot, flags, -1, 0) != (void *)NEIGHBOURS
         || mmap((void *)APART, SIZE, prot, flags, -1, 0) != (void *)APART)
         return 3;
+    for (int page = 0; page < OWN_MOST; page++) {
+        uint64_t start = OWN + page * OWN_BY;
+        if (mmap((void *)start, SIZE, prot, flags, -1, 0) != (void *)start)
+            return 3;
+        for (int i = 0; i < PICTURES; i++)
+            for (int k = 0; k < SIZE / 8; k++)
+                own[i][page][k] = noise(i, 0, (start >> 3) + k);
+    }
     /* Of each pair of arrays the second one is moved away, and where it was is something else. */
     for (int i = 0; i < 0x100; i++) {
         int second = i % 64 / (4 << i / 64) == 1;
@@ -290,8 +331,17 @@ int main(int count, char **arguments)
     long skipped = 0, shown = 0, ran = 0;
     /* Enough is enough: a function that hangs takes a while. Who reads this knows which ones may differ, so it gets all. */
     for (long n = 0; *next == 'T' && hung < 20; n++) {
-        long id = strtol(next + 2, 0, 10);
+        char *more;
+        long id = strtol(next + 2, &more, 10);
+        pages = strtol(more, 0, 10);
         next = strchr(next, '\n') + 1;
+        /* Words of the constants that this function has otherwise. */
+        moved = 0;
+        for (; *next == 'W'; next = strchr(next, '\n') + 1) {
+            at = next + 1;
+            places[moved] = hexadecimal();
+            leads[moved++] = hexadecimal();
+        }
         char *runs = next;
         for (int way = 0; way < 2; way++) {
             int failed = 0, inputs = 0;
