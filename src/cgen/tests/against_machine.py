@@ -63,7 +63,7 @@ PLANTS = {
     "a table with texts of its own though their address counts": ("cells.blood", "let free = !address_counts(m, of, groups, n, texts)", "let free = true"),
     "copied and declared at once": ("tables.blood", "if at.wrapping_sub(g.start) <= g.data.len() { return true }", "if at.wrapping_sub(g.start) <= g.data.len() { return false }"),
     "a text in a table that is declared somewhere else": ("tables.blood", "if at.wrapping_sub(to) <= size { return true }", "if at.wrapping_sub(to) <= size { return false }"),
-    "the place behind an index that may be negative taken for the same object": ("objects.blood", "let claims = !t.moving || t.extent is .Bytes { .. } || t.extent is .Forward { sure: true }", "let claims = true"),
+    "the place without its index taken for a part of the object": ("objects.blood", "let claims = !t.moving\n", "let claims = true\n"),
     "two variables are one if they are near": ("objects.blood", "&& s.start < until))", "&& s.start < until + 8))"),
     "an address that the pointer can lead to taken for an end": ("objects.blood", "if from.len() > 0 && !leads_there && moves(f, other)", "if from.len() > 0"),
     "constants copied that are calculated with": ("objects.blood", """                    for x in from { if place_of(f.ops[x.to_u64()].kind) != at { return false } }
@@ -71,8 +71,8 @@ PLANTS = {
                 _ => return false""", """                    for x in from { if place_of(f.ops[x.to_u64()].kind) != at { return false } }
                 }
                 _ => {}"""),
-    "a nameless variable is as large as what is used of it": ("objects.blood", "(reach.write > size || (write && reach.read > size))", "false"),
-    "a nameless variable is as large as what is written to it": ("objects.blood", "(write && reach.read > size)", "false"),
+    "no pointer from elsewhere leads to a nameless variable": ("objects.blood", "used && (reach.write || (g.write && reach.read))", "false"),
+    "a pointer that is read from never leads to a nameless variable": ("objects.blood", "(g.write && reach.read)", "false"),
     "a word of a table leads to the start of its object": ("cells.blood", "off: to.wrapping_sub(groups[object].start).to_i64() }", "off: 0 }"),
     "a table leads to the copy of a constant": ("cells.blood", "{ fail refuse(\"$where, which is copied here too\") }\n        if groups[n].start", "{ return n }\n        if groups[n].start"),
     "signed comparison without a sign": ("conditions.blood", "let sign = op == .LessSigned || op == .LessEqualSigned", "let sign = false"),
@@ -96,7 +96,7 @@ PLANTS = {
     "phis one after the other": ("merge.blood", "if (readers.lookup(m.to) ?? 0) > 0 { waiting.push(m); continue }", ""),
     "leading zeros of 0": ("express.blood", "let some = compared(mut m, .NotEqual, x, zero)", "let some = compared(mut m, .GreaterEqual, x, zero)"),
     "left shift of a negative number": ("compute.blood", "let exact = !e.below && holds(ty, false, e.reach + most) && most < ty_bits(ty)", "let exact = most < ty_bits(ty) && is_signed(ty)"),
-    "ordinary types for all memory": ("address.blood", "loose: bits > 8, kept }", "loose: false, kept }"),
+    "ordinary types for all memory": ("address.blood", "loose: bits > 8, kept: false }", "loose: false, kept: false }"),
     "wide division that does not stop": ("statements.blood", "    out.push(trap_if(mut m, mut t, when))\n    let v = m.h.of[i]", "    let _ = when\n    let v = m.h.of[i]"),
     "constants of more than 64 bits not read": ("express.blood", "        let c = constant(m.f, b.raw) ?? std.u64.MAX\n", "        let c = if w > 64 { std.u64.MAX } else { constant(m.f, b.raw) ?? std.u64.MAX }\n"),
     "symbols say where an index stays": ("objects.blood", "if j == n || b.stack || b.data.len() > 0 {", "if j == n || b.stack || b.data.len() > 0 || (a.symbol != NONE && b.symbol != NONE) {"),
@@ -106,15 +106,19 @@ PLANTS = {
     "step of the pointer": ("print.blood", "part(mut p, m, to, if step { 15 } else { 14 }, false, 0)?", "part(mut p, m, to, 14, false, 0)?"),
     "a signed type that is too small": ("compute.blood", "while bits < 128 && !holds(signed(bits), e.below, e.reach) { bits = bits * 2 }", ""),
     "a place outside its object taken as inside": ("objects.blood", "{ groups[n].loose = true }", "{}"),
-    "constants whose address is a number": ("objects.blood", "&& !stays_address(m.f, m.k, m.p, touch.op) { g.write = true }", "&& false { g.write = true }"),
+    "constants whose address is a number": ("objects.blood", "&& (!stays_address(m.f, m.k, m.p, touch.op) || is_counted(m, touch.op)) { g.write = true }", "&& false { g.write = true }"),
     "zeros behind a text left out": ("tables.blood", "let literal = ends && (gap == 0 ||", "let literal = ends && (gap >= 0 ||"),
     "more texts behind a text left out": ("tables.blood", "    if more < next {\n", "    if more < next && size > 1 { return Stretch { count: size, literal: true, why: \"\" } }\n    if more < next {\n"),
     "a pair the wrong way round": ("structure.blood", "add(mut m, .Pair, [parts[0], parts[1]])", "add(mut m, .Pair, [parts[1], parts[0]])"),
     "the second part of a result is the first": ("express.blood", ".Part { second: from >= 64 }", ".Part { second: false }"),
     "a second part that nobody compares": ("structure.blood", "if !(x.form is .Part { second: false }) || !(y.form is .Part { second: true }) { return .None }", "if !(x.form is .Part { .. }) || !(y.form is .Part { .. }) { return .None }"),
-    "a function of the library gets the address of a variable that may overlap another": ("calls.blood", "if m.library[index.to_u64()] != NONE {", "if false {"),
+    "a pointer that compilers can follow": ("finish.blood", """    mark(mut p, "*")
+    keyword(mut p, "volatile")
+    space(mut p)
+""", """    mark(mut p, "*")
+"""),
+    "constants that say where a shared variable lies": ("cells.blood", "secret = secret || m.objects[object.to_u64()].through != NONE", "secret = false"),
     "an address that goes to the library reaches no other variable": ("objects.blood", "g.loose = g.loose || !(named || told)", "g.loose = g.loose"),
-    "memcpy into a variable that may overlap another": ("statements.blood", "if may_share(m, args[0]) { return shared_bytes(", "if false { return shared_bytes("),
     "zeros cut off by a number": ("tables.blood", "far - at < MOST_BYTES && im", "places.find(core.Addr.at(far)).is_none() && im"),
     "zeros behind an address in the same field left out": ("tables.blood", "let ends = next == end || ", "let ends = true || "),
     "a case that its type does not have": ("structure.blood", "if !fits { e =", "if false { e ="),

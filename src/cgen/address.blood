@@ -58,7 +58,7 @@ priv fn place_of(kind: core.Kind) -> Option<u64> {
     }
 }
 
-priv fn loose(bits: u16, sign: bool, kept: bool) -> Elem { Elem { bits, signed: sign, loose: bits > 8, kept } }
+priv fn loose(bits: u16, sign: bool) -> Elem { Elem { bits, signed: sign, loose: bits > 8, kept: false } }
 
 /// Whether everything in an address is a multiple of size.
 priv fn whole(parts: Parts, size: i64) -> bool {
@@ -150,7 +150,8 @@ priv fn take_object(m: Maker, mut parts: Parts) -> Option<u32> {
 
 /// An object as a pointer to its first element.
 priv fn object_pointer(mut m: Maker, o: u32) -> Ex {
-    let name = add(mut m, .Name { index: m.objects[o.to_u64()].name }, [])
+    let through = m.objects[o.to_u64()].through
+    let name = add(mut m, .Name { index: if through != NONE { through } else { m.objects[o.to_u64()].name } }, [])
     let node = if m.objects[o.to_u64()].array { name } else { add(mut m, .Prefix { op: .Address }, [name]) }
     of_type(node, .Pointer { to: if m.objects[o.to_u64()].entries.len() > 0 || m.objects[o.to_u64()].words.len() > 0 || m.objects[o.to_u64()].word.len > 0 { ODD } else { m.objects[o.to_u64()].elem } })
 }
@@ -176,7 +177,7 @@ priv fn access(mut m: Maker, i: u64, address: core.OpId, bits: u16) -> Ex fails 
             }
         }
         let base = object_pointer(mut m, o)
-        return reached(mut m, base, parts, bits, elem.kept)?
+        return reached(mut m, base, parts, bits)?
     }
     let b = m.base[i]
     if b != NONE {
@@ -184,28 +185,28 @@ priv fn access(mut m: Maker, i: u64, address: core.OpId, bits: u16) -> Ex fails 
             if parts.terms[n].0 == b && parts.terms[n].1 == 1 {
                 let _ = parts.terms.try_remove(n)
                 let base = value(mut m, core.OpId { raw: b })?
-                return reached(mut m, base, parts, bits, false)?
+                return reached(mut m, base, parts, bits)?
             }
         }
     }
     // No part of it is known to be a pointer: a number.
     let all = value(mut m, address)?
     let none = Parts { terms: [], disp: 0 }
-    reached(mut m, all, none, bits, false)?
+    reached(mut m, all, none, bits)?
 }
 
 /// The bits at base + parts.
-priv fn reached(mut m: Maker, base: Ex, parts: Parts, bits: u16, kept: bool) -> Ex fails { core.Refused } {
+priv fn reached(mut m: Maker, base: Ex, parts: Parts, bits: u16) -> Ex fails { core.Refused } {
     let size = (bits / 8).to_i64()
     if whole(parts, size) {
         if base.ty is .Pointer { to } {
             // A stack slot or global with an ordinary type can be named only as a whole, not through its address.
-            if to.bits == bits && (to.loose || bits == 8) && (to.kept || !kept) {
+            if to.bits == bits && (to.loose || bits == 8) {
                 let index = index_ex(mut m, parts, size)?
                 return element(mut m, base, to, index)
             }
         }
-        let elem = loose(bits, false, kept || (base.ty is .Pointer { to } && to.kept))
+        let elem = loose(bits, false)
         let index = index_ex(mut m, parts, size)?
         let p = as_pointer(mut m, base, elem)
         return element(mut m, p, elem, index)
@@ -216,7 +217,7 @@ priv fn reached(mut m: Maker, base: Ex, parts: Parts, bits: u16, kept: bool) -> 
         .Some(n) => of_type(add(mut m, .Infix { op: .Add }, [bytes.node, n.node]), .Pointer { to: BYTE })
         .None => bytes
     }
-    let elem = loose(bits, false, kept || (base.ty is .Pointer { to } && to.kept))
+    let elem = loose(bits, false)
     let p = as_pointer(mut m, there, elem)
     element(mut m, p, elem, .None)
 }

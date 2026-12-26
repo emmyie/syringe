@@ -220,7 +220,7 @@ fn is_aimed(id: u64) -> bool { if id >= ONLY_SMALL { id % 2 == 0 } else { id % 1
 
 /// A function that uses a variable, and memory through a pointer that it was given, which often leads to that variable. The
 /// one access is wider than the other: only what is read or written shows how large the variable is at least. Nothing else is
-/// in it, because in larger functions nearly every variable is volatile, and then compilers assume nothing.
+/// in it, because in larger functions nearly every variable is reached in a way of which compilers assume nothing.
 fn aimed(id: u64) -> core.Func {
     let dice = core.noise(id, 0, 0x77)
     let small: u64 = 8 << (dice % 3)
@@ -239,15 +239,22 @@ b0:
     let part = if wide == 64 { "v1" } else if wide == 128 { out.push("  v5:128 = concat v1 v2\n"); "v5" } else { out.push("  v5:$wide = extract v1 0\n"); "v5" }
     out.push("  v6:$small = extract v2 0\n  v7:$small = extract v2 8\n")
     let result = "v9"
+    // In half of them the pointer comes from in front of what is used, or from behind it: p[1] where p is &x - 8.
+    let to = "v0"
+    if dice / 512 % 2 == 1 {
+        let far = [wide / 8, wide / 8, 4, 8, 1, 0u64.wrapping_sub(4), 0u64.wrapping_sub(8)][dice / 1024 % 7]
+        out.push("  v20:64 = const $far\n  v21:64 = add v0 v20\n")
+        to = "v21"
+    }
     match dice / 128 % 4 {
         // Wide through the pointer, then what the variable holds.
-        0 => out.push("  store v0 $part\n  v8:$small = load v3\n  v9:64 = zext v8\n")
+        0 => out.push("  store $to $part\n  v8:$small = load v3\n  v9:64 = zext v8\n")
         // The variable before and after.
-        1 => out.push("  v8:$small = load v3\n  store v0 $part\n  v10:$small = load v3\n  v11:$small = sub v8 v10\n  v9:64 = zext v11\n")
+        1 => out.push("  v8:$small = load v3\n  store $to $part\n  v10:$small = load v3\n  v11:$small = sub v8 v10\n  v9:64 = zext v11\n")
         // The variable, then wide through the pointer.
-        2 => out.push("  store v3 v6\n  v8:$wide = load v0\n${if wide == 64 { "  v9:64 = add v8 v1\n" } else if wide == 128 { "  v9:64 = extract v8 3\n" } else { "  v9:64 = zext v8\n" }}")
+        2 => out.push("  store v3 v6\n  v8:$wide = load $to\n${if wide == 64 { "  v9:64 = add v8 v1\n" } else if wide == 128 { "  v9:64 = extract v8 3\n" } else { "  v9:64 = zext v8\n" }}")
         // Two variables, and a store between them that may reach both.
-        _ => out.push("  store v3 v6\n  store v4 v7\n  store v0 $part\n  v8:$small = load v3\n  v10:$small = load v4\n  v11:$small = add v8 v10\n  v9:64 = zext v11\n")
+        _ => out.push("  store v3 v6\n  store v4 v7\n  store $to $part\n  v8:$small = load v3\n  v10:$small = load v4\n  v11:$small = add v8 v10\n  v9:64 = zext v11\n")
     }
     out.push("  return $result\n")
     let r: Result<core.Func, core.SyntaxError> = try { .Ok(core.parse(out, core.x86_64())?) } catch { e => .Err(e) }
@@ -300,7 +307,7 @@ b0:
   v8:64 = const ${w / 8}
   v9:64 = mul v7 v8
 "
-    let which = dice / 0x8000 % 10
+    let which = dice / 0x8000 % 11
     // The first element, or any of eight.
     if dice / 64 % 3 != 0 || which == 9 { out.push("  v10:64 = add v3 v9\n") }
     let place = if dice / 64 % 3 == 0 { "v3" } else { "v10" }
@@ -326,6 +333,8 @@ b0:
         5 => out.push("  v14:$w = load v4\n  v17:8 = extract v12 0\n  v18:1 = const 0\n  fillmemory v3 v17 v11 v18\n  v16:$w = load v4\n  v15:$w = sub v16 v14\n")
         // A number of an odd width, into one of the elements.
         9 => { let odd = [24u64, 40, 48, 56][dice / 512 % 4]; out.push("  v14:$w = load v4\n  v17:$odd = extract v2 0\n  store v10 v17\n  v16:$w = load v4\n  v15:$w = sub v16 v14\n") }
+        // Over the end of table, into small, where these two have their names.
+        10 => out.push("  v25:64 = global 0x${hex(core.RANDOM_DATA + 80)}\n  v26:64 = global 0x${hex(core.RANDOM_DATA + 78 - dice / 512 % 5)}\n  v14:$w = load v25\n  v17:64 = or v2 v1\n  store v26 v17\n  v16:$w = load v25\n  v15:$w = sub v16 v14\n")
         // How long a text is, and again when it is cut off.
         6 => out.push("  v20 = call import 7 (rdi:64) -> rax:64 [v3]\n  v21:64 = after v20 rax\n  v17:8 = const 0\n  store v4 v17\n  v22 = call import 7 (rdi:64) -> rax:64 [v3]\n  v23:64 = after v22 rax\n  v24:64 = sub v21 v23\n${if w == 64 { "  v15:64 = or v24 v24\n" } else { "  v15:$w = extract v24 0\n" }}")
         _ => out.push("  v20 = call import 4 (rdi:64, rsi:32, rdx:64) -> rax:64 [v4 v12 v11]\n  v14:$w = load $place\n  v21 = call import 4 (rdi:64, rsi:32, rdx:64) -> rax:64 [v4 v12 v11]\n  v15:$w = xor v14 v13\n")

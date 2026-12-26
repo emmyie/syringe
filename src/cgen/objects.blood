@@ -381,7 +381,7 @@ priv fn find_objects(im: core.Image, known: core.Known, places: core.Places, mut
                 g.write = g.write || (h.write && !constants)
             }
             if touch.size != 0 { continue }
-            if constants && !im.executable(core.Addr.at(g.start)) && !stays_address(m.f, m.k, m.p, touch.op) { g.write = true }
+            if constants && !im.executable(core.Addr.at(g.start)) && (!stays_address(m.f, m.k, m.p, touch.op) || is_counted(m, touch.op)) { g.write = true }
             if becomes_pointer(m.f, m.k, m.p, touch.op) {
                 g.loose = true
                 g.write = g.write || !constants
@@ -396,8 +396,8 @@ priv fn find_objects(im: core.Image, known: core.Known, places: core.Places, mut
     one_or_the_other(im, mut groups, touches)
     let reach = reach_of(m)
     for i in 0..groups.len() {
-        let kept = may_be_shared(groups, i)
-        let object = declare(im, known, m, groups[i], touches, kept, reach, mut n)
+        let shared = may_be_shared(groups, i) || lies_open(groups[i], touches, reach)
+        let object = declare(im, known, m, groups[i], touches, shared, mut n)
         for t in groups[i].touches { m.object[touches[t.to_u64()].op.to_u64()] = m.objects.len().to_u32() }
         m.objects.push(move object)
     }
@@ -440,35 +440,44 @@ priv fn handed_to_library(m: Maker) -> Map<u32, Handed> {
     out
 }
 
-/// How many bytes at once the function writes and reads through pointers of which nobody knows where they lead.
+/// Whether the function writes and reads through pointers of which nobody knows where they lead.
 @derive(Copy)
-priv struct Reach { write: u64, read: u64 }
+priv struct Reach { write: bool, read: bool }
 
 priv fn leads_anywhere(f: core.Func, address: core.OpId) -> bool { !is_from_here(f, address, u64.MAX) }
 
-/// Compilers hold that no access is larger than the object it touches: after *(uint32_t *)p = 0 an extern uint8_t x has the
-/// value it had before, even if p leads there. How much of a nameless variable is used here says nothing about its size, so
-/// where a wider access may meet it, it is declared as an array without a length.
+/// Whether a variable of which only the address is known may be the memory that a pointer from elsewhere leads to. Nothing
+/// says how large it is, or that it begins there: the pointer may come from in front of it, or reach only a part of it.
+priv fn lies_open(g: Group, touches: Vec<Touch>, reach: Reach) -> bool {
+    if g.stack || g.data.len() > 0 || g.size > 0 { return false }
+    let used = g.loose || g.handed
+    for t in g.touches { used = used || touches[t.to_u64()].size != 0 }
+    used && (reach.write || (g.write && reach.read))
+}
+
+/// What the function does through pointers of which nobody knows where they lead.
 priv fn reach_of(m: Maker) -> Reach {
-    let r = Reach { write: 0, read: 0 }
+    let r = Reach { write: false, read: false }
     for b in m.g.order {
         for id in m.f.blocks[b.to_u64()].ops {
             let o = m.f.ops[id.index()]
             match o.kind {
-                .Load { .. } => if leads_anywhere(m.f, o.args[0]) { r.read = std.num.max(r.read, (o.bits / 8).to_u64()) }
-                .Store { .. } => if leads_anywhere(m.f, o.args[0]) { r.write = std.num.max(r.write, (m.f.ops[o.args[1].index()].bits / 8).to_u64()) }
-                .FillMemory => if leads_anywhere(m.f, o.args[0]) { r.write = u64.MAX }
+                .Load { .. } => r.read = r.read || leads_anywhere(m.f, o.args[0])
+                .Store { .. } | .FillMemory => r.write = r.write || leads_anywhere(m.f, o.args[0])
                 .CopyMemory { .. } => {
-                    if leads_anywhere(m.f, o.args[0]) { r.write = u64.MAX }
-                    if leads_anywhere(m.f, o.args[1]) { r.read = u64.MAX }
+                    r.write = r.write || leads_anywhere(m.f, o.args[0])
+                    r.read = r.read || leads_anywhere(m.f, o.args[1])
                 }
                 .Call { index } => {
                     let l = m.library[index.to_u64()]
                     if l == NONE { continue }
-                    let Some(by) = length_argument(m.known[l.to_u64()].name) else { continue }
-                    let far = if by < o.args.len() { constant(m.f, o.args[by].raw) ?? u64.MAX } else { u64.MAX }
-                    for n in 0..std.num.min(by, 2) {
-                        if leads_anywhere(m.f, o.args[n]) { r = Reach { write: std.num.max(r.write, far), read: std.num.max(r.read, far) } }
+                    // Of any other function compilers know nothing, so that it may touch every variable.
+                    let name = m.known[l.to_u64()].name
+                    if length_argument(name).is_none() && !std.text.starts_with(name, "str") && !std.text.starts_with(name, "stp") { continue }
+                    let params = m.known[l.to_u64()].params
+                    for n in 0..std.num.min(params.len(), o.args.len()) {
+                        if !std.text.contains(params[n], "*") || !leads_anywhere(m.f, o.args[n]) { continue }
+                        if std.text.starts_with(params[n], "const ") { r.read = true } else { r.write = true }
                     }
                 }
                 _ => {}
@@ -643,7 +652,7 @@ priv fn stays_address(f: core.Func, k: Facts, p: Plan, op: u32) -> bool {
 
 /// Compilers take two globals for two pieces of memory. An index may lead from one into the other: the file does not have to
 /// say where one ends, and even if it does, b[i - 4] is an address inside of whatever lies before b. That matters if one of
-/// them is written. No type keeps a compiler from this, but volatile does.
+/// them is written. No type keeps a compiler from this (see through_text).
 priv fn may_be_shared(groups: Vec<Group>, n: u64) -> bool {
     let a = groups[n]
     if a.stack || a.data.len() > 0 { return false }
@@ -709,7 +718,7 @@ priv fn doubt_ends(mut m: Maker, ends: Vec<(u32, u32)>) {
         }
     }
     for (at, object, end) in doubts {
-        let what = m.names.list[m.objects[object.to_u64()].name.to_u64()].text.clone()
+        let what = shown_name(m, m.objects[object.to_u64()])
         let where = if m.objects[object.to_u64()].stack { "a place on the stack" } else { "0x${hex(end)}" }
         m.f.warnings.push(core.Warning { at, text: "takes $where for the end of $what; the pointer compared with it may come from elsewhere, and then it may be what lies behind" })
     }
@@ -735,8 +744,8 @@ priv fn doubt_distances(mut m: Maker) {
         }
     }
     for (at, one, two) in doubts {
-        let first = m.names.list[m.objects[one.to_u64()].name.to_u64()].text.clone()
-        let second = m.names.list[m.objects[two.to_u64()].name.to_u64()].text.clone()
+        let first = shown_name(m, m.objects[one.to_u64()])
+        let second = shown_name(m, m.objects[two.to_u64()])
         m.f.warnings.push(core.Warning { at, text: "how $first and $second lie to each other counts here, and may be otherwise in the C" })
     }
 }
@@ -789,10 +798,10 @@ priv fn group(im: core.Image, f: core.Func, touches: Vec<Touch>, mut ends: Vec<(
             })
             until = s.start
         }
-        // An access in front of its object is brought inside by its index. Nothing in front is claimed. An index that may be
-        // negative says nothing about the place without it: a[4 + i] for i from -4 on never reads a[4], where the next
-        // object begins.
-        let claims = !t.moving || t.extent is .Bytes { .. } || t.extent is .Forward { sure: true }
+        // An access in front of its object is brought inside by its index. Nothing in front is claimed. An index says nothing
+        // about the place without it: a[4 + i] for i from -4 on never reads a[4], where the next object begins, and
+        // a[i - 6] for i from 8 on never reads a[-6], where the one before it lies.
+        let claims = !t.moving
         if claims && !is_before(t.at, t.home) { until = std.num.max(until, t.at.wrapping_add(t.size)) }
         groups[groups.len() - 1].touches.push(n)
     }
@@ -860,7 +869,7 @@ priv fn bits_matter(f: core.Func, k: Facts, p: Plan, op: u32) -> bool {
 /// so. For what is defined elsewhere nobody knows: that the address in this program is such a multiple can be chance, as an
 /// array of bytes is often read in larger pieces. With the promise a compiler writes x | 1 for x + 1, and ARM64 has
 /// loads that cannot name an odd address. So such an object gets one of the types that may lie anywhere.
-priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: Vec<Touch>, kept: bool, reach: Reach, mut n: Names) -> Object {
+priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: Vec<Touch>, shared: bool, mut n: Names) -> Object {
     let size: u64 = 0
     let even = true
     let many = false
@@ -889,8 +898,8 @@ priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: 
     if g.entries.len() > 0 || g.words.len() > 0 { size = 8; even = true; aligned = true }
     // C has no way to write a number of 128 bits.
     let own = g.stack || g.data.len() > 0
-    // Nothing here ever reads or writes it.
-    let kept = kept && !g.outside
+    // Of constants that are only declared nothing here reads or writes the bytes.
+    let shared = shared && !code && !g.outside
     // The most that the program itself can count on.
     let shown = if g.stack { stack_alignment(im, g.start) } else { std.num.min(lowest_bit(g.start), 16) }
     let counts = false
@@ -901,22 +910,28 @@ priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: 
     }
     let plain = even && aligned && natural((size * 8).to_u16()) && !(g.data.len() > 0 && size > 8)
     let elem = if code || g.list { VOID } else if plain {
-        Elem { bits: (size * 8).to_u16(), signed: g.words.len() == 0 && element_sign(m, g, touches) > 0, loose: !own && size > 1, kept }
-    } else { Elem { kept, ..BYTE } }
-    let array = !g.list && (g.data.len() > 0 || !plain || many || (g.size > size && g.size > 0) || (passed && size == 0)
-        || (!own && g.size == 0 && known_word.len() == 0 && (g.handed || reach.write > size || (write && reach.read > size))))
+        Elem { bits: (size * 8).to_u16(), signed: g.words.len() == 0 && element_sign(m, g, touches) > 0, loose: !own && size > 1, kept: false }
+    } else { BYTE }
+    let array = !g.list && (shared || g.data.len() > 0 || !plain || many || (g.size > size && g.size > 0) || (passed && size == 0)
+        || (!own && g.size == 0 && known_word.len() == 0 && g.handed))
     let name = if g.list { list_name(mut n, m.f.entry, g.start.to_i64()) } else if g.stack { stack_name(mut n, m.f.entry, g.start.to_i64(), array) } else {
-        if m.outside.lookup(g.start) is .Some(o) { outside_name(im, mut n, o) } else if code { function_name(im, known, mut n, place) } else if g.data.len() > 0 { table_name(mut n, place) } else { global_name(im, mut n, place, g.symbol) }
+        if m.outside.lookup(g.start) is .Some(o) { outside_name(im, mut n, o) } else if code { function_name(im, known, mut n, place) } else if g.data.len() > 0 { table_name(mut n, place) } else if shared { NONE } else { global_name(im, mut n, place, g.symbol) }
     }
-    let word = if kept || !plain || array { "" } else { known_word }
+    let through = NONE
+    if shared {
+        let found = if m.outside.contains(g.start) { (name, pointer_name(mut n, name, place)) } else { through_names(im, mut n, place, g.symbol) }
+        name = found.0
+        through = found.1
+    }
+    let word = if shared || !plain || array { "" } else { known_word }
     // C can say that a place is a multiple of 16, but not that it is 8 more than one.
     let why = if g.why.len == 0 && g.stack && counts && shown < 16 { "the function calculates with its address, whose lowest 4 bits are always the same in the program and may be others here" } else { g.why.clone() }
     if word.len > 0 && ty_bits(type_of_shared(word)) != elem.bits { word = "" }
     if word.len > 0 { elem.loose = false; if type_of_shared(word) is .Int { signed: s, .. } { elem.signed = s } }
     Object {
-        word, start: g.start, stack: g.stack, size: g.size, elem, array, code, cleared: g.stack && read && !write && !passed, name,
+        word, start: g.start, stack: g.stack, size: g.size, elem, array, code, cleared: g.stack && read && !write && !passed, name, through,
         aligned: if own && (counts && (!plain || shown > size) || g.stack && !plain && size > 1) { shown } else { 0 },
-        list: g.list, weak: if m.outside.lookup(g.start) is .Some(o) { o.weak } else { false }, outside: g.outside, data: g.data.clone(), entries: g.entries.clone(), words: g.words.clone(), shape: .Words, only_read: !passed, why,
+        list: g.list, weak: if m.outside.lookup(g.start) is .Some(o) { o.weak } else { false }, outside: g.outside, data: g.data.clone(), entries: g.entries.clone(), words: g.words.clone(), shape: .Words, only_read: !passed, why, note: if g.outside { text_note(im, g.start) } else { "" },
     }
 }
 

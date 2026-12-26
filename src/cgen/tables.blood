@@ -10,9 +10,10 @@ priv const MOST_BYTES: u64 = 4096
 priv const MOST_TABLE: u64 = 0x1_0000
 
 /// How many bytes from its address on an access can reach. Forward: nobody knows, sure: but never to the other side.
-/// Passed: somebody else gets the address, and reads as far as they like. Unknown: it may well go backwards.
+/// Passed: somebody else gets the address, and reads as far as they like. Within: somebody else, who keeps it nowhere and
+/// reads no further, maybe much less. Unknown: it may well go backwards.
 @derive(Copy)
-priv enum Extent { Bytes { count: u64 }, Forward { sure: bool }, Passed, Unknown }
+priv enum Extent { Bytes { count: u64 }, Within { count: u64 }, Forward { sure: bool }, Passed, Unknown }
 
 priv fn extent_of(f: core.Func, k: Facts, terms: Vec<(u32, i64)>, size: u64) -> Extent {
     let far: u64 = size
@@ -27,11 +28,33 @@ priv fn extent_of(f: core.Func, k: Facts, terms: Vec<(u32, i64)>, size: u64) -> 
     if known { .Bytes { count: far } } else { .Forward { sure } }
 }
 
+/// Whether an address of this function goes to one that does something with it as a number, itself or as part of a sum or a
+/// choice.
+priv fn is_counted(m: Maker, op: u32) -> bool {
+    if m.counted.len() == 0 { return false }
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [op]
+    while work.try_pop() is .Some(i) {
+        if !seen.insert(i) { continue }
+        if seen.len() > 200 { return true }
+        for u in users(m.k, i) {
+            let o = m.f.ops[u.to_u64()]
+            match o.kind {
+                .Call { .. } => for n in 0..o.args.len() { if o.args[n].raw == i && m.counted.contains((u, n.to_u32())) { return true } }
+                .Phi | .Select | .Concat | .Binary { op: .Add } | .Binary { op: .Subtract } => work.push(u)
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// An address that is used by itself. Chosen between several, or asked whether it is 0, it is still only handed on.
 priv fn extent_of_address(f: core.Func, k: Facts, reads: Map<(u32, u32), u64>, op: u32) -> Extent {
     let passed = true
     // What the functions read that are told how much, and whether nobody else gets it.
     let most: u64 = 0
+    let bound: u64 = 0
     let told = true
     let seen: Set<u32> = Set.new()
     let work: Vec<u32> = [op]
@@ -45,6 +68,7 @@ priv fn extent_of_address(f: core.Func, k: Facts, reads: Map<(u32, u32), u64>, o
                     for n in 0..o.args.len() {
                         if o.args[n].raw != i { continue }
                         let Some(c) = reads.lookup((u, n.to_u32())) else { told = false; continue }
+                        if c != TO_THE_ZERO && c >= AT_MOST { bound = std.num.max(bound, c - AT_MOST); continue }
                         if c != TO_THE_ZERO { most = std.num.max(most, c); continue }
                         match reads.lookup((op, NONE)) { .Some(size) => most = std.num.max(most, size), .None => told = false }
                     }
@@ -64,12 +88,15 @@ priv fn extent_of_address(f: core.Func, k: Facts, reads: Map<(u32, u32), u64>, o
             }
         }
     }
+    if passed && told && bound > most { return .Within { count: bound } }
     if passed && told && most > 0 { return .Bytes { count: most } }
     if passed { .Passed } else { .Forward { sure: true } }
 }
 
 /// What a function reads that reads a text: all up to the first 0.
 priv const TO_THE_ZERO: u64 = 0xffff_ffff_ffff_ffff
+/// Added to a number of bytes that is only the most that a function of the program can read.
+priv const AT_MOST: u64 = 0x1000_0000_0000
 
 /// Functions that read as many bytes from a pointer as another argument says, or as the product of two: the positions of
 /// the pointer, the size and the other factor.
@@ -82,13 +109,25 @@ priv const TOLD: [(str, u32, u32, u32); 15] = [
 
 /// How many bytes the calls of such functions read, where it is a number: by call and position of the pointer. For an
 /// address by itself how many bytes there are up to the first 0.
-priv fn find_reads(im: core.Image, mut m: Maker) {
+priv fn find_reads(im: core.Image, known: core.Known, mut m: Maker) {
     for b in m.g.order.clone() {
         for id in m.f.blocks[b.to_u64()].ops.clone() {
             let .Call { index } = m.f.ops[id.index()].kind else { continue }
             let l = m.library[index.to_u64()]
             let Some(s) = m.f.calls[index.to_u64()].signature else { continue }
-            if l == NONE || library_proto(m.known[l.to_u64()], s).is_none() { continue }
+            if l == NONE {
+                let .Function { at } = m.f.calls[index.to_u64()].to else { continue }
+                let Some(k) = known.find(at) else { continue }
+                for n in 0..std.num.min(s.params.len(), m.f.ops[id.index()].args.len()) {
+                    let r = core.reach_at(k.reach, s.params[n].place)
+                    if r.counts == .Yes { let _ = m.counted.insert((id.raw, n.to_u32())) }
+                    // How much it reads is worth nothing if the copy is something else for it.
+                    if r.counts != .No { continue }
+                    if read_at_most(m.f, id.raw, s, r) is .Some(c) { let _ = m.reads.insert((id.raw, n.to_u32()), c) }
+                }
+                continue
+            }
+            if library_proto(m.known[l.to_u64()], s).is_none() { continue }
             let args = m.f.ops[id.index()].args.clone()
             for (name, at, size, factor) in TOLD {
                 if m.known[l.to_u64()].name != name || args.len() <= std.num.max(at, size).to_u64() { continue }
@@ -117,6 +156,31 @@ priv fn find_reads(im: core.Image, mut m: Maker) {
     }
 }
 
+/// What a function of the program reads through an argument that it never writes through, in the form of Maker.reads.
+priv fn read_at_most(f: core.Func, call: u32, s: core.Signature, r: core.Reach) -> Option<u64> {
+    if !r.write.is_nothing() || r.read.before { return .None }
+    match r.read.extent {
+        .Text => .Some(TO_THE_ZERO)
+        // It gets the address and does nothing with it.
+        .Nothing => .Some(AT_MOST + 1)
+        .Bytes { count } => .Some(AT_MOST + count)
+        .Times { argument, bits, sign_extended, scale, extra } => {
+            for n in 0..std.num.min(s.params.len(), f.ops[call.to_u64()].args.len()) {
+                if s.params[n].place != argument { continue }
+                let v = constant(f, f.ops[call.to_u64()].args[n].raw)?
+                if bits < 64 { v = v & ((1u64 << bits.to_u64()) - 1) }
+                if sign_extended && bits < 64 && (v >> (bits.to_u64() - 1)) & 1 == 1 { return .None }
+                // Everything here is far below 2^63.
+                if v > MOST_TABLE { return .None }
+                let far = (v * scale.to_u64()).to_i64() + extra
+                return .Some(AT_MOST + std.num.max(far, 1).to_u64())
+            }
+            .None
+        }
+        .Unknown => .None
+    }
+}
+
 /// The arguments of a call that are read as texts, and only there: nothing behind the 0 matters. What gives back a place
 /// in the text or keeps its address is none of these, nor is what is told a length and reads that much.
 priv fn texts_read(im: core.Image, m: Maker, call: u32, index: u32) -> Vec<u32> {
@@ -124,6 +188,7 @@ priv fn texts_read(im: core.Image, m: Maker, call: u32, index: u32) -> Vec<u32> 
     let args = m.f.ops[call.to_u64()].args
     let out: Vec<u32> = []
     for name in READS_ON { if l.name == name { return out } }
+    for (name, n) in ONLY_READS { if l.name == name && n.to_u64() < args.len() { out.push(n); return out } }
     for w in l.params { if std.text.contains(w, "**") { return out } }
     let place = std.text.contains(l.result, "char *") || std.text.contains(l.result, "void *")
     let last = NONE
@@ -145,6 +210,13 @@ priv fn texts_read(im: core.Image, m: Maker, call: u32, index: u32) -> Vec<u32> 
 /// Functions that take a const char * and read beyond a 0 in it, or keep it.
 priv const READS_ON: [str; 9] = [
     "sethostname", "setdomainname", "re_compile_pattern", "mq_send", "mq_timedsend", "setkey", "setenv", "putenv", "openlog",
+]
+
+/// Functions that return an address, but never one in this text: strstr gives a place in its first argument.
+priv const ONLY_READS: [(str, u32); 19] = [
+    ("getenv", 0), ("secure_getenv", 0), ("realpath", 0), ("canonicalize_file_name", 0), ("strdup", 0), ("dlopen", 0),
+    ("dlsym", 1), ("strcpy", 1), ("stpcpy", 1), ("strcat", 1), ("__strcpy_chk", 1), ("__stpcpy_chk", 1), ("__strcat_chk", 1),
+    ("strstr", 1), ("strcasestr", 1), ("strpbrk", 1), ("strtok", 1), ("strtok_r", 1), ("strsep", 1),
 ]
 
 /// Functions whose last declared argument is a format as printf has it.
@@ -338,35 +410,6 @@ priv fn is_nameless(im: core.Image, at: core.Addr) -> bool {
     spots_of(im, one)[0].symbol == NONE
 }
 
-/// Whether the function never looks into these constants itself: it only compares their address, or hands it on. Then a
-/// declaration says all there is to say, and stands for the same address as in the program.
-priv fn only_address(f: core.Func, k: Facts, p: Plan, g: Group, touches: Vec<Touch>) -> bool {
-    let seen: Set<u32> = Set.new()
-    let work: Vec<u32> = []
-    for t in g.touches {
-        let x = touches[t.to_u64()]
-        if x.size != 0 || x.extent is .Bytes { .. } { return false }
-        work.push(x.op)
-    }
-    while work.try_pop() is .Some(i) {
-        if !seen.insert(i) { continue }
-        if seen.len() > 200 { return false }
-        for u in users(k, i) {
-            if !p.needed[u.to_u64()] { continue }
-            let o = f.ops[u.to_u64()]
-            match o.kind {
-                .Return | .Compare { .. } => {}
-                .Call { index } => if f.calls[index.to_u64()].to is .Value && o.args[0].raw == i { return false }
-                .Store { .. } => if o.args[0].raw == i { return false }
-                .Select => { if o.args[0].raw == i { return false }; work.push(u) }
-                .Phi => work.push(u)
-                _ => return false
-            }
-        }
-    }
-    true
-}
-
 /// The lowest address inside this stretch of constants that a word of it holds, up to there, if it is not a text.
 priv fn first_target(im: core.Image, known: core.Known, places: core.Places, start: u64, count: u64) -> u64 {
     let far = start + count
@@ -449,13 +492,36 @@ priv fn has_copy(im: core.Image, g: Group, at: u64) -> bool {
 }
 
 /// The program's own constants are always right, and whoever builds the text has to find them.
+/// "the text at an address", as a comment: whatever is in it, the comment ends where it should. Empty if there is no text.
+priv fn text_note(im: core.Image, at: u64) -> str {
+    let bytes: Vec<u8> = []
+    let ended = false
+    while bytes.len() < 4096 && !ended {
+        let Some(v) = im.constant(core.Addr.at(at.wrapping_add(bytes.len())), 1) else { return "" }
+        let c = v.to_u8()
+        if c == 0 { ended = true; break }
+        if !is_letter_of_text(c) { return "" }
+        bytes.push(c)
+    }
+    // One character may as well be a number.
+    if bytes.len() < 2 { return "" }
+    let shown: Vec<u8> = []
+    for n in 0..std.num.min(bytes.len(), MOST_NOTED) { shown.push(bytes[n]) }
+    let left = bytes.len() - shown.len()
+    let text = string_text(shown).replace("*/", "*\\057").replace("/*", "/\\052")
+    if !ended { "/* $text and more */" } else if left > 0 { "/* $text and $left more characters */" } else { "/* $text */" }
+}
+
+/// So many characters of a text go into a comment.
+priv const MOST_NOTED: u64 = 60
+
 priv fn only_declare(mut g: Group, why: str) {
     g.write = false
     g.data = []
     g.entries = []
     g.words = []
     g.outside = true
-    g.why = "is only declared: $why"
+    g.why = if why.len == 0 { "" } else { "is only declared: $why" }
 }
 
 /// Whether this is a place inside a function and not the start of one, as the entries of a jump table are. Only the
@@ -486,8 +552,9 @@ priv fn fill_table(im: core.Image, known: core.Known, places: core.Places, f: co
     let where = "constants without a name at 0x${hex(g.start)}"
     if g.write {
         for t in g.touches { if touches[t.to_u64()].write { fail refuse("not supported yet: $where that are written to") } }
-        let what = if only_address(f, k, p, g, touches) { "compares" } else { "calculates with" }
-        only_declare(mut g, "the program $what its address, and a copy would have another")
+        // Only the address counts: the program compares it or calculates with it, and a copy would have another. The
+        // declaration says all of that, as it does for a variable, so nothing is in doubt.
+        only_declare(mut g, "")
         return
     }
     let Some(end) = section_end(im, start) else { return }
@@ -512,6 +579,11 @@ priv fn fill_table(im: core.Image, known: core.Known, places: core.Places, f: co
         if is_before(x.at, g.start) || x.extent is .Forward { sure: false } { why = "no index may lead in front of the constants in it" }
         match x.extent {
             .Bytes { count: c } => count = std.num.max(count, from.wrapping_add(c))
+            .Within { count: c } => {
+                let s = stretch_from(im, places, x.at, end)
+                count = std.num.max(count, from.wrapping_add(s.count))
+                if c > s.count && why.len == 0 { why = s.why.clone() }
+            }
             .Forward { .. } => {
                 let all = end.wrapping_sub(g.start)
                 // In a list of texts an address that is referred to is one more element, and too many do no harm.
