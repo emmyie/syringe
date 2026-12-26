@@ -1,0 +1,129 @@
+/// core.Func.bounds: what gets an entry and what does not, and random index expressions whose bounds the interpreter
+/// holds every run to.
+namespace opt
+
+/// A function of a 64-bit number a and a 16-bit number b that runs `lines` and, if the condition `held` leads there,
+/// `access`; both end with the return of `result` or of 0.
+fn guarded(lines: view str, condition: view str, held: bool, access: view str, result: view str) -> str {
+    let targets = if held { "b1 b2" } else { "b2 b1" }
+    "func 0x10 ssa\n  signature (rdi:64, rsi:16) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:16 = param 1\n  v90:64 = const 0\n$lines$condition  branch v91 $targets\nb1:\n$access  return $result\nb2:\n  return v90\n"
+}
+
+/// The bounds that simplify gives the function, with the runs compared and checked.
+fn bounds_of(text: view str) -> Vec<u64> {
+    let done = checked_with(text, Rules.all(), test_image(false), 300)
+    [b.count for b in done.f.bounds]
+}
+
+/// Element v2:64 of an array of 8 bytes each at GLOBALS.
+fn load_of_eight() -> str {
+    "  v3:64 = const 8\n  v4:64 = mul v2 v3\n  v5:64 = global $GLOBALS\n  v6:64 = add v4 v5\n  v7:64 = load v6\n"
+}
+
+@timeout(ms: 600000)
+test "an index that was compared with a number, or cut by a mask, gets a bound" {
+    let index = "  v2:64 = zext v1\n"
+    let at_most_8 = "  v8:16 = const 8\n  v91:1 = lessu v8 v1\n"
+    assert bounds_of(guarded(index, at_most_8, false, load_of_eight(), "v7")) == [72u64]
+    let below_8 = "  v8:16 = const 8\n  v91:1 = lessu v1 v8\n"
+    assert bounds_of(guarded(index, below_8, true, load_of_eight(), "v7")) == [64u64]
+    // On the other way the test says only that the number is large.
+    assert bounds_of(guarded(index, at_most_8, true, load_of_eight(), "v7")) == [524288u64]
+    let masked = "  v8:64 = const 7\n  v2:64 = and v0 v8\n"
+    let always = "  v91:1 = eq v90 v90\n"
+    assert bounds_of(guarded(masked, always, true, load_of_eight(), "v7")) == [64u64]
+}
+
+@timeout(ms: 600000)
+test "an index of which nothing shows how far it goes gets no bound" {
+    let whole = "  v8:64 = const 8\n  v2:64 = add v0 v8\n"
+    let always = "  v91:1 = eq v90 v90\n"
+    assert bounds_of(guarded(whole, always, true, load_of_eight(), "v7")).len() == 0
+    // A comparison with a sign says nothing about the number read without one.
+    let signed = "  v8:64 = const 8\n  v91:1 = lesss v0 v8\n"
+    let index = "  v9:64 = const 0\n  v2:64 = add v0 v9\n"
+    assert bounds_of(guarded(index, signed, true, load_of_eight(), "v7")).len() == 0
+}
+
+/// A random index: values made of the two parameters by the operations a bound is worked out from and some it is
+/// not, a comparison of one of them with a number, and behind it an access that adds two of them to GLOBALS.
+fn random_index(seed: u64) -> str {
+    let lines = Lines { text: "", next: 10 }
+    // The values so far, each with its width.
+    let values: Vec<(str, u16)> = [("v0", 64u16), ("v1", 16)]
+    let k = 0u64
+    for _ in 0..2 + roll(seed, 1) % 6 {
+        k += 1
+        let r = roll(seed, 100 + k)
+        let from = (r >> 8) % values.len()
+        let (a, w) = (values[from].0.clone(), values[from].1)
+        let number = [1u64, 2, 3, 4, 5, 7, 8, 9, 15, 16, 31, 100, 0xfffd][(r >> 20) % 13] & core.low_mask(w)
+        match r % 9 {
+            0 => {
+                let c = lines.add(w, "const $number")
+                let op = ["and", "add", "mul", "remu", "divu", "sub"][(r >> 32) % 6]
+                if number != 0 || (op != "remu" && op != "divu") {
+                    values.push((lines.add(w, "$op $a $c"), w))
+                }
+            }
+            1 => {
+                let c = lines.add(w, "const ${(r >> 32) % 6}")
+                let op = ["shr", "shl"][(r >> 40) % 2]
+                values.push((lines.add(w, "$op $a $c"), w))
+            }
+            2 => if w < 64 { values.push((lines.add(64, "zext $a"), 64)) }
+            3 => if w < 64 { values.push((lines.add(64, "sext $a"), 64)) }
+            4 => if w > 16 { values.push((lines.add(16, "extract $a ${(r >> 32) % 2 * 8}"), 16)) }
+            5 => if w > 8 { values.push((lines.add(8, "extract $a 0"), 8)) }
+            _ => {
+                let other = (r >> 32) % values.len()
+                if values[other].1 == w {
+                    let b = values[other].0.clone()
+                    let c = lines.add(1, "lessu $a $b")
+                    let op = if (r >> 45) % 2 == 0 { "add $a $b" } else { "select $c $a $b" }
+                    values.push((lines.add(w, op), w))
+                }
+            }
+        }
+    }
+    let r = roll(seed, 2)
+    let tested = if (r >> 4) % 4 == 0 { (r >> 8) % values.len() } else { values.len() - 1 }
+    let (a, w) = (values[tested].0.clone(), values[tested].1)
+    let c = lines.add(w, "const ${[1u64, 3, 7, 8, 9, 15, 16, 100][(r >> 16) % 8]}")
+    let op = ["lessu", "lessequ", "eq", "ne", "lesss"][(r >> 24) % 5]
+    let compared = if (r >> 30) % 2 == 0 { "$op $a $c" } else { "$op $c $a" }
+    let condition = lines.add(1, compared)
+    // The index: the last value, or the one that was tested, and sometimes one more.
+    let terms = lines.add(64, "global $GLOBALS")
+    for n in 0..1 + (r >> 40) % 3 / 2 {
+        let which = if n == 1 { (r >> 44) % values.len() } else if (r >> 50) % 2 == 0 { tested } else { values.len() - 1 }
+        let (v, wide) = (values[which].0.clone(), values[which].1)
+        let long = if wide < 64 { lines.add(64, "zext $v") } else { v }
+        let scale = lines.add(64, "const ${[1u64, 2, 4, 8][(r >> (52 + 2 * n)) % 4]}")
+        let part = lines.add(64, "mul $long $scale")
+        terms = lines.add(64, "add $part $terms")
+    }
+    let targets = if (r >> 60) % 2 == 0 { "b1 b2" } else { "b2 b1" }
+    let access = match (r >> 62) % 3 {
+        0 => "  v500:32 = load $terms\n  v501:64 = zext v500\n"
+        1 => "  store $terms v1\n  v501:64 = const 1\n"
+        _ => "  v502:64 = const 3\n  v503:1 = const 0\n  fillmemory $terms v1 v502 v503\n  v501:64 = const 2\n"
+    }
+    "func 0x10 ssa\n  signature (rdi:64, rsi:16) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:16 = param 1\n  v90:64 = const 0\n${lines.text}  branch $condition $targets\nb1:\n$access  return v501\nb2:\n  return v90\n"
+}
+
+@timeout(ms: 600000)
+test "random index expressions stay within their bounds" {
+    let im = test_image(false)
+    let bounded: u64 = 0
+    let below_width: u64 = 0
+    for seed in 0..6000u64 {
+        let text = random_index(seed)
+        let done = checked_with(text, Rules.all(), im, 120)
+        for b in done.f.bounds {
+            bounded += 1
+            if b.count < 256 { below_width += 1 }
+        }
+    }
+    assert bounded > 1500 && below_width > 500
+}

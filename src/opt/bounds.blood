@@ -1,0 +1,226 @@
+namespace opt
+
+// How far an access with an index reaches, for core.Func.bounds. The ranges that names are chosen from take much for
+// granted, which costs no more than a worse name. A bound is a claim that others build on, so this looks only at what
+// cannot be otherwise: the widths, masks, remainders and shifts that make an index, and the unsigned comparisons with
+// a number that every way to the access has passed. Where that says nothing there is no entry.
+
+/// No bound is given above this: it would say nothing of use, and sums stay far from going round.
+const MOST_BOUND: u64 = 0x100_0000
+/// The most values looked at for one access.
+const MOST_BOUND_STEPS: u64 = 128
+/// The most comparisons on the way to a block that are kept, the nearest first.
+const MOST_LIMITS: u64 = 32
+
+/// What the comparisons on the only way into a block leave of each value they look at: at most so much.
+struct Limits {
+    at_most: Vec<(core.OpId, u64)>
+    steps: u64
+}
+
+/// The bounds of every access of the function for which one is shown, in the order of the accesses.
+fn shown_bounds(f: core.Func) -> Vec<core.Bound> {
+    // A handler is entered from the middle of a block, past whatever the block's end would have tested.
+    if has_handlers(f) { return [] }
+    let out: Vec<core.Bound> = []
+    for b in 0..f.blocks.len() {
+        if !f.blocks[b].ops.any({ id => f.bounded_address(id) is .Some(_) }) { continue }
+        let known = limits_on_way(f, core.BlockId.of(b))
+        for id in f.blocks[b].ops {
+            let .Some(found) = f.bounded_address(id) else { continue }
+            if bound_of(f, mut known, id, f.ops[id.index()].args[found.0]) is .Some(count) {
+                out.push(core.Bound { access: id, count })
+            }
+        }
+    }
+    out.sort_unstable_by { a, b => a.access.index().cmp(b.access.index()) }
+    out
+}
+
+/// The bytes from the Global on that the access can touch: the most that the rest of its address can come to, and
+/// what it reads or writes there. .None without an index, or if that is not shown.
+fn bound_of(f: core.Func, mut known: Limits, access: core.OpId, address: core.OpId) -> Option<u64> {
+    known.steps = MOST_BOUND_STEPS
+    let todo: Vec<core.OpId> = [address]
+    let total: u64 = 0
+    let indexed = false
+    while todo.try_pop() is .Some(at) {
+        if known.steps == 0 { return .None }
+        known.steps -= 1
+        let o = f.ops[at.index()]
+        if o.kind is .Global { .. } { continue }
+        if binary(f, at) is .Some((op, a, b)) && op == .Add {
+            todo.push(a)
+            todo.push(b)
+            continue
+        }
+        if !(o.kind is .Const { .. }) { indexed = true }
+        let part = most(f, mut known, at)?
+        if part > MOST_BOUND - total { return .None }
+        total += part
+    }
+    if !indexed { return .None }
+    let bytes = bytes_touched(f, mut known, access)?
+    if bytes > MOST_BOUND - total || total + bytes == 0 { return .None }
+    .Some(total + bytes)
+}
+
+/// How many bytes the access can touch from its address on.
+fn bytes_touched(f: core.Func, mut known: Limits, access: core.OpId) -> Option<u64> {
+    let o = f.ops[access.index()]
+    let (count, backwards, each) = match o.kind {
+        .Store { .. } => return .Some(whole_bytes(width(f, o.args[1])))
+        .FillMemory => (o.args[2], o.args[3], whole_bytes(width(f, o.args[1])))
+        .CopyMemory { bits } => (o.args[2], o.args[3], whole_bytes(bits))
+        _ => return .Some(whole_bytes(o.bits))
+    }
+    // Going backwards it touches what lies in front of the address.
+    if !is_const(f, backwards, 0) { return .None }
+    let elements = most(f, mut known, count)?
+    if elements > MOST_BOUND || each > 64 { return .None }
+    .Some(elements * each)
+}
+
+fn whole_bytes(bits: u16) -> u64 { (bits.to_u64() + 7) / 8 }
+
+/// The largest value v can have where it is used in the block of the limits, read without a sign. .None: nothing
+/// is shown.
+fn most(f: core.Func, mut known: Limits, v: core.OpId) -> Option<u64> {
+    let w = width(f, v)
+    if w > 64 || known.steps == 0 { return .None }
+    known.steps -= 1
+    let top = core.low_mask(w)
+    let found = from_making(f, mut known, v, top)
+    let least = smaller(found, if w < 64 { .Some(top) } else { .None })
+    let out = least
+    for one in known.at_most {
+        if one.0 == v { out = smaller(out, .Some(one.1)) }
+    }
+    out
+}
+
+fn smaller(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y))
+        (.Some(x), .None) => .Some(x)
+        (.None, y) => y
+    }
+}
+
+/// What the operation that makes v says about it. top: the largest number of its width.
+fn from_making(f: core.Func, mut known: Limits, v: core.OpId, top: u64) -> Option<u64> {
+    let o = f.ops[v.index()]
+    match o.kind {
+        .Const { value } => .Some(value)
+        .ZeroExtend => most(f, mut known, o.args[0])
+        .SignExtend => {
+            let inner = most(f, mut known, o.args[0])?
+            // With the top bit clear, the sign adds nothing.
+            if inner <= core.low_mask(width(f, o.args[0])) >> 1 { .Some(inner) } else { .None }
+        }
+        .Extract { from } => {
+            let inner = most(f, mut known, o.args[0])?
+            let shifted_down = inner >> from.to_u64()
+            if shifted_down <= top { .Some(shifted_down) } else { .None }
+        }
+        .Select => {
+            let first = most(f, mut known, o.args[1])?
+            .Some(std.num.max(first, most(f, mut known, o.args[2])?))
+        }
+        .Binary { op } => from_binary(f, mut known, op, o.args[0], o.args[1], top)
+        _ => .None
+    }
+}
+
+fn from_binary(f: core.Func, mut known: Limits, op: core.Binary, a: core.OpId, b: core.OpId, top: u64)
+    -> Option<u64> {
+    let number = const_of(f, b)
+    match op {
+        .And => {
+            let left = most(f, mut known, a)
+            smaller(left, most(f, mut known, b))
+        }
+        .RemainderUnsigned => {
+            let c = number?
+            if c == 0 { return .None }
+            smaller(.Some(c - 1), most(f, mut known, a))
+        }
+        .ShiftRight => {
+            let c = number?
+            if c >= 64 { return .None }
+            .Some((most(f, mut known, a) ?? top) >> c)
+        }
+        .DivideUnsigned => {
+            let c = number?
+            if c == 0 { return .None }
+            .Some((most(f, mut known, a) ?? top) / c)
+        }
+        .Multiply => {
+            let c = number?
+            let x = most(f, mut known, a)?
+            if c != 0 && x > top / c { .None } else { .Some(x * c) }
+        }
+        .ShiftLeft => {
+            let c = number?
+            let x = most(f, mut known, a)?
+            if c >= 64 || x > (top >> c) { .None } else { .Some(x << c) }
+        }
+        .Add => {
+            let x = most(f, mut known, a)?
+            let y = most(f, mut known, b)?
+            if x > top || y > top - x { .None } else { .Some(x + y) }
+        }
+        _ => .None
+    }
+}
+
+/// The comparisons that every way to the block passes last: those in the blocks that are the one way into it. What
+/// they say of a value holds wherever the value is used in the block.
+fn limits_on_way(f: core.Func, block: core.BlockId) -> Limits {
+    let out = Limits { at_most: [], steps: 0 }
+    let b = block.index()
+    for _ in 0..MOST_BACK {
+        // The function is also entered at its first block, past every test.
+        if b == 0 || f.blocks[b].preds.len() != 1 || out.at_most.len() >= MOST_LIMITS { break }
+        let p = f.blocks[b].preds[0].index()
+        if limit_between(f, p, b) is .Some(found) { out.at_most.push(found) }
+        b = p
+    }
+    out
+}
+
+/// What going from block p on to block b says of a value: that it is at most the number.
+fn limit_between(f: core.Func, p: u64, b: u64) -> Option<(core.OpId, u64)> {
+    let n = f.blocks[p].ops.len()
+    if n == 0 || f.blocks[p].succs.len() != 2 || f.blocks[p].succs[0] == f.blocks[p].succs[1] { return .None }
+    let last = f.ops[f.blocks[p].ops[n - 1].index()]
+    if !(last.kind is .Branch) { return .None }
+    let condition = last.args[0]
+    let held = f.blocks[p].succs[0].index() == b
+    if f.ops[condition.index()].kind is .Unary { op } && op == .Not {
+        condition = f.ops[condition.index()].args[0]
+        held = !held
+    }
+    let o = f.ops[condition.index()]
+    let .Compare { op } = o.kind else { return .None }
+    let (x, y) = (o.args[0], o.args[1])
+    if const_of(f, y) is .Some(c) {
+        // x against a number.
+        return match op {
+            .Equal => if held { .Some((x, c)) } else { .None }
+            .NotEqual => if held { .None } else { .Some((x, c)) }
+            .LessUnsigned => if held && c > 0 { .Some((x, c - 1)) } else { .None }
+            .LessEqualUnsigned => if held { .Some((x, c)) } else { .None }
+            _ => .None
+        }
+    }
+    let c = const_of(f, x)?
+    // A number against y.
+    match op {
+        .Equal => if held { .Some((y, c)) } else { .None }
+        .NotEqual => if held { .None } else { .Some((y, c)) }
+        .LessUnsigned => if held { .None } else { .Some((y, c)) }
+        .LessEqualUnsigned => if !held && c > 0 { .Some((y, c - 1)) } else { .None }
+        _ => .None
+    }
+}
