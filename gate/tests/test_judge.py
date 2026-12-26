@@ -10,10 +10,13 @@ from unittest import mock
 
 GATE = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(GATE))
+sys.path.append(str(GATE / "tests"))
 sys.dont_write_bytecode = True
 sys.pycache_prefix = "/dev/null/none"
 
 from judge import adapter, build, common, compare, gatefile, generate, ledger, runner, sandbox, score  # noqa: E402
+
+import check  # noqa: E402
 
 QUICK = json.loads((GATE / "gates" / "selftest-quick.json").read_text())
 
@@ -40,6 +43,28 @@ class GateFile(unittest.TestCase):
         self.refused(lambda g: g.update(planted=[f for f in g["planted"] if f["kind"] != "refuse_all"]))
         self.refused(lambda g: g["planted"][0].update(cases=0))
         self.refused(lambda g: g.update(candidate_flags=["-include/etc/passwd"]))
+
+    def test_the_optional_switches(self):
+        data = copy.deepcopy(QUICK)
+        inputs = data["input"]["inputs_per_function"]
+        gatefile.validate({**data, "variants_among_answered": True, "input": {**data["input"], "x86_inputs": inputs}})
+        self.refused(lambda g: g.update(variants_among_answered=1))
+        self.refused(lambda g: g["input"].update(x86_inputs=inputs - 1))
+        path = GATE / "gates" / "phase1.json"
+        self.assertNotIn("x86_inputs", path.read_text())            # left out, it changes nothing
+        self.assertNotIn("variants_among_answered", path.read_text())
+
+    def test_variants_compared_only_where_there_is_an_answer(self):
+        case = lambda variant, i: {"id": f"{variant}{i}", "part": "p", "module": "m", "compiler": "gcc",
+                                   "opt": "O2", "variant": variant, "function": f"f{i}"}
+        cases = [case(v, i) for i in range(3) for v in ("plain", "pie")]
+        outcomes = {c["id"]: {"outcome": "passed"} for c in cases}
+        outcomes["plain0"] = {"outcome": "refused"}
+        outcomes["pie1"] = {"outcome": "wrong_silent"}
+        every, _ = score.variant_agreement(cases, outcomes, 0.0)
+        answered, _ = score.variant_agreement(cases, outcomes, 0.0, True)
+        self.assertEqual((every["compared"], every["differing"]), (3, 2))
+        self.assertEqual((answered["compared"], answered["differing"]), (2, 1))
 
     def test_bar_hash_follows_every_bar_and_not_the_notes(self):
         gate = gatefile.load(GATE / "gates" / "selftest-quick.json")
@@ -73,6 +98,7 @@ class Bars(unittest.TestCase):
                  "judge": "j", "reasons": ["nondeterministic"]}
         self.assertIs(ledger.failed_before("g", [entry], "c", "a", "j"), entry)
         for other in ({**entry, "code": "d"}, {**entry, "official": False}, {**entry, "verdict": "pass"},
+                      {**entry, "verdict": "fault", "reasons": ["originals_disagree"]},
                       {**entry, "reasons": ["dirty_tree", "bar_changed"]}):
             self.assertIsNone(ledger.failed_before("g", [other], "c", "a", "j"), other)
 
@@ -300,6 +326,34 @@ class Sandbox(unittest.TestCase):
         flood = sandbox.run(["/usr/bin/yes"], limits=limits)
         self.assertLessEqual(len(flood.stdout), 1 << 20)
         self.assertNotEqual(flood.code, 0)
+
+
+class CheckSideBySide(unittest.TestCase):
+    """check.py runs the parts of the check side by side. It may not be less strict for that."""
+
+    def run_parts(self, jobs, *scripts):
+        parts = [(f"part{i}", 1, [sys.executable, "-I", "-c", script]) for i, script in enumerate(scripts)]
+        said = []
+        return [passed for _, passed, _ in check.run(parts, jobs, said.append)], "\n".join(said)
+
+    def test_one_failing_part_fails_and_every_part_runs(self):
+        passed, said = self.run_parts(2, "raise SystemExit(3)", "print('still run')")
+        self.assertEqual(passed, [False, True])
+        self.assertIn("still run", said)
+        self.assertRegex(said, r"FAIL  part0: \d+s, exit 3")
+
+    def test_no_more_parts_at_once_than_there_are_threads(self):
+        with tempfile.TemporaryDirectory() as folder:
+            alone = f"import os, time; os.mkdir({folder + '/one'!r}); time.sleep(0.3); os.rmdir({folder + '/one'!r})"
+            self.assertEqual(self.run_parts(1, alone, alone, alone)[0], [True, True, True])
+            # And with room for two, two run at once: each waits for the other.
+            meet = ("import pathlib, sys, time\n"
+                    f"folder = pathlib.Path({folder!r})\n"
+                    "(folder / sys.argv[1]).touch()\n"
+                    "end = time.monotonic() + 30\n"
+                    "while not (folder / sys.argv[2]).exists(): assert time.monotonic() < end; time.sleep(0.05)\n")
+            parts = [(name, 1, [sys.executable, "-I", "-c", meet, name, other]) for name, other in (("a", "b"), ("b", "a"))]
+            self.assertEqual([passed for _, passed, _ in check.run(parts, 2, lambda text: None)], [True, True])
 
 
 if __name__ == "__main__":

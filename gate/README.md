@@ -8,7 +8,7 @@ It needs Python 3.12 or newer, GCC, binutils, bubblewrap, Clang 19 or newer with
 
 ```sh
 gate/check.sh --quick                                  # does the judge still judge? under two minutes
-gate/check.sh                                          # everything, plus a sweep over new programs: 25 minutes
+gate/check.sh                                          # everything, plus a sweep over new programs
 python3 gate/fetch.py                                  # get the pinned emulator (check.sh does it too)
 python3 gate/run.py run GATE.json --engine ENGINE.json # run a gate
 python3 gate/run.py status GATE.json                   # what is the last result worth today?
@@ -16,7 +16,9 @@ python3 gate/run.py bars GATE.json                     # the hash of the gate's 
 python3 gate/run.py restore GATE.json                  # make the two copies of the gate's record whole
 ```
 
-`run` exits 0 for a pass, 1 for a fail, 2 if the gate could not be judged, and 3 for a pass that is **not a gate result** (seed, ledger or decisions file chosen by hand; a gate or decisions file that Git does not track; any file of the judge that is not byte for byte what the commit holds, ignored files included, `gate/out/` and `gate/ledger/` excepted; a ledger that lacks lines its second copy has, or the other way round; or a repository that is shallow or borrows objects from another). Reports go to `gate/out/`.
+`run` exits 0 for a pass, 1 for a fail, 2 if the gate could not be judged (the judge failed its own test included), and 3 for a pass that is **not a gate result** (seed, ledger or decisions file chosen by hand; a gate or decisions file that Git does not track; any file of the judge that is not byte for byte what the commit holds, ignored files included, `gate/out/` and `gate/ledger/` excepted; a ledger that lacks lines its second copy has, or the other way round; or a repository that is shallow or borrows objects from another). Reports go to `gate/out/`.
+
+Both run their parts side by side on at most 4 threads (`-j N` for fewer). Every part runs to its end, a line for each gives its result and time, and the check passes only if all of them do.
 
 The quick check leaves these to the full one: the fakes `warn`, `crash`, `omit`, `wrong_warned` and `byname_old`, the broken judges `forgets_return`, `forgets_globals`, `deaf_to_calls`, `always_wrong` and `dull_inputs`, the whole runs about moved bars, the hand-written mistakes and the whole runs in a scratch repository.
 
@@ -31,20 +33,24 @@ The quick check leaves these to the full one: the fakes `warn`, `crash`, `omit`,
 5. Asks the engine, twice, in different orders.
 6. For each answer: compiles the C, links it into the otherwise original program in place of the original function (whose machine code is overwritten), runs both on the same inputs, and compares the return value, all globals, the memory behind pointers with guard zones, and every outside call with its arguments, the globals and that memory at that moment. Then it does the same again **for ARM64**, built from the original source and the same answer, under the emulator. Every case that passes on x86-64 is checked there; nothing is sampled. Machine code copied out of the x86-64 program cannot run there, however the answer carries it. Plain `char` is signed on both. There the globals lie in another order and far apart (`judge/layout.py`): an answer that reaches one through the name of another is right only by the luck of the linker, and is wrong there. The original source is built with `-O3` there, so that it reads no argument that a Clang original never sets and an answer can only fill with anything.
 
+   A third build asks what those two cannot show: GCC on x86-64 without optimisation, with a trap at everything its undefined-behaviour sanitizer knows (alignment and shifts into the sign bit left out), linked with the original's globals laid apart as on ARM64. Behind each global, and behind a pointer argument when it is put at the end of its own page, lies a closed page. The functions of this build take only the narrow part of a narrow parameter from their caller, as GCC's do: an answer may declare a function that it calls with another signedness. A signed overflow, a shift by the width or more, or a read wider than the object is then wrong, though the two other builds happen to give the right result.
+
    The answer is called less politely than the original: the bits of an argument register that hold nothing are filled with anything. Which those are depends on the compiler of the **original**. GCC's functions assume nothing above a parameter's width, so for a program that GCC built a parameter declared too wide is noticed. Clang's assume that the low 32 bits hold the widened value: `int f(int8_t a)` and `int f(int a)` can be the same bytes, so for a program that Clang built only the bits above 32 are filled, and a parameter declared as wide as `int` passes. (An answer that Clang compiles is called that way too, whoever built the original.) A parameter declared narrower is noticed in both cases when an input does not fit. A return type declared narrower than the original's is cut to its width, as a caller of the C would see it, also where the machine code is the same; a return type declared too wide cannot be noticed.
 
-   A fourth of the drawn inputs are made of boundary values: the constants of the function and their neighbours, the edges of each width, and values drawn just before. What the outside functions hand back depends on their argument, the call and the input; all 32 bits vary, and one in four is a value code is likely to single out.
+   A fourth of the drawn inputs are made of boundary values: the constants of the function and their neighbours, the edges of each width, and values drawn just before. What the outside functions hand back depends on their argument, the call and the input; all 32 bits vary, and one in four is a value code is likely to single out. Above a result that is narrower than the register lies anything. After half of the outside calls some globals are different, a pointer global included: code outside may write whatever it can name. What is handed to an outside function, a local variable or an array, is handed with its size: all of it is recorded, and `ext_poke` writes all of it.
+
+   An answer that passes and declares more parameters than the original has, of its own function or of one that it calls, is counted and named in the report, and judged no differently: such a parameter changes nothing that can be compared.
 
    Whatever goes wrong while an answer is read, compiled, linked or run is a result for that answer (did not build, or wrong). Only a fault of the judge or of an original program stops a run.
 
-7. Plants faults and checks that each is caught.
+7. Plants faults and checks that each is caught. One is planted whatever the gate says: a walk over an array whose end is named as the global that lies behind it in the original. It is right on x86-64 and wrong C, and the control answers, being the source, can never show it.
 8. Writes the report and a ledger line.
 
 Every case is counted once, as one of: passed, wrong and silent, wrong and marked, refused, did not build, crashed, timed out, skipped, missing. The total comes from the programs that were made, never from what the engine answered. Nothing is retried.
 
 ## A gate file
 
-See `gates/phase1.json`. Every key is required and unknown keys are refused; there are no defaults. The bars have limits of their own (`judge/gatefile.py`): at most 2% silently wrong, at most 10% wrong, at least half handled and passed, and so on. A gate is only accepted as passed if `bar-changes.md` has a line for its bars. It declares the input set, the judge's compilations of the answers, time and memory limits, groups of cases with their minimum count and shares, the floor for branch coverage, the planted faults and any exclusions (each with a reason and a date; excluded cases stay in the total).
+See `gates/phase1.json`. Every key is required, unknown keys are refused and there are no defaults, apart from two switches that no gate here sets: `variants_among_answered` compares a variant with its plain program only where both got an answer, so that an engine which refuses one variant of a form is not failed for treating them differently; `x86_inputs` in `input` gives x86-64 more inputs than `inputs_per_function`, which then counts for ARM64 alone, the first of the same inputs. Setting either changes the bar hash. The bars have limits of their own (`judge/gatefile.py`): at most 2% silently wrong, at most 10% wrong, at least half handled and passed, and so on. A gate is only accepted as passed if `bar-changes.md` has a line for its bars. It declares the input set, the judge's compilations of the answers, time and memory limits, groups of cases with their minimum count and shares, the floor for branch coverage, the planted faults and any exclusions (each with a reason and a date; excluded cases stay in the total).
 
 Planted faults run in every gate:
 
@@ -53,11 +59,17 @@ Planted faults run in every gate:
 * made-up results (refuse everything, all silently wrong, warnings everywhere, one result missing) that the bars of every group must turn down, so that a gate that checks nothing fails;
 * optionally other engines with a bug planted by someone else, with the reasons the gate must then give.
 
-A gate that failed officially cannot be passed by running it again on the same code with the same bars and judge: the ledger remembers. A run that was stopped before it had a result is made up for under the same salt, until a run with that salt finishes. The same code then gets the same programs, so rewording a commit brings no others; changed code gets programs that also depend on a fresh random number, because the ledger gives the old ones away. Two runs with one salt that stop at the same step (building, proving, first run, second run, planting) are recorded as a failure.
+Three reasons are the judge's own faults, not the engine's: the builds of an original disagree (`originals_disagree`), a right answer is turned down (`reference_rejected`), a planted fault passes (`planted_not_caught`). Such a run is written down as `fault`, exits 2 and counts neither as a pass nor as a failure of the code. If the originals disagree, or the judge breaks while it builds or proves them, the run stops before the engine is asked.
+
+A gate that failed officially cannot be passed by running it again on the same code with the same bars and judge: the ledger remembers. A run that was stopped before it had a result is made up for under the same salt, until a run with that salt finishes. The same code with the same engine (one hash of its command, its environment and every file it is given, written down when the run starts) then gets the same programs, so rewording a commit brings no others; changed code, or another engine, gets programs that also depend on a fresh random number, because the ledger gives the old ones away. Two runs with one salt that stop at the same step (building, proving, first run, second run, planting) are recorded as a failure.
 
 The ledger is kept twice: in `ledger/`, to be committed, and in the folder Git keeps to itself (`git rev-parse --git-common-dir`, under `gate-ledger/`), which `git stash`, `checkout` and `clean` leave alone. Lines in either copy count. While one holds a line that the other lacks, no run is official, and the message says to run `restore`; a fresh clone needs that once. What this does not stop: deleting both, or working in a second clone that never saw a run. Changing a byte of code gets past `failed before`, so `run` and `status` also print how many runs of this gate id are on record, how many failed and how many never finished.
 
 A gate also fails on any engine crash or timeout, on a difference between the two runs, when variants of a program are judged differently, when the bars differ from those of earlier results, or were never decided on, in the decisions file (`bar-changes.md`), and when the installed Blood compiler is not the pinned one.
+
+## Room
+
+A run needs room in the temporary folder (`TMPDIR`): the chosen inputs of a module are kept once for all its builds, and what a build left behind is deleted as the run goes. Before anything is written down, the room is checked against an estimate (about 2.7 GB for `phase1.json`), and a run without it is refused.
 
 ## Results go out of date
 
@@ -79,7 +91,7 @@ The engine reads the request (`{"protocol": 1, "program": "/in/NAME", "functions
   {"address": "0x401180", "status": "refused", "reason": "unsupported instruction"}]}
 ```
 
-`code` must define exactly the function `name`, in C that means the same on x86-64 and ARM64. It must compile without the errors that GCC 14 and Clang give by default: no call of an undeclared function, no pointer passed or assigned as a pointer of another type, no conversion between pointer and integer without a cast, no `return;` in a function that returns a value. Loops may be written as loops; the judge keeps the compilers from turning them into calls of `strlen`. It gets no system headers: the fixed-width types, their limits and `printf` macros and `memcpy`, `memmove`, `memset`, `memcmp` are provided, and `<stdint.h>`, `<stddef.h>`, `<stdbool.h>`, `<limits.h>`, `<inttypes.h>` and `<string.h>` may be named. No inline assembly, no pragmas, no raw string literals, only the attributes and builtins listed in `judge/compare.py`, and no executable code outside `.text`. Names that can be read from the program may be used as they are; every other name needs its address in `refs`. A non-empty `warnings` list marks an answer as doubtful; a comment in the code does not. Each warning needs at least one letter or digit, or the whole response is bad.
+`code` must define exactly the function `name`, in C that means the same on x86-64 and ARM64 and has no undefined behaviour on the inputs tried. It must compile without the errors that GCC 14 and Clang give by default: no call of an undeclared function, no pointer passed or assigned as a pointer of another type, no conversion between pointer and integer without a cast, no `return;` in a function that returns a value. Loops may be written as loops; the judge keeps the compilers from turning them into calls of `strlen`. It gets no system headers: the fixed-width types, their limits and `printf` macros and `memcpy`, `memmove`, `memset`, `memcmp` are provided, and `<stdint.h>`, `<stddef.h>`, `<stdbool.h>`, `<limits.h>`, `<inttypes.h>` and `<string.h>` may be named. No inline assembly, no pragmas, no raw string literals, only the attributes and builtins listed in `judge/compare.py`, and no executable code outside `.text`. Names that can be read from the program may be used as they are; every other name needs its address in `refs`. A non-empty `warnings` list marks an answer as doubtful; a comment in the code does not. Each warning needs at least one letter or digit, or the whole response is bad.
 
 `{jobs}` in `argv` becomes the number of workers the engine may use.
 
@@ -98,31 +110,32 @@ Also not seen:
 * A difference that no tried input shows. Inputs are a sample, and do not reach every branch.
 * Behaviour on inputs the driver never makes: pointer arguments are never null, and a global pointer only ever points into the first eight elements of an array.
 * Anything that is not recorded: reads, stray writes that hit nothing watched and do not crash, timing, stack use, flags, `errno`.
+* An argument beyond the fixed ones of a variadic function.
 * A return type declared wider than the original's, and for a program that Clang built a parameter declared wider, up to `int`.
 * An engine that works on programs like these and not on others. These programs have no floating point, structs, unions, function pointers, recursion, threads or exceptions.
 * Non-determinism that does not show in two runs.
 * Unreadable output, or wrong names and types that do not change behaviour.
 * Calls between functions of one program: only their effects are compared.
-* Undefined behaviour in an answer that happens to give the right result in the compilations tried.
-* An engine binary that was not built from the commit being judged. Its hash is recorded; nothing checks where it came from.
+* Undefined behaviour in an answer that happens to give the right result and that the sanitizer does not know: an unaligned or type-punned access, a comparison or subtraction of pointers into different objects, a read of a variable that was never set.
+* An engine binary that was not built from the commit being judged. Its hash is recorded; nothing checks where it came from. Building it inside the run would need the judge to run the repository's build, with a toolchain that lies outside the commit and a build cache it cannot vouch for.
 * Changes to the judge, a gate file, the decisions file or the ledger by someone who can write to the repository and commit, or to the folder Git keeps to itself. Hashes make committed changes visible to a reader; nothing on one shared machine prevents them.
 
 ## What came out
 
-On one busy PC, 2026-12-25, 4 threads:
+On one busy PC, 4 threads. The first three rows are of 2026-12-26, with the third build; the others are of the day before, without it:
 
 | Check | Result |
 |---|---|
-| `check.sh --quick` | 22 unit tests, the fast tests of `test_holes.py`, 14 of 14 end-to-end checks as expected: 94 s at load 3 |
-| `check.sh` | passed in 22 minutes at load 4; in it 29 of 29 fake engines, broken judges and bar rules |
-| sweep of 500 new programs | no disagreement between builds or with sanitizers, none of 400 correct answers turned down, 92% of branches reached, 216 s |
+| `check.sh --quick` | passed in 154 s; in it 26 unit tests and the fast tests of `test_holes.py` |
+| `check.sh` | passed in 54 minutes at load 22 to 42; in it all 70 tests of `test_holes.py`, and 30 of 30 fake engines, broken judges and bar rules |
+| sweep of new programs | no disagreement between builds or with sanitizers, none of 400 correct answers turned down |
 | hand-written mistakes, first set | 84 of 86 noticed |
 | hand-written mistakes, second set | 86 of 89 noticed |
 | one-token changes | 440 to 470 of 600 noticed with 2048 inputs, by seed and programs |
 
 The first full sweep of this judge found a real compiler fault: GCC 14.2 at `-O3` splits a do-while loop wrongly and runs it ten times instead of once. The judge builds its `-O3` originals with `-fno-split-loops` (`judge/build.py`); `tests/data/gcc_split_loops.c` shows the fault.
 
-No engine exists, so nothing here says anything about Syringe itself.
+All of this is about the judge, with fake engines. Nothing here says anything about Syringe itself.
 
 ## Layout
 

@@ -2,6 +2,7 @@
 from .generate import BUFFER, GUARD, bits, ctype, _Printer
 
 SLOTS = 2  # pointer parameters of one type that a function may have
+PAGE = 4096
 
 
 def driver_source(module, names, constants):
@@ -15,6 +16,14 @@ def driver_source(module, names, constants):
     out += [f"{p.signature(f)};\n" for f in module.functions]
     buffers = [(t, slot) for t in buffer_types for slot in range(SLOTS)]
     out += [f"static {ctype(t)} gate_buffer_{t}_{slot}[{BUFFER + 2 * GUARD}];\n" for t, slot in buffers]
+    # A pointer argument sometimes ends where a page ends: what it may use is its last element, and builds that
+    # close the next page stop an answer that reads or writes further. The guard in front is recorded as ever.
+    for t, slot in buffers:
+        out.append(f"static unsigned char gate_edge_{t}_{slot}[{3 * PAGE}] __attribute__((aligned({PAGE})));\n"
+                   f"static int gate_edge_used_{t}_{slot};\n")
+
+    def edge(t, slot):
+        return f"(({ctype(t)} *)(gate_edge_{t}_{slot} + {2 * PAGE}) - {BUFFER + GUARD})"
 
     # Every global and every buffer: taken before the call, after it, and at each call to an outside function.
     out.append("\nvoid gate_snapshot(void)\n{\n")
@@ -26,6 +35,28 @@ def driver_source(module, names, constants):
             out.append(f'    gate_field("{g.key}", &{name}, sizeof {name});\n')
     for t, slot in buffers:
         out.append(f'    gate_field("buffer_{t}_{slot}", gate_buffer_{t}_{slot}, sizeof gate_buffer_{t}_{slot});\n')
+    for t, slot in buffers:
+        out.append(f'    if (gate_edge_used_{t}_{slot}) gate_field("edge_{t}_{slot}", {edge(t, slot)}, '
+                   f'{BUFFER + GUARD} * sizeof({ctype(t)}));\n')
+    out.append("}\n")
+
+    # What code outside may do to them, after half of its calls: each global changes one time in four, an array in all
+    # its elements. A pointer still points into an array that is large enough.
+    out.append("\nvoid gate_disturb(uint64_t from)\n{\n    if (gate_next(&from) % 2)\n        return;\n")
+    for g in module.globals:
+        name = names(g.key)
+        out.append("    if (gate_next(&from) % 4 == 0)")
+        if g.kind == "scalar":
+            out.append(f"\n        {name} = ({ctype(g.type)})gate_other(&from);\n")
+        elif g.kind == "array":
+            out.append(f"\n        for (unsigned i = 0; i < {g.length}; i++)\n"
+                       f"            {name}[i] = ({ctype(g.type)})gate_other(&from);\n")
+        else:
+            arrays = big[g.type]
+            choices = ", ".join(f"&{names(a.key)}[0]" for a in arrays)
+            out.append(f" {{\n        {ctype(g.type)} *choice[] = {{{choices}}};\n"
+                       f"        {name} = choice[gate_next(&from) % {len(arrays)}];\n"
+                       f"        {name} += gate_next(&from) % 8;\n    }}\n")
     out.append("}\n")
 
     out.append("\nstatic void gate_register(void)\n{\n")
@@ -33,6 +64,11 @@ def driver_source(module, names, constants):
         out.append(f"    gate_object(&{names(g.key)}, sizeof {names(g.key)});\n")
     for t, slot in buffers:
         out.append(f"    gate_object(gate_buffer_{t}_{slot}, sizeof gate_buffer_{t}_{slot});\n")
+    for t, slot in buffers:
+        out.append(f"    gate_object({edge(t, slot)}, {BUFFER + GUARD} * sizeof({ctype(t)}));\n"
+                   f"    gate_fence(gate_edge_{t}_{slot} + {2 * PAGE});\n")
+    for g in module.globals:
+        out.append(f"    gate_fence((const char *)&{names(g.key)} + sizeof {names(g.key)});\n")
     out.append("}\n")
 
     out.append("\nstatic void gate_reset(const uint64_t *k, unsigned nk)\n{\n")
@@ -52,6 +88,8 @@ def driver_source(module, names, constants):
     for t, slot in buffers:
         out.append(f"    for (unsigned i = 0; i < {BUFFER + 2 * GUARD}; i++)\n"
                    f"        gate_buffer_{t}_{slot}[i] = ({ctype(t)})gate_pick({bits(t)}, k, nk);\n")
+    for t, slot in buffers:
+        out.append(f"    gate_edge_used_{t}_{slot} = 0;\n")
     out.append("}\n")
 
     for f in module.functions:
@@ -85,6 +123,12 @@ def driver_source(module, names, constants):
                 length = big[t][0].length
                 further = f" + gate_rand() % {length - BUFFER + 1}" if length > BUFFER else ""
                 out.append(f"        if (r == 8 || r == 9)\n            {a} = &{names(big[t][0].key)}[0]{further};\n")
+            n = len(slot)
+            out.append(f"        if (r == 11) {{\n"
+                       f"            memcpy({edge(t, n)}, gate_buffer_{t}_{n}, sizeof gate_buffer_{t}_{n} "
+                       f"- {GUARD} * sizeof({ctype(t)}));\n"
+                       f"            {a} = {edge(t, n)} + {GUARD};\n"
+                       f"            gate_edge_used_{t}_{n} = 1;\n        }}\n")
             out.append("        (void)r;\n    }\n")
             out.append(f'    gate_value("{param.key}", gate_normal({a}));\n')
             slot.append(a)
@@ -128,6 +172,9 @@ int main(int argc, char **argv)
     gate_register();
     gate_options();
     gate_load(count);
+    /* A run cut short: the same inputs as the first ones of the whole run. */
+    if (getenv("GATE_STOP") && strtoull(getenv("GATE_STOP"), 0, 10) < count)
+        count = strtoull(getenv("GATE_STOP"), 0, 10);
     if (gate_guide && getenv("GATE_GUIDE"))
         return gate_guide(gate_cases[function], seed, strtoull(getenv("GATE_GUIDE"), 0, 10));
     for (uint64_t i = 0; i < count; i++) {{

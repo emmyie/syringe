@@ -13,7 +13,9 @@ parameter may be declared as wide as int. A return type declared narrower than t
 as a caller of the decompiled function would see it, whatever the compiler happened to leave above it.
 
 All of it is done twice: on x86-64, and on ARM64 under an emulator. Machine code copied from the program into
-the text cannot run there.
+the text cannot run there. A third build, on x86-64, asks what the two cannot show: GCC without optimisation, with
+a trap at everything its sanitizer knows to be undefined, and linked with the original's globals laid apart, each
+before a closed page, so that reading further than an object goes ends the run.
 
 The text is untrusted. It gets no system header, no inline assembly and only the attributes listed below, may
 define only the one function, may refer only to names that could be read from the program or that it gives an
@@ -27,14 +29,18 @@ import struct
 import subprocess
 import tempfile
 
-from . import arm64, sandbox, truth
+from . import arm64, layout, sandbox, truth
 from .build import command, function_index
 from .common import GATE_DIR, JudgeError, OwnFault, sha256_bytes
+from .generate import EXTERNS
 
 PRELUDE = GATE_DIR / "runtime" / "gate_prelude.h"
 # Both compilers turn a loop that counts up to a zero into a call of strlen, which an answer may not call.
 NO_CALLS_FOR_LOOPS = {"gcc": ["-fno-tree-loop-distribute-patterns"],
                       "clang": ["-fno-builtin-strlen", "-fno-builtin-wcslen"]}
+# Alignment is left out: both processors load from any address, and compilers put stores together that way. So are
+# shifts of a signed number into or past its sign bit, which the GNU dialect of both compilers defines.
+TRAPS = ["-fsanitize=undefined", "-fsanitize-trap=all", "-fno-sanitize=alignment,shift-base"]
 ALLOWED_INCLUDES = ("stdint.h", "stddef.h", "stdbool.h", "limits.h", "string.h", "inttypes.h")
 ALLOWED_UNDEFINED = {"memcpy", "memset", "memmove", "memcmp", "_GLOBAL_OFFSET_TABLE_", "__popcountdi2",
                      "__popcountsi2", "__udivti3", "__divti3", "__umodti3", "__modti3", "__multi3", "__stack_chk_fail"}
@@ -221,6 +227,30 @@ def poison(object_file, names, fill=b"\xcc"):
     pathlib.Path(object_file).write_bytes(data)
 
 
+def declared_parameters(text):
+    """{function: how many parameters it is declared with, or None for none said} from GCC's -aux-info."""
+    found = {}
+    for line in text.split("\n"):
+        declaration = line.partition("*/ ")[2].partition(";")[0]
+        start = re.search(r"(\w+) \((?!\*)", declaration)
+        if not start:
+            continue
+        depth, count, inside = 0, 1, []
+        for character in declaration[start.end():]:
+            depth += (character == "(") - (character == ")")
+            if depth < 0:
+                break
+            count += depth == 0 and character == ","
+            inside.append(character)
+        inside = "".join(inside).strip()
+        if inside.startswith("/*"):
+            found.setdefault(start.group(1), None)
+        else:
+            fixed = count - inside.endswith("...")
+            found[start.group(1)] = 0 if inside == "void" else fixed
+    return found
+
+
 def resolve(build, address):
     """The linker expression for an address in the original program, or None."""
     if address in build.functions_at:
@@ -247,18 +277,25 @@ class Target:
     upper: str                  # GATE_UPPER, see runtime/gate_rt.c
     binds: list = dataclasses.field(default_factory=list)   # shown to the compiler
     emulator: object = None
+    declare: list = dataclasses.field(default_factory=list)     # added where the answer is compiled
+    expected: str = None                                        # the original's trace, if not the x86-64 one
+    env: dict = dataclasses.field(default_factory=dict)         # for every run of either program
 
 
 class Candidate:
     """One answer for one function of one build."""
 
-    def __init__(self, toolchain, build, key, seed, count, expected, limits, work, reference=None):
+    def __init__(self, toolchain, build, key, seed, count, expected, limits, work, reference=None, apart=None,
+                 cut=None):
         self.toolchain, self.build, self.key = toolchain, build, key
         self.seed, self.count, self.expected = seed, count, expected
         self.run_limits, self.compile_limits = limits
         self.work = work
         self.reference = reference      # the same module built for ARM64, or None
+        self.apart = apart              # and built for x86-64 with its globals apart, or None
+        self.cut = cut                  # (inputs, trace) if ARM64 gets only the first of them, or None
         self.target = build.names(key)
+        self.too_many = []              # set where an answer passes: see _too_many
 
     def upper(self, answering):
         """What may be junk in an argument register. It is the compiler of the original that decides: a binary that
@@ -275,9 +312,18 @@ class Candidate:
 
     def arm(self, opt):
         clang = self.toolchain.cc["clang"]
+        stop, expected = self.cut or (None, None)
         return Target([clang, "-std=gnu17", f"-{opt}", *arm64.COMPILE], [clang, *arm64.LINK], list(arm64.OBJECTS),
                       self.reference.directory, self.reference.program, str(self.toolchain.llvm_bin / "llvm-objcopy"),
-                      b"\0", "2" if self.build.compiler == "clang" else "1", self.toolchain.binds, self.reference.emulator)
+                      b"\0", "2" if self.build.compiler == "clang" else "1", self.toolchain.binds, self.reference.emulator,
+                      expected=expected, env={"GATE_STOP": str(stop)} if stop else {})
+
+    def strict(self):
+        cc = self.toolchain.cc["gcc"]
+        return Target([cc, "-std=gnu17", "-O0", *NO_CALLS_FOR_LOOPS["gcc"], *TRAPS],
+                      [cc, "-no-pie", "-Wl,--build-id=none"], list(layout.OBJECTS), self.apart.directory,
+                      self.apart.program, "objcopy", b"\xcc", self.upper("gcc"), self.toolchain.binds,
+                      declare=["-aux-info", "declared"])
 
     def judge(self, answer, compiler, opt, flags):
         """("passed" | "wrong" | "did_not_build", why) on x86-64 with one compiler and level."""
@@ -286,6 +332,10 @@ class Candidate:
     def judge_arm(self, answer, flags):
         """The same on ARM64."""
         return self._judge(answer, self.arm("O1"), flags)
+
+    def judge_strict(self, answer, flags):
+        """The same where undefined behaviour traps and nothing lies behind an object."""
+        return self._judge(answer, self.strict(), flags)
 
     def _judge(self, answer, target, flags):
         """Whatever goes wrong while an answer is read, compiled, linked or run is a result for that answer. Only
@@ -300,6 +350,8 @@ class Candidate:
                 returned = self._returned(answer["name"], folder / "candidate.o")
                 if returned is None:
                     return "wrong", "returns nothing, the original returns a value"
+                if target.declare:
+                    self.too_many = self._too_many(answer, folder)
                 problem = self._link(answer, target, folder)
                 if problem:
                     return "did_not_build", problem
@@ -309,6 +361,34 @@ class Candidate:
                 raise
             except Exception as error:
                 return stage, f"the answer could not be judged: {type(error).__name__}: {error}"[:300]
+
+    def _too_many(self, answer, folder):
+        """Where the answer declares more parameters than the original has: of its own function, or of one that it
+        calls, which lets it pass arguments that the original does not. Neither changes what was compared, so it is
+        counted and not judged. Arguments beyond the fixed ones of a variadic function are not looked at."""
+        declared = declared_parameters((folder / "declared").read_text(errors="replace"))
+        functions = self.build.truth["functions"]
+        wanted = {name: len(info["parameters"]) for name, info in functions.items()}
+        for key, (_, signature) in EXTERNS.items():
+            inside = signature.partition("(")[2].rpartition(")")[0]
+            wanted[self.build.names(key)] = len([part for part in inside.split(",") if part.strip() != "..."])
+        called = {row["name"] for row in truth.symbols(folder / "candidate.o")
+                  if row["bind"] != "LOCAL" and row["section"] == "UND"}
+        found = []
+        for name in [answer["name"], *sorted(called)]:
+            if name == answer["name"]:
+                original = self.target
+            elif name in answer["refs"]:
+                original = resolve(self.build, answer["refs"][name])
+            else:
+                original = name
+            if original not in wanted or name not in declared:
+                continue
+            if declared[name] is None:
+                found.append(f"{name} is declared without its parameters")
+            elif declared[name] > wanted[original]:
+                found.append(f"{name} has {declared[name]} parameters, the original {wanted[original]}")
+        return found
 
     def _returned(self, name, object_file):
         """What the driver must do to a result so that it is what the candidate's declared type says: "" for
@@ -351,7 +431,8 @@ class Candidate:
         if problem:
             return problem
         problem = self._step(folder, command(*target.compile, "-g", "-fpie", "-fno-common", "-w", *flags,
-                                             "-c", "candidate.i", "-o", "candidate.o"), target.binds)
+                                             "-c", "candidate.i", "-o", "candidate.o", *target.declare),
+                             target.binds)
         if problem:
             return problem
 
@@ -408,6 +489,7 @@ class Candidate:
         ]), [*target.binds, *others])
 
     def _execute(self, target, program, inside, env):
+        env = {**target.env, **env}
         if target.emulator:
             limits = target.emulator.limits(self.run_limits)
             return self.reference.execute(inside, program, self.key, self.seed, self.count, limits, env)
@@ -424,10 +506,11 @@ class Candidate:
     def _run(self, folder, target, how):
         result = self._execute(target, folder / "candidate", "/build/candidate", how)
         got = result.stdout.rstrip(b"\n")
-        if result.code == 0 and not result.timed_out and sha256_bytes(got) == self.expected:
+        expected = target.expected or self.expected
+        if result.code == 0 and not result.timed_out and sha256_bytes(got) == expected:
             return "passed", ""
         original = self._original(target, {})
-        if sha256_bytes(original) != self.expected:
+        if sha256_bytes(original) != expected:
             raise OwnFault(f"{self.build.directory.name}: the original program of {self.key} did not repeat itself")
         want, have = original.split(b"\n"), got.split(b"\n")
         index = next((i for i, (a, b) in enumerate(zip(want, have)) if a != b), min(len(want), len(have)))

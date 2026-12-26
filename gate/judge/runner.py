@@ -4,14 +4,17 @@ import contextlib
 import dataclasses
 import datetime
 import json
+import math
 import os
 import pathlib
 import secrets
+import shutil
 import tempfile
 
-from . import adapter, arm64, build, common, compare, ledger, sandbox, score
+from . import adapter, arm64, build, common, compare, layout, ledger, sandbox, score
 from .common import GateInvalid, JudgeError, Rng
-from .generate import CERTAIN_FAULTS, EXTERNS, Names, certain_fault, function_source, generate, subtle_faults
+from .generate import (CERTAIN_FAULTS, EXTERNS, Names, certain_fault, end_by_neighbour, function_source, generate,
+                       subtle_faults)
 from .gatefile import load
 
 MAX_JOBS = 4
@@ -65,14 +68,31 @@ class Options:
     log: object = print
 
 
+def space_needed(gate):
+    """About how many bytes of temporary files a run of this gate takes at its largest, with room to spare: the
+    builds of the originals, the two more builds of each module, the chosen inputs, and what is being worked on."""
+    total = 256 << 20
+    inputs = gate.data["input"]["inputs_per_function"]
+    for part in gate.data["input"]["parts"]:
+        names = 2 if "renamed" in part["variants"] else 1
+        per_module = len(part["builds"]) * len(part["variants"]) * (450 << 10) + names * (700 << 10) \
+            + part["functions"] * inputs * 48
+        total += part["modules"] * per_module
+    return total
+
+
 class Inputs:
     """The programs of one gate run. They exist before the engine is asked anything."""
 
     def __init__(self, gate, seed, toolchain, work, pool, log, emulator=None):
         self.gate, self.toolchain, self.work, self.pool = gate, toolchain, work, pool
         data, limits = gate.data, gate.data["limits"]
-        self.count = data["input"]["inputs_per_function"]
-        self.run_limits = sandbox.Limits(cpu_s=limits["run_cpu_s"], wall_s=limits["run_wall_s"],
+        # The inputs of a run on ARM64, and on x86-64 as well unless the gate asks for more there. The time limits
+        # are for the former.
+        self.arm_count = data["input"]["inputs_per_function"]
+        self.count = data["input"].get("x86_inputs", self.arm_count)
+        times = math.ceil(self.count / self.arm_count)
+        self.run_limits = sandbox.Limits(cpu_s=limits["run_cpu_s"] * times, wall_s=limits["run_wall_s"] * times,
                                          memory_mb=limits["run_memory_mb"])
         self.compile_limits = sandbox.Limits(cpu_s=limits["compile_cpu_s"], wall_s=limits["compile_cpu_s"] * 5,
                                              memory_mb=limits["compile_memory_mb"], processes=256, output_mb=64)
@@ -105,9 +125,14 @@ class Inputs:
         # Some inputs are chosen beforehand, from one build of the original: the same for every build.
         def search(module_id):
             made = next(b for p, b in self.builds.items() if self.module_of[p] == module_id)
-            return module_id, build.guide(toolchain, made, self.input_seeds[module_id], self.count, self.run_limits)
+            return module_id, build.guide(toolchain, made, self.input_seeds[module_id], self.arm_count, self.run_limits,
+                                          work / "tapes" / module_id)
 
         self.tapes = dict(pool.map(search, self.modules))
+        proven_from = {}        # module -> the one build whose sources are kept for proving
+        for program, made in self.builds.items():
+            if proven_from.setdefault(self.module_of[program], program) != program:
+                build.remove(made.directory, *build.SOURCES)
 
         def trace(program):
             made, module_id = self.builds[program], self.module_of[program]
@@ -125,11 +150,17 @@ class Inputs:
             module_id, renamed = key
             made = next(b for p, b in self.builds.items()
                         if self._reference_key(b, self.module_of[p]) == key)
-            directory = work / "arm64" / module_id / ("renamed" if renamed else "plain")
-            reference = arm64.Reference(toolchain, emulator, directory, self.modules[module_id], made.names)
-            reference.tapes = self.tapes[module_id]
-            traces = reference.run_all(self.input_seeds[module_id], self.count, self.run_limits)
-            return key, (reference, traces)
+            where = pathlib.Path(module_id, "renamed" if renamed else "plain")
+            reference = arm64.Reference(toolchain, emulator, work / "arm64" / where, self.modules[module_id], made.names)
+            apart = layout.native(toolchain, work / "apart" / where, self.modules[module_id], made.names)
+            reference.tapes = apart.tapes = self.tapes[module_id]
+            traces = reference.run_all(self.input_seeds[module_id], self.count, self.run_limits, self.arm_count)
+            apart_traces = build.run_all(toolchain, apart, "program", self.input_seeds[module_id], self.count,
+                                         self.run_limits)
+            for made_here in (reference, apart):
+                build.remove(made_here.directory, *build.SOURCES)
+            shutil.rmtree(reference.directory / "free")
+            return key, (reference, traces, apart, apart_traces)
 
         self.references = dict(pool.map(make_reference, sorted(wanted)))
 
@@ -144,14 +175,21 @@ class Inputs:
             first, seeds = mine[0], self.input_seeds[module_id]
             faults = [f"{module_id}: {b.compiler} {b.opt} {b.variant} behaves differently from "
                       f"{first.compiler} {first.opt} {first.variant}" for b in mine[1:] if b.traces != first.traces]
-            for (of, renamed), (_, traces) in self.references.items():
-                if of == module_id and traces != first.traces:
-                    faults.append(f"{module_id}: the ARM64 build{' with other names' if renamed else ''} behaves "
-                                  f"differently from x86-64")
+            cut = first.traces if self.count == self.arm_count else build.run_all(
+                self.toolchain, first, "program", seeds, self.count, self.run_limits, stop=self.arm_count)
+            for (of, renamed), (_, traces, _, apart_traces) in self.references.items():
+                named = " with other names" if renamed else ""
+                if of == module_id and traces != cut:
+                    faults.append(f"{module_id}: the ARM64 build{named} behaves differently from x86-64")
+                if of == module_id and apart_traces != first.traces:
+                    faults.append(f"{module_id}: the build with its globals apart{named} behaves differently")
             sanitized = build.sanitizer_traces(self.toolchain, first, seeds, self.count, self.run_limits)
             if sanitized != first.traces:
                 faults.append(f"{module_id}: the program behaves differently under the sanitizers")
-            return faults, build.branch_coverage(self.toolchain, first, seeds, self.count, self.run_limits)
+            coverage = build.branch_coverage(self.toolchain, first, seeds, self.count, self.run_limits)
+            build.remove(first.directory, "sanitized", "covered", "covered.o", "*.profraw", "merged.profdata",
+                         *build.SOURCES)
+            return faults, coverage
 
         results = list(self.pool.map(prove, self.modules))
         covered = sum(c for _, (c, _) in results)
@@ -165,21 +203,25 @@ class Inputs:
 
     def candidate(self, case):
         made = self.builds[case.program]
+        reference, traces, apart, _ = self.references[self._reference_key(made, case.module)]
+        cut = None if self.count == self.arm_count else (self.arm_count, traces[case.function])
         return compare.Candidate(self.toolchain, made, case.function, self.input_seeds[case.module][case.function],
                                  self.count, made.traces[case.function], (self.run_limits, self.compile_limits),
-                                 self.work / "candidates",
-                                 self.references[self._reference_key(made, case.module)][0])
+                                 self.work / "candidates", reference, apart, cut)
 
-    def judge_answer(self, case, answer):
+    def judge_answer(self, case, answer, candidate=None):
         """("passed" | "wrong" | "did_not_build", why) for one "ok" entry of a response."""
-        candidate = self.candidate(case)
+        candidate = candidate or self.candidate(case)
         flags = self.gate.data["candidate_flags"]
         for spec in self.gate.data["candidate_builds"]:
             verdict, why = candidate.judge(answer, *spec.split("-"), flags)
             if verdict != "passed":
                 return verdict, f"{spec}: {why}"
         verdict, why = candidate.judge_arm(answer, flags)
-        return (verdict, "") if verdict == "passed" else (verdict, f"arm64: {why}")
+        if verdict != "passed":
+            return verdict, f"arm64: {why}"
+        verdict, why = candidate.judge_strict(answer, flags)
+        return (verdict, "") if verdict == "passed" else (verdict, f"trapping build: {why}")
 
     def reference_answer(self, case, function=None):
         """What a perfect engine could answer, using only addresses: it works in every variant."""
@@ -236,17 +278,22 @@ class Inputs:
             if entry["status"] == "refused":
                 return case.id, {"outcome": "refused", "why": entry["reason"]}
             warned = bool(entry["warnings"])
-            verdict, why = self.judge_answer(case, entry)
+            candidate = self.candidate(case)
+            verdict, why = self.judge_answer(case, entry, candidate)
             if verdict == "wrong":
                 verdict = "wrong_marked" if warned else "wrong_silent"
-            return case.id, {"outcome": verdict, "warned": warned, "why": why}
+            outcome = {"outcome": verdict, "warned": warned, "why": why}
+            if verdict == "passed" and candidate.too_many:
+                outcome["too_many"] = "; ".join(candidate.too_many)[:300]
+            return case.id, outcome
 
         return {key: value for key, value in self.pool.map(one, self.cases) if value is not None}
 
 
 def evaluate(gate, cases, outcomes):
     groups, totals, reasons = score.score(gate.data["groups"], cases, outcomes)
-    variants, more = score.variant_agreement(cases, outcomes, gate.data["max_variant_disagreement"])
+    variants, more = score.variant_agreement(cases, outcomes, gate.data["max_variant_disagreement"],
+                                             gate.data.get("variants_among_answered", False))
     return groups, totals, variants, reasons + more
 
 
@@ -271,6 +318,9 @@ def differences(inputs, excluded, first, second, outcomes_first, outcomes_second
 
 
 # -- planted faults ---------------------------------------------------------------------------------------------
+
+NEIGHBOUR_CASES = 5     # for the planted fault that every run has
+
 
 def plant(inputs, excluded, seed, root, work, options):
     gate, results = inputs.gate, []
@@ -351,6 +401,28 @@ def plant(inputs, excluded, seed, root, work, options):
                 caught = {g["name"] for g in gate.data["groups"]} <= {r["group"] for r in reasons if r["code"] == code}
             entry.update(expected=code, caught=caught)
         results.append(entry)
+
+    # Not one of the gate's: every run of every gate has it. A walk that ends at the name of whatever lies behind an
+    # array is what a decompiler may write for "one past its end". The control answers come from the source, which
+    # names each array by its own name, so they cannot show whether the judge would let it through.
+    eligible = []
+    for case in live:
+        made, module = inputs.builds[case.program], inputs.modules[case.module]
+        pairs = layout.behind(module, made.names, made.truth["globals"])
+        if pairs:
+            function = module.function(case.function)
+            eligible.append((case, end_by_neighbour(module, function, *pairs[0])))
+    chosen, _ = pick(eligible, NEIGHBOUR_CASES, "end-by-neighbour")
+    verdicts = list(inputs.pool.map(
+        lambda item: (item[0].id, control(item[0]),
+                      inputs.judge_answer(item[0], inputs.reference_answer(item[0], item[1]))), chosen))
+    # On x86-64 such an answer is right. It has to be the other layout that turns it down.
+    missed = [case for case, _, (verdict, why) in verdicts
+              if verdict != "wrong" or not why.startswith(("arm64:", "trapping build:"))]
+    rejected = [f"{case}: {c[0]} {c[1]}" for case, c, _ in verdicts if c[0] != "passed"]
+    results.append({"id": "end-by-neighbour", "kind": "end_by_neighbour", "tried": len(chosen),
+                    "noticed": len(chosen) - len(missed), "missed": missed[:5], "rejected_reference": rejected[:5],
+                    "caught": not missed and not rejected})
     return results
 
 
@@ -384,6 +456,11 @@ def restore(gate_path):
         raise GateInvalid("the judge is not in a Git repository")
     with ledger.only_run(copy):
         return ledger.restore(path, root, copy)
+
+
+# The judge's test of itself. A run that fails it says nothing about the engine, so it does not count for or against
+# the engine's code.
+JUDGE_FAULTS = ("originals_disagree", "reference_rejected", "planted_not_caught")
 
 
 def run_gate(gate_path, engine_path, options):
@@ -455,7 +532,8 @@ def _run_gate(gate, root, ledger_path, copy, engine_path, options):
               "code": common.code_identity(root, commit or "HEAD"), "judge": common.judge_hash(),
               "time": started.isoformat(timespec="seconds")}
 
-    # A run that was stopped is made up for under the same salt, and with the same seed if the code is the same.
+    # A run that was stopped is made up for under the same salt, and with the same seed if code and engine are
+    # the same.
     attempts = [] if unofficial or copy is None else ledger.open_attempts(gate.id, entries)
     twice = ledger.stopped_twice(attempts, entries)
     if twice:
@@ -475,18 +553,27 @@ def _run_gate(gate, root, ledger_path, copy, engine_path, options):
     run_id = secrets.token_hex(16)
     salt = attempts[-1]["salt"] if attempts else run_id
     seed = options.seed if options.seed is not None else f"{commit}|{run_id}"
-    if attempts:
-        # Only the same code gets the same programs. The ledger gives them away, and other code could be fitted to them.
-        seed = next((a["seed"] for a in reversed(attempts) if a.get("code") == record["code"]), seed)
-        log("an earlier run was stopped before it had a result: this one makes up for it")
 
     with tempfile.TemporaryDirectory(prefix="gate-work-") as temporary, \
             concurrent.futures.ThreadPoolExecutor(jobs) as pool:
         work = pathlib.Path(temporary).resolve()
         (work / "candidates").mkdir()
+        # Before anything is written down: a run that dies of a full disk counts as one that was stopped.
+        needed, free = space_needed(gate), shutil.disk_usage(work).free
+        if free < needed:
+            raise GateInvalid(f"{work.parent} has {free >> 20} MB free and this gate needs about {needed >> 20} MB: "
+                              "set TMPDIR to a folder with space")
         sandbox.self_test(work)
         engine = adapter.load_engine(engine_path, root, work)
+        engine.freeze(work)
         identity = engine.identity()
+        record["engine"] = engine.digest()
+        if attempts:
+            # Only the same code with the same engine gets the same programs. The ledger gives them away, and other
+            # code, or another engine, could be fitted to them.
+            seed = next((a["seed"] for a in reversed(attempts)
+                         if (a.get("code"), a.get("engine")) == (record["code"], record["engine"])), seed)
+            log("an earlier run was stopped before it had a result: this one makes up for it")
         toolchain = build.Toolchain(clang)
         emulator = arm64.Emulator(work)
 
@@ -496,13 +583,24 @@ def _run_gate(gate, root, ledger_path, copy, engine_path, options):
 
         ledger.append(ledger_path, {**record, "stage": "started", "run": run_id, "salt": salt, "seed": seed,
                                     "official": not unofficial}, copy)
-        inputs = Inputs(gate, seed, toolchain, work, pool, log, emulator)
-        excluded = {c.id: gate.excluded(c.id) for c in inputs.cases if gate.excluded(c.id)}
 
-        reached("proving")
-        log("proving the originals: agreement between builds, sanitizers, branch coverage")
-        faults, coverage = inputs.prove_originals()
-        reasons += [score.reason("originals_disagree", fault) for fault in faults]
+        def judge_fault(code, text):
+            """Write down that the judge failed, before the engine was asked anything, and stop."""
+            ledger.append(ledger_path, {**record, "stage": "result", "run": run_id, "salt": salt, "verdict": "fault",
+                                        "official": not unofficial, "reasons": [code]}, copy)
+            raise common.JudgeError(f"THE JUDGE FAILED ITS OWN TEST, so nothing was judged: {code}: {text}")
+
+        # Nothing the engine does can cause a fault up to here.
+        try:
+            inputs = Inputs(gate, seed, toolchain, work, pool, log, emulator)
+            excluded = {c.id: gate.excluded(c.id) for c in inputs.cases if gate.excluded(c.id)}
+            reached("proving")
+            log("proving the originals: agreement between builds, sanitizers, branch coverage")
+            faults, coverage = inputs.prove_originals()
+        except common.JudgeError as error:
+            judge_fault("judge_error", str(error))
+        if faults:
+            judge_fault("originals_disagree", "; ".join(faults[:5]))
         if coverage["share"] < gate.data["min_branch_coverage"]:
             reasons.append(score.reason("low_input_coverage", f"the inputs reach {coverage['share']:.3f} of the "
                                         f"branches, below {gate.data['min_branch_coverage']}"))
@@ -546,7 +644,8 @@ def _run_gate(gate, root, ledger_path, copy, engine_path, options):
                    if outcomes.get(c.id, {}).get("outcome") in ("wrong_silent", "wrong_marked", "did_not_build")}
         extra = sum(a.extra for a in first.values())
 
-    verdict = "fail" if reasons else "pass"
+    faulty = any(r["code"] in JUDGE_FAULTS for r in reasons)
+    verdict = "fault" if faulty else "fail" if reasons else "pass"
     report = {
         "gate": gate.id, "verdict": verdict, "official": not unofficial, "not_official_because": unofficial,
         "reasons": reasons, "total_cases": len(cases), "totals": totals, "groups": groups,
@@ -557,6 +656,9 @@ def _run_gate(gate, root, ledger_path, copy, engine_path, options):
         "branch_coverage": coverage, "variants": variants, "determinism": {"differences": len(unlike),
                                                                             "examples": unlike[:10]},
         "planted": planted, "input_hashes": hashes, "cannot_detect": CANNOT_DETECT,
+        "passed_with_too_many_parameters": {"cases": sum("too_many" in c for c in cases),
+                                            "examples": [f"{c['id']}: {c['too_many']}" for c in cases
+                                                         if "too_many" in c][:10]},
         "on_record_before_this_run": {"runs": runs, "failed": failures, "unfinished": unfinished},
         "duration_s": round((datetime.datetime.now(datetime.timezone.utc) - started).total_seconds(), 1),
         "started": record["time"],
@@ -597,11 +699,17 @@ def summary(report):
     rows.append(("TOTAL", *(str(report["totals"][k]) for k in keys)))
     widths = [max(len(row[i]) for row in rows) for i in range(len(head))]
     lines += ["  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip() for row in rows]
+    extra = report["passed_with_too_many_parameters"]
+    if extra["cases"]:
+        lines.append(f"MARKED: {extra['cases']} answers passed that declare more parameters than the original has, "
+                     f"for example {extra['examples'][0]}")
     coverage = report["branch_coverage"]
     lines.append(f"inputs reach {coverage['covered']} of {coverage['total']} branches of the originals")
     for fault in report["planted"]:
         note = f" ({fault['noticed']}/{fault['tried']})" if "tried" in fault else ""
         lines.append(f"planted {fault['id']}: {'caught' if fault['caught'] else 'NOT CAUGHT'}{note}")
+    if report["verdict"] == "fault":
+        lines.append("THE JUDGE FAILED ITS OWN TEST: this run says nothing about the engine, and does not count")
     for r in report["reasons"]:
         lines.append(f"FAIL {r['code']}" + (f" [{r['group']}]" if r["group"] else "") + f": {r['text']}")
     return "\n".join(lines) + "\n"
@@ -650,6 +758,6 @@ def status(gate_path, ledger_dir=None):
     if stale:
         return "out of date", stale + record
     earlier = ledger.failed_before(gate.id, entries, last.get("code"), last["bar_hash"], last["judge"])
-    if last["verdict"] == "pass" and earlier:
+    if last["verdict"] != "fail" and earlier:
         return "failed", [f"this code also failed this gate, on {earlier.get('time', 'an unknown date')}", *record]
-    return ("passed" if last["verdict"] == "pass" else "failed"), record
+    return {"pass": "passed", "fault": "judge fault"}.get(last["verdict"], "failed"), record

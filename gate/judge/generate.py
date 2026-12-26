@@ -11,7 +11,8 @@ How undefined behaviour is avoided, by construction:
   * a divisor is never zero, and a signed MIN / -1 cannot happen;
   * every index is masked to a range that lies inside the object, also for pointers into the middle of an array;
   * every local is initialised where it is declared; all loops have a bounded count;
-  * calls stand alone in their statement, so evaluation order cannot change a result;
+  * calls stand alone in their statement, and a result never goes where a global says (a call can change globals),
+    so evaluation order cannot change a result;
   * a function only calls functions of a lower level, so there is no recursion.
 Construction is not proof: the runner also runs every program under the sanitizers.
 """
@@ -60,10 +61,10 @@ def literal(t, value):
 EXTERNS = {
     "ext_note": ("void", "void {}(int32_t, uint64_t);"),
     "ext_get": ("u32", "uint32_t {}(uint32_t);"),
-    "ext_peek": ("u32", "uint32_t {}(const void *);"),
+    "ext_peek": ("u32", "uint32_t {}(const void *, uint64_t);"),  # reads all it is handed: the size says how much
     "ext_log": ("void", "void {}(const char *, ...);"),
     "ext_cold": ("void", "void {}(uint32_t) __attribute__((cold));"),
-    "ext_poke": ("void", "void {}(void *);"),      # writes through the pointer it is given
+    "ext_poke": ("void", "void {}(void *, uint64_t);"),  # reads and writes all it is handed
 }
 LOG_FORMATS = (("v=%d\n", ("i32",)), ("%u %u\n", ("u32", "u32")), ("x %lld\n", ("i64",)), ("[%llu:%d]\n", ("u64", "i32")))
 
@@ -294,6 +295,14 @@ class _FunctionMaker:
         self.written.add(g.key)
         return ("glob", g.type, g.key), g.type
 
+    def result_target(self):
+        """Where the result of a call goes. Not to an element: which one that is may depend on a global that the call
+        changes, and C does not say which of the two is looked at first."""
+        node, t = self.target()
+        if node[0] == "elem":
+            node, t = ("var", self.scalars[0][1], self.scalars[0][0]), self.scalars[0][1]
+        return node, t
+
     def pointer_to_sixteen(self, t):
         """Expressions that point to at least BUFFER elements of type t."""
         found = [("addr", g.key, 0) for g in self.module.globals if g.kind == "array" and g.type == t and g.length >= BUFFER]
@@ -387,13 +396,10 @@ class _FunctionMaker:
                     args.append(r.choice(choices))
             result = None
             if callee.ret and not callee.ret.startswith("ptr:"):
-                node, t = self.target()
-                if node[0] == "elem":
-                    node, t = ("var", self.scalars[0][1], self.scalars[0][0]), self.scalars[0][1]
-                result = (node, t)
+                result = self.result_target()
             elif callee.ret:
                 t = callee.ret[4:]
-                node, target = self.target()
+                node, target = self.result_target()
                 return ("callptr", callee.key, args, node, target, self.index())
             return ("call", callee.key, args, result)
         if kind == "ext":
@@ -403,9 +409,9 @@ class _FunctionMaker:
             if which == "ext_note":
                 return ("ext", which, [self.expr("i32", 1), self.expr("u64", 1)], None)
             if which == "ext_get":
-                return ("ext", which, [self.expr("u32", 1)], self.target())
+                return ("ext", which, [self.expr("u32", 1)], self.result_target())
             if which == "ext_peek":
-                return ("ext", which, [self.address()], self.target())
+                return ("ext", which, [self.address()], self.result_target())
             text, types = r.choice(LOG_FORMATS)
             return ("ext", which, [("string", text)] + [self.expr(t, 1) for t in types], None)
         if kind == "ptrloop":
@@ -634,6 +640,17 @@ class _Printer:
             return f"({c})({self.expr(e[2])} ? {self.expr(e[3])} : {self.expr(e[4])})"
         raise AssertionError(kind)
 
+    def size_handed(self, address):
+        """How many bytes an outside function may use at an address: all of the object, or of what follows in it."""
+        kind, key = address[0], address[1]
+        if kind == "addr":
+            return f"{self.module.glob(key).length - address[2]} * sizeof *{self.n(key)}"
+        if kind == "addr_of":
+            return f"sizeof {self.n(key)}"
+        if kind == "name":      # a local array or a pointer parameter: either has this many elements
+            return f"{BUFFER} * sizeof *{self.n(key)}"
+        raise AssertionError(kind)
+
     def block(self, statements, indent):
         return "".join(self.statement(s, indent) for s in statements)
 
@@ -684,7 +701,10 @@ class _Printer:
             # The result points somewhere inside an array of 16 or more: read the element it points to.
             return f"{pad}{x(node)} = ({ctype(t)}){call}[0];\n"
         if kind == "ext":
-            call = f"{n(s[1])}({', '.join(map(x, s[2]))})"
+            given = list(map(x, s[2]))
+            if s[1] in ("ext_peek", "ext_poke"):
+                given.append(self.size_handed(s[2][0]))
+            call = f"{n(s[1])}({', '.join(given)})"
             if s[3] is None:
                 return f"{pad}{call};\n"
             node, t = s[3]
@@ -865,6 +885,17 @@ def certain_fault(module, f, kind):
     else:
         raise AssertionError(kind)
     f.body = _before_returns(f.body, extra, change)
+    return f
+
+
+def end_by_neighbour(module, f, array, neighbour):
+    """A copy of f that also walks a global array, and takes for its end the global that lies right behind it in one
+    build of the program: right there, and wrong C. The arguments are keys."""
+    f = copy.deepcopy(f)
+    g = next(g for g in module.globals if g.key == array)
+    text = ("{ uint32_t n = 0; for (uintptr_t q = (uintptr_t)$0; q != (uintptr_t)&$1 && n < 4096u; q += sizeof *$0) "
+            f"n++; if (n != {g.length}u) __builtin_trap(); }}")
+    f.body = [("raw", text, (array, neighbour)), *f.body]
     return f
 
 

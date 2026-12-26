@@ -3,6 +3,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#ifdef GATE_FENCES
+#include <sys/mman.h>
+#endif
 
 #define OBJECTS 64
 #define UNKNOWN 0xfefefefefefefefeULL
@@ -62,6 +65,16 @@ void gate_object(const void *base, size_t size)
     objects[object_count].base = (uintptr_t)base;
     objects[object_count].size = size;
     object_count++;
+}
+
+void gate_fence(const void *end)
+{
+#ifdef GATE_FENCES
+    if ((uintptr_t)end % 4096 || mprotect((void *)(uintptr_t)end, 4096, PROT_NONE))
+        _exit(96);
+#else
+    (void)end;
+#endif
 }
 
 uint64_t gate_normal(const void *p)
@@ -140,14 +153,29 @@ void gate_load(uint64_t count)
     }
 }
 
-static uint64_t mixed(uint64_t z)
+uint64_t gate_mix(uint64_t z)
 {
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
     return z ^ (z >> 31);
 }
 
-static uint64_t next(uint64_t *from) { return mixed(*from += 0x9E3779B97F4A7C15ULL); }
+uint64_t gate_next(uint64_t *from) { return gate_mix(*from += 0x9E3779B97F4A7C15ULL); }
+
+/* Half of them small or at the edge of a width: with numbers from all of 64 bits alone, what code compares with a
+   small number would nearly always come out the same way. */
+uint64_t gate_other(uint64_t *from)
+{
+    static const uint64_t edges[] = {0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 100, 0x7fffffff, 0x80000000u,
+                                     0x7fffffffffffffffULL, 0x8000000000000000ULL};
+    uint64_t r = gate_next(from);
+    switch (r % 8) {
+    case 0: case 1: return (r >> 8) % 18;
+    case 2: return 0 - (r >> 8) % 5;
+    case 3: return edges[(r >> 8) % (sizeof edges / sizeof *edges)];
+    default: return gate_next(from);
+    }
+}
 
 /* Change one to three values. What is drawn last are the parameters, and there are few of them among all the
    globals and elements: half the changes are made near the end. */
@@ -157,14 +185,14 @@ void gate_change(uint64_t *words, unsigned length, uint64_t *from)
                                            0x8000000000000000ULL, 0x7fffffffffffffffULL};
     if (!length)
         return;
-    for (unsigned n = 1 + next(from) % 3; n; n--) {
+    for (unsigned n = 1 + gate_next(from) % 3; n; n--) {
         unsigned near = length < 24 ? length : 24;
-        unsigned at = next(from) % 2 ? length - 1 - (unsigned)(next(from) % near) : (unsigned)(next(from) % length);
-        switch (next(from) % 4) {
-        case 0: words[at] += next(from) % 2 ? 1 : ~0ULL; break;
-        case 1: words[at] = singled_out[next(from) % (sizeof singled_out / sizeof *singled_out)]; break;
-        case 2: words[at] = words[next(from) % length]; break;
-        default: words[at] = next(from); break;
+        unsigned at = gate_next(from) % 2 ? length - 1 - (unsigned)(gate_next(from) % near) : (unsigned)(gate_next(from) % length);
+        switch (gate_next(from) % 4) {
+        case 0: words[at] += gate_next(from) % 2 ? 1 : ~0ULL; break;
+        case 1: words[at] = singled_out[gate_next(from) % (sizeof singled_out / sizeof *singled_out)]; break;
+        case 2: words[at] = words[gate_next(from) % length]; break;
+        default: words[at] = gate_next(from); break;
         }
     }
 }

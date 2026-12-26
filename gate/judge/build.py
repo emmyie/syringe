@@ -1,5 +1,6 @@
 """Compile test programs and their variants, inside the sandbox, at fixed paths so that builds repeat exactly."""
 import dataclasses
+import os
 import pathlib
 import shlex
 
@@ -71,7 +72,7 @@ class Build:
     objects: list = None                # (address, size, name) of module globals
     hashes: dict = None
     traces: dict = None                 # function key -> SHA-256 of the original's trace
-    tapes: dict = dataclasses.field(default_factory=dict)   # function key -> inputs chosen beforehand
+    tapes: dict = dataclasses.field(default_factory=dict)   # function key -> the file of its chosen inputs
 
 
 def write_sources(directory, module, names, variant, seed):
@@ -162,8 +163,19 @@ def function_index(key):
 GUIDED_TRIES = 20000
 
 
-def guide(toolchain, build_, seeds, count, limits):
-    """Inputs that reach something new in one of the original programs: {key: tape}. It is done on the source of
+def remove(directory, *patterns):
+    """Delete what a step left behind and nothing later reads: a whole gate has thousands of builds."""
+    for pattern in patterns:
+        for path in directory.glob(pattern):
+            path.unlink()
+
+
+# What write_sources puts in a build folder. Proving the originals needs them in one folder of a module.
+SOURCES = ("*.c", "*.h", "*.s")
+
+
+def guide(toolchain, build_, seeds, count, limits, shared):
+    """Inputs that reach something new in one of the original programs: {key: file}. It is done on the source of
     the original and before any engine is asked, so it says nothing about an answer and gives nothing away."""
     clang = toolchain.cc["clang"]
     toolchain.must(build_.directory, "\n".join([
@@ -176,16 +188,29 @@ def guide(toolchain, build_, seeds, count, limits):
         # The search runs a function far more often than a test run does: its limits are wider.
     ]), "looking for inputs", limits=dataclasses.replace(limits, cpu_s=limits.cpu_s * 4,
                                                          wall_s=limits.wall_s * 4 * len(seeds)))
-    return {key: (build_.directory / f"tapes-{function_index(key)}").read_bytes() for key in seeds}
+    # Kept in one place for all builds of the module: they are the larger part of what a build folder would hold.
+    shared.mkdir(parents=True)
+    kept = {key: shared / f"tapes-{function_index(key)}" for key in seeds}
+    for path in kept.values():
+        (build_.directory / path.name).replace(path)
+    remove(build_.directory, "guide", "guide.o", "guided.o")
+    return kept
 
 
 def place_tapes(directory, tapes):
-    for key, tape in tapes.items():
-        (directory / f"tapes-{function_index(key)}").write_bytes(tape)
+    """Give a build folder the chosen inputs under their names, as links: no second copy."""
+    for key, path in tapes.items():
+        target = directory / f"tapes-{function_index(key)}"
+        target.unlink(missing_ok=True)
+        os.link(path, target)
 
 
-def run_all(toolchain, build_, program, seeds, count, limits, env=None, profile=False):
-    """Run every function of a program; returns {key: SHA-256 of its trace}. A failure is the judge's fault."""
+def run_all(toolchain, build_, program, seeds, count, limits, env=None, profile=False, stop=None):
+    """Run every function of a program; returns {key: SHA-256 of its trace}. A failure is the judge's fault. With
+    stop, only that many of the run's inputs are made."""
+    if stop and stop < count:
+        env = {**(env or {}), "GATE_STOP": str(stop)}
+    made = min(stop or count, count)
     place_tapes(build_.directory, build_.tapes)
     lines = []
     for key, seed in seeds.items():
@@ -207,7 +232,7 @@ def run_all(toolchain, build_, program, seeds, count, limits, env=None, profile=
         elif line and current:
             traces[current].append(line)
     for key in seeds:
-        if len(traces.get(key, [])) != count + 1 or traces[key][-1] != f"E {count}".encode():
+        if len(traces.get(key, [])) != made + 1 or traces[key][-1] != f"E {made}".encode():
             raise JudgeError(f"{build_.directory.name}: the trace of {key} is incomplete")
     return {key: sha256_bytes(b"\n".join(value)) for key, value in traces.items()}
 

@@ -101,6 +101,9 @@ def main(argv=None):
         return 2
     print(runner.summary(report), end="")
     print(f"report: {report['out']}/report.json")
+    if report["verdict"] == "fault":
+        print("gate: cannot judge: the judge failed its own test; see the report", file=sys.stderr)
+        return 2
     if report["verdict"] != "pass":
         return 1
     return 0 if report["official"] else 3

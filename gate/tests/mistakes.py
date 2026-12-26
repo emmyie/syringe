@@ -72,7 +72,7 @@ MISTAKES = [
     ("w36", "f8", "missing switch case", [("    case 7u:\n        g1 = ", "    case 107u:\n        g1 = ", 1)]),
     ("w37", "f8", "fall-through turned into break", [(F + "    case 6u:\n        if", "    break;\n    case 6u:\n        if", 1)]),
     ("w38", "f8", "constant loop bound off by one", [("f8_v4 = 12U", "f8_v4 = 11U", 1)]),
-    ("w39", "f8", "wrong address passed to an outside function", [("ext_peek(&g7[6])", "ext_peek(&g7[7])", 1)]),
+    ("w39", "f8", "wrong address passed to an outside function", [("ext_peek(&g7[6], 10 * sizeof *g7)", "ext_peek(&g7[7], 9 * sizeof *g7)", 1)]),
     ("w40", "f8", "%lld printed as %llu", [('"x %lld\\n"', '"x %llu\\n"', 1)]),
     ("w41", "f9", "lost store through a global pointer", [("    g9[(uint32_t)f9_v1 & 7u] = g1;\n", "", 1)]),
     ("w42", "f11", "pointer index mask too narrow in a return value",

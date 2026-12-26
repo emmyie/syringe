@@ -25,6 +25,7 @@ from unittest import mock
 TESTS = pathlib.Path(__file__).resolve().parent
 GATE = pathlib.Path(os.environ.get("GATE_UNDER_TEST", TESTS.parent)).resolve()
 FULL = "--full" in sys.argv
+JOBS = int(os.environ.get("GATE_CHECK_JOBS", "4"))     # check.py says how many threads this part has
 sys.dont_write_bytecode = True
 sys.pycache_prefix = "/dev/null/none"
 sys.path.insert(0, str(GATE))
@@ -71,16 +72,18 @@ def add_module():
 class Bench:
     """The programs of one module, built by the judge under test, and its verdict on any text."""
 
-    def __init__(self, module, functions, seed, gate_id, inputs, builds=("gcc-O2",)):
+    def __init__(self, module, functions, seed, gate_id, inputs, builds=("gcc-O2",), x86_inputs=None):
         data = {"id": gate_id, "limits": LIMITS, "candidate_builds": ["gcc-O0", "gcc-O2"], "candidate_flags": [],
                 "input": {"inputs_per_function": inputs,
                           "parts": [{"name": "lab", "modules": 1, "functions": functions, "builds": list(builds),
                                      "variants": ["plain"]}]}}
+        if x86_inputs:
+            data["input"]["x86_inputs"] = x86_inputs
         temporary = tempfile.mkdtemp(prefix="gate-holes-")
         atexit.register(shutil.rmtree, temporary, True)
         work = pathlib.Path(temporary).resolve()
         (work / "candidates").mkdir()
-        self.pool = concurrent.futures.ThreadPoolExecutor(4)
+        self.pool = concurrent.futures.ThreadPoolExecutor(JOBS)
         toolchain = build.Toolchain(common.find_clang(common.repo_root()))
         with mock.patch.object(runner, "generate", lambda *_: copy.deepcopy(module)):
             self.inputs = runner.Inputs(gatefile.Gate(GATE / "gates" / "holes.json", data), seed, toolchain, work,
@@ -174,6 +177,58 @@ class Widths(unittest.TestCase):
         self.assertEqual(bench().judge("f2")[0], "passed")
         verdict, why = bench().judge("f2", "uint16_t NAME(uint32_t a, uint32_t b) { return a + b; }\n")
         self.assertEqual(verdict, "wrong", why)
+
+
+class DeclaredTooMuch(unittest.TestCase):
+    """A parameter or an argument that the original does not have changes nothing that can be compared. It is
+    counted."""
+
+    def marked(self, code):
+        lab = bench()
+        answer = lab.answer("f3")
+        call = next(name for name, address in answer["refs"].items()
+                    if lab.inputs.builds[lab.case("f3").program].functions_at.get(address) == "ext_note")
+        if code is not None:
+            answer["code"] = code.replace("NAME", answer["name"]).replace("CALL", call)
+        candidate = lab.inputs.candidate(lab.case("f3"))
+        verdict, why = lab.inputs.judge_answer(lab.case("f3"), answer, candidate)
+        self.assertEqual(verdict, "passed", why)
+        return [note.replace(call, "CALL").replace(answer["name"], "NAME") for note in candidate.too_many]
+
+    def test_the_right_answer_is_not_marked(self):
+        self.assertEqual(self.marked(None), [])
+        self.assertEqual(self.marked("void CALL(int32_t, uint64_t); void NAME(int32_t *q) { q[0] = 5; CALL(1, 2); }\n"), [])
+        # A function that is declared and never called says nothing about any call.
+        self.assertEqual(self.marked("void CALL(int32_t, uint64_t); void other(int, int, int);\n"
+                                     "void NAME(int32_t *q) { q[0] = 5; CALL(1, 2); }\n"), [])
+
+    def test_a_parameter_too_many(self):
+        code = "void CALL(int32_t, uint64_t); void NAME(int32_t *q, uint64_t b) { q[0] = 5; CALL(1, 2); }\n"
+        self.assertEqual(self.marked(code), ["NAME has 2 parameters, the original 1"])
+
+    def test_an_argument_too_many(self):
+        code = "void CALL(int32_t, uint64_t, int); void NAME(int32_t *q) { q[0] = 5; CALL(1, 2, 7); }\n"
+        self.assertEqual(self.marked(code), ["CALL has 3 parameters, the original 2"])
+        code = "void CALL(); void NAME(int32_t *q) { q[0] = 5; CALL(1, (uint64_t)2, 7); }\n"
+        self.assertEqual(self.marked(code), ["CALL is declared without its parameters"])
+
+
+class MoreInputsOnOneProcessor(unittest.TestCase):
+    """A gate may ask for more inputs on x86-64 than on ARM64, which gets the first of them."""
+
+    def test_both_judge(self):
+        lab = Bench(add_module(), 5, "longer", "holes", 2048, x86_inputs=5000)
+        self.assertEqual((lab.inputs.count, lab.inputs.arm_count), (5000, 2048))
+        self.assertEqual(lab.inputs.prove_originals()[0], [])
+        self.assertEqual(lab.judge("f3"), ("passed", ""))
+        # Wrong only after the inputs that ARM64 gets, so only x86-64 can notice; and wrong only there, so only
+        # ARM64 can.
+        code = ("#include <stddef.h>\nint32_t NAME(int32_t a, int32_t b) {\n#ifdef __aarch64__\n"
+                "    return (int32_t)((uint32_t)a + (uint32_t)b) + 1;\n#else\n"
+                "    return (int32_t)((uint32_t)a + (uint32_t)b);\n#endif\n}\n")
+        verdict, why = lab.judge("f0", code)
+        self.assertEqual(verdict, "wrong", why)
+        self.assertRegex(why, r"^arm64: input \d+ of 5000")
 
 
 def narrow_module():
@@ -401,14 +456,15 @@ class NeighbourNames(unittest.TestCase):
         def places(program):
             return {row["name"]: row["value"] for row in truth.symbols(program) if row["name"] in "g0 g1 g2 g3".split()}
 
-        for reference, _ in self.lab.inputs.references.values():
-            there = places(reference.program)
-            for program, made in self.lab.inputs.builds.items():
-                here = places(made.program)
-                for a in here:
-                    for b in here:
-                        if a != b:
-                            self.assertNotEqual(there[a] - there[b], here[a] - here[b], f"{program}: {a} and {b}")
+        for entry in self.lab.inputs.references.values():
+            for reference in entry[::2]:        # the judge's own builds of the source, and what each traced
+                there = places(reference.program)
+                for program, made in self.lab.inputs.builds.items():
+                    here = places(made.program)
+                    for a in here:
+                        for b in here:
+                            if a != b:
+                                self.assertNotEqual(there[a] - there[b], here[a] - here[b], f"{program}: {a} and {b}")
 
 
 class ArgumentsNeverSet(unittest.TestCase):
@@ -436,6 +492,238 @@ class ArgumentsNeverSet(unittest.TestCase):
         self.assertEqual(count, 1, code)
         verdict, why = lab.judge("f1", changed.replace(answer["name"] + "(", "NAME("))
         self.assertEqual(verdict, "passed", why)
+
+
+class CalleeDeclaredUnlike(unittest.TestCase):
+    """An answer declares a function that it calls with the signedness it could tell from the program. A function
+    that GCC built extends a narrow parameter itself, so either does, in every build the judge makes of the program."""
+
+    def test_an_unsigned_type_for_a_signed_parameter(self):
+        first = Function("f0", "i32", [Param("f0_p0", "val", "i8")], 0)
+        first.body = [("return", ("cast", "i32", ("name", "f0_p0")))]
+        caller = Function("f1", "i32", [Param("f1_p0", "val", "u32")], 1)
+        caller.body = [("raw", "return $0((int8_t)$1);", ("f0", "f1_p0"))]
+        lab = Bench(Module([Global("g0", "scalar", "i32")], [first, caller]), 2, "unlike", "holes", 1024)
+        answer = lab.answer("f1")
+        code, count = re.subn(r"(int32_t \w+)\(int8_t \w+\);", r"\1(uint8_t);", answer["code"])
+        self.assertEqual(count, 1, answer["code"])
+        verdict, why = lab.judge("f1", code.replace(answer["name"] + "(", "NAME("))
+        self.assertEqual(verdict, "passed", why)
+
+
+def outside_module():
+    """Functions whose right answers depend on what code outside the module may do."""
+    value = lambda f: Param(f"{f}_p0", "val", "u32")
+
+    def function(key, result, *lines):
+        f = Function(key, result, [value(key)], 0)
+        f.body = [("raw", text, keys) for text, keys in lines]
+        return f
+
+    functions = [
+        function("f0", "i32", ("uint32_t r = ext_get($0);", ("f0_p0", "ext_get")), ("ext_note(7, r);", ("ext_note",)),
+                 ("return $0 + (int32_t)(r & 0u);", ("g0",))),
+        function("f1", "u32", ("$0[$1 & 15u] = 5;", ("g1", "f1_p0")), ("ext_note(1, $0);", ("f1_p0", "ext_note")),
+                 ("return $0[$1 & 15u];", ("g1", "f1_p0"))),
+        function("f2", "u32", ("ext_note(1, $0);", ("f2_p0", "ext_note")), ("return $0[3];", ("g2",))),
+        function("f3", "u64", ("return (uint64_t)ext_get($0) + 1u;", ("f3_p0", "ext_get")))]
+    return Module([Global("g0", "scalar", "i32"), Global("g1", "array", "u16", 16), Global("g2", "ptr", "u16"),
+                   Global("g4", "array", "u16", 32)], functions)
+
+
+OUTSIDE = ("extern int32_t g0; extern uint16_t g1[16]; extern uint16_t *g2;\n"
+           "uint32_t ext_get(uint32_t); void ext_note(int32_t, uint64_t);\n")
+
+
+class OutsideWorld(unittest.TestCase):
+    """What a function outside the module does, as far as its caller can know."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.lab = Bench(outside_module(), 4, "outside-world", "holes", 2048)
+
+    def judged(self, expected, function, text, outside=OUTSIDE):
+        verdict, why = self.lab.judge(function, outside + text + "\n")
+        self.assertEqual(verdict, expected, why)
+
+    def test_a_global_may_change_in_a_call(self):
+        self.judged("passed", "f0", "int32_t NAME(uint32_t a) { ext_note(7, ext_get(a)); return g0; }")
+        self.judged("wrong", "f0", "int32_t NAME(uint32_t a) { int32_t v = g0; ext_note(7, ext_get(a)); return v; }")
+        self.judged("passed", "f1", "uint32_t NAME(uint32_t a) { g1[a & 15u] = 5; ext_note(1, a); return g1[a & 15u]; }")
+        self.judged("wrong", "f1", "uint32_t NAME(uint32_t a) { g1[a & 15u] = 5; ext_note(1, a); return 5; }")
+
+    def test_a_pointer_may_point_elsewhere_after_a_call(self):
+        self.judged("passed", "f2", "uint32_t NAME(uint32_t a) { ext_note(1, a); return g2[3]; }")
+        self.judged("wrong", "f2", "uint32_t NAME(uint32_t a) { uint16_t *kept = g2; ext_note(1, a); return kept[3]; }")
+
+    def test_nothing_is_above_a_narrow_result(self):
+        body = "uint64_t NAME(uint32_t a) { return (uint64_t)ext_get(a) + 1u; }"
+        self.judged("passed", "f3", body)
+        self.judged("wrong", "f3", "uint64_t NAME(uint32_t a) { return ext_get(a) + 1u; }",
+                    OUTSIDE.replace("uint32_t ext_get", "uint64_t ext_get"))
+
+
+class CallResults(unittest.TestCase):
+    """A call can change any global. Where its result goes must not depend on one: C does not say whether the place
+    or the call comes first, and the builds of the originals then disagree."""
+
+    def test_no_result_goes_to_an_element(self):
+        def nodes(value):
+            if isinstance(value, (tuple, list)):
+                yield value
+                for item in value:
+                    yield from nodes(item)
+
+        places = []
+        for seed in range(300):
+            for f in generate.generate(f"results|{seed}", 8).functions:
+                for node in nodes(f.body):
+                    if node[:1] == ("callptr",):
+                        places.append(node[3])
+                    elif node[:1] in (("ext",), ("call",)) and len(node) == 4 and node[3] is not None:
+                        places.append(node[3][0])
+        self.assertGreater(len(places), 100)
+        self.assertEqual([p for p in places if p[0] == "elem"], [])
+
+
+class HandedOut(unittest.TestCase):
+    """A local whose address goes to a function outside the module: all of it is that function's to read and write."""
+
+    @classmethod
+    def setUpClass(cls):
+        def function(key, declaration, *calls):
+            f = Function(key, "u32", [Param(f"{key}_p0", "val", "u32")], 0)
+            f.body = [declaration, *calls, ("return", ("glob", "u32", "g0"))]
+            return f
+
+        def peek(address):
+            return ("ext", "ext_peek", [address], (("glob", "u32", "g0"), "u32"))
+
+        constants = [("const", "u32", 11 + i) for i in range(16)]
+        functions = [
+            function("f0", ("decl", "f0.v", "u64", ("cast", "u64", ("name", "f0_p0"))), peek(("addr_of", "f0.v"))),
+            function("f1", ("larr", "f1.t", "u32", constants), peek(("name", "f1.t"))),
+            function("f2", ("larr", "f2.t", "u32", constants), ("ext", "ext_poke", [("name", "f2.t")], None),
+                     ("assign", ("glob", "u32", "g0"), ("elem", "u32", ("name", "f2.t"), ("const", "u32", 3), 15)))]
+        cls.lab = Bench(Module([Global("g0", "scalar", "u32")], functions), 3, "handed-out", "holes", 1024)
+
+    def judged(self, expected, function, *changes):
+        """The right answer with its texts changed: (old pattern, new text)."""
+        code = self.lab.answer(function)["code"]
+        for old, new in changes:
+            code, count = re.subn(old, new, code)
+            self.assertEqual(count, 1, f"{old} in {code}")
+        name = self.lab.answer(function)["name"]
+        verdict, why = self.lab.judge(function, code.replace(f" {name}(", " NAME("))
+        self.assertEqual(verdict, expected, why)
+
+    def test_the_right_answers_pass(self):
+        for function in ("f0", "f1", "f2"):
+            with self.subTest(function):
+                self.judged("passed", function)
+
+    @staticmethod
+    def handed(address, size):
+        """A call's arguments, with a size if the judge under test hands one over."""
+        return lambda found: f"({address}, {size})" if found.group(1) else f"({address})"
+
+    def test_a_variable_made_smaller(self):
+        # The size that is handed over stays the right one: only what lies there differs.
+        self.judged("wrong", "f0", ("uint64_t f0_v =", "uint8_t f0_v ="),
+                    (r"\(&f0_v(, sizeof f0_v)?\)", self.handed("&f0_v", 8)))
+
+    def test_an_array_that_became_one_variable(self):
+        self.judged("wrong", "f1", (r"uint32_t f1_t\[16\] = \{[^}]*\};", "uint32_t f1_t = 11U;"),
+                    (r"\(f1_t(, 16 \* sizeof \*f1_t)?\)", self.handed("&f1_t", 64)))
+
+    def test_stores_of_the_rest_left_out(self):
+        self.judged("wrong", "f1", (r"uint32_t f1_t\[16\] = \{[^}]*\};", "uint32_t f1_t[16]; f1_t[0] = 11U;"))
+
+    def test_another_element_is_handed_out(self):
+        self.judged("wrong", "f2", (r"\(f2_t(, 16 \* sizeof \*f2_t)?\)", self.handed("&f2_t[4]", 48)))
+
+
+def undefined_module():
+    """Plain functions with answers that are undefined C and happen to give the right result."""
+    def function(key, result, params, text):
+        f = Function(key, result, [Param(f"{key}_{n}", kind, t) for n, kind, t in params], 0)
+        keys = tuple(p.key for p in f.params)
+        f.body = [("raw", text, keys or ("g2",))]
+        return f
+
+    two = [("p0", "val", "i32"), ("p1", "val", "i32")]
+    return Module([Global("g0", "scalar", "i32"), Global("g1", "array", "u32", 16), Global("g2", "scalar", "u8")], [
+        function("f0", "i32", two, "return (int32_t)((uint32_t)$0 + (uint32_t)$1);"),
+        function("f1", "u32", [("p0", "val", "u32"), ("p1", "val", "u32")], "return $0 << ($1 & 31u);"),
+        function("f2", "u32", [], "return $0;"),
+        function("f3", "u32", [("q0", "ptr", "u32")], "return $0[15] & 255u;"),
+        function("f4", "i32", [("p0", "val", "i32")], "return (int32_t)((uint32_t)$0 << 4);")])
+
+
+class Undefined(unittest.TestCase):
+    """C that means nothing and happens to work with the compilers tried is not C that does the same."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.lab = Bench(undefined_module(), 5, "undefined", "holes", 2048)
+
+    def judged(self, expected, function, text):
+        verdict, why = self.lab.judge(function, text + "\n")
+        self.assertEqual(verdict, expected, why)
+
+    def test_signed_overflow(self):
+        self.judged("wrong", "f0", "int32_t NAME(int32_t a, int32_t b) { return a + b; }")
+
+    def test_a_shift_by_more_than_the_width(self):
+        self.judged("wrong", "f1", "uint32_t NAME(uint32_t a, uint32_t b) { return a << b; }")
+
+    def test_a_read_wider_than_the_global(self):
+        self.judged("wrong", "f2", "extern uint32_t g2; uint32_t NAME(void) { return g2 & 255u; }")
+
+    def test_a_read_past_what_a_pointer_argument_may_use(self):
+        self.judged("wrong", "f3", "uint32_t NAME(uint32_t *q) { return *(uint64_t *)(q + 15) & 255u; }")
+        # A value that is read and then dropped: only the closed page behind the argument shows it.
+        self.judged("wrong", "f3", "uint32_t NAME(uint32_t *q) { uint32_t v = q[16]; return q[15] & 255u; }")
+
+    def test_right_answers_pass(self):
+        for function in ("f0", "f1", "f2", "f3", "f4"):
+            with self.subTest(function):
+                verdict, why = self.lab.judge(function)
+                self.assertEqual(verdict, "passed", why)
+        # What both compilers define, and both processors do, is not turned down.
+        self.judged("passed", "f4", "int32_t NAME(int32_t a) { return a << 4; }")
+        self.judged("passed", "f3", "#include <string.h>\nuint32_t NAME(uint32_t *q) "
+                                    "{ uint32_t v; memcpy(&v, (unsigned char *)q + 60, 4); return v & 255u; }")
+
+
+class PlantedNeighbour(unittest.TestCase):
+    """Every run plants a walk that ends at the neighbour's name: the control answers cannot show that one."""
+
+    def test_the_planted_end_by_neighbour_is_noticed(self):
+        lab = Bench(neighbours_module(), 1, "planted-neighbour", "holes", 1024, ("gcc-O0", "gcc-O2", "clang-O2"))
+        lab.inputs.gate.data["planted"] = []
+        entry, = runner.plant(lab.inputs, {}, "planted", None, None, None)
+        self.assertEqual(entry["id"], "end-by-neighbour")
+        self.assertGreater(entry["tried"], 0)
+        self.assertEqual((entry["noticed"], entry["caught"]), (entry["tried"], True), entry)
+
+
+class Space(unittest.TestCase):
+    """A whole gate has thousands of builds: what they can share or do without, they do."""
+
+    def test_the_chosen_inputs_of_a_module_are_kept_once(self):
+        lab = Bench(add_module(), 5, "shared", "holes", 2048, ("gcc-O2", "clang-O2"))
+        folders = [made.directory for made in lab.inputs.builds.values()]
+        folders += [entry[i].directory for entry in lab.inputs.references.values() for i in (0, 2)]
+        self.assertEqual(len(folders), 4)
+        for key in lab.inputs.input_seeds["lab/m0"]:
+            name = f"tapes-{build.function_index(key)}"
+            self.assertEqual(len({(folder / name).stat().st_ino for folder in folders}), 1, name)
+        # Sources are only needed again where the originals are proven.
+        self.assertEqual(sum((folder / "module.c").exists() for folder in folders), 1)
+        lab.inputs.prove_originals()
+        self.assertEqual([path for folder in folders for path in folder.glob("*.c")], [])
+        self.assertEqual(lab.judge("f0")[0], "passed")
 
 
 class Memory(unittest.TestCase):
@@ -516,7 +804,8 @@ def within(seconds, work):
 class NoAnswerStopsTheJudge(unittest.TestCase):
     def test_a_type_behind_many_names(self):
         names = "typedef int32_t t0;\n" + "".join(f"typedef t{i} t{i + 1};\n" for i in range(60))
-        verdict, why = bench().judge("f0", names + "t60 NAME(int32_t a, int32_t b) { return a + b; }\n")
+        sum_ = "t60 NAME(int32_t a, int32_t b) { return (int32_t)((uint32_t)a + (uint32_t)b); }\n"
+        verdict, why = bench().judge("f0", names + sum_)
         self.assertEqual(verdict, "passed", why)
 
     def test_an_error_while_an_answer_is_read_is_about_that_answer(self):
@@ -691,7 +980,8 @@ class Repository:
         return self.entries()[before:]
 
     def command(self, what, gate, *more):
-        return ["/usr/bin/python3", "-I", "-B", str(self.root / "gate" / "run.py"), what, str(gate), *more]
+        jobs = ["--jobs", str(JOBS)] if what == "run" else []
+        return ["/usr/bin/python3", "-I", "-B", str(self.root / "gate" / "run.py"), what, str(gate), *more, *jobs]
 
     def run(self, gate, label, *more):
         out = self.root / "gate" / "out" / label
@@ -738,7 +1028,7 @@ class DeadCode(unittest.TestCase):
             seeds = {f.key: common.Rng(f"dead|{number}|{f.key}").next() >> 1 for f in module.functions}
             return build.branch_coverage(toolchain, made, seeds, 4096, limits)
 
-        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
             counts = list(pool.map(one, range(6)))
         missed = 1 - sum(c for c, _ in counts) / sum(t for _, t in counts)
         print(f"\n    branches that 4096 drawn inputs do not reach: {missed:.1%}", end=" ", flush=True)
@@ -815,8 +1105,11 @@ class WholeRuns(unittest.TestCase):
         program = (f"import sys; sys.pycache_prefix = '/dev/null/none'; sys.path.insert(0, {str(repo.root / 'gate')!r}); "
                    "from judge import runner; "
                    f"runner.run_gate({str(repo.root / 'gate' / 'gates' / 'micro.json')!r}, {str(repo.engine)!r}, "
-                   f"runner.Options(out={str(direct)!r}, log=lambda text: None))")
-        subprocess.run(["/usr/bin/python3", "-I", "-B", "-c", program], check=True, capture_output=True, timeout=900)
+                   f"runner.Options(out={str(direct)!r}, jobs={JOBS}, log=lambda text: None))")
+        done = subprocess.run(["/usr/bin/python3", "-I", "-B", "-c", program], capture_output=True, text=True,
+                              timeout=900)
+        if done.returncode:
+            raise AssertionError(f"the direct run failed (exit {done.returncode}): {done.stderr[-4000:]}")
         cls.direct = json.loads((direct / "report.json").read_text())
 
         # An official run, during which a file of the judge is broken. It is put back only after the run.
@@ -832,6 +1125,19 @@ class WholeRuns(unittest.TestCase):
         finally:
             prelude.write_text(text)
         cls.third = json.loads((repo.root / "gate" / "out" / "third" / "report.json").read_text())
+
+    def test_a_run_for_which_there_is_no_room_writes_nothing_down(self):
+        repo = self.repo
+        before = repo.entries()
+        with tempfile.TemporaryDirectory(prefix="gate-small-") as small:
+            done = subprocess.run(["bwrap", "--dev-bind", "/", "/", "--size", str(14 << 20), "--tmpfs", small,
+                                   "--setenv", "TMPDIR", small,
+                                   *repo.command("run", repo.root / "gate" / "gates" / "micro.json", "--engine",
+                                                 str(repo.engine), "--out", str(repo.root / "gate" / "out" / "full"))],
+                                  capture_output=True, text=True, timeout=900)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("MB free", done.stderr)
+        self.assertEqual(repo.entries(), before)
 
     def test_a_gate_file_that_git_ignores(self):
         self.assertFalse(self.first["official"])
@@ -898,6 +1204,31 @@ class WholeRuns(unittest.TestCase):
         self.assertEqual(fourth["salt"], third["salt"])
         self.assertNotIn(fourth["seed"], (third["seed"], f"{fourth['commit']}|{third['salt']}"))
         self.assertIn(fourth["run"], fourth["seed"])
+
+
+    def test_zz_another_engine_does_not_get_the_programs_of_a_stopped_run(self):
+        repo = self.repo
+
+        def stopped(label):
+            return next(e for e in repo.start(label, lambda running: None) if e["stage"] == "started")
+
+        # Whatever the tests before have left open: two stops at the same step end it, and a new salt is drawn.
+        (repo.root / "new.txt").write_text("code of its own\n")
+        repo.git("-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-qam", "code of its own")
+        first = stopped("engine-one")
+        import prepare
+        outside = tempfile.mkdtemp(prefix="gate-engine-")
+        atexit.register(shutil.rmtree, outside, True)
+        before, repo.engine = repo.engine, prepare.engine_folder("hang.py", None, pathlib.Path(outside) / "engine")
+        try:
+            second = stopped("engine-two")
+        finally:
+            repo.engine = before
+        self.assertEqual(second["code"], first["code"])
+        self.assertEqual(second["salt"], first["salt"])
+        self.assertNotEqual(second["engine"], first["engine"])
+        self.assertNotEqual(second["seed"], first["seed"])
+        self.assertIn(second["run"], second["seed"])
 
 
 @unittest.skipUnless(FULL, "full run only")

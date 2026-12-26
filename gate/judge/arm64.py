@@ -18,7 +18,7 @@ TARGET = "--target=aarch64-linux-gnu"
 # -fsigned-char: plain char means what it means on x86-64.
 COMPILE = [TARGET, "-ffreestanding", "-fsigned-char", "-fno-pie", "-fno-stack-protector", "-mno-outline-atomics"]
 LINK = [TARGET, "-nostdlib", "-static", "-fuse-ld=lld", "-Wl,--build-id=none"]
-OBJECTS = ("driver.o", "gate_rt.o", "observers.o", "libc.o", "globals.o")
+OBJECTS = (*layout.OBJECTS, "libc.o")
 EMULATOR = "qemu-aarch64"
 SLOWER = 4  # how much longer an emulated program may take than a native one
 
@@ -71,40 +71,27 @@ def system_flags(where):
     return ["-nostdlibinc", "-isystem", where]
 
 
-class Reference:
-    """The original source, built for ARM64, with its globals laid out anew (see layout.py).
-
-    The module is built with optimisation as high as that of any original. Where a Clang original does not use an
-    argument, its callers never set it, and an answer can only pass anything. A build of the source that still reads
-    the argument there would turn a right answer down."""
+class Reference(layout.Reference):
+    """The original source, built for ARM64 (see layout.Reference)."""
 
     def __init__(self, toolchain, emulator, directory, module, names):
-        directory.mkdir(parents=True)
-        build.write_sources(directory, module, names, "plain", "")
-        layout.lay_apart(directory, module, names)
+        super().__init__(directory, module, names)
         free_files(directory)
-        clang = toolchain.cc["clang"]
-        compile_ = [clang, "-std=gnu17", *COMPILE, *system_flags("free"), "-w"]
-        lines = [build.command(*compile_, "-O3" if source == "module" else "-O1",
-                               *(build.observer_defines(names) if source == "observers" else []),
-                               "-c", f"{source}.c", "-o", f"{source}.o")
-                 for source in ("module", "driver", "gate_rt", "observers")]
-        lines.append(build.command(*compile_, "-c", "globals.s", "-o", "globals.o"))
-        lines.append(build.command(*compile_, "-O2", "-fno-builtin", "-c", "free/libc.c", "-o", "libc.o"))
-        lines.append(build.command(clang, *LINK, *OBJECTS, "module.o", "-o", "program"))
-        toolchain.must(directory, "\n".join(lines), f"building {directory.name} for ARM64")
-        self.directory, self.emulator, self.program = directory, emulator, directory / "program"
-        self.tapes = {}
+        self.build_program(toolchain, names, toolchain.cc["clang"], [*COMPILE, *system_flags("free")], LINK, OBJECTS,
+                           [["-O2", "-fno-builtin", "-c", "free/libc.c", "-o", "libc.o"]])
+        self.emulator = emulator
 
-    def run_all(self, seeds, count, limits):
+    def run_all(self, seeds, count, limits, stop=None):
         """{function key: SHA-256 of its trace}, as build.run_all gives it for the x86-64 builds."""
         build.place_tapes(self.directory, self.tapes)
         limits = self.emulator.limits(limits)
+        env = {"GATE_STOP": str(stop)} if stop and stop < count else None
+        made = min(stop or count, count)
         traces = {}
         for key, seed in seeds.items():
-            result = self.execute("/build/program", self.program, key, seed, count, limits)
+            result = self.execute("/build/program", self.program, key, seed, count, limits, env)
             lines = result.stdout.rstrip(b"\n").split(b"\n")
-            if result.code != 0 or result.timed_out or lines[-1] != f"E {count}".encode():
+            if result.code != 0 or result.timed_out or lines[-1] != f"E {made}".encode():
                 raise JudgeError(f"the ARM64 test program failed by itself ({self.directory.name}, {key}, exit "
                                  f"{result.code}): {result.stderr.decode(errors='replace')[:1000]}")
             traces[key] = sha256_bytes(b"\n".join(lines))

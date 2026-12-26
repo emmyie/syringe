@@ -8,6 +8,7 @@
 #include "string.h"
 #include "unistd.h"
 #include "fcntl.h"
+#include "sys/mman.h"
 
 static char **environment;
 
@@ -43,6 +44,7 @@ static long system_call(long number, long a, long b, long c)
 ssize_t write(int file, const void *data, size_t length) { return system_call(64, file, (long)data, (long)length); }
 ssize_t read(int file, void *data, size_t length) { return system_call(63, file, (long)data, (long)length); }
 int close(int file) { return (int)system_call(57, file, 0, 0); }
+int mprotect(void *at, size_t size, int protection) { return (int)system_call(226, (long)at, (long)size, protection); }
 
 /* openat from the current folder. Only for reading: there is no mode to give. */
 int open(const char *path, int flags)

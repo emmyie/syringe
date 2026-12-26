@@ -89,13 +89,17 @@ def load(path):
 def validate(data):
     _keys(data, ("id", "description", "input", "candidate_builds", "candidate_flags", "limits", "groups",
                  "max_variant_disagreement", "min_branch_coverage", "planted", "exclusions", "decisions", "detail"),
-          ("notes",), "the gate")
+          ("notes", "variants_among_answered"), "the gate")
+    # Both optional keys change nothing when they are left out, the bar hash included.
+    _need(type(data.get("variants_among_answered", False)) is bool, "variants_among_answered must be true or false")
     _need(isinstance(data["id"], str) and data["id"].replace("-", "").replace("_", "").isalnum(), "id must be a word")
     _need(data["detail"] in ("full", "counts"), 'detail must be "full" or "counts"')
     _need(isinstance(data["decisions"], str) and data["decisions"], "decisions must name a file")
 
-    _keys(data["input"], ("parts", "inputs_per_function"), (), "input")
+    _keys(data["input"], ("parts", "inputs_per_function"), ("x86_inputs",), "input")
     _whole(data["input"]["inputs_per_function"], MIN_INPUTS, "inputs_per_function")
+    if "x86_inputs" in data["input"]:
+        _whole(data["input"]["x86_inputs"], data["input"]["inputs_per_function"], "x86_inputs")
     parts = data["input"]["parts"]
     _need(isinstance(parts, list) and parts, "input needs at least one part")
     names = set()

@@ -61,7 +61,11 @@ def score(groups, cases, outcomes):
     return results, everything, reasons
 
 
-def variant_agreement(cases, outcomes, limit):
+# Outcomes without a text to compare: the engine gave none for the case.
+UNANSWERED = ("refused", "crashed", "timed_out", "missing")
+
+
+def variant_agreement(cases, outcomes, limit, among_answered=False):
     """A renamed, stripped, reordered or moved copy of a program must be judged like the original one."""
     by_key = {}
     for case in cases:
@@ -72,7 +76,8 @@ def variant_agreement(cases, outcomes, limit):
         if "plain" not in variants:
             continue
         for variant, outcome in variants.items():
-            if variant == "plain" or "skipped" in (outcome, variants["plain"]):
+            left_out = ("skipped", *UNANSWERED) if among_answered else ("skipped",)
+            if variant == "plain" or {outcome, variants["plain"]} & set(left_out):
                 continue
             compared += 1
             if outcome != variants["plain"]:

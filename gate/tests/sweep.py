@@ -27,6 +27,7 @@ def main():
     parser.add_argument("--functions", type=int, default=16)
     parser.add_argument("--checked", type=int, default=400, help="how many functions the judge compares")
     parser.add_argument("--seed")
+    parser.add_argument("--jobs", type=int, choices=range(1, 5), default=4)
     args = parser.parse_args()
     root = common.repo_root()
     seed = args.seed or common.repo_state(root)["commit"]
@@ -38,7 +39,7 @@ def main():
     started = time.monotonic()
     print(f"sweep: {args.modules} modules of {args.functions} functions, seed {seed}", flush=True)
     with tempfile.TemporaryDirectory(prefix="gate-sweep-") as temporary, \
-            concurrent.futures.ThreadPoolExecutor(4) as pool:
+            concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         work = pathlib.Path(temporary)
         (work / "candidates").mkdir()
         sandbox.self_test(work)

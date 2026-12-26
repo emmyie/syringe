@@ -11,11 +11,12 @@ import tempfile
 import time
 
 GATE = pathlib.Path(__file__).resolve().parent.parent
-sys.path[:0] = [str(GATE), str(GATE / "fakes")]
+sys.path[:0] = [str(GATE), str(GATE / "fakes"), str(GATE / "tests")]
 sys.dont_write_bytecode = True
 sys.pycache_prefix = "/dev/null/none"
 
 import prepare  # noqa: E402
+import slots  # noqa: E402
 
 SEED = "selfcheck"
 NOT_ENOUGH = {"too_few_handled", "too_few_passed"}
@@ -46,6 +47,7 @@ def check_oracle(report, out):
     exactly()(report, out)
     assert len(cases(report, "passed")) == report["total_cases"] > 0
     assert all(p["caught"] for p in report["planted"])
+    assert report["passed_with_too_many_parameters"]["cases"] == 0, report["passed_with_too_many_parameters"]
 
 
 def check_refuse(report, out):
@@ -125,14 +127,14 @@ FAKES = {"oracle": check_oracle, "refuse": check_refuse, "wrong": check_wrong, "
 
 def not_caught(*kinds):
     def check(report, _):
-        assert "planted_not_caught" in reasons(report), reasons(report)
+        assert "planted_not_caught" in reasons(report) and report["verdict"] == "fault", reasons(report)
         for kind in kinds:
             assert not planted(report, kind)["caught"], f"the broken judge still catches {kind}"
     return check
 
 
 def check_always_wrong(report, out):
-    assert "reference_rejected" in reasons(report), reasons(report)
+    assert "reference_rejected" in reasons(report) and report["verdict"] == "fault", reasons(report)
 
 
 def check_dull_inputs(report, out):
@@ -166,8 +168,10 @@ class Harness:
                     "--jobs", str(jobs)]
         if decisions:
             command += ["--decisions", str(decisions)]
-        started = time.monotonic()
-        done = subprocess.run(command, capture_output=True, text=True, timeout=3600)
+        # A run holds as many of the check's threads as it has jobs, while it runs.
+        with slots.hold(jobs):
+            started = time.monotonic()
+            done = subprocess.run(command, capture_output=True, text=True, timeout=3600)
         report = json.loads((out / "report.json").read_text()) if (out / "report.json").exists() else None
         return done, report, out, time.monotonic() - started
 
@@ -177,7 +181,8 @@ def judged(harness, label, engine, check, expect_exit=None, **options):
     try:
         assert report is not None, f"no report (exit {done.returncode}): {done.stderr[-1500:]}"
         check(report, out)
-        wanted = expect_exit if expect_exit is not None else (JUDGED if report["verdict"] == "pass" else FAILED)
+        wanted = expect_exit if expect_exit is not None else \
+            {"pass": JUDGED, "fail": FAILED, "fault": CANNOT}[report["verdict"]]
         assert done.returncode == wanted, f"exit {done.returncode}, expected {wanted}"
         said = ",".join(sorted(reasons(report))) or "passes"
         return True, f"ok    {label:18} {seconds:5.1f}s  {said}"
@@ -257,6 +262,16 @@ def bars_and_gates(harness, scratch, quick):
     good = done.returncode == CANNOT and "test program failed by itself" in done.stderr
     results.append((good, f"{'ok   ' if good else 'WRONG'} {'undefined-originals':18} {seconds:5.1f}s  "
                           f"{'the sanitizers stop the run' if good else done.stderr[-1500:]}"))
+
+    # A judge whose builds of the original disagree stops before the engine is asked, and writes down that the fault
+    # is its own: not one that counts for or against the engine's code.
+    ledger = scratch / "ledgers" / "two-minds"
+    done, report, _, seconds = harness.run("two-minds", "refuse", script="two_minds", ledger=ledger)
+    lines = [json.loads(line) for line in (ledger / f"{original['id']}.jsonl").read_text().splitlines()]
+    good = done.returncode == CANNOT and report is None and "originals_disagree" in done.stderr \
+        and "asking the engine" not in done.stderr and [e.get("verdict") for e in lines if e["stage"] == "result"] == ["fault"]
+    results.append((good, f"{'ok   ' if good else 'WRONG'} {'originals-disagree':18} {seconds:5.1f}s  "
+                          f"{'stops the run, and does not count' if good else done.stderr[-1500:]}"))
     return results
 
 
@@ -267,7 +282,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="gate-selfcheck-") as temporary:
         scratch = pathlib.Path(temporary)
         print(f"preparing the fake engines for {gate.name}", flush=True)
-        prepare.prepare(gate, SEED, scratch / "data", old_seed="programs of another commit")
+        with slots.hold(1):
+            prepare.prepare(gate, SEED, scratch / "data", old_seed="programs of another commit")
         harness = Harness(scratch, gate)
         # Four runs side by side with one thread each, or one run at a time with four.
         side_by_side, jobs = (4, 1) if quick else (2, 2)

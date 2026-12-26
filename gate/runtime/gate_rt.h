@@ -3,8 +3,12 @@
 #include <stdint.h>
 
 void gate_object(const void *base, size_t size);      /* something a pointer may point into */
+void gate_fence(const void *end);                     /* close the page that starts there, in builds that do */
 uint64_t gate_normal(const void *p);                  /* a pointer as (object, offset), the same in every build */
 void gate_seed(uint64_t seed);
+uint64_t gate_mix(uint64_t z);                        /* a number that looks like none of z */
+uint64_t gate_next(uint64_t *from);                   /* and a row of them from one start */
+uint64_t gate_other(uint64_t *from);                  /* a new value for something: often one that code singles out */
 uint64_t gate_input_number(void);
 uint64_t gate_rand(void);
 uint64_t gate_pick(unsigned bits, const uint64_t *constants, unsigned count);
