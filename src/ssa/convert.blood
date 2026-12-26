@@ -41,11 +41,11 @@ pub fn bits_looked_at(f: core.Func) -> Vec<u16> {
 }
 
 /// Make the values as few and as narrow as they can be, and forget reads that only seem to be some.
-priv fn drop_unread(im: core.Image, mut f: core.Func, tree: Tree) {
+priv fn drop_unread(im: core.Image, mut f: core.Func, tree: Tree, stays: bool) {
     tidy(im, mut f, tree)
     narrow(im, mut f, tree)
     let unwanted = forget_unwanted(mut f)
-    if forget_guarded(im, mut f, tree) || unwanted {
+    if forget_guarded(im, mut f, tree, stays) || unwanted {
         tidy(im, mut f, tree)
         narrow(im, mut f, tree)
     }
@@ -56,6 +56,7 @@ priv fn drop_unread(im: core.Image, mut f: core.Func, tree: Tree) {
 /// brief: only the signature is wanted. Then a function with a variable number of arguments gets it and stays as it is.
 priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Option<core.Signature>, brief: bool) -> Option<Vec<core.Carrier>> fails { core.Refused } {
     check_shape(f)?
+    let caught = f.blocks.any { b => b.handler.is_some() }
     let own = given.clone()
     let plans = plan_calls(im, mut f, known, own)
     trim(mut f, plans)
@@ -75,7 +76,7 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
     decide_arguments(im, mut f, mut plans, mut offered, frame.at_call)
     let fetches = hand_over(im, mut f, plans, frame.at_call)
     // Before anything is concluded from what the function reads.
-    drop_unread(im, mut f, tree)
+    drop_unread(im, mut f, tree, false)
     fetches.retain { id => f.ops[id.index()].kind != core.Kind.Dead }
     let variadic = false
     // There if it does not hand a list of its arguments on.
@@ -111,11 +112,17 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
     keep_result(im, mut f, place, result)
     if place is .Some(k) { forget_untouched(im, mut f, ends.reads[k]) }
     settle_halves(mut f, cut)
-    drop_unread(im, mut f, tree)
+    drop_unread(im, mut f, tree, true)
 
-    let need = needs(f, echoes_of(f, plans), heights(f, tree))
+    let idle = idle_operands(f, plans)
+    let need = needs_without(f, echoes_of(f, plans), heights(f, tree), idle)
     let params = decide_params(im, f, need, frame)
-    let (certain, uncertain) = certain_params(im, f, plans, frame, tree, brief, params)
+    let (certain, uncertain) = certain_params(im, f, plans, frame, tree, brief, params, idle)
+    // What a handler does is not looked at, so it may read them.
+    if !variadic && !is_main && !caught {
+        say_unread(im, f, plans, need, frame, mut params)
+        say_unread(im, f, plans, need, frame, mut certain)
+    }
     let signature = match own {
         .Some(s) => with_passed(im, s, params, certain)
         .None => core.Signature {
@@ -125,6 +132,7 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
             more: frame.leaves || uncertain,
         }
     }
+    settle_idle(mut f, idle, plans, signature)
     doubt_params(im, mut f, need, signature)
     // This can make an argument wider, and what the function hands to itself follows.
     finish_params(im, mut f, need, mut signature)
@@ -152,8 +160,8 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
 /// Functions that call each other in a circle are looked at again and again, at first without knowing anything of each
 /// other. If all that they do with an argument is to hand it around, none of them takes it. So as long as nobody has said
 /// anything about a callee, brief leaves it out: what it takes is seen the next time.
-priv fn certain_params(im: core.Image, f: core.Func, plans: Vec<Plan>, frame: Frame, tree: Tree, brief: bool, all: Vec<core.Carrier>) -> (Vec<core.Carrier>, bool) {
-    let (doubtful, pending) = (Set.new<(u32, u64)>(), Set.new<(u32, u64)>())
+priv fn certain_params(im: core.Image, f: core.Func, plans: Vec<Plan>, frame: Frame, tree: Tree, brief: bool, all: Vec<core.Carrier>, idle: Set<(u32, u64)>) -> (Vec<core.Carrier>, bool) {
+    let (doubtful, pending) = (idle.clone(), idle.clone())
     for b in f.blocks {
         for id in b.ops {
             let .Call { index } = f.ops[id.index()].kind else { continue }
@@ -167,7 +175,7 @@ priv fn certain_params(im: core.Image, f: core.Func, plans: Vec<Plan>, frame: Fr
             }
         }
     }
-    if doubtful.len() == 0 { return (all.clone(), false) }
+    if doubtful.len() == idle.len() { return (all.clone(), false) }
     let (echoes, height) = (echoes_of(f, plans), heights(f, tree))
     let sure = decide_params(im, f, needs_without(f, echoes, height, doubtful), frame)
     let more = sure != decide_params(im, f, needs_without(f, echoes, height, pending), frame)
@@ -182,6 +190,7 @@ priv fn with_passed(im: core.Image, s: core.Signature, all: Vec<core.Carrier>, c
     for c in all {
         if !s.params.any({ x => same_place(x.place, c.place) }) && !certain.any({ x => same_place(x.place, c.place) }) { out.params.push(c) }
     }
+    for p in mut out.params { if all.any({ c => !c.unread && same_place(c.place, p.place) }) { p.unread = false } }
     out.params = in_order(im, out.params)
     out
 }
@@ -264,10 +273,12 @@ priv fn check_preserved(im: core.Image, mut f: core.Func, ends: Ends) {
             let same = match f.ops[v.index()].kind { .Entry { loc } => loc.offset == ends.reads[k].offset, _ => false }
             if same { continue }
             let name = im.arch.register_name(ends.reads[k]) ?? "a register"
-            warn(mut f, id, "$name does not have the caller's value again here")
+            warn(mut f, id, not_given_back(name))
         }
     }
 }
+
+priv fn not_given_back(name: str) -> str { "$name does not have the caller's value again here" }
 
 /// Say something about what the function returns, once.
 priv fn warn_return(mut f: core.Func, text: str) {
@@ -337,6 +348,10 @@ priv fn finish_calls(im: core.Image, mut f: core.Func, mut plans: Vec<Plan>, mut
                     let had = std.mem.take(mut f.ops[id.index()].args)
                     let args: Vec<core.OpId> = []
                     for c in signature.params {
+                        if c.unread {
+                            args.push(make(mut f, mut at, .Const { value: 0 }, c.bits, []))
+                            continue
+                        }
                         let from = plans[n].takes.find_index { t => same_place(t.place, c.place) }
                         // It takes something from a place that it does not hand over: then nobody has set it.
                         args.push(match from {
@@ -379,7 +394,19 @@ priv fn finish_params(im: core.Image, mut f: core.Func, need: Vec<u16>, mut sign
         }
         // Given signatures can be narrower than what the code reads: some compilers rely on the caller having extended
         // a small argument to 32 bits.
-        let wanted = from + (if op < need.len() { need[op] } else { f.ops[op].bits })
+        let looked = if op < need.len() { need[op] } else { f.ops[op].bits }
+        if signature.params[k].unread {
+            // An operation can mention a value and look at no bit of it, as a shift by more than the width does.
+            if looked == 0 {
+                let zero = zero_of(mut f, mut at, f.ops[op].bits)
+                f.ops[op].kind = .ZeroExtend
+                f.ops[op].args.push(zero)
+                at.out.push(id)
+                continue
+            }
+            signature.params[k].unread = false
+        }
+        let wanted = from + looked
         let widest = match signature.params[k].place { .Register { loc } => loc.bits, .Stack { .. } => (im.abi.stack_arg_step * 8).to_u16() }
         if made[k] == NONE {
             if wanted > signature.params[k].bits { signature.params[k].bits = std.num.min(rounded(wanted), widest) }
@@ -398,6 +425,11 @@ priv fn finish_params(im: core.Image, mut f: core.Func, need: Vec<u16>, mut sign
         at.out.push(id)
     }
     f.blocks[0].ops = std.mem.take(mut at.out)
+}
+
+priv fn zero_of(mut f: core.Func, mut at: Spot, bits: u16) -> core.OpId {
+    let kind = f.constant_kind(core.Bits.zero(bits))
+    make(mut f, mut at, kind, bits, [])
 }
 
 /// The argument whose place an Entry reads, and from which of its bits on.

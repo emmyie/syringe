@@ -1,0 +1,113 @@
+namespace ssa
+
+/// Which of the arguments, in order, the summary of a function says are not read.
+fn not_read(text: str, known: core.Known) -> Vec<bool> needs { std.test.Asserts } {
+    let s = try { summarise(test_image(), read_func(text), known)? } catch { core.Refused { reason } => { assert reason == ""; return [] } }
+    [p.unread for p in s.params]
+}
+
+const KEPT: str = "keeps(rbx, rsp, rbp, r12, r13, r14, r15)"
+
+/// f at 0x9000 only reads its second argument, g at 0x8000 takes nothing, and of h at 0x7000 nobody can tell.
+fn reads_the_second() -> core.Known {
+    let im = test_image()
+    let first = core.Carrier { place: .Register { loc: im.abi.integer_args[0] }, bits: 64, unread: true }
+    let second = core.Carrier { place: .Register { loc: im.abi.integer_args[1] }, bits: 64 }
+    let plain = core.Signature { params: [], result: .None, variadic: false, stops: false, kept: [], origin: .Inferred }
+    core.Known { functions: [
+        core.KnownFunction { at: core.Addr.at(0x7000), name: "h", signature: .None },
+        core.KnownFunction { at: core.Addr.at(0x8000), name: "g", signature: .Some(plain.clone()) },
+        core.KnownFunction { at: core.Addr.at(0x9000), name: "f", signature: .Some(core.Signature { params: [first, second], ..plain }) },
+    ] }
+}
+
+test "an argument in front of one that is read is there, and it is said that nothing reads it" {
+    assert not_read("func 0x1000 machine\nb0:\n  v0:64 = get rsi\n  put rax v0\n  return\n", core.Known.none()) == [true, false]
+    assert not_read("func 0x1000 machine\nb0:\n  v0:64 = get rsi\n  v1:8 = get dil\n  v2:64 = zext v1\n  v3:64 = add v0 v2\n  put rax v3\n  return\n", core.Known.none()) == [false, false]
+    // Only handed on to where nobody reads it.
+    let on = "func 0x1000 machine\nb0:\n  v0:64 = get rdx\n  put rsi v0\n  call 0x9000 $KEPT\n  return\n"
+    assert not_read(on, reads_the_second()) == [false, true, false]
+}
+
+test "what somebody may want who is not known is not said to be unread" {
+    // h gets whatever is in rdi, and may look at it.
+    let text = "func 0x1000 machine\nb0:\n  v0:64 = get rsi\n  put rbx v0\n  call 0x7000 $KEPT\n  v1:64 = get rbx\n  put rax v1\n  return\n"
+    assert not_read(text, reads_the_second()) == [false, false]
+    // Also if the call does not list it, because the register in front of it is destroyed.
+    let hidden = "func 0x1000 machine\nb0:\n  v0:64 = get rdx\n  put rbx v0\n  v2:64 = get rsi\n  put r12 v2\n  call 0x8000 $KEPT\n  v3:64 = get r12\n  put rsi v3\n  call 0x7000 $KEPT\n  v1:64 = get rbx\n  put rax v1\n  return\n"
+    assert not_read(hidden, reads_the_second()) == [true, false, false]
+}
+
+/// What the last call of a function hands over first, and how many arguments the function itself has.
+fn first_handed(text: str) -> str needs { std.test.Asserts } {
+    let g = must_convert(test_image(), read_func(text), reads_the_second())
+    let what = ""
+    for b in g.blocks {
+        for id in b.ops {
+            let .Call { .. } = g.ops[id.index()].kind else { continue }
+            if g.ops[id.index()].args.len() == 0 { continue }
+            let a = g.ops[id.index()].args[0]
+            what = match g.ops[a.index()].kind { .Const { value } => "$value", .Param { index } => "param $index", _ => "a value" }
+        }
+    }
+    let warned = g.warnings.filter({ w => w.text.contains("a call left") || w.text.contains("processor leaves") }).len()
+    let params: u64 = match g.signature { .Some(s) => s.params.len(), .None => 99 }
+    if warned == 0 { "$what, $params" } else { "$what, $params, with a warning" }
+}
+
+test "a place that the callee does not read gets what is there if somebody meant it, else 0, without a warning" {
+    // An earlier call destroyed it.
+    let left = "func 0x1000 machine\nb0:\n  v0:64 = get rdi\n  put rbx v0\n  call 0x8000 $KEPT\n  v1:64 = get rbx\n  put rsi v1\n  call 0x9000 $KEPT\n  return\n"
+    std.test.assert_eq("left", first_handed(left), "0, 1")
+    let set = "func 0x1000 machine\nb0:\n  v0:64 = get rdi\n  put rsi v0\n  v1:64 = const 7\n  put rdi v1\n  call 0x9000 $KEPT\n  return\n"
+    std.test.assert_eq("set", first_handed(set), "7, 1")
+    // The function's own argument, if it has one there anyway.
+    let own = "func 0x1000 machine\nb0:\n  v0:64 = get rdi\n  put rsi v0\n  call 0x9000 $KEPT\n  return\n"
+    std.test.assert_eq("own", first_handed(own), "param 0, 1")
+    // But it does not get one because of this.
+    let none = "func 0x1000 machine\nb0:\n  v0:64 = const 3\n  put rsi v0\n  call 0x9000 $KEPT\n  return\n"
+    std.test.assert_eq("none", first_handed(none), "0, 0")
+}
+
+test "an argument that a function only hands to itself is not read" {
+    let text = "func 0x1000 machine\nb0:\n  v0:64 = get rsi\n  v1:64 = const 0\n  v2:1 = eq v0 v1\n  branch v2 b2 b1\nb1:\n  v4:64 = load v0\n  put rsi v4\n  call 0x1000 $KEPT\n  jump b2\nb2:\n  return\n"
+    assert not_read(text, core.Known.none()) == [true, false]
+    let g = must_convert(test_image(), read_func(text), core.Known.none())
+    assert core.verify(g, test_image().arch).len() == 0
+}
+
+test "a handler that nobody looks at may read every argument" {
+    let f = read_func("func 0x1000 machine\nb0:\n  v0:64 = get rsi\n  put rbx v0\n  call 0x8000 $KEPT\n  v1:64 = get rbx\n  put rax v1\n  return\n")
+    let sure = summarise(test_image(), f, reads_the_second())?
+    assert sure.params[0].unread
+    f.blocks[0].handler = .Some(core.BlockId.of(0))
+    assert !summarise(test_image(), f, reads_the_second())?.params[0].unread
+}
+
+test "an operation that mentions an argument and looks at no bit of it does not read it" {
+    let text = "func 0x1000 machine\nb0:\n  v0:64 = get rdi\n  v1:32 = extract v0 0\n  v2:32 = const 110\n  v3:32 = shl v1 v2\n  v4:64 = zext v3\n  v5:64 = get rsi\n  v6:64 = add v4 v5\n  put rax v6\n  return\n"
+    assert not_read(text, core.Known.none()) == [true, false]
+    let g = must_convert(test_image(), read_func(text), core.Known.none())
+    assert core.verify(g, test_image().arch).len() == 0
+}
+
+test "a register that a call leaves alone still holds the argument when the next one may want it" {
+    let known = reads_the_second()
+    let plain = core.Signature { params: [], result: .None, variadic: false, stops: false, kept: [reg("rsi")], origin: .Inferred }
+    known.functions[1].signature = .Some(plain)
+    // rdi is lost, so nothing is handed to h by a guess. But rsi still has what the caller put there.
+    let text = "func 0x1000 machine\nb0:\n  v0:64 = get rdx\n  put rbx v0\n  call 0x8000 $KEPT\n  call 0x7000 $KEPT\n  v1:64 = get rbx\n  put rax v1\n  return\n"
+    assert not_read(text, known) == [true, false, false]
+    // Without that, rsi is as lost as rdi.
+    assert not_read(text, reads_the_second()) == [true, true, false]
+}
+
+test "a signature that names a register twice is no trap" {
+    let known = reads_the_second()
+    let twice: Vec<core.Carrier> = []
+    for n in [1u64, 2, 1] {
+        twice.push(core.Carrier { place: .Register { loc: test_image().abi.integer_args[n] }, bits: 64, unread: twice.len() == 2 })
+    }
+    known.functions[2].signature = .Some(core.Signature { params: twice, result: .None, variadic: false, stops: false, kept: [], origin: .Inferred })
+    let _ = converted(test_image(), read_func("func 0x1000 machine\nb0:\n  v0:64 = get rdi\n  put rsi v0\n  call 0x9000 $KEPT\n  return\n"), known)
+}

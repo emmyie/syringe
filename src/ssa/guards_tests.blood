@@ -183,3 +183,232 @@ b0:
     let other = must_convert(test_image(), read_func(text), named("other"))
     assert takes(other).len() == 4
 }
+
+/// The same loop with something else behind it, from b5 on.
+fn flagged_then(noted: str, behind: str) -> str {
+    let text = flagged(noted)
+    let at = text.find("b5: preds b4") ?? 0
+    "${text[..at]}$behind"
+}
+
+/// The store has a second way in, on which rcx is what set says.
+fn second_way(noted: str, set: str) -> str {
+    flagged_then(noted, r#"b5: preds b4
+  v15:8 = get dl
+  v16:8 = const 0
+  v17:1 = eq v15 v16
+  branch v17 b7 b6
+b6: preds b5 b8
+  v18:64 = const 0x600100
+  v19:64 = get rcx
+  store v18 v19
+  jump b9
+b7: preds b5
+  v20:64 = get rsi
+  v21:64 = const 0
+  v22:1 = eq v20 v21
+  branch v22 b9 b8
+b8: preds b7
+  SET
+  jump b6
+b9: preds b6 b7
+  v24:64 = get rsi
+  put rax v24
+  return
+"#.replace("  SET\n", set))
+}
+
+test "a use with a second way in is looked at on each way" {
+    let g = check_text(second_way("", "  v23:64 = get rsi\n  put rcx v23\n"), 30)
+    assert takes(g) == [reg("rdi").offset, reg("rsi").offset]
+    assert g.warnings.len() == 0
+    let kept = check_text(second_way("", ""), 30)
+    assert takes(kept).contains(reg("rcx").offset)
+}
+
+/// The value is copied under the flag, and used where the ways have met again.
+fn copied(noted: str) -> str {
+    flagged_then(noted, r#"b5: preds b4
+  v15:64 = const 0x600100
+  v16:64 = load v15
+  put r9 v16
+  v17:8 = get dl
+  v18:8 = const 0
+  v19:1 = eq v17 v18
+  branch v19 b7 b6
+b6: preds b5
+  v20:64 = get rcx
+  put r9 v20
+  jump b7
+b7: preds b5 b6
+  v21:64 = const 0x600100
+  v22:64 = get r9
+  store v21 v22
+  v23:64 = get rsi
+  put rax v23
+  return
+"#)
+}
+
+test "a value that is copied under the flag and used later" {
+    let g = check_text(copied(""), 30)
+    assert takes(g) == [reg("rdi").offset, reg("rsi").offset]
+    assert g.warnings.len() == 0
+    let kept = check_text(copied("  v30:8 = const 1\n  put dl v30\n"), 30)
+    assert takes(kept).contains(reg("rcx").offset)
+}
+
+/// The flag is looked at twice, each time by a comparison of its own, and both lead to the same store.
+fn asked_twice(noted: str) -> str {
+    flagged_then(noted, r#"b5: preds b4
+  v15:64 = get rsi
+  v16:64 = const 0
+  v17:1 = eq v15 v16
+  branch v17 b6 b7
+b6: preds b5
+  v18:8 = get dl
+  v19:8 = const 0
+  v20:1 = eq v18 v19
+  branch v20 b9 b8
+b7: preds b5
+  v21:8 = get dl
+  v22:8 = const 0
+  v23:1 = ne v21 v22
+  branch v23 b8 b9
+b8: preds b6 b7
+  v24:64 = const 0x600100
+  v25:64 = get rcx
+  store v24 v25
+  jump b9
+b9: preds b6 b7 b8
+  v26:64 = get rsi
+  put rax v26
+  return
+"#)
+}
+
+test "a flag that is looked at in two places" {
+    let g = check_text(asked_twice(""), 30)
+    assert takes(g) == [reg("rdi").offset, reg("rsi").offset]
+    assert g.warnings.len() == 0
+    let kept = check_text(asked_twice("  v30:8 = const 1\n  put dl v30\n"), 30)
+    assert takes(kept).contains(reg("rcx").offset)
+}
+
+/// Puts a register away in the frame, and a function is given the address of that place.
+fn put_away(register: str, back: str) -> str {
+    r#"func 0x1000 machine
+b0:
+  v0:64 = get rsp
+  v1:64 = const 40
+  v2:64 = sub v0 v1
+  put rsp v2
+  v3:64 = const 24
+  v4:64 = add v2 v3
+  v5:64 = get REG
+  store v4 v5
+  v6:64 = get rsi
+  put rsi v6
+  put rdi v4
+  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)
+  v8:64 = get rsp
+  v9:64 = const 24
+  v10:64 = add v8 v9
+  v11:64 = load v10
+  BACK
+  v12:64 = const 40
+  v13:64 = add v8 v12
+  put rsp v13
+  return
+"#.replace("REG", register).replace("  BACK\n", back)
+}
+
+fn reads_register(g: core.Func, name: view str) -> bool {
+    g.blocks[0].ops.any { id => if g.ops[id.index()].kind is .Entry { loc } { loc.offset == reg(name).offset } else { false } }
+}
+
+test "a register that is put away where somebody else may look is said" {
+    let g = must_convert(test_image(), read_func(put_away("r10", "")), core.Known.none())
+    assert !reads_register(g, "r10")
+    assert g.warnings.any({ w => w.text == "reads r10, which nothing has set" })
+    // The place is used for something narrower later on, so it is not known to be apart.
+    let open = put_away("r12", "").replace("  v12:64 = const 40\n", "  v20:32 = const 5\n  store v10 v20\n  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  v12:64 = const 40\n")
+    let t = must_convert(test_image(), read_func(open), core.Known.none())
+    assert !reads_register(t, "r12")
+    // Nobody gives it back here, so it is not clear that it was put away for that.
+    assert t.warnings.any({ w => w.text == "reads r12, which nothing has set" })
+    let back = must_convert(test_image(), read_func(open.replace("  v12:64 = const 40\n", "  put r12 v11\n  v12:64 = const 40\n")), core.Known.none())
+    // Said once, not twice.
+    assert back.warnings.any({ w => w.text == "r12 does not have the caller's value again here" })
+    assert !back.warnings.any({ w => w.text == "reads r12, which nothing has set" })
+}
+
+test "what is put away and read again is still what nobody has set" {
+    let whole = must_convert(test_image(), read_func(put_away("r10", "  put rax v11\n")), core.Known.none())
+    assert reads_register(whole, "r10")
+    // Half of it goes where nobody watches, and is read from there.
+    let half = put_away("r10", "  v20:64 = const 28\n  v21:64 = add v8 v20\n  store v21 v11\n  v22:64 = const 32\n  v23:64 = add v8 v22\n  v24:32 = load v23\n  put eax v24\n")
+    assert reads_register(must_convert(test_image(), read_func(half), core.Known.none()), "r10")
+}
+
+/// The flag is whatever sil says, and what comes first tells nothing about what comes later.
+fn asked_again() -> str {
+    flagged_then("  v30:8 = get sil\n  put dl v30\n", r#"b5: preds b4
+  v15:8 = get dl
+  v16:8 = const 1
+  v17:1 = eq v15 v16
+  branch v17 b6 b7
+b6: preds b5
+  v18:64 = const 0x600108
+  v19:64 = const 1
+  store v18 v19
+  jump b8
+b7: preds b5
+  v20:64 = const 0x600108
+  v21:64 = const 2
+  store v20 v21
+  jump b8
+b8: preds b6 b7
+  v22:8 = get dl
+  v23:8 = const 1
+  v24:1 = eq v22 v23
+  branch v24 b10 b9
+b9: preds b8
+  v25:64 = const 0x600100
+  v26:64 = get rcx
+  store v25 v26
+  jump b10
+b10: preds b8 b9
+  return
+"#)
+}
+
+test "that a flag is not a number does not say which one it is" {
+    assert takes(check_text(asked_again(), 30)).contains(reg("rcx").offset)
+}
+
+test "many values under many flags end in a bounded number of steps" {
+    // In every round of a loop, each of many ways sets a flag to a number of its own, and half of them the value.
+    let ways: u64 = 300
+    let text = "func 0x1000 machine\nb0:\n  v0:32 = const 0\n  put edx v0\n  jump b1\nb1: preds b0 b${2 * ways + 1}\n  jump b2\n"
+    let v: u64 = 1
+    for k in 1..ways + 1 {
+        let (test_, set) = (2 * k, 2 * k + 1)
+        let from = if k == 1 { "b1" } else { "b${test_ - 2} b${test_ - 1}" }
+        let next = if k == ways { "b${2 * ways + 2}" } else { "b${test_ + 2}" }
+        text.push("b$test_: preds $from\n  v$v:32 = get edi\n  v${v + 1}:32 = const $k\n  v${v + 2}:1 = eq v$v v${v + 1}\n  branch v${v + 2} b$set $next\n")
+        text.push("b$set: preds b$test_\n  put edx v${v + 1}\n")
+        v += 3
+        if k % 2 == 0 {
+            text.push("  v$v:64 = get rsi\n  put rcx v$v\n")
+            v += 1
+        }
+        text.push("  jump $next\n")
+    }
+    let last = 2 * ways + 2
+    text.push("b$last: preds b${last - 2} b${last - 1}\n  v$v:32 = get edx\n  v${v + 1}:32 = const 7\n  v${v + 2}:1 = lessu v${v + 1} v$v\n  branch v${v + 2} b${last + 1} b${last + 2}\n")
+    text.push("b${last + 1}: preds b$last\n  v${v + 3}:64 = const 0x600100\n  v${v + 4}:64 = get rcx\n  store v${v + 3} v${v + 4}\n  jump b${last + 2}\nb${last + 2}: preds b$last b${last + 1}\n  return\n")
+    let g = must_convert(test_image(), read_func(text.replace("b1: preds b0 b${2 * ways + 1}", "b1: preds b0")), core.Known.none())
+    assert core.verify(g, test_image().arch).len() == 0
+    assert takes(g).contains(reg("rcx").offset)
+}

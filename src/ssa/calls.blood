@@ -13,7 +13,7 @@ priv fn plan_calls(im: core.Image, mut f: core.Func, known: core.Known, own: Opt
     let asked = Vec.filled(im.imports.len(), false)
     let out: Vec<Plan> = []
     while out.len() < f.calls.len() {
-        let plan = Plan { signature: .None, own: false, name: "", reads: [], certain: 0, takes: [], extra: 0, unproven: [], unset: [], pending: false, guessed: false, format: .None }
+        let plan = Plan { signature: .None, own: false, name: "", reads: [], certain: 0, takes: [], extra: 0, unproven: [], unset: [], idle: [], wanted: [], pending: false, guessed: false, format: .None }
         match f.calls[out.len()].to {
             .Function { at } => {
                 if known.find(at) is .Some(k) {
@@ -44,14 +44,16 @@ priv fn plan_calls(im: core.Image, mut f: core.Func, known: core.Known, own: Opt
         let guess = true
         if plan.signature is .Some(s) && !plan.own {
             for c in s.params {
-                if c.place is .Register { loc } { plan.reads.push(core.Loc { offset: loc.offset, bits: whole_bytes(c.bits) }) }
+                if c.place is .Register { loc } && !c.unread { plan.reads.push(core.Loc { offset: loc.offset, bits: whole_bytes(c.bits) }) }
             }
             guess = s.variadic || s.more
         }
         for l in kept_by(plan.signature) { if !call_keeps(f, out.len(), l) { f.calls[out.len()].preserved.push(l) } }
         plan.certain = plan.reads.len()
+        let unread: Vec<core.Loc> = unread_registers(plan)
         if guess {
             let fixed = plan.reads.clone()
+            for l in unread { fixed.push(l) }
             for l in im.abi.integer_args { if !starts_at(fixed, l) { plan.reads.push(l) } }
             for l in im.abi.float_args {
                 // Not every function has to carry all vector registers around. But one that never touches them can still
@@ -59,9 +61,20 @@ priv fn plan_calls(im: core.Image, mut f: core.Func, known: core.Known, own: Opt
                 if plan.signature.is_some() || touches(if plan.own { seen } else { written }, l) && !starts_at(fixed, l) { plan.reads.push(core.Loc { offset: l.offset, bits: 64 }) }
             }
         }
+        // Behind the others, which are counted from the first.
+        plan.reads.append_move(move unread)
         if plan.signature is .Some(s) { if s.variadic && im.abi.variadic_count is .Some(l) { if !starts_at(plan.reads, l) { plan.reads.push(l) } } }
         out.push(move plan)
     }
+    out
+}
+
+/// The registers in which the callee has arguments that it never reads.
+priv fn unread_registers(plan: Plan) -> Vec<core.Loc> {
+    let out: Vec<core.Loc> = []
+    if plan.own { return out }
+    let Some(s) = plan.signature else { return out }
+    for c in s.params { if c.place is .Register { loc } { if c.unread { out.push(loc) } } }
     out
 }
 
@@ -327,6 +340,7 @@ priv fn decide_arguments(im: core.Image, mut f: core.Func, mut plans: Vec<Plan>,
             plans[n].takes = move takes
         } else if plans[n].signature is .Some(s) {
             let takes = s.params.clone()
+            let listed = s.params.clone()
             if s.variadic {
                 let extra: Vec<core.Carrier> = []
                 let said = vectors_said(im, f, plans[n], id)
@@ -358,6 +372,9 @@ priv fn decide_arguments(im: core.Image, mut f: core.Func, mut plans: Vec<Plan>,
                 plans[n].signature = .Some(core.Signature { params: takes.clone(), ..s.clone() })
             }
             plans[n].takes = move takes
+            let (idle, unset) = unread_places(f, plans[n], offered, id, listed)
+            plans[n].idle = move idle
+            plans[n].unset.append_move(move unset)
         } else {
             let count = im.abi.integer_args.len()
             let used = guess_count(f, offered, id, 1, count, false)
@@ -375,6 +392,7 @@ priv fn decide_arguments(im: core.Image, mut f: core.Func, mut plans: Vec<Plan>,
             plans[n].guessed = true
             warn_guess(mut f, id, plans[n].name)
         }
+        if !plans[n].own { plans[n].wanted = may_want(im, plans[n], offered, id) }
     }
 }
 
@@ -556,8 +574,10 @@ priv fn guess_stack(im: core.Image, f: core.Func, call: core.OpId, mut takes: Ve
 priv fn free_registers(im: core.Image, plan: Plan) -> (Vec<core.Loc>, Vec<core.Loc>) {
     let integers: Vec<core.Loc> = []
     let floats: Vec<core.Loc> = []
+    let unread = unread_registers(plan)
     for k in plan.certain..plan.reads.len() {
         let l = plan.reads[k]
+        if unread.contains(l) { continue }
         if starts_at(im.abi.integer_args, l) { integers.push(l) } else if starts_at(im.abi.float_args, l) { floats.push(l) }
     }
     (move integers, move floats)

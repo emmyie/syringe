@@ -1,0 +1,94 @@
+namespace ssa
+
+// Arguments that a function has and never reads. The convention fills the places in order, so a function that only reads
+// its second argument has a first one too, and nothing in the function shows it. Compilers know that and leave in that
+// register whatever is there. So the caller's code can look as if it handed over a leftover, and only the callee's
+// code settles that nobody wants it.
+
+/// Say of the arguments in registers that nothing reads them, where that is certain. need is without what is only handed
+/// on to places that nobody reads.
+priv fn say_unread(im: core.Image, f: core.Func, plans: Vec<Plan>, need: Vec<u16>, frame: Frame, mut params: Vec<core.Carrier>) {
+    let read: Vec<core.Loc> = []
+    for id in f.blocks[0].ops { if f.ops[id.index()].kind is .Entry { loc } { if need[id.index()] > 0 { read.push(loc) } } }
+    for c in frame.spilled { if c.place is .Register { loc } { read.push(loc) } }
+    for plan in plans {
+        for l in plan.wanted { read.push(l) }
+        for l in plan.idle { read.push(l) }
+    }
+    for c in mut params {
+        let .Register { loc } = c.place else { continue }
+        c.unread = !read.any({ l => l.overlaps(loc) })
+    }
+}
+
+/// Of the registers that the callee never reads, those that hold what this function was given, and those that hold something
+/// that nobody has set on some way.
+priv fn unread_places(f: core.Func, plan: Plan, o: Offered, op: core.OpId, params: [core.Carrier]) -> (Vec<core.Loc>, Vec<core.Loc>) {
+    let (idle, unset): (Vec<core.Loc>, Vec<core.Loc>) = ([], [])
+    for c in params {
+        let .Register { loc } = c.place else { continue }
+        if !c.unread { continue }
+        let Some(k) = plan.reads.find_index({ l => l.offset == loc.offset }) else { continue }
+        // A signature that names one register twice reads it.
+        if k < plan.certain { continue }
+        let t = offer(o, op, 1 + k - plan.certain)
+        let untouched = if in_place(f, plan, op, loc) is .Some(.Entry { loc: from }) { from.offset == loc.offset } else { false }
+        if t == (Traits { start: true }) && untouched { idle.push(loc) } else if t.start || t.lost { unset.push(loc) }
+    }
+    (idle, unset)
+}
+
+/// The registers that a call does not hand over although its callee may take more, and that can still hold what this function
+/// was given.
+priv fn may_want(im: core.Image, plan: Plan, o: Offered, op: core.OpId) -> Vec<core.Loc> {
+    let open = if plan.signature is .Some(s) { s.more || (s.variadic && plan.guessed) } else { true }
+    let out: Vec<core.Loc> = []
+    if !open { return out }
+    for k in plan.certain..plan.reads.len() {
+        let l = plan.reads[k]
+        if im.abi.integer_args.contains(l) && !hands_over(plan.takes, l) && offer(o, op, 1 + k - plan.certain).start { out.push(l) }
+    }
+    out
+}
+
+/// The operands of calls that hand on what this function was given, to a place that nobody reads.
+priv fn idle_operands(f: core.Func, plans: Vec<Plan>) -> Set<(u32, u64)> {
+    let out = Set.new<(u32, u64)>()
+    for b in f.blocks {
+        for id in b.ops {
+            let .Call { index } = f.ops[id.index()].kind else { continue }
+            let plan = plans[index.to_u64()]
+            if plan.idle.len() == 0 { continue }
+            let front: u64 = if f.calls[index.to_u64()].to is .Value { 1 } else { 0 }
+            for k in 0..plan.takes.len() {
+                if plan.takes[k].place is .Register { loc } { if plan.idle.contains(loc) { let _ = out.insert((id.raw, front + k)) } }
+            }
+        }
+    }
+    out
+}
+
+/// Handing such an argument on does not make it one of this function. Where it has none there, the call gets 0.
+priv fn settle_idle(mut f: core.Func, idle: Set<(u32, u64)>, plans: Vec<Plan>, signature: core.Signature) {
+    if idle.len() == 0 { return }
+    for b in 0..f.blocks.len() {
+        let old = std.mem.take(mut f.blocks[b].ops)
+        let at = Spot { block: core.BlockId.of(b), source: core.NO_SOURCE, out: [] }
+        for id in old {
+            if f.ops[id.index()].kind is .Call { index } {
+                at.source = f.ops[id.index()].source
+                let front: u64 = if f.calls[index.to_u64()].to is .Value { 1 } else { 0 }
+                for k in 0..plans[index.to_u64()].takes.len() {
+                    if !idle.contains((id.raw, front + k)) { continue }
+                    let place = plans[index.to_u64()].takes[k].place
+                    if signature.params.any({ c => !c.unread && same_place(c.place, place) }) { continue }
+                    let v = f.ops[id.index()].args[front + k]
+                    let bits = f.ops[v.index()].bits
+                    f.ops[id.index()].args[front + k] = make(mut f, mut at, .Const { value: 0 }, bits, [])
+                }
+            }
+            at.out.push(id)
+        }
+        f.blocks[b].ops = std.mem.take(mut at.out)
+    }
+}
