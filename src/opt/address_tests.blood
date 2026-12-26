@@ -648,3 +648,58 @@ test "what is read through a walking pointer settles that its stop value is an a
     let bare = checked_with(counted, Rules.all(), test_image(false), 2)
     assert warned(bare.f, "it is compared")
 }
+
+/// A counter kept in the frame that starts at first and is taken down before it indexes front, with a store to a
+/// variable of the program in between, so that it is read back. given says that a call gets another variable.
+priv fn counted_down(first: u64, given: bool) -> str {
+    let call = if given { "  v1:64 = frame -24\n  v2 = call 0x500030 (rdi:64) [v1] keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n" } else { "" }
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\n  slot -24 16\nb0:\n  v0:64 = param 0\n$call  v3:64 = frame -16\n  v4:64 = const $first\n  store v3 v4\n  v5:64 = const 0\n  v11:64 = const 1\n  v15:64 = const 8\n  v13:64 = global $GLOBALS\n  jump b2\nb1: preds b2\n  v10:64 = load v3\n  v12:64 = sub v10 v11\n  store v3 v12\n  store v13 v11\n  v14:64 = load v3\n  v16:64 = mul v14 v15\n  v18:64 = add v13 v16\n  v19:64 = load v18\n  v20:64 = add v30 v19\n  jump b2\nb2: preds b0 b1\n  v30:64 = phi v5 v20\n  v31:64 = load v3\n  v32:64 = const 0\n  v33:1 = ne v31 v32\n  branch v33 b1 b3\nb3: preds b2\n  return v30\n"
+}
+
+@timeout(ms: 600000)
+test "a counter that is taken down before it is used does not reach where it starts" {
+    for given in [false, true] {
+        let out = checked_with(counted_down(2, given), Rules.all(), neighbours(true), 100)
+        let said = if naming(out.f, GLOBALS + 16) == 0 { "" } else { shown(out.f) }
+        assert said == ""
+    }
+}
+
+@timeout(ms: 600000)
+test "a number moved to another object by a range from a variable that others can write is said" {
+    // The index is at least 2, so the number in front of back is not what is used.
+    let below = GLOBALS + 8
+    let text = "  v1:64 = frame -16\n  v2:64 = const 2\n  store v1 v2\n  v3 = call 0x500030 (rdi:64) [v1] keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  v4:64 = load v1\n  v5:64 = const 8\n  v6:64 = mul v4 v5\n  v7:64 = global $below\n  v8:64 = add v7 v6\n  v9:64 = load v8\n"
+    let out = checked_with(address_function(text, "v9").replace("b0:", "  slot -16 8\nb0:"), Rules.all(), neighbours(true), 50)
+    assert warned(out.f, "may stand for")
+}
+
+@timeout(ms: 600000)
+test "an index that is used only below a number does not reach the number it started with" {
+    // i starts at 2 and goes down; front, two elements long, is read where i is below 2.
+    let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\n  slot -16 8\nb0:\n  v0:64 = param 0\n  v3:64 = frame -16\n  v4:64 = const 2\n  store v3 v4\n  v5:64 = const 0\n  v11:64 = const 1\n  v15:64 = const 8\n  v13:64 = global $GLOBALS\n  jump b1\nb1: preds b0 b3\n  v30:64 = phi v5 v20\n  v31:64 = load v3\n  v32:1 = lessu v31 v4\n  branch v32 b2 b3\nb2: preds b1\n  v16:64 = mul v31 v15\n  v18:64 = add v13 v16\n  v19:64 = load v18\n  jump b3\nb3: preds b1 b2\n  v20:64 = phi v30 v19\n  v12:64 = sub v31 v11\n  store v3 v12\n  v33:1 = ne v31 v5\n  branch v33 b1 b4\nb4: preds b3\n  return v30\n"
+    let out = checked_with(text, Rules.all(), neighbours(true), 100)
+    let said = if naming(out.f, GLOBALS + 16) == 0 && out.f.warnings.len() == 0 { "" } else { shown(out.f) }
+    assert said == ""
+}
+
+@timeout(ms: 600000)
+test "a pointer walking down that is read back after it was stored does not read where it started" {
+    let end = GLOBALS + 16
+    // p starts behind front and is taken down before it is read, with a store to the program in between.
+    let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\n  slot -24 16\nb0:\n  v0:64 = param 0\n  v1:64 = frame -24\n  v2 = call 0x500030 (rdi:64) [v1] keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  v3:64 = frame -16\n  v4:64 = global $end\n  store v3 v4\n  v5:64 = const 0\n  v9:64 = const 8\n  v13:64 = global $GLOBALS\n  jump b2\nb1: preds b2\n  v10:64 = load v3\n  v12:64 = sub v10 v9\n  store v3 v12\n  store v13 v5\n  v14:64 = load v3\n  v19:64 = load v14\n  v20:64 = add v30 v19\n  jump b2\nb2: preds b0 b1\n  v30:64 = phi v5 v20\n  v31:64 = load v3\n  v33:1 = ne v31 v13\n  branch v33 b1 b3\nb3: preds b2\n  return v30\n"
+    let out = checked_with(text, Rules.all(), neighbours(true), 100)
+    let said = if naming(out.f, end) == 0 && out.f.warnings.len() == 0 { "" } else { shown(out.f) }
+    assert said == ""
+}
+
+@timeout(ms: 600000)
+test "a pointer walking down that is kept in a variable of the program does not read where it started" {
+    let end = GLOBALS + 16
+    let kept = GLOBALS + 48
+    // p is taken down, written through and read through: the write keeps it from being forwarded.
+    let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v3:64 = global $kept\n  v4:64 = global $end\n  store v3 v4\n  v5:64 = const 0\n  v9:64 = const 8\n  v13:64 = global $GLOBALS\n  jump b2\nb1: preds b2\n  v10:64 = load v3\n  v12:64 = sub v10 v9\n  store v3 v12\n  v14:64 = load v3\n  store v14 v5\n  v15:64 = load v3\n  v19:64 = load v15\n  v20:64 = add v30 v19\n  jump b2\nb2: preds b0 b1\n  v30:64 = phi v5 v20\n  v31:64 = load v3\n  v33:1 = ne v31 v13\n  branch v33 b1 b3\nb3: preds b2\n  return v30\n"
+    let out = checked_with(text, Rules.all(), neighbours(true), 100)
+    let said = if naming(out.f, end) == 0 && out.f.warnings.len() == 0 { "" } else { shown(out.f) }
+    assert said == ""
+}

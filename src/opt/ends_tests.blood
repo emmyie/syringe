@@ -10,22 +10,68 @@ priv fn said_of(body: view str) -> bool {
     false
 }
 
-priv fn compared_with(number: u64) -> str {
-    "  v1:64 = global $number\n  v2:1 = ne v0 v1\n  v3:64 = zext v2\n  return v3\n"
+priv fn compared_with(op: view str, number: u64) -> str {
+    "  v1:64 = global $number\n  v2:1 = $op v0 v1\n  v3:64 = zext v2\n  return v3\n"
 }
 
 @timeout(ms: 600000)
 test "a comparison with where one object ends and the next begins is said when the other side is not known" {
-    assert said_of(compared_with(GLOBALS + 16))
+    assert said_of(compared_with("lessu", GLOBALS + 16))
     // In front of the first object and behind the last there is nothing else to mean.
-    assert !said_of(compared_with(GLOBALS))
-    assert !said_of(compared_with(GLOBALS + 48))
-    assert !said_of(compared_with(GLOBALS + 24))
+    assert !said_of(compared_with("lessu", GLOBALS))
+    assert !said_of(compared_with("lessu", GLOBALS + 48))
+    assert !said_of(compared_with("lessu", GLOBALS + 24))
+    // Just in front of an object: where a walk down through it stops, or a place in what lies there.
+    assert said_of(compared_with("lessu", GLOBALS + 15))
     // A pointer that can only be one of two places is compared with one of them, not with where the first ends.
     let either = "  v5:64 = global $GLOBALS\n  v6:64 = global ${GLOBALS + 16}\n  v7:64 = const 0\n  v8:1 = ne v0 v7\n  v9:64 = select v8 v5 v6\n"
     assert !said_of("$either  v1:64 = global ${GLOBALS + 16}\n  v2:1 = ne v9 v1\n  v3:64 = zext v2\n  return v3\n")
     // How far there is still to go.
     assert said_of("  v1:64 = global ${GLOBALS + 16}\n  v2:64 = sub v1 v0\n  return v2\n")
+}
+
+@timeout(ms: 600000)
+test "a parameter that is only asked whether it is the number, and never moves, is no walk" {
+    for op in ["eq", "ne"] {
+        assert !said_of(compared_with(op, GLOBALS + 16))
+    }
+    // A member read through it does not move it.
+    let back = GLOBALS + 16
+    let member = "  v4:64 = const 8\n  v5:64 = add v0 v4\n  v6:64 = load v5\n  v1:64 = global $back\n  v2:1 = ne v0 v1\n  v3:64 = zext v2\n  v7:64 = add v3 v6\n  return v7\n"
+    assert !said_of(member)
+    // One that is kept at a later place does.
+    let moved = "  v4:64 = const 8\n  v5:64 = add v0 v4\n  v8:64 = global ${GLOBALS + 40}\n  store v8 v5\n"
+    assert said_of("$moved${compared_with("ne", back)}")
+    // The same parameter, kept in the frame and read back.
+    let framed = "  v10:64 = frame -16\n  store v10 v0\n  v11:64 = load v10\n  v1:64 = global $back\n  v2:1 = ne v11 v1\n  v3:64 = zext v2\n  return v3\n"
+    assert !said_of(framed)
+}
+
+/// A pointer at -24 walks from front to where back begins, after the address of the variable at -32 was given
+/// away. slots says what the frame keeps apart.
+priv fn member_given(slots: view str) -> str {
+    let back = GLOBALS + 16
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\n${slots}b0:\n  v0:64 = param 0\n  v1:64 = frame -24\n  v2:64 = frame -32\n  v3:64 = global $GLOBALS\n  store v1 v3\n  v4 = call 0x500030 (rdi:64) [v2] keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  jump b2\nb1: preds b2\n  v15:64 = load v1\n  v16:64 = const 8\n  v17:64 = add v15 v16\n  store v1 v17\n  jump b2\nb2: preds b0 b1\n  v20:64 = load v1\n  v21:64 = global $back\n  v22:1 = ne v20 v21\n  branch v22 b1 b3\nb3: preds b2\n  return v0\n"
+}
+
+/// What a text with a call in it was warned about, once simplified.
+priv fn warnings_of(text: str) -> u64 {
+    let f = parsed(text)
+    let _ = simplify_report(neighbours(true), mut f, Rules.all(), false)
+    f.warnings.len()
+}
+
+@timeout(ms: 600000)
+test "who is given the address of one member of a structure reaches the pointer beside it" {
+    // One object: the pointer can hold anything by the time it is compared.
+    assert warnings_of(member_given("  slot -32 24\n")) > 0
+    // Two objects, which the frame keeps apart: it holds what was put there.
+    assert warnings_of(member_given("  slot -32 8\n  slot -24 8\n")) == 0
+    // Where the walk stops at the end of what lies behind front, the number is not made part of front.
+    let further = std.text.replace(member_given("  slot -32 24\n"), "global ${GLOBALS + 16}", "global ${GLOBALS + 48}")
+    let f = parsed(further)
+    let _ = simplify_report(neighbours(true), mut f, Rules.all(), false)
+    assert f.warnings.len() > 0 && naming(f, GLOBALS) == 1
 }
 
 @timeout(ms: 600000)
@@ -112,4 +158,29 @@ test "a counter ends at zero only if every way round passes that test and it sta
     assert steps_to_zero("0xfffffffffffffff4", tested) == 0
     let skipped = "b1: preds b0 b2 b3\n  v5:64 = phi v1 v8 v8\n  v8:64 = add v5 v3\n  v20:1 = eq v0 v2\n  branch v20 b2 b3\nb2: preds b1\n  jump b1\nb3: preds b1\n  v11:1 = eq v8 v2\n  branch v11 b4 b1\nb4: preds b3\n  return v5\n"
     assert steps_to_zero("0xfffffffffffffff0", skipped) == 0
+}
+
+@timeout(ms: 600000)
+test "a number just in front of an object, handed on with a place in that object, is said" {
+    let start = "  v1:64 = global ${GLOBALS + 40}\n  v2:64 = global ${GLOBALS + 15}\n"
+    let slot = "  v5:64 = global ${GLOBALS + 32}\n"
+    assert said_of("$start$slot  store v5 v1\n  store v5 v2\n  return v0\n")
+    assert !said_of("$start$slot  store v5 v2\n  return v0\n")
+}
+
+/// What a walk by a pointer from outside was warned about, which goes down by step and stops at the number.
+priv fn walked_down(step: u64, number: u64) -> bool {
+    let zero: u64 = 0
+    let down = zero.wrapping_sub(step)
+    let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = global $number\n  v2:64 = const $down\n  jump b2\nb1: preds b2\n  v11:64 = add v10 v2\n  jump b2\nb2: preds b0 b1\n  v10:64 = phi v0 v11\n  v3:1 = ne v10 v1\n  branch v3 b1 b3\nb3: preds b2\n  return v0\n"
+    let out = checked_with(text, Rules.all(), neighbours(true), 100)
+    for w in out.f.warnings { if std.text.contains(w.text.clone(), "may stand for") { return true } }
+    false
+}
+
+@timeout(ms: 600000)
+test "a walk down that ends a whole step in front of an array is said" {
+    assert walked_down(16, GLOBALS)
+    // A step of four cannot come to the number from what lies sixteen bytes behind it.
+    assert !walked_down(4, GLOBALS)
 }

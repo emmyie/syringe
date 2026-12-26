@@ -27,6 +27,8 @@ struct Reach {
     looped: bool
     /// Something is loaded or stored at the number itself, for certain.
     at_start: bool
+    /// The range of its index was read from a variable which others may write as well.
+    shaky: bool
 }
 
 /// How often one term stands in a sum: c for x * c and x << log c, else 1.
@@ -294,12 +296,13 @@ priv fn reaches(f: core.Func, g: Graph) -> (Vec<Reach>, Vec<u64>) {
                         out[n].stride = std.num.max(out[n].stride, stride)
                         out[n].bytes = std.num.max(out[n].bytes, bytes)
                         out[n].at_start = out[n].at_start || at_start
+                        out[n].shaky = out[n].shaky || p.shaky
                     } else {
                         let source = g.sources[i]
                         let base = f.ops[source.user.index()].args[source.k]
                         out.push(Reach {
                             base, at: source.at, offset: one.offset, stride, via: source.user, bytes, source: i,
-                            looped: p.looped, at_start,
+                            looped: p.looped, at_start, shaky: p.shaky,
                         })
                         of_source[i] = out.len()
                     }
@@ -468,6 +471,15 @@ priv fn settle_meeting(im: core.Image, order: Vec<u32>, f: core.Func, g: Graph, 
             say_meeting(f, m.op, e, e, to, mut said)
             continue
         }
+        // A pointer that may walk something else does not move the number to an array below that it does not end:
+        // then it is the end of what does end there, or itself.
+        if m.walking.other && ends.len() == 0 && e > to {
+            if object_at(im, order, e - 1) is .Some(front) && front.size > 0 && front.start + front.size == e {
+                starts[i] = front.start
+            }
+            say_meeting(f, m.op, e, starts[i], to, mut said)
+            continue
+        }
         starts[i] = to
         // The pointer can also be something else, which the number would then not belong to.
         if m.walking.other { say_meeting(f, m.op, e, to, e, mut said) }
@@ -620,11 +632,17 @@ priv fn chosen(im: core.Image, order: Vec<u32>, places: core.Places, f: core.Fun
     for n in 0..choices.len() {
         let r = found[n]
         let choice = choices[n]
-        if same_array(found, choices, n) is .Some(start) {
-            starts[r.source] = start
+        let same = same_array(found, choices, n)
+        starts[r.source] = same ?? choice.start
+        // A move to another object that rests on a range nobody can be sure of is said.
+        if r.shaky && starts[r.source] != r.at {
+            if said.len() < MOST_ADDRESS_WARNINGS {
+                let moved = Choice { start: starts[r.source], guessed: true, other: r.at, border: false }
+                said.push(warning_about(f, r.via, r.at, moved))
+            }
             continue
         }
-        starts[r.source] = choice.start
+        if same is .Some(_) { continue }
         if choice.border && others_settle(found, n) { continue }
         // Said at the use that it is about.
         // A number that is also read where it points is not one in front of an array. It can still be the start of
@@ -640,7 +658,7 @@ priv fn chosen(im: core.Image, order: Vec<u32>, places: core.Places, f: core.Fun
 pub fn rebase_pass(im: core.Image, order: Vec<u32>, places: core.Places, mut f: core.Func, mut s: State) -> Vec<u64> {
     let settled: Vec<u64> = []
     if im.arch.pointer_bits != 64 { return settled }
-    let known = Indexes { counters: counters_of(f), stores: frame_stores(f), taken: taken_slots(f), steps: 0 }
+    let known = Indexes { counters: counters_of(f), stores: frame_stores(f), reached: reached_by_others(f), steps: 0, unfollowed: false, passed: [] }
     let g = points_of(im, f, mut known)
     if g.sources.len() == 0 { return settled }
     let (found, of_source) = reaches(f, g)
@@ -649,7 +667,7 @@ pub fn rebase_pass(im: core.Image, order: Vec<u32>, places: core.Places, mut f: 
     let said: Vec<core.Warning> = []
     chosen(im, order, places, f, found, meets, g, mut starts, mut said)
     for m in meets { settle_meeting(im, order, f, g, m, of_source, mut starts, mut said, mut settled) }
-    warn_unanswered(im, order, f, g, of_source, starts, mut said)
+    warn_unanswered(im, order, f, g, known, of_source, starts, mut said)
     // A pointer that starts at the number and is read or written through makes it an address.
     for r in found {
         if r.at_start || (r.looped && r.offset.lo is .Some(0)) { settled.push(r.at) }
