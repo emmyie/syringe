@@ -248,6 +248,22 @@ priv fn cut(of: Set, from: u16, width: u16) -> Set {
     Set.tidy(move out)
 }
 
+/// With more bits than this a mask is taken for all the numbers up to the largest.
+priv const MOST_BITS: u64 = 8
+
+/// The numbers up to most that have no bit outside mask: all that a value and a constant mask can give. A table for
+/// "key & 5" has entries for 2 and 3, which lead anywhere.
+priv fn made_of(kept: u64, most: u64) -> Set {
+    let bits: Vec<u64> = [k for k in 0..64u64 if (kept >> k) & 1 == 1]
+    // Bits in one run from the bottom give every number, and too many bits too many pieces.
+    if kept & kept.wrapping_add(1) == 0 || bits.len() > MOST_BITS { return Set.between(0, std.num.min(kept, most), 64) }
+    let all: Vec<u64> = [0]
+    for k in bits {
+        for i in 0..all.len() { all.push(all[i] | (1u64 << k)) }
+    }
+    Set.tidy([Piece { lo: v, hi: v } for v in all if v <= most])
+}
+
 priv fn built_binary(v: Values, t: Term, op: core.Binary, a: Set, b: Set) -> Set {
     let bits = t.bits
     let top = mask(bits)
@@ -265,7 +281,10 @@ priv fn built_binary(v: Values, t: Term, op: core.Binary, a: Set, b: Set) -> Set
             if n is .Some(k) { return a.add(0u64.wrapping_sub(k) & top, bits) }
             match remainder_below(v, t) { .Some(d) => Set.between(0, d - 1, bits), .None => Set.full(bits) }
         }
-        .And => Set.between(0, std.num.min(a.largest(), b.largest()), bits)
+        .And => {
+            let most = std.num.min(a.largest(), b.largest())
+            match n { .Some(kept) => made_of(kept, most), .None => Set.between(0, most, bits) }
+        }
         .Or | .Xor => {
             let fill = a.largest() | b.largest()
             for shift in [1u64, 2, 4, 8, 16, 32] { fill = fill | (fill >> shift) }

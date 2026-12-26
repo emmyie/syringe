@@ -201,10 +201,11 @@ priv struct Walk {
     overwrites: bool
 }
 
-/// Run the operations of a block. values receives the distance of each value that has one. own says whether the
-/// slots of the frame are the function's own. Returns true if the block writes into the return address.
-priv fn through(im: core.Image, f: core.Func, block: u64, own: bool, mut k: Level, mut values: Map<u32, i64>)
-    -> bool {
+/// Run the operations of a block. values receives the distance of each value that has one, and most the bound of
+/// each that has one. own says whether the slots of the frame are the function's own, and stores then where those
+/// may write whose address has no one distance. Returns true if the block writes into the return address.
+priv fn through(im: core.Image, f: core.Func, block: u64, own: bool, stores: Map<u32, (i64, i64)>, mut k: Level,
+    mut values: Map<u32, i64>, mut most: Map<u32, u64>) -> bool {
     let w = Walk {
         block, own, width: (im.arch.pointer_bits / 8).to_u32(), numbers: Map.new(), most: Map.new(),
         copies: Copies { written: Map.new(), halves: Map.new() }, lows: Map.new(), numbering: Numbers.new(k.same),
@@ -227,6 +228,9 @@ priv fn through(im: core.Image, f: core.Func, block: u64, own: bool, mut k: Leve
             .Store { space } => {
                 if values.get_view(o.args[0].raw) is .Some(v) {
                     w.store(im, f, id, v.to_owned(), space == core.MEMORY, mut k)
+                } else if own && space == core.MEMORY && stores.get_view(id.raw) is .Some(r) {
+                    let (from, to) = r.to_owned()
+                    k.slots.retain { s => !(s.at < to && from < s.at.saturating_add(s.bytes.to_i64())) }
                 }
             }
             .Atomic { .. } | .CompareExchange { .. } | .FillMemory | .CopyMemory { .. } => {
@@ -250,6 +254,7 @@ priv fn through(im: core.Image, f: core.Func, block: u64, own: bool, mut k: Leve
         }
     }
     k.same = w.numbering.members(k.slots)
+    most = std.mem.take(mut w.most)
     w.overwrites
 }
 
@@ -419,17 +424,31 @@ struct Heights {
     at: Vec<Option<Level>>
     /// Whether the slots of the frame are the function's own.
     own: bool
+    /// Where each store into the frame may write, if they are.
+    stores: Map<u32, (i64, i64)>
+}
+
+/// The bounds of the values of one block, from what is known as it begins.
+priv fn bounds_in(im: core.Image, f: core.Func, h: Heights, block: u64) -> Map<u32, u64> {
+    let most: Map<u32, u64> = Map.new()
+    let k = match h.at[block] { .Some(k) => k.duplicate(), .None => return most }
+    let values: Map<u32, i64> = Map.new()
+    let _ = through(im, f, block, false, h.stores, mut k, mut values, mut most)
+    most
 }
 
 /// Slots matter only to computed jumps, and whether they are the function's own is seen from what is known without
 /// them.
 priv fn heights(im: core.Image, f: core.Func) -> Heights {
-    let plain = levels(im, f, false)
-    if !(f.ops.any { o => o.kind == .JumpTo }) || gives_away(im, f, plain) { return plain }
-    levels(im, f, true)
+    let plain = levels(im, f, false, Map.new())
+    if !(f.ops.any { o => o.kind == .JumpTo }) { return plain }
+    match kept_frame(im, f, plain) {
+        .Some(stores) => levels(im, f, true, move stores),
+        .None => plain
+    }
 }
 
-priv fn levels(im: core.Image, f: core.Func, own: bool) -> Heights {
+priv fn levels(im: core.Image, f: core.Func, own: bool, move stores: Map<u32, (i64, i64)>) -> Heights {
     let n = f.blocks.len()
     let at: Vec<Option<Level>> = [.None for _ in 0..n]
     let work: Vec<u64> = []
@@ -447,7 +466,8 @@ priv fn levels(im: core.Image, f: core.Func, own: bool) -> Heights {
         queued[b] = false
         let out = match at[b] { .Some(k) => k.duplicate(), .None => continue }
         let values: Map<u32, i64> = Map.new()
-        let _ = through(im, f, b, own, mut out, mut values)
+        let most: Map<u32, u64> = Map.new()
+        let _ = through(im, f, b, own, stores, mut out, mut values, mut most)
         for s in f.blocks[b].succs {
             let i = s.index()
             let changed = match at[i] {
@@ -487,7 +507,7 @@ priv fn levels(im: core.Image, f: core.Func, own: bool) -> Heights {
             }
         }
     }
-    Heights { at, own }
+    Heights { at, own, stores }
 }
 
 /// The smallest number of all ones that is at least x.
@@ -501,6 +521,7 @@ priv fn ones_up_to(x: u64) -> u64 {
 fn Heights.end(h: Heights, im: core.Image, f: core.Func, block: u64) -> (Option<i64>, bool) {
     let mut_state = match h.at[block] { .Some(k) => k.duplicate(), .None => return (.None, false) }
     let values: Map<u32, i64> = Map.new()
-    let overwrites = through(im, f, block, h.own, mut mut_state, mut values)
+    let most: Map<u32, u64> = Map.new()
+    let overwrites = through(im, f, block, h.own, h.stores, mut mut_state, mut values, mut most)
     (mut_state.find(im.arch.stack.offset), overwrites)
 }

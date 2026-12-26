@@ -54,8 +54,10 @@ struct Run {
     before: Map<u32, Held>
     /// How often the registers that calls do not keep have been lost.
     epoch: u64 = 0,
-    /// Whether the slots of the frame are the function's own (slots.blood).
+    /// Whether the slots of the frame are the function's own (slots.blood), and then where each store into the
+    /// frame may write.
     own_frame: bool = false,
+    stores: Map<u32, (i64, i64)>,
     /// Whether what was read is taken to be read again the same after a store through another address.
     trusting: bool = false,
     /// Whether an index that nothing bounds is looked for all the same.
@@ -64,7 +66,8 @@ struct Run {
 
 fn Run.new() -> Run {
     Run {
-        values: Values.new(), regs: Map.new(), cells: [], of_op: Map.new(), origin: Map.new(), before: Map.new()
+        values: Values.new(), regs: Map.new(), cells: [], of_op: Map.new(), origin: Map.new(), before: Map.new(),
+        stores: Map.new()
     }
 }
 
@@ -199,6 +202,19 @@ fn Run.store(mut m: Run, address: u32, value: u32) {
     m.remember(Cell { address, bytes, value })
 }
 
+/// Forget what the function's own slots hold where this operation may write by an index.
+fn Run.overwrite(mut m: Run, id: core.OpId) {
+    let Some(r) = m.stores.get_view(id.raw) else { return }
+    let (from, to) = r.to_owned()
+    let kept: Vec<Cell> = []
+    for i in 0..m.cells.len() {
+        let c = m.cells[i]
+        let hit = m.own(c) && m.distance(c.address) is .Some(d) && d < to && from < d.saturating_add(c.bytes.to_i64())
+        if !hit { kept.push(c) }
+    }
+    m.cells = kept
+}
+
 /// Whether the cell holds what was found there, not what was stored.
 fn Run.was_read(m: Run, c: Cell) -> bool { m.values.term(c.value).kind is .Memory { .. } }
 
@@ -265,7 +281,13 @@ fn Run.step(mut m: Run, p: Program, im: core.Image, layout: Layout, f: core.Func
             m.values.make(.Select, bits, a, b, c)
         }
         .Load { space } => if space == core.MEMORY { m.load(p, im, a, bits) } else { m.values.unknown(bits) },
-        .Store { space } => { if space == core.MEMORY { m.store(a, b) }; NONE }
+        .Store { space } => {
+            if space == core.MEMORY {
+                m.overwrite(id)
+                m.store(a, b)
+            }
+            NONE
+        }
         // What a block move or an indivisible step leaves in memory is not tracked: everything known of it is dropped.
         .FillMemory | .CopyMemory { .. } => { m.cells.clear(); NONE }
         // Writes nothing; what it finds is not worked out.
