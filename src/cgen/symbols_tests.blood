@@ -113,3 +113,31 @@ b0:
     im.relocations[0].value = .Import { import: (im.imports.len() - 1).to_u32(), addend: 8 }
     assert lacks(c_with(im, THROUGH, Options {}), ["stderr"]) == ""
 }
+
+test "a function that may be missing is declared so, and only that one" {
+    let im = image()
+    for weak in [true, false] {
+        let name = if weak { "hook" } else { "kept" }
+        let at = core.Addr.at(0x60_0010 + if weak { 0 } else { 8 })
+        im.imports.push(core.Import { name, version: "", kind: if weak { .Other } else { .Function }, slot: .Some(at), stubs: [], weak })
+        im.relocations.push(core.Relocation { at, bytes: 8, value: .Import { import: (im.imports.len() - 1).to_u32(), addend: 0 } })
+    }
+    im.segments[2].settled = true
+    let c = c_with(im, "func 0x401000 ssa
+  signature (rdi:64) -> rax:64
+b0:
+  v0:64 = param 0
+  v1:64 = global 0x600010
+  v2:64 = load v1
+  v3:64 = const 0
+  v4:1 = eq v2 v3
+  v5:64 = global 0x600018
+  v6:64 = load v5
+  v7:64 = select v4 v6 v2
+  v8 = call 0x500000 (rdi:64) [v7]
+  return v0
+", Options {})
+    assert has(c, ["extern void hook() __attribute__((weak));", "extern void kept();", "hook == 0"]) == ""
+    // Through the address: then it is not known what lies there.
+    assert lacks(c_with(im, THROUGH.replace("0x600010", "0x600018"), Options {}), ["kept()"]) == ""
+}
