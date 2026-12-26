@@ -1,0 +1,52 @@
+// How an index is computed: in a signed type only where no step can overflow.
+
+namespace cgen
+
+/// A load of a number of BITS bits from v0 + SIZE * SUM, with two 64-bit parameters v1 and v2, v3 below 8 and v4 below 2^32.
+const INDEXED: str = "func 0x401000 ssa
+  signature (rdi:64, rsi:64, rdx:64) -> rax:64
+b0:
+  v0:64 = param 0
+  v1:64 = param 1
+  v2:64 = param 2
+  v20:64 = const 7
+  v3:64 = and v1 v20
+  v21:32 = extract v1 0
+  v4:64 = zext v21
+SUM
+  v90:64 = const SIZE
+  v91:64 = mul v9 v90
+  v92:64 = add v0 v91
+  v93:BITS = load v92
+  v94:64 = zext v93
+  return v94
+"
+
+fn at_index(size: u64, sum: str) -> str {
+    told_with(image(), INDEXED.replace("SUM", sum).replace("SIZE", "$size").replace("BITS", "${8 * size}"), [], "")
+}
+
+test "an index is computed with a sign only where that cannot overflow" {
+    // One parameter and small numbers: the sum is an index, so the parameter is one too.
+    assert has(at_index(4, "  v30:64 = const 1\n  v9:64 = add v2 v30"), ["a1[(int64_t)a3 + 1]"]) == ""
+    assert has(at_index(4, "  v30:64 = sub v2 v3\n  v31:64 = const 1\n  v9:64 = sub v30 v31"), ["a1[(int64_t)a3 - (int64_t)(a2 & 7) - 1]"]) == ""
+    // Two of them can both be large.
+    assert has(at_index(4, "  v9:64 = add v1 v2"), ["a1[(int64_t)(a2 + a3)]"]) == ""
+    // A product that may not fit.
+    assert has(at_index(4, "  v30:64 = const 3\n  v9:64 = mul v2 v30"), ["a1[(int64_t)(a3 * 3ul)]"]) == ""
+    assert has(at_index(4, "  v30:64 = const 3\n  v9:64 = mul v4 v30"), ["a1[(uint32_t)a2 * 3l]"]) == ""
+}
+
+test "an index that lost its upper bits is none" {
+    // i ^ -2 as compilers write it for two bytes: 2 * (i ^ 0x7ffffffffffffffe) is the right distance.
+    let turned = "  v30:64 = const 0x7ffffffffffffffe\n  v9:64 = xor v3 v30"
+    assert has(at_index(2, turned), ["*(u16 *)((uint64_t)a1 + "]) == ""
+    // For single bytes nothing is lost.
+    assert has(at_index(1, turned), ["a1["]) == ""
+    // Through another sum too.
+    assert has(at_index(2, "${turned.replace("v9", "v31")}\n  v9:64 = add v31 v2"), ["*(u16 *)((uint64_t)a1 + "]) == ""
+    // The whole constant is an ordinary one.
+    assert has(at_index(2, "  v30:64 = const 0xfffffffffffffffe\n  v9:64 = xor v3 v30"), ["a1["]) == ""
+    // A shift that brings in zeros, of a number that may be negative.
+    assert has(at_index(2, "  v30:64 = const 1\n  v9:64 = shr v2 v30"), ["*(u16 *)((uint64_t)a1 + "]) == ""
+}

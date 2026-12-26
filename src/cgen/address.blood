@@ -9,8 +9,12 @@ namespace cgen
 // * C defines pointer arithmetic only inside one object, and compilers assume that it does not wrap. An address that is
 //   used right here to load or store is inside whatever object is there. All other sums of addresses are computed as
 //   numbers, unless the pointer has been used on the way.
-// * An index is read with a sign, so that p[-1] stays close to p. This assumes that nobody reaches memory by an index whose
-//   distance does not fit 64 bits, so that the machine's sum wraps all the way around.
+// * An index is read with a sign, so that p[-1] stays close to p. It is computed in int64_t only if no step on the way can
+//   overflow, and else without a sign and then read as int64_t: see way_of.
+// * An index counts elements, and the machine only knows it modulo 2^64 divided by their size. A value from elsewhere (a
+//   parameter, a result, what was read from memory) is taken as the index that it is used as: this assumes that nobody
+//   hands over an index that only leads somewhere because its distance does not fit 64 bits. A value that was made here
+//   may be such a number (see find_cut), and then the address is computed as a number.
 
 /// An address as a sum: disp, and each term times its factor, modulo 2^64.
 priv struct Parts { terms: Vec<(u32, i64)>, disp: i64 }
@@ -66,7 +70,72 @@ priv fn whole(parts: Parts, size: i64) -> bool {
     parts.disp % size == 0
 }
 
-/// A sum or product of numbers with a sign, for an index. Where 32 bits may be too few it is computed in 64.
+/// How an index can be computed.
+@derive(Copy, Eq)
+priv enum Way {
+    /// In int64_t: no step overflows.
+    Signed
+    /// Without a sign, and read with one at the end.
+    Bare
+    /// Not at all. Only the address in bytes is right.
+    Number
+}
+
+/// The most that a term adds to an index, as a power of 2, or 64 if its product may not fit int64_t.
+priv fn weight(m: Maker, id: u32, factor: i64) -> u16 {
+    let far = if factor < 0 { 0u64.wrapping_sub(factor.to_u64()) } else { factor.to_u64() }
+    let sum = m.k.spread[id.to_u64()] + bit_length(far.wrapping_sub(1))
+    if sum <= 63 { sum } else { 64 }
+}
+
+/// The sum is an index of the memory that is used right here, so it is a small number, whatever its terms are. If all but
+/// one of these are known to be small too, the last one is as well: it is the sum without the others. Then no partial
+/// sum in any order leaves int64_t. With two terms of which nothing is known both can be large.
+priv fn way_of(m: Maker, parts: Parts, size: i64) -> Way {
+    let known: u64 = 0
+    let unknown: u64 = 0
+    let product = false
+    for (id, by) in parts.terms {
+        if size > 1 && (m.k.cut[id.to_u64()] || signed_length(by) > FAR) { return .Number }
+        if by == 0 { continue }
+        let n = weight(m, id, by / size)
+        if n <= 60 { known += 1u64 << n.to_u32() } else { unknown += 1; product = product || n == 64 }
+    }
+    if signed_length(parts.disp) > FAR { return if size > 1 { .Number } else { .Bare } }
+    known += 1u64 << signed_length(parts.disp / size).to_u32()
+    if product || unknown > 1 || known > 1u64 << 62 { .Bare } else { .Signed }
+}
+
+/// The index as its terms in unsigned arithmetic, which is exact modulo 2^64, and as the number with a sign that it is.
+priv fn bare_index(mut m: Maker, parts: Parts, size: i64) -> Option<Ex> fails { core.Refused } {
+    let sum: Option<Ex> = .None
+    for (id, by) in parts.terms {
+        let factor = by / size
+        if factor == 0 { continue }
+        let e = wanted(mut m, core.OpId { raw: id }, .Any)?
+        let minus = factor < 0 && sum.is_some()
+        let times = if minus { 0i64.wrapping_sub(factor) } else { factor }
+        let term = if times == 1 { e } else {
+            let n = if times < 0 { negative(mut m, 0u64.wrapping_sub(times.to_u64())) } else { literal(mut m, times.to_u64(), false) }
+            ring(mut m, .Multiply, e, n, 64, false)
+        }
+        sum = .Some(match sum {
+            .Some(s) => ring(mut m, if minus { .Subtract } else { .Add }, s, term, 64, false)
+            .None => term
+        })
+    }
+    let Some(s) = sum else { return .None }
+    let disp = parts.disp / size
+    if disp != 0 {
+        let far = if disp < 0 { 0u64.wrapping_sub(disp.to_u64()) } else { disp.to_u64() }
+        let n = literal(mut m, far, hex_looks_better(far))
+        s = ring(mut m, if disp < 0 { .Subtract } else { .Add }, s, n, 64, false)
+    }
+    .Some(as_wanted(mut m, s, 64, .Signed))
+}
+
+/// A sum or product of numbers with a sign, for an index where way_of says that it fits. Where 32 bits may be too few it is
+/// computed in 64.
 priv fn index_step(mut m: Maker, op: Infix, a: Ex, b: Ex) -> Ex {
     let ty = common(a.ty, b.ty)
     let span = span_of(op, a, b)
@@ -87,6 +156,7 @@ priv fn index_step(mut m: Maker, op: Infix, a: Ex, b: Ex) -> Ex {
 
 /// The address divided by size, as one number, or nothing if it is 0.
 priv fn index_ex(mut m: Maker, parts: Parts, size: i64) -> Option<Ex> fails { core.Refused } {
+    if way_of(m, parts, size) != .Signed && parts.terms.len() > 0 { return bare_index(mut m, parts, size)? }
     let sum: Option<Ex> = .None
     for (id, by) in parts.terms {
         let factor = by / size
@@ -161,6 +231,7 @@ priv fn access(mut m: Maker, i: u64, address: core.OpId, bits: u16) -> Ex fails 
     let size = (bits / 8).to_i64()
     let parts = parts_of(m.f, m.p, address)
     if take_object(m, mut parts) is .Some(o) {
+        if has_no_index(m, parts, size) { return as_number(mut m, address, bits)? }
         let object = o.to_u64()
         let elem = m.objects[object].elem
         if elem.bits == bits && whole(parts, size) {
@@ -184,12 +255,19 @@ priv fn access(mut m: Maker, i: u64, address: core.OpId, bits: u16) -> Ex fails 
         for n in 0..parts.terms.len() {
             if parts.terms[n].0 == b && parts.terms[n].1 == 1 {
                 let _ = parts.terms.try_remove(n)
+                if has_no_index(m, parts, size) { break }
                 let base = value(mut m, core.OpId { raw: b })?
                 return reached(mut m, base, parts, bits)?
             }
         }
     }
-    // No part of it is known to be a pointer: a number.
+    as_number(mut m, address, bits)?
+}
+
+priv fn has_no_index(m: Maker, parts: Parts, size: i64) -> bool { whole(parts, size) && way_of(m, parts, size) == .Number }
+
+/// Where no part of an address is known to be a pointer, or its distance from there is no index.
+priv fn as_number(mut m: Maker, address: core.OpId, bits: u16) -> Ex fails { core.Refused } {
     let all = value(mut m, address)?
     let none = Parts { terms: [], disp: 0 }
     reached(mut m, all, none, bits)?

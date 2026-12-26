@@ -13,6 +13,9 @@ priv struct Facts {
     use_list: Vec<u32>
     /// Position of the op in its block.
     place: Vec<u32>
+    /// 64-bit values whose upper bits may be missing, because what became of them did not matter where the value was made
+    /// for: see cut_of.
+    cut: Vec<bool>
     /// Divisions whose result nobody uses.
     bare: Vec<bool>
 }
@@ -59,7 +62,7 @@ priv fn facts_of(f: core.Func, g: Graph, move bare: Vec<bool>) -> Facts {
     let n = f.ops.len()
     let k = Facts {
         high: [op.bits for op in f.ops], spread: Vec.filled(n, 0), fits: Vec.filled(n, false),
-        use_from: Vec.filled(n + 1, 0), use_list: [], place: Vec.filled(n, 0), bare: move bare,
+        use_from: Vec.filled(n + 1, 0), use_list: [], place: Vec.filled(n, 0), cut: Vec.filled(n, false), bare: move bare,
     }
     collect_uses(f, g, mut k)
     for b in g.order {
@@ -73,7 +76,54 @@ priv fn facts_of(f: core.Func, g: Graph, move bare: Vec<bool>) -> Facts {
             k.fits[i] = sum_fits(f, g, i)
         }
     }
+    find_cut(f, g, mut k)
     k
+}
+
+/// How far a constant may be from 0 to be a distance in memory. Nothing that a program can use is as large.
+const FAR: u16 = 56
+
+/// What is multiplied by the size of an element loses its upper bits there. Compilers know that, and shorten constants
+/// before: i ^ -2 becomes i ^ 0x7ffffffffffffffe where i is the index of a uint16_t. The machine still finds the same
+/// element, but as a number the value is far from any index, and in C p[i] goes wrong for it. The same happens where a
+/// shift to the right brings in zeros instead of the sign.
+///
+/// Here are the values that such a constant or shift may have gone into. All others are taken as the index that they look
+/// like: a parameter, or what was read from memory, is not looked through.
+priv fn find_cut(f: core.Func, g: Graph, mut k: Facts) {
+    let work: Vec<u32> = []
+    for b in g.order { for id in f.blocks[b.to_u64()].ops { if starts_cut(f, k, id.index()) { k.cut[id.index()] = true; work.push(id.raw) } } }
+    while work.try_pop() is .Some(x) {
+        for u in users(k, x).to_vec() {
+            let i = u.to_u64()
+            if k.cut[i] || f.ops[i].bits != 64 || is_near(k, i) { continue }
+            let through = match f.ops[i].kind {
+                .Phi | .Unary { op: .Not } | .Unary { op: .Negate } => true
+                .Select => f.ops[i].args[1].raw == x || f.ops[i].args[2].raw == x
+                .Binary { op } => op == .Add || op == .Subtract || op == .Multiply || op == .ShiftLeft || op == .And || op == .Or || op == .Xor
+                _ => false
+            }
+            if through { k.cut[i] = true; work.push(u) }
+        }
+    }
+}
+
+priv fn is_near(k: Facts, i: u64) -> bool { std.num.min(k.high[i], k.spread[i]) <= FAR }
+
+priv fn starts_cut(f: core.Func, k: Facts, i: u64) -> bool {
+    let op = f.ops[i]
+    if op.bits != 64 || is_near(k, i) { return false }
+    match op.kind {
+        .Binary { op: what } => match what {
+            .Add | .Subtract | .Multiply | .And | .Or | .Xor => {
+                for a in op.args { if constant(f, a.raw) is .Some(c) { if signed_length(c.to_i64()) > FAR { return true } } }
+                false
+            }
+            .ShiftRight => k.high[op.args[0].index()] == 64
+            _ => false
+        }
+        _ => false
+    }
 }
 
 priv fn collect_uses(f: core.Func, g: Graph, mut k: Facts) {
@@ -171,8 +221,8 @@ priv fn spread_of(f: core.Func, k: Facts, i: u64) -> u16 {
     }
 }
 
-/// A 64-bit value that starts below 2^48 and only grows, by at most 16 each time, would need more than 2^57 steps to
-/// reach 2^62: years. So no run of the program sees it there.
+/// A 64-bit value that starts below 2^48 and only grows, by at most 16 each time, would need more than 2^53 steps to
+/// reach 2^58: with one in every nanosecond, more than three months. So no run of the program sees it there.
 priv fn counted(f: core.Func, k: Facts, i: u64) -> u16 {
     let op = f.ops[i]
     if op.bits != 64 { return op.bits }
@@ -188,7 +238,7 @@ priv fn counted(f: core.Func, k: Facts, i: u64) -> u16 {
         // Only values that stand before this one have been looked at. The others still have their full width here.
         if k.high[a.index()] > 48 { return op.bits }
     }
-    if steps { 62 } else { 48 }
+    if steps { 58 } else { 48 }
 }
 
 /// x + 1 fits if the way here passed a test that x is less than something, and x - 1 if it is more than something.

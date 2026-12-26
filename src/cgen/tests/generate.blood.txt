@@ -738,6 +738,7 @@ fn habits(mut f: core.Func, id: u64) {
             if rng.below(2) == 0 { smallest_by_one(mut f, b, v, w, rng.below(1000)) } else { too_wide(mut f, b, v, w, rng.below(1000)) }
         }
         if rng.below(4) == 0 { out_of_place(mut f, b, rng.below(1000)) }
+        if rng.below(4) == 0 { long_way(mut f, b, rng.below(1000)) }
     }
 }
 
@@ -1149,6 +1150,69 @@ fn part_of(mut f: core.Func, mut new: Vec<core.OpId>, v: core.OpId, bits: u16) -
 fn keep(mut f: core.Func, mut new: Vec<core.OpId>, v: core.OpId, at: u64) {
     let out = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + 0xc00 + 8 * at) }, 64, [])
     let _ = push_op(mut f, mut new, .Store { space: core.MEMORY }, 0, [out, v])
+}
+
+/// Reach a near element by an index that is far away before it is multiplied by the size of an element, or whose parts are:
+/// what compilers make when they know which bits will be lost, and sums that only fit together modulo 2^64.
+fn long_way(mut f: core.Func, b: u64, dice: u64) {
+    let new: Vec<core.OpId> = []
+    let k = dice % 4
+    let size = 1u64 << k
+    let w = (8 * size).to_u16()
+    let from = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + 0x38) }, 64, [])
+    let any = push_op(mut f, mut new, .Load { space: core.MEMORY }, 64, [from])
+    let seven = push_op(mut f, mut new, .Const { value: 7 }, 64, [])
+    let n = push_op(mut f, mut new, .Binary { op: .And }, 64, [any, seven])
+    let base = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + 0xa40) }, 64, [])
+    let scale = push_op(mut f, mut new, .Const { value: size }, 64, [])
+    // -8 without the bits that the size pushes out.
+    let back = push_op(mut f, mut new, .Const { value: (u64.MAX >> k) - 7 }, 64, [])
+    let far = match dice / 4 % 5 {
+        0 => push_op(mut f, mut new, .Binary { op: .Xor }, 64, [n, back])
+        1 => push_op(mut f, mut new, .Binary { op: .Add }, 64, [n, back])
+        2 => {
+            let all = push_op(mut f, mut new, .Const { value: 7 ^ u64.MAX }, 64, [])
+            let less = push_op(mut f, mut new, .Binary { op: .Add }, 64, [n, all])
+            if dice / 20 % 2 == 0 {
+                let mask = push_op(mut f, mut new, .Const { value: u64.MAX >> k }, 64, [])
+                push_op(mut f, mut new, .Binary { op: .And }, 64, [less, mask])
+            } else {
+                let by = push_op(mut f, mut new, .Const { value: k }, 64, [])
+                let up = push_op(mut f, mut new, .Binary { op: .ShiftLeft }, 64, [less, by])
+                push_op(mut f, mut new, .Binary { op: .ShiftRight }, 64, [up, by])
+            }
+        }
+        // 3 * any + (n - 3 * any), and any + other + (n - any - other): both parts of the first sum can be large.
+        _ => {
+            let parts: Vec<core.OpId> = []
+            for _ in 0..2 {
+                parts.push(if dice / 20 % 2 == 0 {
+                    let three = push_op(mut f, mut new, .Const { value: 3 }, 64, [])
+                    push_op(mut f, mut new, .Binary { op: .Multiply }, 64, [any, three])
+                } else {
+                    let bits = push_op(mut f, mut new, .Const { value: 0x1234_5678 }, 64, [])
+                    let other = push_op(mut f, mut new, .Binary { op: .Xor }, 64, [any, bits])
+                    push_op(mut f, mut new, .Binary { op: .Add }, 64, [any, other])
+                })
+            }
+            let rest = push_op(mut f, mut new, .Binary { op: .Subtract }, 64, [n, parts[0]])
+            keep(mut f, mut new, rest, 30)
+            push_op(mut f, mut new, .Binary { op: .Add }, 64, [parts[1], rest])
+        }
+    }
+    if dice / 80 % 2 == 0 {
+        let one = push_op(mut f, mut new, .Const { value: 1 }, 64, [])
+        far = push_op(mut f, mut new, .Binary { op: .Add }, 64, [far, one])
+    }
+    // A second use, so that it gets a variable in half of the functions.
+    if dice / 40 % 2 == 0 { keep(mut f, mut new, far, 31) }
+    let bytes = push_op(mut f, mut new, .Binary { op: .Multiply }, 64, [far, scale])
+    let place = push_op(mut f, mut new, .Binary { op: .Add }, 64, [base, bytes])
+    let old = push_op(mut f, mut new, .Load { space: core.MEMORY }, w, [place])
+    let one = push_op(mut f, mut new, .Const { value: 1 }, w, [])
+    let next = push_op(mut f, mut new, .Binary { op: .Add }, w, [old, one])
+    let _ = push_op(mut f, mut new, .Store { space: core.MEMORY }, 0, [place, next])
+    before_last(mut f, b, new)
 }
 
 fn step_in_place(mut f: core.Func, b: u64, v: core.OpId, dice: u64) {
