@@ -205,11 +205,27 @@ priv fn declarations(mut p: Page, m: Maker, later: Vec<core.Token>) {
     if p.tokens.len() > 0 { new_line(mut p, 0) }
 }
 
+/// Whether a value is only handed to parameters that nobody reads: they are there so that the others keep their places.
+priv fn only_keeps_places(f: core.Func, k: Facts, id: u32) -> bool {
+    for u in users(k, id) {
+        let op = f.ops[u.to_u64()]
+        let .Call { index } = op.kind else { return false }
+        let call = f.calls[index.to_u64()]
+        let Some(s) = call.signature else { return false }
+        let first: u64 = if call.to is .Value { 1 } else { 0 }
+        for n in 0..op.args.len() {
+            if op.args[n].raw != id { continue }
+            if n < first || n - first >= s.params.len() || !s.params[n - first].unread { return false }
+        }
+    }
+    true
+}
+
 priv fn add_warnings(m: Maker, mut out: Vec<core.Warning>) {
     for b in m.g.order {
         for id in m.f.blocks[b.to_u64()].ops {
             let op = m.f.ops[id.index()]
-            if !m.p.needed[id.index()] || !(op.kind is .Undefined) { continue }
+            if !m.p.needed[id.index()] || !(op.kind is .Undefined) || only_keeps_places(m.f, m.k, id.raw) { continue }
             let s = m.f.sources[op.source.index()]
             let at = if s.len() > 0 { s[0] } else { m.f.entry }
             out.push(core.Warning { at, text: "uses a value that the processor leaves open; it is 0 here" })

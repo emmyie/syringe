@@ -164,7 +164,7 @@ priv struct Stretch { count: u64, literal: bool, why: str }
 
 /// A text may be shorter than what belongs to it: char key[16] = "hello" has zeros behind it that count, and the number 65
 /// is an A with three zeros. A literal has the bytes of the text and one 0. So it stands only for a text that something
-/// else follows at once, or as closely as gcc puts what follows a literal of 32 bytes and more, which it aligns to 8.
+/// else follows at once, or as closely as gcc puts what follows a literal of 31 bytes and more, which it aligns to 8.
 priv fn stretch_from(im: core.Image, places: core.Places, at: u64, end: u64) -> Stretch {
     let found = text_size(im, at)
     // {9, 0, 0, 0} is a number and not a tab. If something else follows at once, both are the same bytes.
@@ -189,12 +189,15 @@ priv fn stretch_from(im: core.Image, places: core.Places, at: u64, end: u64) -> 
     let gap = next - behind
     // Zeros at the next place too can be the rest of this one: char key[16] = "hello", and somewhere a pointer to its end.
     let ends = next == end || !(im.constant(core.Addr.at(next), 1) is .Some(0))
-    let literal = ends && (gap == 0 || (size >= 32 && gap < 8 && next % 8 == 0))
+    let literal = ends && (gap == 0 || (size >= 31 && gap < 8 && next % 8 == 0))
     if literal { return Stretch { count: size, literal, why: "" } }
     // No other place cuts off zeros that may count, and zeros too many do no harm.
     let far = next
     while far < end && far - at < MOST_BYTES && im.constant(core.Addr.at(far), 1) is .Some(0) { far += 1 }
-    Stretch { count: far - at, literal, why: "" }
+    // The number 112 in 8 bytes is a p with 7 zeros, and the next place may be the next field of the same table.
+    // Behind an array of 31 bytes and more the zeros are what compilers fill up to the next multiple of 32.
+    let filling = size >= 31 && gap < 32 && next % 32 == 0
+    Stretch { count: far - at, literal, why: if gap > 0 && far < end && !filling { "nothing says how far the constants in it go; it ends here behind a text and the zeros that follow it" } else { "" } }
 }
 
 priv fn has_control(im: core.Image, at: u64, size: u64) -> bool {

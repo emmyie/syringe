@@ -64,6 +64,13 @@ PLANTS = {
     "the place behind an index that may be negative taken for the same object": ("objects.blood", "let claims = !t.moving || t.extent is .Bytes { .. } || t.extent is .Forward { sure: true }", "let claims = true"),
     "two variables are one if they are near": ("objects.blood", "&& s.start < until))", "&& s.start < until + 8))"),
     "an address that the pointer can lead to taken for an end": ("objects.blood", "if from.len() > 0 && !leads_there && moves(f, other)", "if from.len() > 0"),
+    "constants copied that are calculated with": ("objects.blood", """                    for x in from { if place_of(f.ops[x.to_u64()].kind) != at { return false } }
+                }
+                _ => return false""", """                    for x in from { if place_of(f.ops[x.to_u64()].kind) != at { return false } }
+                }
+                _ => {}"""),
+    "a nameless variable is as large as what is used of it": ("objects.blood", "(reach.write > size || (write && reach.read > size))", "false"),
+    "a nameless variable is as large as what is written to it": ("objects.blood", "(write && reach.read > size)", "false"),
     "a word of a table leads to the start of its object": ("cells.blood", "off: to.wrapping_sub(groups[object].start).to_i64() }", "off: 0 }"),
     "a table leads to the copy of a constant": ("cells.blood", "{ fail refuse(\"$where, which is copied here too\") }\n        if groups[n].start", "{ return n }\n        if groups[n].start"),
     "signed comparison without a sign": ("conditions.blood", "let sign = op == .LessSigned || op == .LessEqualSigned", "let sign = false"),

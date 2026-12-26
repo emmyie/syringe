@@ -57,7 +57,9 @@ test "a text that something else follows is a literal" {
     assert lacks(handed(["value|"], [0, 6]), ["WARNING", "static"]) == ""
     // In the middle of it begins another one: compilers let texts share their ends.
     assert has(handed(["value|"], [0, 3, 6]), ["(\"value\");"]) == ""
-    // gcc aligns what comes behind a long one.
+    // gcc aligns what comes behind a long one, from 30 characters on.
+    let shortest = "--: assignment requires lvalue"
+    assert has(handed([shortest.clone(), "||more"], [0, 32]), ["(\"$shortest\");"]) == ""
     let long = "a text that is long enough to be aligned"
     assert has(handed([long.clone(), "||||||||"], [0, 48]), ["(\"$long\");"]) == ""
     assert lacks(handed([long.clone(), "||||||||"], [0, 48]), ["WARNING"]) == ""
@@ -67,7 +69,9 @@ test "zeros behind a text may count" {
     // char key[16] = "hello", handed to something that reads 16 bytes.
     let key = handed(["hello|||||||||||"], [0, 16])
     assert has(key, ["data_610000[16] = \"hello\";"]) == ""
-    assert lacks(key, ["(\"hello\")", "WARNING"]) == ""
+    assert lacks(key, ["(\"hello\")"]) == ""
+    // Or it is a structure of a name and a number, and the program refers to the number.
+    assert has(key, ["WARNING data_610000: nothing says how far"]) == ""
     // A number that may be an address does not make it shorter, but it does say where the next text begins.
     assert has(handed(["hello|||||||||||"], [0, 1008, 16]), ["data_610000[16] = \"hello\";"]) == ""
     assert has(handed(["hello|", "there|"], [1000, 1006, 1012]), ["(\"hello\");"]) == ""
@@ -120,7 +124,7 @@ b0:
   return v8
 ", [0, 8])
     assert has(c, ["data_610000[8] = \"value\";", "data_610008[8] = {97, 98, 99, 100, 101, 102, 103, 104};"]) == ""
-    assert lacks(c, ["WARNING", "extern uint8_t"]) == ""
+    assert lacks(c, ["WARNING data_610008", "extern uint8_t"]) == ""
 }
 
 test "constants that lead into themselves are only declared" {
@@ -407,4 +411,35 @@ test "a table of functions names them" {
     let both = "  v8 = call 0x500100 (rdi:64) [v0]\n  return v7\n"
     let c = told(im, PAIRS.replace("MASK", "1").replace("WHERE", "0x610020").replace("  return v7\n", both), [0x20, 0x40, 0x44, 0x49])
     assert has(c, ["extern void fn_500100(uint64_t);", "{(void (*)())fn_500100, 0, fn_500110};"]) == ""
+}
+
+test "constants right in front of declared ones are not copied" {
+    // p = x ? a : b; p += 16 or 0; p == b. A copy of a would end somewhere else than where b begins.
+    let c = told(constants([]), "func 0x401000 ssa
+  signature (rdi:64) -> rax:64
+b0:
+  v0:64 = param 0
+  v1:1 = extract v0 0
+  v2:64 = global 0x610000
+  v3:64 = global 0x610010
+  v4:64 = select v1 v2 v3
+  v5:64 = const 16
+  v6:64 = and v0 v5
+  v7:64 = add v4 v6
+  v8:64 = global 0x610010
+  v9:1 = eq v7 v8
+  v10:64 = zext v9
+  v11:64 = const 3
+  v12:64 = and v0 v11
+  v13:64 = const 4
+  v14:64 = mul v12 v13
+  v15:64 = add v2 v14
+  v16:32 = load v15
+  v17:64 = zext v16
+  v18:64 = add v17 v10
+  v19:64 = global 0x610010
+  v20:64 = xor v19 v18
+  return v20
+", [16])
+    assert has(c, ["extern const u32 data_610000[]", "extern const uint8_t data_610010[]"]) == ""
 }
