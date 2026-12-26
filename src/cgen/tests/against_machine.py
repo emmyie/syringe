@@ -25,6 +25,7 @@ import io
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -86,6 +87,9 @@ PLANTS = {
             for x in order { before.push(x) }"""),
     "shift by the width taken as in range": ("fold.blood", "(1u32 << high) <= bits.to_u32()", "(1u32 << high) <= 2 * bits.to_u32()"),
     "else left out": ("structure.blood", "if otherwise is .Some(o) { kids.push(made[o.index()]) }", "let _ = otherwise"),
+    "an index in a signed type without a proof": ("address.blood", "if product || unknown > 1 || known > 1u64 << 62 { .Bare } else { .Signed }", ".Signed"),
+    "an index that lost its upper bits": ("address.blood", "if size > 1 && (m.k.cut[id.to_u64()] || signed_length(by) > FAR) { return .Number }", ""),
+    "a shortened number is not followed": ("facts.blood", "if through { k.cut[i] = true; work.push(u) }", "let _ = through"),
     "signed overflow": ("compute.blood", "!(bits >= w && (on_bits || !is_signed(ty)))", "!(bits >= w)"),
     "product of small numbers as int": ("compute.blood", "reach: a.reach + b.reach + (if a.below && b.below { 1 } else { 0 })", "reach: std.num.min(a.reach + b.reach, 31)"),
     "signed shift by the width": ("express.blood", "let last = literal(mut m, (w - 1).to_u64(), false)", "let last = literal(mut m, w.to_u64(), false)"),
@@ -127,6 +131,31 @@ PLANTS = {
 }
 
 
+def put_in(plant, folder):
+    """Put a mistake into the cgen there."""
+    for name, old, new in zip(*[iter(PLANTS[plant])] * 3):
+        source = folder / name
+        text = source.read_text()
+        if text.count(old) != 1:
+            sys.exit(f"{plant}: the text to replace is there {text.count(old)} times")
+        source.write_text(text.replace(old, new))
+
+
+def package_test_that_notices(plant):
+    """The first test of the package that fails with this mistake, or nothing."""
+    tree = OUT / "tree"
+    shutil.rmtree(tree, ignore_errors=True)
+    for name in ("src", "tools"):
+        shutil.copytree(ROOT / name, tree / name)
+    (tree / ".tools").symlink_to((ROOT / ".tools").resolve())
+    put_in(plant, tree / "src" / "cgen")
+    done = subprocess.run([sys.executable, str(tree / "tools" / "build.py"), "test", "cgen"], capture_output=True, text=True)
+    failed = re.search(r"assert failed in cgen:cgen\.(.*?)#", done.stdout + done.stderr)
+    if done.returncode and not failed:
+        sys.exit(f"{plant}: the tests of the package do not run\n{(done.stdout + done.stderr)[-2000:]}")
+    return failed and failed.group(1)
+
+
 def build(plant=None):
     """The generator, from generate.blood.txt and the packages of the workspace, with or without a mistake in cgen."""
     OUT.mkdir(parents=True, exist_ok=True)
@@ -136,12 +165,7 @@ def build(plant=None):
     listed = workspace.read_text()
     if plant:
         # The workspace is made anew from src/ every time.
-        for name, old, new in zip(*[iter(PLANTS[plant])] * 3):
-            source = WORKSPACE / "cgen" / name
-            text = source.read_text()
-            if text.count(old) != 1:
-                sys.exit(f"{plant}: the text to replace is there {text.count(old)} times")
-            source.write_text(text.replace(old, new))
+        put_in(plant, WORKSPACE / "cgen")
         binary = OUT / "generate-broken"
     try:
         package.mkdir(exist_ok=True)
@@ -325,7 +349,8 @@ def main():
     p.add_argument("--ways", default=",".join(WAYS))
     p.add_argument("--show", type=int)
     p.add_argument("--file")
-    p.add_argument("--plant", help="the name of one, or all: ends with an error if one is not noticed")
+    p.add_argument("--plant", nargs="+", metavar="NAME", help="these, or all: ends with an error if one is not noticed")
+    p.add_argument("--share", default="1/1", help="with --plant all: only this part of them, as 2/3, each in a folder of its own")
     p.add_argument("--then", type=int, help="the first of --count other functions, for the plants that the first ones do not show")
     p.add_argument("--no-build", action="store_true")
     p.add_argument("--no-warnings", action="store_true", help="compile without -Wall -Wextra, which take gcc most of its time")
@@ -333,22 +358,34 @@ def main():
     if o.no_warnings:
         FLAGS[:] = [f for f in FLAGS if f not in ("-Wall", "-Wextra")] + ["-w"]
     if o.plant:
-        names, missed = list(PLANTS) if o.plant == "all" else [o.plant], []
+        share, of = map(int, o.share.split("/"))
+        names, missed, by_package = list(PLANTS)[share - 1::of] if o.plant == ["all"] else o.plant, [], 0
+        few = min(500, o.count)
         for name in names:
             command = build(name)
-            for first, ways in ((o.first, o.ways), (o.then, "gcc-O0,gcc-O2")):
-                if first is None:
+            # Most are noticed after a few functions.
+            tries = [(o.first, few, o.ways), (o.first + few, o.count - few, o.ways)]
+            if o.then is not None:
+                tries += [(o.then, few, "gcc-O0,gcc-O2"), (o.then + few, o.count - few, "gcc-O0,gcc-O2")]
+            for first, count, ways in tries:
+                if not count:
                     continue
                 totals, seen = collections.Counter(), io.StringIO()
                 with contextlib.redirect_stdout(seen):
-                    noticed = batch([command, "run", first, o.count, o.inputs], ways.split(","), totals, OUT / "plant")
+                    noticed = batch([command, "run", first, count, o.inputs], ways.split(","), totals, OUT / "plant")
                 if noticed:
                     break
             lines = [l for l in seen.getvalue().splitlines() if " input " in l or "are wrong" in l or "fault in" in l or "compile" in l]
-            print(f"{'noticed' if noticed else 'MISSED '}  {name}: {lines[0][:150] if lines else ''} ({totals['functions']} functions)", flush=True)
             if not noticed:
+                # Some mistakes need a program that no random function makes.
+                test = package_test_that_notices(name)
+                if test:
+                    by_package += 1
+                    print(f"noticed  {name}: only by the package's test \"{test}\"", flush=True)
+                    continue
                 missed.append(name)
-        print(f"{'ERROR: ' if missed else ''}{len(names) - len(missed)} of {len(names)} plants noticed, {len(missed)} missed" + "".join(f"\n    {m}" for m in missed))
+            print(f"{'noticed' if noticed else 'MISSED '}  {name}: {lines[0][:150] if lines else ''} ({totals['functions']} functions)", flush=True)
+        print(f"{'ERROR: ' if missed else ''}{len(names) - len(missed)} of {len(names)} plants noticed ({by_package} only by the package's tests), {len(missed)} missed" + "".join(f"\n    {m}" for m in missed))
         return 1 if missed else 0
     generate = OUT / "generate" if o.no_build else build()
     if o.show is not None:
