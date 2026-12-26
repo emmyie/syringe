@@ -1,0 +1,91 @@
+/// C functions that do all sorts of things with two pointers and two numbers.
+namespace reach_real
+
+struct Chance { seed: u64, drawn: u64 }
+
+fn Chance.below(mut c: Chance, n: u64) -> u64 {
+    c.drawn += 1
+    core.noise(c.seed, c.drawn, 7) % n
+}
+
+fn Chance.pick(mut c: Chance, from: [str]) -> str { from[c.below(from.len())].clone() }
+
+/// One statement of function number k, which may call those before it.
+fn statement(mut c: Chance, k: u64, depth: u64) -> str {
+    let p = c.pick(["a", "b"])
+    let q: str = if p == "a" { "b" } else { "a" }
+    let n: u64 = c.below(40)
+    let w = c.pick(["unsigned char", "unsigned short", "unsigned int", "unsigned long"])
+    let bound = c.pick(["n", "n", "(long)(int)n", "(n & 31)", "(n > 8 ? 8 : n)", "m", "(long)(unsigned char)n"])
+    let which = c.below(if depth < 2 { 34 } else { 30 })
+    match which {
+        0 => "s += *($w *)($p + $n);",
+        1 => "*($w *)($p + $n) = ($w)s;",
+        2 => "for (long i = 0; i < $bound; i++) s += (($w *)$p)[i];",
+        3 => "for (long i = 0; i < $bound; i++) (($w *)$p)[i] = ($w)i;",
+        4 => "for (long i = 0; i < $n; i++) s += $p[i];",
+        5 => "for (long i = 0; $p[i]; i++) s += i;",
+        6 => "{ unsigned char *x = $p; while (*x) s += *x++; }",
+        7 => "for (unsigned char *x = $p; x < $p + $bound; x++) *x = 0;",
+        8 => "memcpy($p, $q, $bound);",
+        9 => "memset($p, 1, $n);",
+        10 => "s += strlen((char *)$p);",
+        11 => "s += strcmp((char *)$p, (char *)$q);",
+        12 => "s += memcmp($p, $q, $bound);",
+        13 => "strncpy((char *)$p, (char *)$q, $bound);",
+        14 => "s += snprintf((char *)$p, $bound, \"%s-%d\", (char *)$q, (int)m);",
+        15 => "s += atoi((char *)$p);",
+        16 => "s += $p[m & $n];",
+        17 => "{ unsigned char *v[2] = {$p, $q}; s += v[m & 1][$n]; }",
+        18 => "{ unsigned long t[4]; memcpy(t, $p, 32); s += t[n & 3]; }",
+        19 => "if ($p) s += $p[$n];",
+        20 => "for (long i = 0; i + 4 <= $bound; i += 4) s += *(unsigned int *)($p + i);",
+        21 => "for (long i = 0; i < $bound && $p[i] != 'x'; i++) s++;",
+        22 => "for (long i = 0; $p[i] && $p[i] == $q[i]; i++) s++;",
+        23 => "for (long i = $bound; i-- > 0;) s += $p[i];",
+        24 => "{ long i = 0; do { s += $p[i]; i += 2; } while (i < $bound); }",
+        25 => "snprintf((char *)$p, 32, \"%.*s|%.5s\", (int)$bound, (char *)$q, (char *)$q);",
+        26 => "{ const unsigned char *x = $p; while (x[0] == ' ' || x[0] == '\\t') x++; s += x[0]; }",
+        27 => "if ($p[0] == 'a' && $p[1] == 'b' && $p[2] == 0) s++;",
+        28 => "{ size_t len = strlen((char *)$q); memcpy($p, $q, len + 1); }",
+        29 => "for (long i = 0; i < $bound; i++) $p[i] = $q[i] ^ 1;",
+        30 => if k == 0 { "s++;" } else {
+            let j = c.below(k)
+            let off = c.below(24)
+            "s += f$j($p + $off, $q, n, m);"
+        },
+        31 => if k == 0 { "s++;" } else {
+            let j = c.below(k)
+            "s += f$j($q, $p, n > 4 ? 4 : n, m);"
+        },
+        32 => {
+            let inner = statement(mut c, k, depth + 1)
+            let when = c.pick(["n > $n", "s & 1", "m != 0", "$p[0] > 64"])
+            "if ($when) { $inner }"
+        },
+        _ => "if (n > 0) s += f$k($p + 1, $q, n - 1, m);",
+    }
+}
+
+/// A file with so many functions f0, f1 and so on, and the table of them.
+fn program(seed: u64, functions: u64) -> str {
+    let c = Chance { seed, drawn: 0 }
+    let out: str = "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    out.push("typedef long (*Under)(unsigned char *, unsigned char *, long, long);\n")
+    out.push("struct Entry { const char *name; Under under; };\n")
+    for k in 0..functions {
+        let head = "__attribute__((noinline)) long f$k(unsigned char *a, unsigned char *b, long n, long m) {\n"
+        out.push(head)
+        out.push("    long s = 0;\n")
+        let statements = 1 + c.below(3)
+        for _ in 0..statements {
+            let line = statement(mut c, k, 0)
+            out.push("    $line\n")
+        }
+        out.push("    return s;\n}\n")
+    }
+    out.push("struct Entry table[] = {\n")
+    for k in 0..functions { out.push("    {\"f$k\", f$k},\n") }
+    out.push("    {0, 0}\n};\n")
+    out
+}

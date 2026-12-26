@@ -1,0 +1,427 @@
+/// The values of a function as a graph, whichever stage it is in: registers and the function's own stack memory are
+/// followed, so that what one instruction leaves and another takes is one value. Two values that are computed the same
+/// way from the same values are one node. Every node but a Phi is made after the nodes it is made of.
+namespace reach
+
+/// No node.
+const NONE: u32 = 0xffff_ffff
+
+@derive(Copy, Eq, Show)
+pub enum Node {
+    Const { value: u64 }
+    Global { at: u64 }
+    /// The stack pointer at the function's first instruction, plus offset.
+    Frame { offset: i64 }
+    /// The register or stack slot of a parameter, as it arrived.
+    Param { index: u32 }
+    /// Nothing is known of it. from and part only tell one from another.
+    Unknown { from: u32, part: u32 }
+    Unary { op: core.Unary, a: u32 }
+    Binary { op: core.Binary, a: u32, b: u32 }
+    Compare { op: core.Compare, a: u32, b: u32 }
+    ZeroExtend { a: u32 }
+    SignExtend { a: u32 }
+    /// As many bits as the node has, from bit from of a on.
+    Extract { from: u16, a: u32 }
+    Concat { high: u32, low: u32 }
+    Select { when: u32, a: u32, b: u32 }
+    /// A load from outside the function's frame, made by one operation.
+    Load { from: u32, address: u32 }
+    /// Which value came: see Graph.phis.
+    Phi { block: u32, cell: u32 }
+    /// What a register holds that a call did not have to keep: garbage, or a after all, if the callee is known to the
+    /// compiler to leave it alone.
+    Stale { a: u32 }
+    /// Made of a and b (b may be none) in a way that is not followed.
+    Mix { from: u32, a: u32, b: u32 }
+    /// An address inside the memory that base points into, at or behind base, as a library function gives it.
+    Into { from: u32, base: u32 }
+}
+
+@derive(Copy, Eq, Hash)
+struct Key { tag: u32, bits: u16, x: u64, y: u64 }
+
+pub struct Graph {
+    nodes: Vec<Node>
+    bits: Vec<u16>
+    index: Map<Key, u32>
+    /// For a Phi node: the value from each way into its block, in the order of Block.preds.
+    phis: Map<u32, Vec<u32>>
+    /// For a node that is an address in the frame, or is made from one by adding: the lowest offset it can mean.
+    frame: Map<u32, i64>
+    /// Where the call was made, the stack pointer was a multiple of 16; it is this much lower at the first
+    /// instruction.
+    pushed: u64
+}
+
+pub fn Graph.new(pushed: u64) -> Graph {
+    Graph { nodes: [], bits: [], index: Map.new(), phis: Map.new(), frame: Map.new(), pushed }
+}
+
+fn key_of(n: Node, bits: u16) -> Key {
+    let (tag, x, y): (u32, u64, u64) = match n {
+        .Const { value } => (1u32, value, 0u64),
+        .Global { at } => (2, at, 0),
+        .Frame { offset } => (3, offset.to_u64(), 0),
+        .Param { index } => (4, index.to_u64(), 0),
+        .Unknown { from, part } => (5, from.to_u64(), part.to_u64()),
+        .Unary { op, a } => (100 + unary_number(op), a.to_u64(), 0),
+        .Binary { op, a, b } => (200 + binary_number(op), a.to_u64(), b.to_u64()),
+        .Compare { op, a, b } => (300 + compare_number(op), a.to_u64(), b.to_u64()),
+        .ZeroExtend { a } => (6, a.to_u64(), 0),
+        .SignExtend { a } => (7, a.to_u64(), 0),
+        .Extract { from, a } => (8, a.to_u64(), from.to_u64()),
+        .Concat { high, low } => (9, high.to_u64(), low.to_u64()),
+        .Select { when, a, b } => (10, when.to_u64(), (a.to_u64() << 32) | b.to_u64()),
+        .Load { from, address } => (11, from.to_u64(), address.to_u64()),
+        .Phi { block, cell } => (12, block.to_u64(), cell.to_u64()),
+        .Stale { a } => (13, a.to_u64(), 0),
+        .Mix { from, a, b } => (14, from.to_u64(), (a.to_u64() << 32) | b.to_u64()),
+        .Into { from, base } => (15, from.to_u64(), base.to_u64()),
+    }
+    Key { tag, bits, x, y }
+}
+
+fn unary_number(op: core.Unary) -> u32 {
+    match op {
+        .Not => 0, .Negate => 1, .CountOnes => 2, .LeadingZeros => 3, .TrailingZeros => 4, .ReverseBytes => 5,
+    }
+}
+
+fn binary_number(op: core.Binary) -> u32 {
+    match op {
+        .Add => 0, .Subtract => 1, .Multiply => 2, .DivideUnsigned => 3, .DivideSigned => 4,
+        .RemainderUnsigned => 5, .RemainderSigned => 6, .And => 7, .Or => 8, .Xor => 9, .ShiftLeft => 10,
+        .ShiftRight => 11, .ShiftRightSigned => 12, .RotateLeft => 13, .RotateRight => 14,
+    }
+}
+
+fn compare_number(op: core.Compare) -> u32 {
+    match op {
+        .Equal => 0, .NotEqual => 1, .LessUnsigned => 2, .LessEqualUnsigned => 3, .LessSigned => 4,
+        .LessEqualSigned => 5, .AddOverflowsUnsigned => 6, .AddOverflowsSigned => 7, .SubtractOverflowsSigned => 8,
+        .MultiplyOverflowsUnsigned => 9, .MultiplyOverflowsSigned => 10,
+    }
+}
+
+pub fn Graph.node(g: Graph, n: u32) -> Node { g.nodes[n.to_u64()] }
+
+pub fn Graph.width(g: Graph, n: u32) -> u16 { g.bits[n.to_u64()] }
+
+/// The node of this shape, made if there is none yet. Nothing is simplified.
+fn Graph.intern(mut g: Graph, n: Node, bits: u16) -> u32 {
+    let key = key_of(n, bits)
+    if g.index.lookup(key) is .Some(found) { return found }
+    let made = g.nodes.len().to_u32()
+    g.nodes.push(n)
+    g.bits.push(bits)
+    g.index.insert(key, made)
+    made
+}
+
+pub fn Graph.constant(mut g: Graph, value: u64, bits: u16) -> u32 {
+    g.intern(.Const { value: value & core.low_mask(bits) }, bits)
+}
+
+pub fn Graph.number(g: Graph, n: u32) -> Option<u64> {
+    if g.node(n) is .Const { value } { .Some(value) } else { .None }
+}
+
+/// The value of a constant read with its sign.
+pub fn Graph.signed_number(g: Graph, n: u32) -> Option<i64> {
+    let .Const { value } = g.node(n) else { return .None }
+    .Some(signed(value, g.width(n)))
+}
+
+@overflow(wrap)
+pub fn signed(value: u64, bits: u16) -> i64 {
+    if bits >= 64 || bits == 0 { return value.to_i64() }
+    let top = 1u64 << (bits.to_u64() - 1)
+    (value ^ top).to_i64() - top.to_i64()
+}
+
+/// A value of bits bits that is at least this address of the frame.
+fn Graph.in_frame(mut g: Graph, n: u32, low: i64) -> u32 {
+    g.frame.insert(n, low)
+    n
+}
+
+pub fn Graph.frame_base(g: Graph, n: u32) -> Option<i64> { g.frame.lookup(n) }
+
+pub fn Graph.zero_extend(mut g: Graph, a: u32, bits: u16) -> u32 {
+    if g.width(a) == bits { return a }
+    if g.number(a) is .Some(v) && bits <= 64 { return g.constant(v, bits) }
+    if g.node(a) is .ZeroExtend { a: inner } { return g.intern(.ZeroExtend { a: inner }, bits) }
+    g.intern(.ZeroExtend { a }, bits)
+}
+
+pub fn Graph.sign_extend(mut g: Graph, a: u32, bits: u16) -> u32 {
+    if g.width(a) == bits { return a }
+    if g.signed_number(a) is .Some(v) && bits <= 64 { return g.constant(v.to_u64(), bits) }
+    if g.node(a) is .SignExtend { a: inner } { return g.intern(.SignExtend { a: inner }, bits) }
+    g.intern(.SignExtend { a }, bits)
+}
+
+/// bits bits of a from bit from on.
+pub fn Graph.extract(mut g: Graph, a: u32, from: u16, bits: u16) -> u32 {
+    let (a, from) = g.narrowed(a, from, bits)
+    if from == 0 && g.width(a) == bits { return a }
+    if g.width(a) <= 64 && bits <= 64 {
+        if g.number(a) is .Some(v) { return g.constant(v >> from.to_u64(), bits) }
+    }
+    match g.node(a) {
+        .ZeroExtend { a: inner } => {
+            if from == 0 && g.width(inner) <= bits { return g.zero_extend(inner, bits) }
+            if from >= g.width(inner) && bits <= 64 { return g.constant(0, bits) }
+        },
+        .SignExtend { a: inner } => if from == 0 && g.width(inner) <= bits { return g.sign_extend(inner, bits) },
+        _ => {},
+    }
+    g.intern(.Extract { from, a }, bits)
+}
+
+/// Go down to what the wanted bits come from, as far as that is one value.
+fn Graph.narrowed(g: Graph, a: u32, from: u16, bits: u16) -> (u32, u16) {
+    let (a, from) = (a, from)
+    let steps: u64 = 0
+    while steps < 64 {
+        steps += 1
+        match g.node(a) {
+            .Extract { from: more, a: inner } => { a = inner; from += more },
+            .Concat { high, low } => {
+                let below = g.width(low)
+                if from + bits <= below { a = low } else if from >= below { a = high; from -= below }
+                else { break }
+            },
+            .ZeroExtend { a: inner } | .SignExtend { a: inner } => {
+                if from + bits > g.width(inner) { break }
+                a = inner
+            },
+            _ => break,
+        }
+    }
+    (a, from)
+}
+
+pub fn Graph.concat(mut g: Graph, high: u32, low: u32) -> u32 {
+    let below = g.width(low)
+    let bits = g.width(high) + below
+    if g.number(high) is .Some(h) && g.number(low) is .Some(l) && bits <= 64 {
+        return g.constant((h << below.to_u64()) | l, bits)
+    }
+    if g.node(high) is .Extract { from: upper, a } && g.node(low) is .Extract { from: lower, a: same } {
+        if a == same && upper == lower + below { return g.extract(a, lower, bits) }
+    }
+    // The upper part that nobody touched, above a part that was extracted from the same value.
+    if g.node(high) is .Extract { from: upper, a } && upper == below && g.node(low) is .Extract { from: 0, a: same } {
+        if a == same { return g.extract(a, 0, bits) }
+    }
+    if g.number(high) == .Some(0) { return g.zero_extend(low, bits) }
+    g.intern(.Concat { high, low }, bits)
+}
+
+pub fn Graph.unary(mut g: Graph, op: core.Unary, a: u32, bits: u16) -> u32 {
+    if op == .Not && bits == 1 {
+        if g.node(a) is .Compare { op: kind, a: x, b: y } {
+            if opposite(kind) is .Some((other, turn)) {
+                return if turn { g.compare(other, y, x) } else { g.compare(other, x, y) }
+            }
+        }
+        if g.node(a) is .Unary { op: .Not, a: inner } { return inner }
+    }
+    if g.number(a) is .Some(v) {
+        if op == .Not { return g.constant(v ^ u64.MAX, bits) }
+        if op == .Negate { return g.constant(0u64.wrapping_sub(v), bits) }
+    }
+    g.intern(.Unary { op, a }, bits)
+}
+
+/// The comparison that holds when this one does not, and whether its operands change places.
+pub fn opposite(op: core.Compare) -> Option<(core.Compare, bool)> {
+    match op {
+        .Equal => .Some((.NotEqual, false)),
+        .NotEqual => .Some((.Equal, false)),
+        .LessUnsigned => .Some((.LessEqualUnsigned, true)),
+        .LessEqualUnsigned => .Some((.LessUnsigned, true)),
+        .LessSigned => .Some((.LessEqualSigned, true)),
+        .LessEqualSigned => .Some((.LessSigned, true)),
+        _ => .None,
+    }
+}
+
+pub fn Graph.compare(mut g: Graph, op: core.Compare, a: u32, b: u32) -> u32 {
+    let (a, b) = (a, b)
+    // Zero flags of a difference: the two are compared themselves.
+    if (op == .Equal || op == .NotEqual) && g.number(b) == .Some(0) {
+        if g.node(a) is .Binary { op: .Subtract, a: x, b: y } { a = x; b = y }
+    }
+    g.intern(.Compare { op, a, b }, 1)
+}
+
+pub fn Graph.select(mut g: Graph, when: u32, a: u32, b: u32) -> u32 {
+    if a == b { return a }
+    if g.number(when) is .Some(v) { return if v != 0 { a } else { b } }
+    g.intern(.Select { when, a, b }, g.width(a))
+}
+
+pub fn Graph.binary(mut g: Graph, op: core.Binary, a: u32, b: u32) -> u32 {
+    let bits = g.width(a)
+    let (a, b) = (a, b)
+    let commutes = op == .Add || op == .And || op == .Or || op == .Xor || op == .Multiply
+    if commutes && g.number(a) is .Some(_) { std.mem.swap(mut a, mut b) }
+    if a == b {
+        if op == .Subtract || op == .Xor { if bits <= 64 { return g.constant(0, bits) } }
+        if op == .And || op == .Or { return a }
+    }
+    if bits == 64 && g.node(a) is .Frame { offset } && g.number(b) is .Some(k) {
+        if op == .Add { return g.frame_at(offset.wrapping_add(signed(k, 64))) }
+        if op == .Subtract { return g.frame_at(offset.wrapping_sub(signed(k, 64))) }
+        if op == .And && k == 0xffff_ffff_ffff_fff0 {
+            let over = offset.to_u64().wrapping_sub(g.pushed) & 15
+            return g.frame_at(offset.wrapping_sub(over.to_i64()))
+        }
+    }
+    if bits <= 64 && g.number(b) is .Some(k) {
+        if g.number(a) is .Some(v) && folded(op, v, k, bits) is .Some(r) { return g.constant(r, bits) }
+        if k == 0 && (op == .Add || op == .Subtract || op == .Or || op == .Xor || op == .ShiftLeft
+            || op == .ShiftRight || op == .ShiftRightSigned) { return a }
+        if k == core.low_mask(bits) && op == .And { return a }
+        // A number taken away is its opposite added, so that sums of numbers come together.
+        if op == .Subtract && bits > 1 { return g.binary(.Add, a, g.constant(0u64.wrapping_sub(k), bits)) }
+        if op == .Add && g.node(a) is .Binary { op: .Add, a: x, b: y } && g.number(y) is .Some(first) {
+            return g.binary(.Add, x, g.constant(first.wrapping_add(k), bits))
+        }
+        if bits == 1 && op == .Xor && k == 1 { return g.unary(.Not, a, 1) }
+    }
+    if bits == 1 {
+        if g.flags(op, a, b) is .Some(n) { return n }
+    }
+    let n = g.intern(.Binary { op, a, b }, bits)
+    g.note_frame(n, op, a, b)
+}
+
+fn folded(op: core.Binary, a: u64, b: u64, bits: u16) -> Option<u64> {
+    let shift = std.num.min(b, 64)
+    match op {
+        .Add => .Some(a.wrapping_add(b)),
+        .Subtract => .Some(a.wrapping_sub(b)),
+        .Multiply => .Some(a.wrapping_mul(b)),
+        .And => .Some(a & b),
+        .Or => .Some(a | b),
+        .Xor => .Some(a ^ b),
+        .ShiftLeft => .Some(if shift >= bits.to_u64() { 0 } else { a << shift }),
+        .ShiftRight => .Some(if shift >= bits.to_u64() { 0 } else { a >> shift }),
+        _ => .None,
+    }
+}
+
+/// The conditions that processors build from flags, put back together.
+fn Graph.flags(mut g: Graph, op: core.Binary, a: u32, b: u32) -> Option<u32> {
+    // Sign and overflow of a difference disagree when the first is less.
+    if op == .Xor {
+        for pair in [(a, b), (b, a)] {
+            let (sign, overflow) = pair
+            if g.node(sign) is .Compare { op: .LessSigned, a: r, b: zero } && g.number(zero) == .Some(0)
+                && g.node(overflow) is .Compare { op: .SubtractOverflowsSigned, a: x, b: y } {
+                if g.binary(.Subtract, x, y) == r { return .Some(g.compare(.LessSigned, x, y)) }
+            }
+            if g.number(overflow) == .Some(0) { return .Some(sign) }
+        }
+    }
+    if op == .Or {
+        for pair in [(a, b), (b, a)] {
+            let (less, same) = pair
+            let .Compare { op: kind, a: x, b: y } = g.node(less) else { continue }
+            let .Compare { op: .Equal, a: p, b: q } = g.node(same) else { continue }
+            if !((p == x && q == y) || (p == y && q == x)) { continue }
+            if kind == .LessUnsigned { return .Some(g.compare(.LessEqualUnsigned, x, y)) }
+            if kind == .LessSigned { return .Some(g.compare(.LessEqualSigned, x, y)) }
+        }
+    }
+    .None
+}
+
+/// Where a sum or difference stands in the frame, if one of the two does.
+fn Graph.note_frame(mut g: Graph, n: u32, op: core.Binary, a: u32, b: u32) -> u32 {
+    if g.width(n) != 64 { return n }
+    let (x, y) = (g.frame_base(a), g.frame_base(b))
+    match op {
+        .Add => {
+            if x is .Some(low) {
+                let by: i64 = g.signed_number(b) ?? 0
+                return g.in_frame(n, low.saturating_add(by))
+            }
+            if y is .Some(low) { return g.in_frame(n, low) }
+        },
+        // What is taken away may be anything.
+        .Subtract => if x is .Some(_) { return g.in_frame(n, i64.MIN) },
+        .And | .Or => if x is .Some(_) || y is .Some(_) { return g.in_frame(n, i64.MIN) },
+        _ => {},
+    }
+    n
+}
+
+pub fn Graph.frame_at(mut g: Graph, offset: i64) -> u32 {
+    let n = g.intern(.Frame { offset }, 64)
+    g.in_frame(n, offset)
+}
+
+/// A value of which nothing is known.
+pub fn Graph.unknown(mut g: Graph, from: u32, part: u32, bits: u16) -> u32 { g.intern(.Unknown { from, part }, bits) }
+
+pub fn Graph.global(mut g: Graph, at: u64) -> u32 { g.intern(.Global { at }, 64) }
+
+pub fn Graph.param(mut g: Graph, index: u32) -> u32 { g.intern(.Param { index }, 64) }
+
+/// What the operation from loads at this address.
+pub fn Graph.load(mut g: Graph, from: u32, address: u32, bits: u16) -> u32 { g.intern(.Load { from, address }, bits) }
+
+pub fn Graph.stale(mut g: Graph, a: u32) -> u32 {
+    if g.node(a) is .Stale { .. } { return a }
+    let bits = g.width(a)
+    g.intern(.Stale { a }, bits)
+}
+
+pub fn Graph.mix(mut g: Graph, from: u32, a: u32, b: u32, bits: u16) -> u32 { g.intern(.Mix { from, a, b }, bits) }
+
+pub fn Graph.into(mut g: Graph, from: u32, base: u32) -> u32 { g.intern(.Into { from, base }, 64) }
+
+/// Which value came into a block, and from where. args are in the order of the ways in, NONE for one that nobody has
+/// taken yet.
+pub fn Graph.phi(mut g: Graph, block: u32, cell: u32, bits: u16, move args: Vec<u32>) -> u32 {
+    let n = g.intern(.Phi { block, cell }, bits)
+    let low: Option<i64> = .None
+    for a in args {
+        if a == NONE || a == n { continue }
+        if g.frame_base(a) is .Some(b) {
+            low = .Some(if low is .Some(l) { std.num.min(l, b) } else { b })
+        }
+    }
+    if low is .Some(found) {
+        // An address that goes further down every time round has no lowest value.
+        let was = g.frame_base(n)
+        let _ = g.in_frame(n, if was is .Some(w) && found < w { i64.MIN } else { was ?? found })
+    }
+    g.phis.insert(n, move args)
+    n
+}
+
+/// Add the nodes that n is made of.
+pub fn Graph.parts(g: Graph, n: u32, mut out: Vec<u32>) {
+    match g.node(n) {
+        .Const { .. } | .Global { .. } | .Frame { .. } | .Param { .. } | .Unknown { .. } => {},
+        .Unary { a, .. } | .ZeroExtend { a } | .SignExtend { a } | .Extract { a, .. } | .Stale { a } => out.push(a),
+        .Binary { a, b, .. } | .Compare { a, b, .. } => { out.push(a); out.push(b) },
+        .Concat { high, low } => { out.push(high); out.push(low) },
+        .Select { when, a, b } => { out.push(when); out.push(a); out.push(b) },
+        .Load { address, .. } => out.push(address),
+        .Mix { a, b, .. } => { out.push(a); if b != NONE { out.push(b) } },
+        .Into { base, .. } => out.push(base),
+        .Phi { .. } => if g.phis.get_view(n) is .Some(args) { for a in args[0..args.len()] { if a != NONE { out.push(a) } } },
+    }
+}
+
+/// The node for what came into this block in this cell, if one was ever made.
+pub fn Graph.phi_at(g: Graph, block: u32, cell: u32, bits: u16) -> Option<u32> {
+    g.index.lookup(key_of(.Phi { block, cell }, bits))
+}

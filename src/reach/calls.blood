@@ -1,0 +1,244 @@
+/// Calls: what the callee does with what it is handed, and what the registers hold afterwards.
+namespace reach
+
+/// Where the values of a call are found.
+struct Handover {
+    op: u32
+    /// The stack pointer at the call. Only in stage Machine.
+    sp: i64
+    /// The operands behind the target. Only in stage Ssa.
+    operands: Vec<u32>
+    /// The callee's parameters, and the values handed to them.
+    places: Vec<core.Place>
+    values: Vec<u32>
+}
+
+/// What the callee finds at this place.
+fn Walk.found_at(mut w: Walk, st: State, job: Job, h: Handover, place: core.Place) -> u32 {
+    if job.ssa {
+        for i in 0..std.num.min(h.places.len(), h.operands.len()) {
+            if h.places[i] == place { return h.operands[i] }
+        }
+        return w.g.unknown(h.op, 0, 64)
+    }
+    match place {
+        .Register { loc } => w.get(st, loc),
+        // At the callee's first instruction the stack pointer is pushes less.
+        .Stack { offset } => w.held(st, h.sp.wrapping_sub(job.pushes).wrapping_add(offset.to_i64()), 8, h.op),
+    }
+}
+
+/// The number that stands in the low bits bits of value, widened to the size of a pointer.
+fn Walk.counted(mut w: Walk, value: u32, bits: u16, sign_extended: bool) -> u32 {
+    let low = w.fitted(value, std.num.min(bits, 64))
+    if sign_extended { w.g.sign_extend(low, 64) } else { w.g.zero_extend(low, 64) }
+}
+
+/// One address that is handed to the callee, which does this through it.
+fn Walk.hand(mut w: Walk, value: u32, read: Demand, write: Demand) {
+    if read.kind == .Unknown && read.before && write.kind == .Unknown && write.before {
+        w.escape(value, .Callee)
+        return
+    }
+    if read.is_nothing() && write.is_nothing() { return }
+    w.note(.Handed { value, read, write })
+    if w.g.node(value) is .Stale { .. } { return }
+    let Some(low) = w.g.frame_base(value) else { return }
+    // Memory of the frame that the callee reaches: what lies there gets out.
+    let exact = w.g.node(value) is .Frame { .. }
+    let end: i64 = 0
+    for d in [read, write] {
+        if d.kind == .Nothing { continue }
+        if !exact || d.kind != .Bytes || d.before { end = i64.MAX; break }
+        end = std.num.max(end, d.extra)
+    }
+    let from = if read.before || write.before { i64.MIN } else { low }
+    w.expose(from, if end == i64.MAX { i64.MAX } else { low.saturating_add(end) })
+}
+
+fn Walk.demanded(mut w: Walk, st: State, job: Job, h: Handover, t: core.Touch) -> Demand {
+    match t.extent {
+        .Nothing => Demand { kind: .Nothing, count: NONE, scale: 0, extra: 0, before: t.before },
+        .Bytes { count } => Demand { kind: .Bytes, count: NONE, scale: 0, extra: count.to_i64(), before: t.before },
+        .Text => Demand { kind: .Text, count: NONE, scale: 0, extra: 0, before: t.before },
+        .Times { argument, bits, sign_extended, scale, extra } => {
+            let value = w.found_at(st, job, h, argument)
+            let count = w.counted(value, bits, sign_extended)
+            Demand { kind: .Counted, count, scale: scale.to_u64(), extra, before: t.before }
+        },
+        .Unknown => Demand.unknown(t.before),
+    }
+}
+
+/// Registers that need not be kept hold nothing that can be relied on.
+fn Walk.clobber(mut w: Walk, mut st: State, job: Job, preserved: [core.Loc]) {
+    for i in 0..w.cells.len() {
+        let c = w.cells[i]
+        if c.offset == job.stack.offset { continue }
+        if preserved.any({ p => p.offset <= c.offset && c.offset + c.bytes <= p.offset + p.bytes() }) { continue }
+        st.regs[i] = w.g.stale(st.regs[i])
+    }
+}
+
+/// The contiguous pieces of the frame from the stack pointer of a call on: where arguments on the stack would be.
+fn Walk.escape_outgoing(mut w: Walk, st: State, from: i64) {
+    let first = first_behind(st.stack, from)
+    let at = from
+    for i in first..st.stack.len() {
+        // Every argument begins at a multiple of 8, and may be shorter.
+        if st.stack[i].offset > at.saturating_add(7) { break }
+        at = st.stack[i].offset + st.stack[i].bytes.to_i64()
+        w.steps += 1
+        w.escape(st.stack[i].node, .Unknown)
+    }
+}
+
+/// A callee of which nothing is known gets everything that could be an argument.
+fn Walk.unknown_call(mut w: Walk, mut st: State, im: core.Image, job: Job, h: Handover) {
+    if job.ssa {
+        for v in h.operands { w.escape(v, .Unknown) }
+        return
+    }
+    for loc in im.abi.integer_args { w.escape(w.get(st, loc), .Unknown) }
+    for loc in im.abi.float_args { w.escape(w.get(st, loc), .Unknown) }
+    w.escape_outgoing(st, h.sp)
+}
+
+/// Every parameter of the signature with its place and value.
+fn Walk.listed(mut w: Walk, st: State, job: Job, mut h: Handover, s: core.Signature) {
+    for c in s.params { h.places.push(c.place) }
+    for i in 0..s.params.len() {
+        let value = w.found_at(st, job, h, s.params[i].place)
+        h.values.push(value)
+    }
+}
+
+fn taken(places: [core.Place], loc: core.Loc) -> bool {
+    places.any({ p => p is .Register { loc: other } && other == loc })
+}
+
+/// The arguments beyond those of the signature: nobody says what is done with them.
+fn Walk.escape_more(mut w: Walk, st: State, im: core.Image, job: Job, h: Handover) {
+    if job.ssa {
+        for i in h.places.len()..h.operands.len() { w.escape(h.operands[i], .Unknown) }
+        return
+    }
+    for loc in im.abi.integer_args { if !taken(h.places, loc) { w.escape(w.get(st, loc), .Unknown) } }
+    for loc in im.abi.float_args { if !taken(h.places, loc) { w.escape(w.get(st, loc), .Unknown) } }
+    let next: u32 = im.abi.stack_args_at
+    for p in h.places {
+        if p is .Stack { offset } { next = std.num.max(next, offset + im.abi.stack_arg_step) }
+    }
+    w.escape_outgoing(st, h.sp.wrapping_sub(job.pushes).wrapping_add(next.to_i64()))
+}
+
+/// What is known of one of the program's own functions.
+fn Walk.own_call(mut w: Walk, mut st: State, im: core.Image, job: Job, mut h: Handover, s: core.Signature,
+    reach: [core.Reach]) {
+    w.listed(st, job, mut h, s)
+    for i in 0..s.params.len() {
+        let value = h.values[i]
+        // Part of an address is no use to the callee, and what it does with it is not said.
+        if s.params[i].bits < 64 { w.escape(value, .Narrow); continue }
+        let r = core.reach_at(reach, s.params[i].place)
+        let read = w.demanded(st, job, h, r.read)
+        let write = w.demanded(st, job, h, r.write)
+        w.hand(value, read, write)
+    }
+    if s.variadic || s.more || h.operands.len() > s.params.len() { w.escape_more(st, im, job, h) }
+}
+
+/// What the registers hold after a call.
+fn Walk.after_call(mut w: Walk, mut st: State, im: core.Image, job: Job, h: Handover, preserved: [core.Loc],
+    result: Option<u32>) {
+    if job.ssa { return }
+    w.clobber(mut st, job, preserved)
+    let n: u32 = 0
+    for loc in result_locs(im) {
+        let value = if n == 0 && result is .Some(v) { v } else { w.g.unknown(h.op, 0x100 + n, loc.bits) }
+        w.put(mut st, loc, value)
+        n += 1
+    }
+}
+
+fn Walk.call(mut w: Walk, mut st: State, im: core.Image, f: core.Func, known: core.Known, later: [core.Addr],
+    job: Job, id: u32, index: u32) {
+    let op = f.ops[id.to_u64()]
+    let call = f.calls[index.to_u64()]
+    let h = Handover { op: id, sp: 0, operands: [], places: [], values: [] }
+    if !job.ssa {
+        let sp = w.get(st, job.stack)
+        match w.g.node(sp) {
+            .Frame { offset } => h.sp = offset,
+            _ => { w.failed = true; return },
+        }
+    }
+    let target = call.to == .Value
+    if job.ssa {
+        for i in (if target { 1u64 } else { 0u64 })..op.args.len() { h.operands.push(w.arg_value(op, i)) }
+    }
+    let preserved: Vec<core.Loc> = call.preserved.clone()
+    let result: Option<u32> = .None
+    let handled = false
+    match call.to {
+        .Function { at } => {
+            if holds(later, at) {
+                // Its answer is still to come. For now it does nothing and changes no register but its result.
+                if !job.ssa {
+                    for loc in result_locs(im) {
+                        w.put(mut st, loc, w.g.unknown(id, 0x100 + loc.offset, loc.bits))
+                    }
+                }
+                return
+            }
+            if known.find(at) is .Some(k) {
+                if k.signature is .Some(s) {
+                    for l in s.kept { preserved.push(l) }
+                    w.own_call(mut st, im, job, mut h, s, k.reach)
+                    handled = true
+                }
+            }
+        },
+        .Import { index: which } => {
+            if which.to_u64() < im.imports.len() {
+                let import = im.imports[which.to_u64()]
+                if core.library(import.name) is .Some(lib) {
+                    if lib.signature(im.abi) is .Some(s) {
+                        result = w.library_call(mut st, im, job, mut h, lib, s)
+                        handled = true
+                    }
+                }
+            }
+        },
+        .Value => {
+            // Going to an address is a use of it that nothing here can follow.
+            w.escape(w.arg_value(op, 0), .Unknown)
+        },
+    }
+    if !handled { w.unknown_call(mut st, im, job, h) }
+    w.weaken_exposed(mut st, id)
+    if result is .Some(v) { w.results.insert(index, v) }
+    w.after_call(mut st, im, job, h, preserved, result)
+}
+
+/// The registers that hold results.
+fn result_locs(im: core.Image) -> Vec<core.Loc> {
+    let out: Vec<core.Loc> = []
+    for l in im.abi.integer_results { out.push(l) }
+    for l in im.abi.float_results { out.push(l) }
+    out
+}
+
+fn argument_or_none(h: Handover, n: u32) -> u32 {
+    if n.to_u64() < h.values.len() { h.values[n.to_u64()] } else { NONE }
+}
+
+fn holds(sorted: [core.Addr], a: core.Addr) -> bool {
+    let lo: u64 = 0
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if sorted[mid] < a { lo = mid + 1 } else { hi = mid }
+    }
+    lo < sorted.len() && sorted[lo] == a
+}

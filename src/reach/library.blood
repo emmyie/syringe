@@ -1,0 +1,192 @@
+/// What the functions of the C library do through the addresses they are handed, as C and POSIX describe them. A
+/// function is here only where that is certain. An argument that is not listed may be read, written and kept.
+namespace reach
+
+/// What happens through one argument, in one direction.
+@derive(Copy)
+enum Spec {
+    Nothing
+    /// Some bytes from the address on, but nothing says how many.
+    Ahead
+    /// Up to and including the first zero.
+    Text
+    Bytes { count: i64 }
+    /// As many times scale bytes as argument arg says, read as an int if signed.
+    Times { arg: u32, scale: u64, signed: bool }
+    /// The product of two arguments.
+    Product { a: u32, b: u32 }
+}
+
+/// What the function returns.
+enum Gives {
+    /// Nothing that leads to an argument.
+    Fresh
+    Argument { index: u32 }
+    /// An address in the memory of an argument, at or behind it.
+    Into { index: u32 }
+    /// The argument, or an address of its own.
+    Maybe { index: u32 }
+}
+
+struct Use { arg: u32, read: Spec, write: Spec }
+
+struct Listed { uses: Vec<Use>, gives: Gives }
+
+fn reads(arg: u32, what: Spec) -> Use { Use { arg, read: what, write: .Nothing } }
+
+fn writes(arg: u32, what: Spec) -> Use { Use { arg, read: .Nothing, write: what } }
+
+fn both(arg: u32, read: Spec, write: Spec) -> Use { Use { arg, read, write } }
+
+fn times(arg: u32) -> Spec { .Times { arg, scale: 1, signed: false } }
+
+fn fresh(move uses: Vec<Use>) -> Listed { Listed { uses: move uses, gives: .Fresh } }
+
+/// Returns its first argument.
+fn same(move uses: Vec<Use>) -> Listed { Listed { uses: move uses, gives: .Argument { index: 0 } } }
+
+/// Returns an address in the memory of its first argument.
+fn into(move uses: Vec<Use>) -> Listed { Listed { uses: move uses, gives: .Into { index: 0 } } }
+
+/// Functions that only read texts, all of their address arguments.
+fn texts(count: u32) -> Vec<Use> { [reads(i, .Text) for i in 0..count] }
+
+fn listed_as(name: view str) -> Option<Listed> {
+    let found = match name {
+        "strlen" | "strnlen" | "atoi" | "atol" | "atoll" | "atof" | "getenv" | "secure_getenv" | "unsetenv"
+            | "strdup" | "strndup" | "puts" | "perror" | "system" | "chdir" | "rmdir" | "unlink" | "remove"
+            | "opendir" | "mkdir" | "chmod" | "chown" | "lchown" => fresh(texts(1)),
+        "strcmp" | "strncmp" | "strcasecmp" | "strncasecmp" | "strcoll" | "strverscmp" | "strspn" | "strcspn"
+            | "rename" | "link" | "symlink" | "setenv" | "popen" | "fopen" | "fopen64" => fresh(texts(2)),
+        "strchr" | "strrchr" | "strchrnul" => into(texts(1)),
+        "strstr" | "strcasestr" | "strpbrk" => into(texts(2)),
+        "open" | "open64" => fresh(texts(1)),
+        "openat" | "openat64" => fresh([reads(1, .Text)]),
+        "access" | "creat" => fresh(texts(1)),
+        "stat" | "lstat" | "stat64" | "lstat64" => fresh([reads(0, .Text), writes(1, .Ahead)]),
+        "fstat" | "fstat64" => fresh([writes(1, .Ahead)]),
+        "readlink" => fresh([reads(0, .Text), writes(1, times(2))]),
+        "__readlink_chk" => fresh([reads(0, .Text), writes(1, times(2))]),
+        "strcpy" | "__strcpy_chk" => same([writes(0, .Ahead), reads(1, .Text)]),
+        "stpcpy" | "__stpcpy_chk" => into([writes(0, .Ahead), reads(1, .Text)]),
+        "strcat" | "__strcat_chk" | "strncat" | "__strncat_chk" => same([both(0, .Text, .Ahead), reads(1, .Text)]),
+        "strncpy" | "__strncpy_chk" => same([writes(0, times(2)), reads(1, .Text)]),
+        "stpncpy" | "__stpncpy_chk" => into([writes(0, times(2)), reads(1, .Text)]),
+        "strlcpy" => fresh([writes(0, times(2)), reads(1, .Text)]),
+        "strlcat" => fresh([both(0, times(2), times(2)), reads(1, .Text)]),
+        "memcpy" | "memmove" | "__memcpy_chk" | "__memmove_chk" => same([writes(0, times(2)), reads(1, times(2))]),
+        "mempcpy" | "__mempcpy_chk" => into([writes(0, times(2)), reads(1, times(2))]),
+        "memccpy" => into([writes(0, times(3)), reads(1, times(3))]),
+        "memset" | "__memset_chk" => same([writes(0, times(2))]),
+        "bzero" | "explicit_bzero" => fresh([writes(0, times(1))]),
+        "memcmp" | "bcmp" => fresh([reads(0, times(2)), reads(1, times(2))]),
+        "memchr" | "memrchr" => into([reads(0, times(2))]),
+        "rawmemchr" => into([reads(0, .Ahead)]),
+        "memmem" => into([reads(0, times(1)), reads(2, times(3))]),
+        "write" | "pwrite" | "pwrite64" | "send" => fresh([reads(1, times(2))]),
+        "read" | "pread" | "pread64" | "recv" | "__read_chk" => fresh([writes(1, times(2))]),
+        "fwrite" | "fwrite_unlocked" => fresh([reads(0, .Product { a: 1, b: 2 })]),
+        "fread" | "fread_unlocked" => fresh([writes(0, .Product { a: 1, b: 2 })]),
+        "fputs" | "fputs_unlocked" => fresh(texts(1)),
+        "fgets" | "fgets_unlocked" => same([writes(0, .Times { arg: 1, scale: 1, signed: true })]),
+        "__fgets_chk" | "__fgets_unlocked_chk" => same([writes(0, .Times { arg: 2, scale: 1, signed: true })]),
+        "getcwd" => same([writes(0, times(1))]),
+        "gettext" => Listed { uses: texts(1), gives: .Maybe { index: 0 } },
+        "dgettext" | "dcgettext" => Listed { uses: texts(2), gives: .Maybe { index: 1 } },
+        _ => return .None,
+    }
+    .Some(found)
+}
+
+/// strtol and its family store where they stopped, so the text's address gets out unless nobody takes it.
+fn stores_where_it_stopped(name: view str) -> bool {
+    match name {
+        "strtol" | "strtoul" | "strtoll" | "strtoull" | "strtoimax" | "strtoumax" | "strtod" | "strtof"
+            | "strtold" => true,
+        _ => false,
+    }
+}
+
+fn Walk.spec_demand(mut w: Walk, what: Spec, h: Handover) -> Demand {
+    match what {
+        .Nothing => Demand.nothing(),
+        .Ahead => Demand.unknown(false),
+        .Text => Demand.of(.Text),
+        .Bytes { count } => Demand.bytes(count),
+        .Times { arg, scale, signed } => {
+            let value = argument_or_none(h, arg)
+            if value == NONE { return Demand.unknown(false) }
+            let count = if signed { w.counted(value, 32, true) } else { w.counted(value, 64, false) }
+            Demand { kind: .Counted, count, scale, extra: 0, before: false }
+        },
+        .Product { a, b } => {
+            let (x, y) = (argument_or_none(h, a), argument_or_none(h, b))
+            if x == NONE || y == NONE { return Demand.unknown(false) }
+            // One of the two has to be a number that is known.
+            for pair in [(x, y), (y, x)] {
+                let (count, each) = pair
+                let whole = w.counted(count, 64, false)
+                if w.g.number(w.counted(each, 64, false)) is .Some(k) && k <= 0x1_0000 {
+                    return Demand { kind: .Counted, count: whole, scale: k, extra: 0, before: false }
+                }
+            }
+            Demand.unknown(false)
+        },
+    }
+}
+
+/// A call of a function of the C library. The answer is what it returns, where that is an argument or leads to one.
+fn Walk.library_call(mut w: Walk, mut st: State, im: core.Image, job: Job, mut h: Handover,
+    lib: core.LibraryFunction, s: core.Signature) -> Option<u32> {
+    let name: str = lib.name.clone()
+    w.listed(st, job, mut h, s)
+    if format_of(name) is .Some(at) {
+        w.format_call(mut st, im, job, h, lib, s, at)
+        return .None
+    }
+    let entry = listed_as(name)
+    for i in 0..s.params.len() {
+        let value = h.values[i]
+        if stores_where_it_stopped(name) && i == 0 && h.values.len() > 1 && w.g.number(h.values[1]) == .Some(0) {
+            w.hand(value, Demand.of(.Text), Demand.nothing())
+            continue
+        }
+        let used: Option<(Spec, Spec)> = if entry is .Some(e) { uses_of(e, i.to_u32()) } else { Option.None }
+        match used {
+            .Some((read, write)) => {
+                let read = w.spec_demand(read, h)
+                let write = w.spec_demand(write, h)
+                w.hand(value, read, write)
+            },
+            // A function that is understood keeps no number that it is given.
+            .None => if entry is .None || !takes_a_number(lib, i) { w.escape(value, .Library) },
+        }
+    }
+    if s.variadic || h.operands.len() > s.params.len() { w.escape_more(st, im, job, h) }
+    let Some(e) = entry else { return .None }
+    match e.gives {
+        .Fresh => .None,
+        .Argument { index } => if index.to_u64() < h.values.len() { .Some(h.values[index.to_u64()]) } else { .None },
+        .Into { index } => if index.to_u64() < h.values.len() { .Some(w.g.into(h.op, h.values[index.to_u64()])) }
+        else { .None },
+        .Maybe { index } => if index.to_u64() < h.values.len() {
+            let when = w.g.unknown(h.op, 0x300, 1)
+            let other = w.g.unknown(h.op, 0x301, 64)
+            .Some(w.g.select(when, h.values[index.to_u64()], other))
+        } else { .None },
+    }
+}
+
+/// Whether parameter i is declared as a whole number.
+fn takes_a_number(lib: core.LibraryFunction, i: u64) -> bool {
+    if i >= lib.params.len() { return false }
+    match lib.params[i] {
+        "int" | "unsigned int" | "long" | "unsigned long" | "size_t" | "ssize_t" | "off_t" | "off64_t" | "mode_t" => true,
+        _ => false,
+    }
+}
+
+fn uses_of(e: Listed, index: u32) -> Option<(Spec, Spec)> {
+    for u in e.uses { if u.arg == index { return .Some((u.read, u.write)) } }
+    .None
+}

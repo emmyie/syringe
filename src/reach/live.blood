@@ -1,0 +1,126 @@
+/// The operations that anything hangs on. Lifted code computes every flag after every sum, and nearly all of that is
+/// overwritten before anybody looks: following it would be most of the work.
+namespace reach
+
+/// One bit for each cell of the registers.
+struct Set { words: Vec<u64> }
+
+fn Set.none(cells: u64) -> Set { Set { words: Vec.filled((cells + 63) / 64, 0u64) } }
+
+fn Set.duplicate(s: Set) -> Set { Set { words: s.words.clone() } }
+
+fn Set.has(s: Set, n: u64) -> bool { s.words[n / 64] & (1u64 << (n % 64)) != 0 }
+
+fn Set.add(mut s: Set, n: u64) { s.words[n / 64] = s.words[n / 64] | (1u64 << (n % 64)) }
+
+fn Set.remove(mut s: Set, n: u64) { s.words[n / 64] = s.words[n / 64] & ~(1u64 << (n % 64)) }
+
+/// Add what other has; whether that was anything new.
+fn Set.join(mut s: Set, other: Set) -> bool {
+    let grew = false
+    for i in 0..s.words.len() {
+        let both = s.words[i] | other.words[i]
+        if both != s.words[i] { grew = true }
+        s.words[i] = both
+    }
+    grew
+}
+
+fn Walk.cells_in(w: Walk, loc: core.Loc) -> (u64, u64) {
+    let first = w.cell_at(loc.offset)
+    let past = first
+    while past < w.cells.len() && w.cells[past].offset < loc.offset + loc.bytes() { past += 1 }
+    (first, past)
+}
+
+fn Walk.read(w: Walk, mut live: Set, loc: core.Loc) {
+    let (first, past) = w.cells_in(loc)
+    for i in first..past { live.add(i) }
+}
+
+/// What the operation reads and writes of the registers, going backwards. The answer is whether it has to be done.
+fn Walk.backwards(w: Walk, mut live: Set, f: core.Func, op: core.Op, at_call: Set, at_return: Set) -> bool {
+    match op.kind {
+        .Put { loc } => {
+            let (first, past) = w.cells_in(loc)
+            let used = false
+            for i in first..past {
+                if live.has(i) { used = true }
+                if w.cells[i].offset >= loc.offset && w.cells[i].offset + w.cells[i].bytes <= loc.offset + loc.bytes() {
+                    live.remove(i)
+                }
+            }
+            used
+        },
+        .Get { loc } => { w.read(mut live, loc); false },
+        .Call { .. } => { let _ = live.join(at_call); true },
+        .Intrinsic { index } => {
+            for loc in f.intrinsics[index.to_u64()].writes {
+                let (first, past) = w.cells_in(loc)
+                for i in first..past { live.remove(i) }
+            }
+            for loc in f.intrinsics[index.to_u64()].reads { w.read(mut live, loc) }
+            true
+        },
+        .Return => { let _ = live.join(at_return); true },
+        .Load { .. } | .Store { .. } | .FillMemory | .CopyMemory { .. } | .CompareMemory { .. } | .Atomic { .. }
+            | .CompareExchange { .. } | .Branch | .Switch { .. } | .JumpTo => true,
+        _ => false,
+    }
+}
+
+/// For each operation of a lifted function, whether it matters. at_call are the registers that a call may look at.
+fn Walk.needed(w: Walk, f: core.Func, preds: [Vec<u32>], order: [u32], at_call: Set, at_return: Set) -> Vec<bool> {
+    let live_in: Vec<Set> = []
+    for _ in 0..f.blocks.len() { live_in.push(Set.none(w.cells.len())) }
+    // Backwards until nothing more becomes live.
+    // Backwards until nothing more becomes live.
+    let waiting: Vec<u32> = [b for b in order]
+    let queued: Vec<bool> = Vec.filled(f.blocks.len(), true)
+    let steps: u64 = 0
+    while (try waiting.pop()) is .Ok(b) {
+        queued[b.to_u64()] = false
+        let live = live_out(f, b, live_in, w.cells.len())
+        let ops = f.blocks[b.to_u64()].ops
+        for n in 0..ops.len() {
+            let _ = w.backwards(mut live, f, f.ops[ops[ops.len() - 1 - n].index()], at_call, at_return)
+        }
+        steps += ops.len()
+        if steps > MOST_STEPS { return Vec.filled(f.ops.len(), true) }
+        if live_in[b.to_u64()].join(live) {
+            for p in preds[b.to_u64()] {
+                if !queued[p.to_u64()] { queued[p.to_u64()] = true; waiting.push(p) }
+            }
+        }
+    }
+    let out: Vec<bool> = Vec.filled(f.ops.len(), false)
+    let open: Vec<u32> = []
+    for b in order {
+        let live = live_out(f, b, live_in, w.cells.len())
+        let ops = f.blocks[b.to_u64()].ops
+        for n in 0..ops.len() {
+            let id = ops[ops.len() - 1 - n]
+            if w.backwards(mut live, f, f.ops[id.index()], at_call, at_return) {
+                out[id.index()] = true
+                open.push(id.raw)
+            }
+        }
+    }
+    // And what those are made of.
+    while (try open.pop()) is .Ok(id) {
+        for a in f.ops[id.to_u64()].args {
+            if !out[a.index()] {
+                out[a.index()] = true
+                open.push(a.raw)
+            }
+        }
+    }
+    out
+}
+
+/// What is looked at after block b.
+fn live_out(f: core.Func, b: u32, live_in: [Set], cells: u64) -> Set {
+    let live = Set.none(cells)
+    for s in f.blocks[b.to_u64()].succs { let _ = live.join(live_in[s.index()]) }
+    live
+}

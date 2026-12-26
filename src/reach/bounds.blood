@@ -1,0 +1,520 @@
+/// What a value has to do with one parameter, and how large it can be. A value is either an address that is the
+/// parameter plus an offset, or has nothing to do with it, or has in a way that is not followed. The bounds are of the
+/// offset in the first case and of the value itself in the second.
+namespace reach
+
+/// Sums with more terms than this are kept as one value of their own.
+const MOST_TERMS: u64 = 6
+const MOST_ROUNDS: u64 = 24
+/// How often a bound of a value that comes round a loop may move before it is given up.
+const MOST_MOVES: u32 = 3
+/// Bounds are kept within this, so that sums of them cannot wrap.
+const FAR: i64 = 0x0100_0000_0000
+
+/// The most a value can be. A value that is narrower than a pointer is read without a sign.
+@derive(Copy, Eq)
+pub enum Upper {
+    Num { value: i64 }
+    /// At most m * scale + add, where m is the low bits bits of parameter param, widened with its top bit if
+    /// sign_extended and with zeros if not, and read without a sign. scale is not 0.
+    Counted { param: u32, bits: u16, sign_extended: bool, scale: i64, add: i64 }
+    /// No bound.
+    Any
+}
+
+/// The least a value can be: low is used only if bounded.
+@derive(Copy, Eq)
+pub struct Lower { bounded: bool, low: i64 }
+
+fn at_least(low: i64) -> Lower { if low <= FAR && low >= -FAR { Lower { bounded: true, low } } else { unbounded() } }
+
+fn unbounded() -> Lower { Lower { bounded: false, low: 0 } }
+
+fn number(value: i64) -> Upper { if value <= FAR && value >= -FAR { .Num { value } } else { .Any } }
+
+fn counted(param: u32, bits: u16, sign_extended: bool, scale: i64, add: i64) -> Upper {
+    if scale <= 0 || scale > FAR || add > FAR || add < -FAR { return .Any }
+    .Counted { param, bits, sign_extended, scale, add }
+}
+
+pub fn Upper.plus(a: Upper, b: Upper) -> Upper {
+    match (a, b) {
+        (.Num { value: x }, .Num { value: y }) => number(x.saturating_add(y)),
+        (.Num { value }, .Counted { param, bits, sign_extended, scale, add })
+            | (.Counted { param, bits, sign_extended, scale, add }, .Num { value }) =>
+            counted(param, bits, sign_extended, scale, add.saturating_add(value)),
+        (.Counted { param, bits, sign_extended, scale, add },
+            .Counted { param: other, bits: wide, sign_extended: signed, scale: step, add: more }) => {
+            if param != other || bits != wide || sign_extended != signed { return .Any }
+            counted(param, bits, sign_extended, scale.saturating_add(step), add.saturating_add(more))
+        },
+        _ => .Any,
+    }
+}
+
+/// by times a, for by that is not negative.
+pub fn Upper.times(a: Upper, by: i64) -> Upper {
+    if by == 0 { return .Num { value: 0 } }
+    match a {
+        .Num { value } => number(value.saturating_mul(by)),
+        .Counted { param, bits, sign_extended, scale, add } =>
+            counted(param, bits, sign_extended, scale.saturating_mul(by), add.saturating_mul(by)),
+        .Any => .Any,
+    }
+}
+
+/// A bound of both.
+pub fn Upper.either(a: Upper, b: Upper) -> Upper {
+    match (a, b) {
+        (.Num { value: x }, .Num { value: y }) => .Num { value: std.num.max(x, y) },
+        // m * scale is not negative.
+        (.Num { value }, .Counted { param, bits, sign_extended, scale, add })
+            | (.Counted { param, bits, sign_extended, scale, add }, .Num { value }) =>
+            .Counted { param, bits, sign_extended, scale, add: std.num.max(add, value) },
+        (.Counted { param, bits, sign_extended, scale, add },
+            .Counted { param: other, bits: wide, sign_extended: signed, scale: step, add: more }) => {
+            if param != other || bits != wide || sign_extended != signed { return .Any }
+            .Counted { param, bits, sign_extended, scale: std.num.max(scale, step), add: std.num.max(add, more) }
+        },
+        _ => .Any,
+    }
+}
+
+fn Lower.plus(a: Lower, b: Lower) -> Lower {
+    if a.bounded && b.bounded { at_least(a.low.saturating_add(b.low)) } else { unbounded() }
+}
+
+fn Lower.either(a: Lower, b: Lower) -> Lower {
+    if a.bounded && b.bounded { at_least(std.num.min(a.low, b.low)) } else { unbounded() }
+}
+
+/// What is said of one value. Until reached, nothing is known to arrive there at all.
+@derive(Copy, Eq)
+pub struct Told {
+    reached: bool
+    /// How often the parameter is in the value: 1 for an address into its memory, 0 for something else.
+    times: i64
+    /// Made of the parameter in a way that is not followed.
+    lost: bool
+    /// Made of what a register held that a call need not have kept, and that was made of the parameter.
+    stale: bool
+    lo: Lower
+    hi: Upper
+}
+
+fn bottom() -> Told { Told { reached: false, times: 0, lost: false, stale: false, lo: unbounded(), hi: .Any } }
+
+fn free(lo: Lower, hi: Upper) -> Told { Told { reached: true, times: 0, lost: false, stale: false, lo, hi } }
+
+fn anything() -> Told { free(unbounded(), .Any) }
+
+fn between(low: i64, high: i64) -> Told { free(at_least(low), number(high)) }
+
+fn lost() -> Told { Told { reached: true, times: 0, lost: true, stale: false, lo: unbounded(), hi: .Any } }
+
+pub fn Told.depends(t: Told) -> bool { t.lost || t.times != 0 }
+
+pub fn Told.touches(t: Told) -> bool { t.lost || t.stale || t.times != 0 }
+
+/// An address at a known sort of place in the parameter's memory.
+pub fn Told.is_address(t: Told) -> bool { t.times == 1 && !t.lost && !t.stale }
+
+/// A sum of values, each so many times, and a number.
+struct Sum { terms: Vec<(u32, i64)>, add: i64 }
+
+fn Sum.of(n: u32) -> Sum { Sum { terms: [(n, 1)], add: 0 } }
+
+@overflow(wrap)
+fn Sum.plus(mut a: Sum, b: Sum, times: i64) {
+    a.add += b.add * times
+    for (atom, c) in b.terms {
+        let found = false
+        for i in 0..a.terms.len() {
+            if a.terms[i].0 == atom {
+                a.terms[i].1 += c * times
+                found = true
+                break
+            }
+        }
+        if !found { a.terms.push((atom, c * times)) }
+    }
+}
+
+/// The sums that the values of pointer width are made of, for every node. A node that is not a sum is its own term.
+pub struct Sums { of: Vec<Sum> }
+
+/// needed are the nodes that are asked about, and all that they are made of, in the order in which they were made.
+pub fn sums(g: Graph, needed: [u32]) -> Sums {
+    let s = Sums { of: [] }
+    for _ in 0..g.nodes.len() { s.of.push(Sum { terms: [], add: 0 }) }
+    for n in needed {
+        let sum = s.made(g, n)
+        s.of[n.to_u64()] = sum
+    }
+    s
+}
+
+@overflow(wrap)
+fn Sums.made(s: Sums, g: Graph, n: u32) -> Sum {
+    if g.width(n) != 64 { return Sum.of(n) }
+    let out = Sum { terms: [], add: 0 }
+    match g.node(n) {
+        .Const { value } => return Sum { terms: [], add: value.to_i64() },
+        .Binary { op: .Add, a, b } => { out.plus(s.of[a.to_u64()], 1); out.plus(s.of[b.to_u64()], 1) },
+        .Binary { op: .Subtract, a, b } => { out.plus(s.of[a.to_u64()], 1); out.plus(s.of[b.to_u64()], -1) },
+        .Binary { op: .Multiply, a, b } => {
+            let Some(k) = g.signed_number(b) else { return Sum.of(n) }
+            out.plus(s.of[a.to_u64()], k)
+        },
+        .Binary { op: .ShiftLeft, a, b } => {
+            let Some(k) = g.number(b) else { return Sum.of(n) }
+            if k >= 32 { return Sum.of(n) }
+            out.plus(s.of[a.to_u64()], 1i64 << k.to_i64())
+        },
+        .Unary { op: .Negate, a } => out.plus(s.of[a.to_u64()], -1),
+        // The complement is one less than the negation.
+        .Unary { op: .Not, a } => { out.plus(s.of[a.to_u64()], -1); out.add -= 1 },
+        _ => return Sum.of(n),
+    }
+    if out.terms.len() > MOST_TERMS { return Sum.of(n) }
+    out
+}
+
+/// What is said of every node for one parameter.
+pub struct View {
+    told: Vec<Told>
+    moves: Vec<u32>
+    param: u32
+}
+
+/// Go over the needed values until nothing changes. Nothing if that does not happen soon.
+pub fn view_of(g: Graph, s: Sums, needed: [u32], param: u32) -> Option<View> {
+    let count = g.nodes.len()
+    let v = View { told: Vec.filled(count, bottom()), moves: Vec.filled(count, 0u32), param }
+    for _ in 0..MOST_ROUNDS {
+        let changed = false
+        for n in needed {
+            let new = if g.node(n) is .Phi { .. } { v.phi(g, n) } else { v.summed(g, s, n) }
+            if new != v.told[n.to_u64()] {
+                v.told[n.to_u64()] = new
+                changed = true
+            }
+        }
+        if !changed { return .Some(move v) }
+    }
+    .None
+}
+
+pub fn View.of(v: View, n: u32) -> Told { v.told[n.to_u64()] }
+
+/// The values that come into a block: an address if any of them is one, and then only those say where.
+fn View.join(v: View, values: [u32]) -> Told {
+    let out = bottom()
+    for a in values {
+        if a == NONE { continue }
+        let t = v.told[a.to_u64()]
+        if !t.reached { continue }
+        if !out.reached { out = t; continue }
+        let lost_ = out.lost || t.lost || (out.times != t.times && out.times != 0 && t.times != 0)
+        let stale = out.stale || t.stale
+        if out.times == t.times {
+            out.lo = out.lo.either(t.lo)
+            out.hi = out.hi.either(t.hi)
+        } else if t.times != 0 {
+            out.lo = t.lo
+            out.hi = t.hi
+            out.times = t.times
+        }
+        out.lost = lost_
+        out.stale = stale
+    }
+    out
+}
+
+/// A value that comes round a loop: a bound that keeps moving is given up.
+fn View.phi(mut v: View, g: Graph, n: u32) -> Told {
+    let Some(values) = g.phis.get_view(n) else { return anything() }
+    let new = v.join(values[0..values.len()])
+    let old = v.told[n.to_u64()]
+    if !old.reached || !new.reached || old.times != new.times { return new }
+    // Bounds only widen.
+    let lo = old.lo.either(new.lo)
+    let hi = old.hi.either(new.hi)
+    if lo != old.lo || hi != old.hi {
+        v.moves[n.to_u64()] += 1
+        if v.moves[n.to_u64()] > MOST_MOVES {
+            if lo != old.lo { lo = unbounded() }
+            if hi != old.hi { hi = .Any }
+        }
+    }
+    Told { reached: true, times: new.times, lost: old.lost || new.lost, stale: old.stale || new.stale, lo, hi }
+}
+
+fn View.summed(v: View, g: Graph, s: Sums, n: u32) -> Told {
+    let sum = s.of[n.to_u64()].terms
+    let add = s.of[n.to_u64()].add
+    if sum.len() == 1 && sum[0].0 == n && sum[0].1 == 1 && add == 0 { return v.atom(g, n) }
+    let out = Told { reached: true, times: 0, lost: false, stale: false, lo: at_least(add), hi: number(add) }
+    for (a, c) in sum {
+        if c == 0 { continue }
+        let t = v.told[a.to_u64()]
+        if !t.reached { return bottom() }
+        out.lost = out.lost || t.lost
+        out.stale = out.stale || t.stale
+        out.times = out.times.saturating_add(t.times.saturating_mul(c))
+        let size = if c < 0 { 0i64.saturating_sub(c) } else { c }
+        let (lo, hi) = if c > 0 {
+            (if t.lo.bounded { at_least(t.lo.low.saturating_mul(size)) } else { unbounded() }, t.hi.times(size))
+        } else {
+            // What is taken away: its most gives the least, and the other way round.
+            (match t.hi {
+                .Num { value } => at_least(0i64.saturating_sub(value.saturating_mul(size))),
+                _ => unbounded(),
+            },
+            if t.lo.bounded { number(0i64.saturating_sub(t.lo.low.saturating_mul(size))) } else { Upper.Any })
+        }
+        out.lo = out.lo.plus(lo)
+        out.hi = out.hi.plus(hi)
+    }
+    out
+}
+
+/// The most that a value of this width can be, where that says something.
+fn all_of(bits: u16) -> Told {
+    if bits <= 16 { between(0, core.low_mask(bits).to_i64()) }
+    else if bits < 64 { free(at_least(0), .Any) }
+    else { anything() }
+}
+
+/// Which parameter the low bits of a value are, if they are one's.
+fn low_of_param(g: Graph, n: u32) -> Option<(u32, u16)> {
+    match g.node(n) {
+        .Extract { from: 0, a } => if g.node(a) is .Param { index } { .Some((index, g.width(n))) } else { .None },
+        _ => .None,
+    }
+}
+
+/// A value that is not a sum of others.
+fn View.atom(v: View, g: Graph, n: u32) -> Told {
+    let bits = g.width(n)
+    match g.node(n) {
+        .Const { value } => if value <= FAR.to_u64() { between(value.to_i64(), value.to_i64()) } else { anything() },
+        .Global { .. } | .Frame { .. } => anything(),
+        .Param { index } => if index == v.param {
+            Told { reached: true, times: 1, lost: false, stale: false, lo: at_least(0), hi: .Num { value: 0 } }
+        } else {
+            free(unbounded(), counted(index, 64, false, 1, 0))
+        },
+        .Unknown { .. } | .Load { .. } => all_of(bits),
+        .Compare { .. } => between(0, 1),
+        .Phi { .. } => anything(),
+        .Stale { a } => {
+            let t = v.of(a)
+            Told { reached: t.reached, times: 0, lost: false, stale: t.touches(), lo: unbounded(), hi: .Any }
+        },
+        .Mix { a, b, .. } => {
+            let t = v.of(a)
+            let other = if b == NONE { anything() } else { v.of(b) }
+            merged(t, other, all_of(bits))
+        },
+        .Into { base, .. } => {
+            let t = v.of(base)
+            Told { reached: t.reached, times: t.times, lost: t.lost, stale: t.stale, lo: t.lo, hi: .Any }
+        },
+        .Select { a, b, .. } => v.join([a, b]),
+        .Extract { from, a } => v.extracted(g, n, from, a),
+        .ZeroExtend { a } => {
+            let t = v.of(a)
+            if t.depends() || !t.reached { return merged(t, anything(), all_of(bits)) }
+            let most = if g.width(a) < 64 { core.low_mask(g.width(a)).to_i64() } else { FAR }
+            let hi: Upper = if !t.lo.bounded || t.lo.low < 0 || t.hi is .Any {
+                if g.width(a) <= 16 { .Num { value: most } } else { .Any }
+            } else { t.hi }
+            Told { reached: true, times: 0, lost: false, stale: t.stale, lo: at_least(0), hi }
+        },
+        .SignExtend { a } => v.sign_extended(g, a, bits),
+        .Unary { op, a } => {
+            let t = v.of(a)
+            match op {
+                .CountOnes | .LeadingZeros | .TrailingZeros => between(0, 512),
+                _ => merged(t, anything(), all_of(bits)),
+            }
+        },
+        .Binary { op, a, b } => v.operated(g, op, a, b, bits),
+        .Concat { high, low } => merged(v.of(high), v.of(low), all_of(bits)),
+    }
+}
+
+/// otherwise, unless one of the two has to do with the parameter.
+fn merged(a: Told, b: Told, otherwise: Told) -> Told {
+    if !a.reached || !b.reached { return bottom() }
+    if a.depends() || b.depends() { return lost() }
+    if a.stale || b.stale { return Told { reached: true, times: 0, lost: false, stale: true, lo: unbounded(), hi: .Any } }
+    otherwise
+}
+
+fn View.extracted(v: View, g: Graph, n: u32, from: u16, a: u32) -> Told {
+    let bits = g.width(n)
+    let t = v.told[a.to_u64()]
+    if !t.reached { return bottom() }
+    // A few bytes of an address say nothing about where it points.
+    if bits <= 16 {
+        if from == 0 && !t.touches() && t.lo.bounded && t.lo.low >= 0 {
+            if t.hi is .Num { value } && value <= core.low_mask(bits).to_i64() {
+                return free(at_least(t.lo.low), t.hi)
+            }
+        }
+        return between(0, core.low_mask(bits).to_i64())
+    }
+    if t.depends() { return lost() }
+    if t.stale { return Told { reached: true, times: 0, lost: false, stale: true, lo: unbounded(), hi: .Any } }
+    if from != 0 { return all_of(bits) }
+    if g.node(a) is .Param { index } { return free(at_least(0), counted(index, bits, false, 1, 0)) }
+    // The low part of a number that is not negative is at most the number.
+    if t.lo.bounded && t.lo.low >= 0 {
+        let fits = t.hi is .Num { value } && value <= (if bits < 63 { core.low_mask(bits).to_i64() } else { FAR })
+        return free(if fits { t.lo } else { at_least(0) }, t.hi)
+    }
+    all_of(bits)
+}
+
+fn View.sign_extended(v: View, g: Graph, a: u32, bits: u16) -> Told {
+    let t = v.told[a.to_u64()]
+    if t.depends() || !t.reached { return merged(t, anything(), all_of(bits)) }
+    let wide = g.width(a)
+    let half: i64 = if wide < 64 { 1i64 << (wide.to_i64() - 1) } else { FAR }
+    let out = Told { reached: true, times: 0, lost: false, stale: t.stale, lo: at_least(-half), hi: .Any }
+    // Read with its sign, the number is at most what it is without one.
+    match t.hi {
+        .Num { value } => if value < half && t.lo.bounded && t.lo.low >= 0 {
+            out.lo = t.lo
+            out.hi = t.hi
+        } else if wide <= 16 {
+            out.hi = .Num { value: half - 1 }
+        },
+        .Counted { .. } => out.hi = t.hi,
+        .Any => if wide <= 16 { out.hi = .Num { value: half - 1 } },
+    }
+    if low_of_param(g, a) is .Some((index, width)) { out.hi = counted(index, width, true, 1, 0) }
+    out
+}
+
+/// An operation that is not a sum: And, Or, shifts, and whatever is narrower than a pointer.
+fn View.operated(v: View, g: Graph, op: core.Binary, a: u32, b: u32, bits: u16) -> Told {
+    let t = v.told[a.to_u64()]
+    let u = v.told[b.to_u64()]
+    if !t.reached || !u.reached { return bottom() }
+    let k = g.signed_number(b)
+    match (op, k) {
+        (.And, .Some(mask)) => {
+            // Rounded down to a multiple: still the same memory, a little further back.
+            if mask < 0 && mask >= -4096 && bits == 64 {
+                let lo = if t.lo.bounded { at_least(t.lo.low.saturating_add(mask + 1)) } else { unbounded() }
+                return Told { reached: true, times: t.times, lost: t.lost, stale: t.stale, lo, hi: t.hi }
+            }
+            if mask >= 0 && mask <= 0xffff { return between(0, mask) }
+            if t.depends() { return lost() }
+            if mask >= 0 {
+                let hi: Upper = if t.lo.bounded && t.lo.low >= 0 && !(t.hi is .Any) { t.hi } else { number(mask) }
+                return free(at_least(0), hi)
+            }
+        },
+        (.Or, .Some(more)) => {
+            if more >= 0 && more <= 4096 && !t.stale && !t.lost {
+                let lo = t.lo
+                let hi = t.hi.plus(.Num { value: more })
+                if bits == 64 || t.times == 0 && bits < 64 {
+                    return Told { reached: true, times: t.times, lost: false, stale: false, lo, hi }
+                }
+            }
+        },
+        _ => {},
+    }
+    if t.depends() || u.depends() { return lost() }
+    if t.stale || u.stale { return Told { reached: true, times: 0, lost: false, stale: true, lo: unbounded(), hi: .Any } }
+    let positive = t.lo.bounded && t.lo.low >= 0
+    let otherwise = all_of(bits)
+    let most: i64 = if bits < 63 { core.low_mask(bits).to_i64() } else { FAR }
+    match op {
+        .Add => {
+            let by: Option<i64> = if bits < 64 { g.signed_number(b) } else { Option.None }
+            if by is .Some(by) && by < 0 {
+                // Going down by a number: no wrap only where the value is large enough.
+                if t.lo.bounded && t.lo.low + by >= 0 { return free(at_least(t.lo.low + by), t.hi.plus(number(by))) }
+                return otherwise
+            }
+            let lo = t.lo.plus(u.lo)
+            let wraps = !(t.hi is .Num { value: x } && u.hi is .Num { value: y } && x.saturating_add(y) <= most)
+            fitted(if wraps { at_least(0) } else { lo }, t.hi.plus(u.hi), most, otherwise)
+        },
+        .Multiply => match k {
+            .Some(by) => if by >= 0 && positive { fitted(at_least(0), t.hi.times(by), most, otherwise) } else { otherwise },
+            .None => otherwise,
+        },
+        .ShiftLeft => match k {
+            .Some(by) => if by >= 0 && by < 32 && positive { fitted(at_least(0), t.hi.times(1i64 << by), most, otherwise) }
+            else { otherwise },
+            .None => otherwise,
+        },
+        .ShiftRight | .ShiftRightSigned => match k {
+            .Some(by) => {
+                if by < 0 || by >= bits.to_i64() { return otherwise }
+                let fits_sign = bits == 64 || t.hi is .Num { value } && value <= (most >> 1)
+                let stays = positive && (op == .ShiftRight || fits_sign)
+                if stays {
+                    let hi: Upper = match t.hi { .Num { value } => .Num { value: value >> by }, other => other }
+                    free(at_least(t.lo.low >> by), hi)
+                } else if op == .ShiftRight && bits.to_i64() - by <= 32 {
+                    between(0, (1i64 << (bits.to_i64() - by)) - 1)
+                } else {
+                    otherwise
+                }
+            },
+            .None => otherwise,
+        },
+        .And => {
+            // At most either side that is not negative.
+            if positive && !(t.hi is .Any) { free(at_least(0), t.hi) }
+            else if u.lo.bounded && u.lo.low >= 0 && !(u.hi is .Any) { free(at_least(0), u.hi) }
+            else { otherwise }
+        },
+        .RemainderUnsigned => match k {
+            .Some(by) => if by > 0 { between(0, by - 1) } else { otherwise },
+            .None => otherwise,
+        },
+        .DivideUnsigned => if positive { fitted(at_least(0), t.hi, most, otherwise) } else { otherwise },
+        _ => otherwise,
+    }
+}
+
+/// A narrow result that would not fit wraps to something smaller, so the bound of the sum still holds.
+fn fitted(lo: Lower, hi: Upper, most: i64, otherwise: Told) -> Told {
+    let top: Upper = if hi is .Num { value } && value > most { otherwise.hi } else { hi }
+    free(lo, top)
+}
+
+/// The most that a value can be that is read without a sign, as the count of a copy is.
+pub fn View.count_of(v: View, g: Graph, s: Sums, n: u32) -> Upper {
+    let t = v.told[n.to_u64()]
+    if !t.reached { return .Num { value: 0 } }
+    if t.touches() { return .Any }
+    if t.lo.bounded && t.lo.low >= 0 { return t.hi }
+    // A sum of numbers that are read without a sign: wrapping makes it smaller only.
+    let sum = s.of[n.to_u64()].terms
+    if s.of[n.to_u64()].add < 0 { return .Any }
+    let out: Upper = number(s.of[n.to_u64()].add)
+    for (a, c) in sum {
+        if c < 0 { return .Any }
+        let u = v.told[a.to_u64()]
+        let one: Upper = match g.node(a) {
+            .Param { index } => counted(index, 64, false, 1, 0),
+            .SignExtend { a: inner } => match low_of_param(g, inner) {
+                .Some((index, width)) => counted(index, width, true, 1, 0),
+                .None => if u.lo.bounded && u.lo.low >= 0 { u.hi } else { Upper.Any },
+            },
+            _ => if u.lo.bounded && u.lo.low >= 0 { u.hi } else { Upper.Any },
+        }
+        out = out.plus(one.times(c))
+    }
+    out
+}

@@ -1,0 +1,367 @@
+/// Going through the blocks until nothing changes. What each block does is written down every time it is gone through,
+/// and the last time counts.
+namespace reach
+
+fn State.duplicate(s: State) -> State { State { regs: s.regs.clone(), stack: s.stack.clone() } }
+
+fn State.same(a: State, b: State) -> bool {
+    if a.regs.len() != b.regs.len() || a.stack.len() != b.stack.len() { return false }
+    for i in 0..a.regs.len() { if a.regs[i] != b.regs[i] { return false } }
+    for i in 0..a.stack.len() { if a.stack[i] != b.stack[i] { return false } }
+    true
+}
+
+/// The value of one cell where several ways meet. values has one for each way in, NONE for one not yet taken.
+fn Walk.met(mut w: Walk, block: u32, cell: u32, bits: u16, move values: Vec<u32>) -> u32 {
+    let own = w.g.phi_at(block, cell, bits) ?? NONE
+    let one: u32 = NONE
+    let agree = true
+    for v in values {
+        if v == NONE || v == own { continue }
+        if one == NONE { one = v } else if one != v { agree = false }
+    }
+    // The node is made again also where it is one already, as its values may have changed.
+    if agree && one != NONE && !(w.sticky && own != NONE) { return one }
+    w.g.phi(block, cell, bits, move values)
+}
+
+fn Walk.stack_cell(mut w: Walk, offset: i64, bytes: u32) -> u32 {
+    if w.stack_cells.lookup((offset, bytes)) is .Some(n) { return STACK_CELL + n }
+    let n = w.stack_cells.len().to_u32()
+    w.stack_cells.insert((offset, bytes), n)
+    STACK_CELL + n
+}
+
+/// Behind the last of the cells that are parts of one register, from first on: those without a gap between them
+/// inside one stretch of 8 bytes. A single bit stands for itself.
+fn Walk.group_end(w: Walk, first: u64) -> u64 {
+    let past = first + 1
+    if w.cells[first].bits == 1 { return past }
+    while past < w.cells.len() && w.cells[past].bits != 1 && w.cells[past].offset / 8 == w.cells[first].offset / 8
+        && w.cells[past].offset == w.cells[past - 1].offset + w.cells[past - 1].bytes { past += 1 }
+    past
+}
+
+fn Walk.whole(mut w: Walk, s: State, first: u64, past: u64) -> u32 {
+    let value = s.regs[first]
+    for k in first + 1..past { value = w.g.concat(s.regs[k], value) }
+    value
+}
+
+/// Whether all the states that there are hold the same in these cells.
+fn alike(outs: [Option<State>], preds: [u32], first: u64, past: u64) -> bool {
+    let seen: Option<u64> = .None
+    for n in 0..preds.len() {
+        if outs[preds[n].to_u64()] is .Some(s) {
+            if seen is .Some(one) {
+                if outs[preds[one].to_u64()] is .Some(t) {
+                    for k in first..past { if s.regs[k] != t.regs[k] { return false } }
+                }
+            } else {
+                seen = Option.Some(n)
+            }
+        }
+    }
+    seen is .Some(_)
+}
+
+/// The pieces of the frame that any of the states holds, cut so that none reaches into another.
+fn layout(mut w: Walk, outs: [Option<State>], preds: [u32]) -> Vec<(i64, u32)> {
+    let pieces: Vec<(i64, i64)> = []
+    for p in preds {
+        if outs[p.to_u64()] is .Some(s) {
+            for h in s.stack { pieces.push((h.offset, h.offset + h.bytes.to_i64())) }
+        }
+    }
+    w.steps += pieces.len()
+    pieces.sort_by_key { p => p.0 }
+    let out: Vec<(i64, u32)> = []
+    let cuts: Vec<i64> = []
+    for p in pieces { cuts.push(p.0); cuts.push(p.1) }
+    cuts.sort_by_key { c => c }
+    let next: u64 = 0
+    let end = i64.MIN
+    for i in 0..cuts.len() {
+        if i + 1 >= cuts.len() || cuts[i + 1] == cuts[i] { continue }
+        while next < pieces.len() && pieces[next].0 <= cuts[i] {
+            end = std.num.max(end, pieces[next].1)
+            next += 1
+        }
+        if end > cuts[i] { out.push((cuts[i], (cuts[i + 1] - cuts[i]).to_u64().to_u32())) }
+    }
+    out
+}
+
+/// The state at the start of a block that several ways lead to.
+fn Walk.join(mut w: Walk, block: u32, outs: [Option<State>], preds: [u32]) -> State {
+    let out = State { regs: [], stack: [] }
+    let first: u64 = 0
+    while first < preds.len() && outs[preds[first].to_u64()] is .None { first += 1 }
+    if preds.len() == 1 {
+        if outs[preds[0].to_u64()] is .Some(s) { return s.duplicate() }
+    }
+    // The parts of a register meet as one value: an address that goes round a loop stays one.
+    let i: u64 = 0
+    while i < w.cells.len() {
+        let past = w.group_end(i)
+        let bits: u32 = 0
+        for k in i..past { bits += w.cells[k].bits.to_u32() }
+        // Nearly everywhere all ways bring the same.
+        if !w.sticky && alike(outs, preds, i, past) {
+            if outs[preds[first].to_u64()] is .Some(s) {
+                for k in i..past { out.regs.push(s.regs[k]) }
+                i = past
+                continue
+            }
+        }
+        let values: Vec<u32> = []
+        for p in preds {
+            match outs[p.to_u64()] {
+                .Some(s) => values.push(w.whole(s, i, past)),
+                .None => values.push(NONE),
+            }
+        }
+        let value = w.met(block, i.to_u32(), bits.to_u16(), move values)
+        let done: u32 = 0
+        for k in i..past {
+            out.regs.push(if past == i + 1 { value } else { w.g.extract(value, done.to_u16(), w.cells[k].bits) })
+            done += w.cells[k].bits.to_u32()
+        }
+        i = past
+    }
+    w.steps += w.cells.len() * preds.len()
+    for (offset, bytes) in layout(mut w, outs, preds) {
+        let values: Vec<u32> = []
+        for p in preds {
+            match outs[p.to_u64()] {
+                .Some(s) => values.push(w.held(s, offset, bytes, 0x2000_0000 + block)),
+                .None => values.push(NONE),
+            }
+        }
+        let cell = w.stack_cell(offset, bytes)
+        let node = w.met(block, cell, (bytes * 8).to_u16(), move values)
+        out.stack.push(Held { offset, bytes, node })
+    }
+    out
+}
+
+/// One block, from the state at its start to the state at its end. needed says which operations matter.
+fn Walk.block(mut w: Walk, mut st: State, im: core.Image, f: core.Func, signature: core.Signature,
+    known: core.Known, later: [core.Addr], job: Job, block: u32, needed: [bool]) {
+    w.events.clear()
+    for n in 0..f.blocks[block.to_u64()].ops.len() {
+        let id = f.blocks[block.to_u64()].ops[n].raw
+        if !needed[id.to_u64()] { continue }
+        let op = f.ops[id.to_u64()]
+        w.steps += 1
+        if w.steps > MOST_STEPS { w.failed = true }
+        if w.failed { return }
+        let value: u32 = NONE
+        match op.kind {
+            .Get { loc } => value = w.get(st, loc),
+            .Put { loc } => w.put(mut st, loc, w.arg_value(op, 0)),
+            .Phi => {
+                let values: Vec<u32> = [w.arg_value(op, i) for i in 0..op.args.len()]
+                value = w.g.phi(block, PHI_CELL + id, op.bits, move values)
+            },
+            .Call { index } => w.call(mut st, im, f, known, later, job, id, index),
+            .After { loc } => {
+                let before = f.ops[op.args[0].raw.to_u64()]
+                if before.kind is .Call { index } {
+                    if !im.abi.integer_results.is_empty() && loc == im.abi.integer_results[0] {
+                        value = w.results.lookup(index) ?? NONE
+                    }
+                }
+                if value == NONE { value = w.g.unknown(id, 0, op.bits) }
+            },
+            .Intrinsic { index } => value = w.intrinsic(mut st, f, job, id, index),
+            .Return => w.leave(st, f, signature, job, id),
+            .Jump | .Branch | .Switch { .. } | .Stop | .Dead => {},
+            // Where it goes is not known: the function is given up before.
+            .JumpTo => w.failed = true,
+            _ => value = w.plain(mut st, im, f, id),
+        }
+        w.values[id.to_u64()] = value
+    }
+}
+
+fn Walk.intrinsic(mut w: Walk, mut st: State, f: core.Func, job: Job, id: u32, index: u32) -> u32 {
+    let what = f.intrinsics[index.to_u64()]
+    let op = f.ops[id.to_u64()]
+    if job.ssa {
+        for i in 0..op.args.len() { w.escape(w.arg_value(op, i), .Other) }
+    } else {
+        for loc in what.reads { w.escape(w.get(st, loc), .Other) }
+        let n: u32 = 0
+        for loc in what.writes {
+            w.put(mut st, loc, w.g.unknown(id, 0x200 + n, loc.bits))
+            n += 1
+        }
+    }
+    if what.writes_memory { w.weaken_exposed(mut st, id) }
+    if op.bits == 0 { NONE } else { w.g.unknown(id, 0, op.bits) }
+}
+
+/// What the function gives back goes to its callers.
+fn Walk.leave(mut w: Walk, st: State, f: core.Func, signature: core.Signature, job: Job, id: u32) {
+    if job.ssa {
+        let op = f.ops[id.to_u64()]
+        for i in 0..op.args.len() { w.escape(w.arg_value(op, i), .Returned) }
+        return
+    }
+    for result in [signature.result, signature.second] {
+        if result is .Some(c) {
+            if c.place is .Register { loc } {
+                let whole = w.get(st, loc)
+                w.escape(w.fitted(whole, std.num.min(c.bits, loc.bits)), .Returned)
+            }
+        }
+    }
+}
+
+fn Walk.entry_state(mut w: Walk, signature: core.Signature, job: Job) -> State {
+    let st = State { regs: [], stack: [] }
+    for i in 0..w.cells.len() {
+        st.regs.push(w.g.unknown(NONE, i.to_u32(), w.cells[i].bits))
+    }
+    if !job.ssa {
+        for n in 0..signature.params.len() {
+            if signature.params[n].place is .Register { loc } {
+                if loc.bits == 64 { w.put(mut st, loc, w.g.param(n.to_u32())) }
+            }
+        }
+        w.put(mut st, job.stack, w.g.frame_at(0))
+    }
+    for n in 0..signature.params.len() {
+        if signature.params[n].place is .Stack { offset } { w.keep(mut st, offset.to_i64(), w.g.param(n.to_u32())) }
+    }
+    st
+}
+
+/// Lifted code names the same few registers over and over: each is taken once.
+fn add_loc(mut locs: Vec<core.Loc>, mut seen: std.Set<u64>, l: core.Loc) {
+    if seen.insert((l.offset.to_u64() << 16) | l.bits.to_u64()) { locs.push(l) }
+}
+
+/// The registers that the function and those it calls name.
+fn named(im: core.Image, f: core.Func, signature: core.Signature, known: core.Known) -> Vec<core.Loc> {
+    let locs: Vec<core.Loc> = [im.arch.stack]
+    let seen: std.Set<u64> = std.Set.new()
+    for l in im.abi.integer_args { add_loc(mut locs, mut seen, l) }
+    for l in im.abi.float_args { add_loc(mut locs, mut seen, l) }
+    for l in result_locs(im) { add_loc(mut locs, mut seen, l) }
+    for op in f.ops {
+        match op.kind { .Get { loc } | .Put { loc } => add_loc(mut locs, mut seen, loc), _ => {} }
+    }
+    for i in f.intrinsics {
+        for l in i.reads { add_loc(mut locs, mut seen, l) }
+        for l in i.writes { add_loc(mut locs, mut seen, l) }
+    }
+    for c in signature.params { if c.place is .Register { loc } { add_loc(mut locs, mut seen, loc) } }
+    for result in [signature.result, signature.second] {
+        if result is .Some(c) { if c.place is .Register { loc } { add_loc(mut locs, mut seen, loc) } }
+    }
+    for call in f.calls {
+        if call.to is .Function { at } {
+            if known.find(at) is .Some(k) {
+                if k.signature is .Some(s) {
+                    for c in s.params { if c.place is .Register { loc } { add_loc(mut locs, mut seen, loc) } }
+                }
+            }
+        }
+    }
+    locs
+}
+
+/// Whether there is no way for the function to go that the walk would miss.
+fn whole(f: core.Func) -> bool {
+    if f.blocks.is_empty() || !f.warnings.is_empty() { return false }
+    for b in f.blocks {
+        if b.handler is .Some(_) { return false }
+        for o in b.ops { if f.ops[o.index()].kind == .JumpTo { return false } }
+    }
+    true
+}
+
+/// The registers that a call may look at.
+fn Walk.seen_by_calls(w: Walk, im: core.Image, f: core.Func, known: core.Known) -> Set {
+    let out = Set.none(w.cells.len())
+    for l in im.abi.integer_args { w.read(mut out, l) }
+    for l in im.abi.float_args { w.read(mut out, l) }
+    w.read(mut out, im.arch.stack)
+    for call in f.calls {
+        if call.to is .Function { at } {
+            if known.find(at) is .Some(k) {
+                if k.signature is .Some(s) {
+                    for c in s.params { if c.place is .Register { loc } { w.read(mut out, loc) } }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Everything that is done with a value anywhere in f, or nothing if that cannot be told.
+pub fn walk(im: core.Image, f: core.Func, signature: core.Signature, known: core.Known, later: [core.Addr])
+    -> Option<Values> {
+    if !whole(f) || f.blocks.len() > 20_000 { return .None }
+    let job = Job { ssa: f.stage is .Ssa, stack: im.arch.stack, pushes: im.arch.call_pushes.to_i64() }
+    let cells = cells_of(named(im, f, signature, known))
+    if cells.len() > 2000 { return .None }
+    let w = Walk {
+        g: Graph.new(job.pushes.to_u64()), cells: move cells, values: Vec.filled(f.ops.len(), NONE),
+        stack_cells: Map.new(), events: [], results: Map.new(), exposed: [], grown: false, sticky: false, steps: 0,
+        failed: false,
+    }
+    let order = in_order(f)
+    let preds: Vec<Vec<u32>> = []
+    for b in f.blocks { preds.push([p.raw for p in b.preds]) }
+    let needed: Vec<bool> = if job.ssa { Vec.filled(f.ops.len(), true) } else {
+        let at_return = Set.none(w.cells.len())
+        for result in [signature.result, signature.second] {
+            if result is .Some(c) { if c.place is .Register { loc } { w.read(mut at_return, loc) } }
+        }
+        let at_call = w.seen_by_calls(im, f, known)
+        w.needed(f, preds, order, at_call, at_return)
+    }
+    let outs: Vec<Option<State>> = []
+    let found: Vec<Vec<Event>> = []
+    let dirty: Vec<bool> = []
+    for _ in 0..f.blocks.len() {
+        outs.push(Option.None)
+        found.push([])
+        dirty.push(true)
+    }
+    let settled = false
+    let pass: u64 = 0
+    while pass < MOST_PASSES && !settled {
+        w.sticky = pass >= STICKY_FROM
+        w.grown = false
+        for b in order {
+            let n = b.to_u64()
+            if !dirty[n] { continue }
+            dirty[n] = false
+            let st = if b == 0 { w.entry_state(signature, job) } else { w.join(b, outs, preds[n]) }
+            w.block(mut st, im, f, signature, known, later, job, b, needed)
+            found[n].clear()
+            std.mem.swap(mut found[n], mut w.events)
+            if w.failed || w.steps > MOST_STEPS { return .None }
+            if outs[n] is .Some(old) { if old.same(st) { continue } }
+            outs[n] = Option.Some(move st)
+            for s in f.blocks[n].succs { dirty[s.index()] = true }
+        }
+        pass += 1
+        // An address that got out changes what the stores before it mean.
+        if w.grown { for n in 0..dirty.len() { dirty[n] = true } }
+        settled = true
+        for n in order { if dirty[n.to_u64()] { settled = false; break } }
+    }
+    if !settled { return .None }
+    let events: Vec<Event> = []
+    for b in order {
+        let own: Vec<Event> = []
+        std.mem.swap(mut own, mut found[b.to_u64()])
+        for e in move own { events.push(move e) }
+    }
+    .Some(Values { g: move w.g, events: move events })
+}

@@ -1,0 +1,81 @@
+namespace reach_real
+
+/// Programs from so many seeds on, compiled by one compiler at every level.
+fn all_ways(compiler: str, first: u64, seeds: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, core.Cpu, std.test.Asserts } {
+    // With REACH_REAL_DIR the programs are left there, to be looked at.
+    let kept = std.sys.Env.var("REACH_REAL_DIR")
+    let made: Option<str> = run("mktemp", ["-d", "--tmpdir", "reach_real-XXXXXX"])
+    let Some(temporary) = made else { return }
+    let dir: str = match kept { .Some(d) => d.clone(), .None => temporary.trim().clone() }
+    let faults: Vec<str> = []
+    let told: u64 = 0
+    let all: u64 = 0
+    let ran: u64 = 0
+    let crashed: u64 = 0
+    for seed in first..first + seeds {
+        for level in ["-O0", "-O1", "-O2", "-O3", "-Os"] {
+            let j = judged(seed, compiler.clone(), level.clone(), dir)
+            for f in j.faults { faults.push(f.clone()) }
+            told += j.told
+            all += j.all
+            ran += j.ran
+            crashed += j.crashed
+        }
+    }
+    std.sys.Stdio.eprintln("claims that say something: $told of $all; calls $ran, crashed $crashed; faults ${faults.len()}")
+    for i in 0..std.num.min(faults.len(), 40) { std.sys.Stdio.eprintln(faults[i]) }
+    if faults.is_empty() { let _ = run("rm", ["-rf", temporary.trim().clone()]) }
+    std.test.assert_eq("faults", faults.len(), 0u64)
+    std.test.assert_eq("calls made", ran > seeds * 5000, true)
+    std.test.assert_eq("few other crashes", crashed * 20 > ran, false)
+}
+
+@timeout(ms: 600000)
+test "no access outside what is claimed, in programs that GCC compiled" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemStdio, std.Unsafe, x86.Zx, x86.Cpu } {
+        all_ways("gcc", 1, 3)
+    }
+}
+
+@timeout(ms: 600000)
+test "no access outside what is claimed, in programs that Clang compiled" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemStdio, std.Unsafe, x86.Zx, x86.Cpu } {
+        all_ways("clang", 1, 3)
+    }
+}
+
+/// The functions of programs/claims.c, compiled one way.
+fn as_written(compiler: str) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs, core.Cpu } {
+    let made: Option<str> = run("mktemp", ["-d", "--tmpdir", "reach_real-XXXXXX"])
+    let Some(temporary) = made else { return ["no folder"] }
+    let dir: str = temporary.trim().clone()
+    let binary = "$dir/claims"
+    let args: Vec<str> = []
+    let program: str = if compiler == "clang" {
+        args.push(std.sys.Env.var("BLOOD_CC") ?? "clang")
+        "sh"
+    } else { "gcc" }
+    for f in ["-O2", "-w", "-o", binary.clone(), "reach_real/programs/claims.c"] { args.push(f.clone()) }
+    if run(program, args) is .None { return ["does not compile"] }
+    let bytes = try { std.sys.Fs.read(binary)? } catch { std.sys.IoError { .. } => return ["cannot be read"] }
+    let source = try { std.sys.Fs.read_text("reach_real/programs/claims.c")? } catch {
+        std.sys.IoError { .. } => return ["no source"],
+        _ => return ["source is no text"],
+    }
+    let Some(claimed) = claims_of(bytes, false) else { return ["cannot be loaded"] }
+    let (wrong, looked_at) = not_as_written(source, claimed)
+    let _ = run("rm", ["-rf", dir.clone()])
+    if looked_at < 30 { wrong.push("only $looked_at lines looked at") }
+    wrong
+}
+
+@timeout(ms: 600000)
+test "each parameter of the functions of a program is told as its source says" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemFs, std.Unsafe, x86.Zx, x86.Cpu } {
+        let text: str = ""
+        for compiler in ["gcc", "clang"] {
+            for line in as_written(compiler.clone()) { text.push("$compiler: $line\n") }
+        }
+        if text.len() > 0 { std.test.fail_msg(text) }
+    }
+}
