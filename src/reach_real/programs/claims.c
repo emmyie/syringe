@@ -8,6 +8,12 @@
 #include <unistd.h>
 
 #define N __attribute__((noinline))
+/* For a shape that the compiler would otherwise straighten out. */
+#ifdef __clang__
+#define AS_WRITTEN __attribute__((noinline, optnone))
+#else
+#define AS_WRITTEN __attribute__((noinline, optimize("O0")))
+#endif
 long sink;
 char *kept;
 void (*volatile hook)(char *);
@@ -208,6 +214,43 @@ N void passed_on(const char *pattern, va_list a) { vprintf(pattern, a); sink++; 
 //! says rdi read text write none counts no
 N void says(const char *name) { say("%d\n", 1); puts(name); sink++; }
 
+/* A callee that takes half of an address: what becomes of it there is not followed. */
+N long low_half(unsigned x) { return x & 255; }
+//! narrowed rdi unknown
+N long narrowed(const char *p) { return low_half((unsigned)(long)p) + p[0]; }
+
+/* A text that begins one byte later: p[0] may be the zero that ends the text at p. */
+//! from_second rdi read any write none counts no
+N long from_second(const char *p) { long n = 0; for (const char *q = p + 1; *q; q++) n += *q; return n; }
+
+/* A loop with two ways in, on which its two counters do not start alike. */
+//! two_starts rdi read none write any counts no
+AS_WRITTEN void two_starts(char *p, int w) {
+    long i = 0, j;
+    if (w) { j = 100; goto again; }
+    j = 0;
+again:
+    if (i < 10) { p[j] = 1; i++; j++; goto again; }
+}
+
+//! length_from_second rdi read any write none counts no
+N long length_from_second(const char *p) { return strlen(p + 1) + 1; }
+
+/* One of two slots of the frame is handed on, chosen without a branch. */
+//! either rdi unknown
+//! either rsi unknown
+N void keeps_one(char **x) { kept = *x; }
+N void either(char *p, char *q, int c) { char *a = p, *b = q; keeps_one(c ? &a : &b); sink++; }
+
+/* The same without a call: what is loaded through the chosen address is what was in the slot. */
+//! one_of_two rdi unknown
+//! one_of_two rsi unknown
+N void one_of_two(char *p, char *q, int c) {
+    char *volatile a = p, *volatile b = q;
+    char *volatile *s = c ? &a : &b;
+    kept = *s;
+}
+
 int main(int argc, char **argv) {
     char buf[128]; long l[8]; int i[64] = {0};
     sink += text_length(argv[0]) + compared(argv[0]) + third(i) + in_front(argv[0] + 1) + by_byte(i, argc);
@@ -228,5 +271,12 @@ int main(int argc, char **argv) {
     say("%d %s\n", argc, buf); say_to(1, "%d\n", 2); sink += say_into(buf, 8, "%d", argc); say_kept("x");
     { va_list none; memset(&none, 0, sizeof none); if (argc > 100) passed_on("x", none); }
     says(buf);
+    sink += narrowed(buf);
+    sink += from_second(buf);
+    static char wide[200];
+    two_starts(wide, argc);
+    either(buf, buf, argc);
+    one_of_two(buf, buf, argc);
+    sink += length_from_second(buf);
     return sink;
 }

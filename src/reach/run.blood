@@ -65,6 +65,34 @@ fn alike(outs: [Option<State>], preds: [u32], first: u64, past: u64) -> bool {
     seen is .Some(_)
 }
 
+/// Whether all the states that there are have the same pieces of the frame.
+fn cut_alike(outs: [Option<State>], preds: [u32]) -> bool {
+    let seen: Option<u64> = .None
+    for n in 0..preds.len() {
+        if outs[preds[n].to_u64()] is .Some(s) {
+            if seen is .Some(one) {
+                if outs[preds[one].to_u64()] is .Some(t) {
+                    if s.stack.len() != t.stack.len() { return false }
+                    for i in 0..s.stack.len() {
+                        if s.stack[i].offset != t.stack[i].offset || s.stack[i].bytes != t.stack[i].bytes { return false }
+                    }
+                }
+            } else {
+                seen = Option.Some(n)
+            }
+        }
+    }
+    seen is .Some(_)
+}
+
+/// Whether all the states that there are, cut alike, hold node in their piece i.
+fn same_piece(outs: [Option<State>], preds: [u32], i: u64, node: u32) -> bool {
+    for p in preds {
+        if outs[p.to_u64()] is .Some(s) { if s.stack[i].node != node { return false } }
+    }
+    true
+}
+
 /// The pieces of the frame that any of the states holds, cut so that none reaches into another.
 fn layout(mut w: Walk, outs: [Option<State>], preds: [u32]) -> Vec<(i64, u32)> {
     let pieces: Vec<(i64, i64)> = []
@@ -130,6 +158,30 @@ fn Walk.join(mut w: Walk, block: u32, outs: [Option<State>], preds: [u32]) -> St
         i = past
     }
     w.steps += w.cells.len() * preds.len()
+    // Nearly everywhere all ways cut the frame alike, and most pieces hold the same. That needs no sorting and no
+    // putting together, and gives the same answer.
+    if cut_alike(outs, preds) && outs[preds[first].to_u64()] is .Some(one) {
+        w.steps += one.stack.len() * preds.len()
+        for i in 0..one.stack.len() {
+            let h = one.stack[i]
+            let cell = w.stack_cell(h.offset, h.bytes)
+            let bits = (h.bytes * 8).to_u16()
+            if !w.sticky && same_piece(outs, preds, i, h.node) && w.g.phi_at(block, cell, bits) != .Some(h.node) {
+                out.stack.push(h)
+                continue
+            }
+            let values: Vec<u32> = []
+            for p in preds {
+                match outs[p.to_u64()] {
+                    .Some(s) => values.push(s.stack[i].node),
+                    .None => values.push(NONE),
+                }
+            }
+            let node = w.met(block, cell, bits, move values)
+            out.stack.push(Held { offset: h.offset, bytes: h.bytes, node })
+        }
+        return out
+    }
     for (offset, bytes) in layout(mut w, outs, preds) {
         let values: Vec<u32> = []
         for p in preds {
@@ -312,7 +364,7 @@ pub fn walk(im: core.Image, f: core.Func, signature: core.Signature, known: core
     let w = Walk {
         g: Graph.new(job.pushes.to_u64()), cells: move cells, values: Vec.filled(f.ops.len(), NONE),
         stack_cells: Map.new(), events: [], results: Map.new(), exposed: [], grown: false,
-        decides: Vec.filled(f.blocks.len(), NONE), within: Map.new(), sticky: false, steps: 0, failed: false,
+        decides: Vec.filled(f.blocks.len(), NONE), within: Map.new(), declarations: Map.new(), sticky: false, steps: 0, failed: false,
     }
     let order = in_order(f)
     let preds: Vec<Vec<u32>> = []
