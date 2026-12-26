@@ -1,0 +1,354 @@
+/// That an access lies in a text: every byte in front of it has been read and was not zero. For a loop this is so
+/// if it is so on every way into its block, given that it was so before.
+namespace reach
+
+/// The nodes of a condition that are looked through for the bytes that it speaks of.
+const MOST_IN_CONDITION: u64 = 32
+
+/// The loads of one byte and the values of loops that a condition is made of.
+fn byte_values(g: Graph, n: u32) -> Vec<u32> {
+    let open: Vec<u32> = [n]
+    let out: Vec<u32> = []
+    let steps: u64 = 0
+    while steps < MOST_IN_CONDITION && (try open.pop()) is .Ok(m) {
+        steps += 1
+        match g.node(m) {
+            // Its values are not looked at here: the condition asks about what has come round.
+            .Phi { .. } => {
+                if !out.contains(m) { out.push(m) }
+                continue
+            },
+            .Load { .. } => if g.width(m) == 8 && !out.contains(m) { out.push(m) },
+            _ => {},
+        }
+        // What an address is made of is not what the condition asks about, but a table may be asked.
+        g.parts(m, mut open)
+    }
+    out
+}
+
+/// The value of n if the lowest byte of the value byte is 0, where that says it.
+fn value_if_zero(g: Graph, im: core.Image, n: u32, byte: u32, depth: u64) -> Option<u64> {
+    if n == byte && g.width(n) == 8 { return .Some(0) }
+    if depth == 0 || n == byte || g.width(n) > 64 { return .None }
+    let mask = core.low_mask(g.width(n))
+    match g.node(n) {
+        .Const { value } => .Some(value),
+        .Global { at } => .Some(at),
+        .Compare { op, a, b } => {
+            let x = value_if_zero(g, im, a, byte, depth - 1)?
+            let y = value_if_zero(g, im, b, byte, depth - 1)?
+            let w = g.width(a)
+            if w > 64 { return .None }
+            let holds: bool = match op {
+                .Equal => x == y,
+                .NotEqual => x != y,
+                .LessUnsigned => x < y,
+                .LessEqualUnsigned => x <= y,
+                .LessSigned => signed(x, w) < signed(y, w),
+                .LessEqualSigned => signed(x, w) <= signed(y, w),
+                _ => return .None,
+            }
+            .Some(if holds { 1u64 } else { 0u64 })
+        },
+        .Binary { op, a, b } => {
+            // What is masked with 0 is 0, whatever it is.
+            if op == .And && (value_if_zero(g, im, a, byte, depth - 1) == .Some(0)
+                || value_if_zero(g, im, b, byte, depth - 1) == .Some(0)) {
+                return .Some(0)
+            }
+            let x = value_if_zero(g, im, a, byte, depth - 1)?
+            let y = value_if_zero(g, im, b, byte, depth - 1)?
+            let made = folded(op, x, y, g.width(n))?
+            .Some(made & mask)
+        },
+        .Unary { op: .Not, a } => .Some(~value_if_zero(g, im, a, byte, depth - 1)? & mask),
+        .Unary { op: .Negate, a } => .Some(0u64.wrapping_sub(value_if_zero(g, im, a, byte, depth - 1)?) & mask),
+        .ZeroExtend { a } => value_if_zero(g, im, a, byte, depth - 1),
+        .SignExtend { a } => {
+            let x = value_if_zero(g, im, a, byte, depth - 1)?
+            if g.width(a) > 64 { return .None }
+            .Some(signed(x, g.width(a)).to_u64() & mask)
+        },
+        .Extract { from, a } => {
+            if from >= 64 { return .None }
+            if a == byte && from == 0 && g.width(n) == 8 { return .Some(0) }
+            let x = value_if_zero(g, im, a, byte, depth - 1)?
+            .Some((x >> from.to_u64()) & mask)
+        },
+        // A table that the program cannot change.
+        .Load { address, .. } => {
+            let at = value_if_zero(g, im, address, byte, depth - 1)?
+            let bytes = (g.width(n).to_u64() + 7) / 8
+            im.constant(core.Addr { space: core.MEMORY, offset: at }, bytes)
+        },
+        _ => .None,
+    }
+}
+
+/// Whether what was said on the way could not be if the lowest byte of the value were 0.
+fn rules_out_zero(g: Graph, im: core.Image, stmt: Stmt, byte: u32) -> bool {
+    let Some(v) = value_if_zero(g, im, stmt.node, byte, 10) else { return false }
+    match stmt.said {
+        .True => v == 0,
+        .False => v != 0,
+        .Is => v != stmt.k,
+        .IsNot => v == stmt.k,
+    }
+}
+
+/// The value that has the lowest byte of n: what n is a widening or the low part of.
+fn low_of(g: Graph, n: u32) -> u32 {
+    let at = n
+    for _ in 0..8 {
+        match g.node(at) {
+            .ZeroExtend { a } | .SignExtend { a } | .Extract { from: 0, a } => {
+                if g.width(a) < 8 || g.width(at) < 8 { return at }
+                at = a
+            },
+            _ => return at,
+        }
+    }
+    at
+}
+
+/// The value whose lowest byte is all of n, if n is a byte or a widened one, and it is read or comes round a loop.
+fn widened_byte(g: Graph, n: u32) -> Option<u32> {
+    let narrow = match g.node(n) { .ZeroExtend { a } | .SignExtend { a } => a, _ => n }
+    if g.width(narrow) != 8 { return .None }
+    let low = low_of(g, narrow)
+    match g.node(low) { .Phi { .. } | .Load { .. } => .Some(low), _ => .None }
+}
+
+/// The values of loops whose lowest byte is never 0: whatever comes in is shown not to be.
+fn Proof.nonzero_values(mut proof: Proof, g: Graph, im: core.Image, ways: Ways, flow: Flow) -> Vec<u32> {
+    if proof.bytes is .Some(known) { return known.clone() }
+    let open: Vec<u32> = []
+    for stmt in flow.stmts {
+        for n in byte_values(g, stmt.node) { if g.node(n) is .Phi { .. } { open.push(n) } }
+    }
+    let alive: Vec<u32> = []
+    while alive.len() < MOST_LOOP_VALUES && (try open.pop()) is .Ok(n) {
+        if alive.contains(n) { continue }
+        let Some(args) = g.phis.get_view(n) else { continue }
+        for i in 0..args.len() {
+            if args[i] == NONE { continue }
+            let low = low_of(g, args[i])
+            if g.node(low) is .Phi { .. } { open.push(low) }
+        }
+        alive.push(n)
+    }
+    let all = alive.clone()
+    let changed = true
+    let round: u64 = 0
+    while changed && round < 16 {
+        changed = false
+        round += 1
+        for n in all {
+            if !alive.contains(n) { continue }
+            if !proof.stays_nonzero(g, im, ways, flow, n, alive) {
+                alive.retain { a => a != n }
+                changed = true
+            }
+        }
+    }
+    let known: Vec<u32> = if changed { [] } else { alive }
+    proof.bytes = .Some(known.clone())
+    known
+}
+
+fn Proof.stays_nonzero(mut proof: Proof, g: Graph, im: core.Image, ways: Ways, flow: Flow, n: u32, alive: [u32])
+    -> bool {
+    let .Phi { block, .. } = g.node(n) else { return false }
+    let Some(args) = g.phis.get_view(n) else { return false }
+    let preds = ways.preds[block.to_u64()].clone()
+    if preds.len() != args.len() { return false }
+    for k in 0..preds.len() {
+        proof.steps += 1
+        if proof.steps > MOST_PROOF_STEPS || args[k] == NONE { return false }
+        let low = low_of(g, args[k])
+        if g.number(low) is .Some(value) {
+            if value & 0xff != 0 { continue }
+            return false
+        }
+        if alive.any({ a => a == low }) { continue }
+        let way = flow.along(ways, preds[k], block)
+        if !flow.listed(way).any({ stmt => rules_out_zero(g, im, stmt, low) }) { return false }
+    }
+    true
+}
+
+/// Where the byte that load read lies, counted from the parameter.
+fn Proof.offset_of(proof: Proof, g: Graph, flow: Flow, load: u32) -> Option<Lin> {
+    let .Load { address, .. } = g.node(load) else { return .None }
+    .Some(flow.sum(address).plus(Lin.of(proof.p), -1))
+}
+
+/// The offsets of the bytes that are known not to be 0 by the tests of a set.
+fn Proof.nonzero(mut proof: Proof, g: Graph, im: core.Image, ways: Ways, flow: Flow, set: [u64]) -> Vec<Lin> {
+    let out: Vec<Lin> = []
+    // The values whose lowest byte is not 0.
+    let known = proof.nonzero_values(g, im, ways, flow)
+    let equal: Vec<(u32, u32)> = []
+    for stmt in flow.listed(set) {
+        if g.node(stmt.node) is .Compare { op, a, b } {
+            if op == .Equal && stmt.said == .True || op == .NotEqual && stmt.said == .False {
+                if widened_byte(g, a) is .Some(x) && widened_byte(g, b) is .Some(y) { equal.push((x, y)) }
+            }
+        }
+        for byte in byte_values(g, stmt.node) {
+            if !rules_out_zero(g, im, stmt, byte) { continue }
+            known.push(byte)
+            if proof.offset_of(g, flow, byte) is .Some(o) { out.push(o.duplicate()) }
+        }
+    }
+    // Of two that are equal, both are not 0 if one is not.
+    for _ in 0..2 {
+        for (x, y) in equal {
+            let (has_x, has_y) = (known.contains(x), known.contains(y))
+            let other = if has_x && !has_y { y } else if has_y && !has_x { x } else { continue }
+            known.push(other)
+            if proof.offset_of(g, flow, other) is .Some(o) { out.push(o.duplicate()) }
+        }
+    }
+    out
+}
+
+/// The value that comes round a loop, or out of the library, that an offset is counted from, and whether it is an
+/// address (.Some(true)) or a count. .None: the offset is a number.
+@derive(Copy, Eq)
+enum From {
+    Number
+    Count { node: u32 }
+    Address { node: u32 }
+    Other
+}
+
+fn listed(bytes: [Lin], x: Lin) -> bool { bytes.any({ b => b.same(x) }) }
+
+fn Proof.from(proof: Proof, o: Lin) -> From {
+    if o.terms.is_empty() { return .Number }
+    if o.terms.len() == 1 && o.terms[0].1 == 1 && o.terms[0].0 != proof.p { return .Count { node: o.terms[0].0 } }
+    if o.terms.len() == 2 {
+        for i in 0..2u64 {
+            let (a, c) = o.terms[i]
+            if c == 1 && a != proof.p && o.terms[1 - i].0 == proof.p && o.terms[1 - i].1 == -1 {
+                return .Address { node: a }
+            }
+        }
+    }
+    .Other
+}
+
+/// Of the value that from speaks of: no byte in front of it is 0, and none of the ahead ones from it on.
+@derive(Copy, Eq)
+struct Holds { from: From, ahead: i64 }
+
+/// The most bytes from a value of a loop on that are known before the next round tests them.
+const MOST_AHEAD: i64 = 2
+
+/// Whether no byte of the first o is 0: by the bytes that the tests show, and by what holds of the values of loops.
+fn Proof.all_nonzero(mut proof: Proof, g: Graph, ways: Ways, flow: Flow, o: Lin, bytes: [Lin], loops: [Holds]) -> bool {
+    proof.steps += 1
+    if o.k > MOST_SINGLE_BYTES { return false }
+    let from = proof.from(o)
+    let base = o.shifted(0i64.saturating_sub(o.k))
+    // The bytes up to here are known without a test.
+    let known: i64 = 0
+    match from {
+        .Other => return false,
+        .Number => {},
+        .Count { node } | .Address { node } => {
+            let address = from is .Address { .. }
+            let found: Option<u32> = if address { ways.within.lookup(node) } else { Option.None }
+            if found is .Some(ahead) {
+                // What a search gave back lies in the text that was searched.
+                let .Into { base: searched, .. } = g.node(node) else { return false }
+                if !flow.sum(searched).same(Lin.of(proof.p)) { return false }
+                known = ahead.to_i64()
+            } else {
+                let most: Option<i64> = .None
+                for h in loops {
+                    if h.from == from && h.ahead >= (most ?? 0) {
+                        most = .Some(h.ahead)
+                    }
+                }
+                let Some(most) = most else { return false }
+                known = most
+            }
+        },
+    }
+    let j = known
+    while j < o.k {
+        if !listed(bytes, base.shifted(j)) { return false }
+        j += 1
+    }
+    true
+}
+
+/// Whether no byte of the first offset ones is 0 where block is.
+pub fn Proof.in_text(mut proof: Proof, g: Graph, im: core.Image, ways: Ways, flow: Flow, block: u32, offset: Lin)
+    -> bool {
+    if proof.steps > MOST_PROOF_STEPS { return false }
+    // The values of loops that the offset and their own incoming values are counted from.
+    let tried: Vec<From> = []
+    let open: Vec<From> = [proof.from(offset)]
+    while tried.len() < MOST_LOOP_VALUES && (try open.pop()) is .Ok(from) {
+        if tried.any({ f => f == from }) { continue }
+        let (node, address) = match from {
+            .Count { node } => (node, false),
+            .Address { node } => (node, true),
+            _ => continue,
+        }
+        let Some(turn) = turn_of(g, flow, node) else { continue }
+        for arg in turn.args {
+            let Some(v) = arg else { continue }
+            let o = if address { v.plus(Lin.of(proof.p), -1) } else { v.duplicate() }
+            open.push(proof.from(o))
+        }
+        tried.push(from)
+    }
+    let alive: Vec<Holds> = []
+    for from in tried {
+        for ahead in 0..MOST_AHEAD + 1 { alive.push(Holds { from, ahead }) }
+    }
+    let all = alive.clone()
+    let changed = true
+    let round: u64 = 0
+    while changed && round < 16 {
+        changed = false
+        round += 1
+        for h in all {
+            if !alive.any({ a => a == h }) { continue }
+            if !proof.stays_text(g, im, ways, flow, h, alive) {
+                alive.retain { a => a != h }
+                changed = true
+            }
+        }
+    }
+    if changed { return false }
+    let bytes = proof.nonzero(g, im, ways, flow, flow.inside[block.to_u64()])
+    proof.all_nonzero(g, ways, flow, offset, bytes, alive)
+}
+
+/// Whether it holds of what comes in on every way into the block of the value.
+fn Proof.stays_text(mut proof: Proof, g: Graph, im: core.Image, ways: Ways, flow: Flow, holds: Holds, alive: [Holds])
+    -> bool {
+    let (node, address) = match holds.from {
+        .Count { node } => (node, false),
+        .Address { node } => (node, true),
+        _ => return false,
+    }
+    let Some(turn) = turn_of(g, flow, node) else { return false }
+    let preds = ways.preds[turn.block.to_u64()].clone()
+    if preds.len() != turn.args.len() { return false }
+    for k in 0..preds.len() {
+        let Some(v) = turn.args[k].clone() else { return false }
+        let o = if address { v.plus(Lin.of(proof.p), -1) } else { v.duplicate() }
+        let bytes = proof.nonzero(g, im, ways, flow, flow.along(ways, preds[k], turn.block))
+        proof.steps += 1
+        if proof.steps > MOST_PROOF_STEPS { return false }
+        if !proof.all_nonzero(g, ways, flow, o.shifted(holds.ahead), bytes, alive) { return false }
+    }
+    true
+}

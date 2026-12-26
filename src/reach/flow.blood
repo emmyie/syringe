@@ -1,0 +1,260 @@
+/// What holds where in a function: the tests that have been passed on every way to a block, said as sums that are
+/// not above 0. A test says something about the values as they are then; it is forgotten where one of them is made
+/// anew.
+namespace reach
+
+/// Larger functions are not looked at this way.
+const MOST_BLOCKS_PROVED: u64 = 2000
+const MOST_STMTS: u64 = 2000
+/// A sum with more terms is taken as one value.
+const MOST_TERMS_KEPT: u64 = 8
+/// The most values that a test is traced back through.
+const MOST_TRACED: u64 = 64
+
+/// A sum of values, each so many times, and a number.
+struct Lin { terms: Vec<(u32, i64)>, k: i64 }
+
+fn Lin.number(k: i64) -> Lin { Lin { terms: [], k } }
+
+fn Lin.of(n: u32) -> Lin { Lin { terms: [(n, 1)], k: 0 } }
+
+fn Lin.duplicate(a: Lin) -> Lin { Lin { terms: a.terms.clone(), k: a.k } }
+
+fn Lin.coeff(a: Lin, n: u32) -> i64 {
+    for (m, c) in a.terms { if m == n { return c } }
+    0
+}
+
+/// a and so many times b.
+fn Lin.plus(a: Lin, b: Lin, times: i64) -> Lin {
+    let out = a.duplicate()
+    out.k = out.k.saturating_add(b.k.saturating_mul(times))
+    for (n, c) in b.terms {
+        let by = c.saturating_mul(times)
+        let found = false
+        for i in 0..out.terms.len() {
+            if out.terms[i].0 == n {
+                out.terms[i].1 = out.terms[i].1.saturating_add(by)
+                found = true
+                break
+            }
+        }
+        if !found { out.terms.push((n, by)) }
+    }
+    out.terms.retain { t => t.1 != 0 }
+    out
+}
+
+fn Lin.shifted(a: Lin, by: i64) -> Lin {
+    let out = a.duplicate()
+    out.k = out.k.saturating_add(by)
+    out
+}
+
+fn Lin.same(a: Lin, b: Lin) -> bool {
+    a.k == b.k && a.terms.len() == b.terms.len() && a.terms.all({ t => b.coeff(t.0) == t.1 })
+}
+
+/// What a test on a way says of a value.
+@derive(Copy, Eq)
+pub enum Said {
+    True
+    False
+    Is
+    IsNot
+}
+
+@derive(Copy)
+pub struct Stmt { node: u32, said: Said, k: u64 }
+
+pub struct Flow {
+    /// The nodes that are sums of others.
+    lins: Map<u32, Lin>
+    stmts: Vec<Stmt>
+    words: u64
+    /// For each block and each of its successors: what the way there says.
+    edges: Vec<Vec<Vec<u64>>>
+    /// For each block: what every way to it says, of the values as they are in it.
+    inside: Vec<Vec<u64>>
+}
+
+pub fn Flow.sum(f: Flow, n: u32) -> Lin {
+    match f.lins.get_view(n) { .Some(l) => l.duplicate(), .None => Lin.of(n) }
+}
+
+/// The tests of a set of them.
+pub fn Flow.listed(f: Flow, set: [u64]) -> Vec<Stmt> {
+    let out: Vec<Stmt> = []
+    for i in 0..f.stmts.len() {
+        if set[i / 64] & (1u64 << (i % 64)) != 0 { out.push(f.stmts[i]) }
+    }
+    out
+}
+
+/// What the way from block from to block to says, on top of what holds in from.
+pub fn Flow.along(f: Flow, ways: Ways, from: u32, to: u32) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(f.words, u64.MAX)
+    let b = from.to_u64()
+    for s in 0..ways.succs[b].len() {
+        if ways.succs[b][s] != to { continue }
+        for w in 0..f.words { out[w] &= f.inside[b][w] | f.edges[b][s][w] }
+    }
+    out
+}
+
+fn known_sum(lins: Map<u32, Lin>, n: u32) -> Lin {
+    match lins.get_view(n) { .Some(l) => l.duplicate(), .None => Lin.of(n) }
+}
+
+/// The values of the needed nodes as sums. Every node but a Phi comes after those it is made of.
+fn sums_of(g: Graph, needed: [u32]) -> Map<u32, Lin> {
+    let lins: Map<u32, Lin> = Map.new()
+    for n in needed {
+        let made: Option<Lin> = match g.node(n) {
+            .Const { value } => if g.width(n) <= 64 { .Some(Lin.number(signed(value, g.width(n)))) } else { .None },
+            .Binary { op: .Add, a, b } => .Some(known_sum(lins, a).plus(known_sum(lins, b), 1)),
+            .Binary { op: .Subtract, a, b } => .Some(known_sum(lins, a).plus(known_sum(lins, b), -1)),
+            .Binary { op: .Multiply, a, b } => match g.signed_number(b) {
+                .Some(k) => .Some(Lin.number(0).plus(known_sum(lins, a), k)),
+                .None => .None,
+            },
+            .Binary { op: .ShiftLeft, a, b } => match g.number(b) {
+                .Some(k) => if k < 32 { .Some(Lin.number(0).plus(known_sum(lins, a), 1i64 << k.to_i64())) } else { .None },
+                .None => .None,
+            },
+            .Unary { op: .Negate, a } => .Some(Lin.number(0).plus(known_sum(lins, a), -1)),
+            // The complement is one less than the negation.
+            .Unary { op: .Not, a } => .Some(Lin.number(-1).plus(known_sum(lins, a), -1)),
+            // A counter is widened with its sign where it is added to an address.
+            .SignExtend { a } => .Some(known_sum(lins, a)),
+            .ZeroExtend { a } => {
+                let inner = known_sum(lins, a)
+                if inner.k >= 0 && inner.terms.all({ t => t.1 > 0 }) { .Some(inner) } else { .None }
+            },
+            _ => .None,
+        }
+        if made is .Some(l) && l.terms.len() <= MOST_TERMS_KEPT { lins.insert(n, l.duplicate()) }
+    }
+    lins
+}
+
+/// The tests that a condition amounts to: both of an And that holds and of an Or that does not.
+fn take_apart(g: Graph, node: u32, truth: bool, mut out: Vec<Stmt>) {
+    let open: Vec<(u32, bool)> = [(node, truth)]
+    let steps: u64 = 0
+    while steps < 32 && (try open.pop()) is .Ok((n, holds)) {
+        steps += 1
+        match g.node(n) {
+            .Binary { op: .And, a, b } if holds => { open.push((a, holds)); open.push((b, holds)) },
+            .Binary { op: .Or, a, b } if !holds => { open.push((a, holds)); open.push((b, holds)) },
+            .Unary { op: .Not, a } => open.push((a, !holds)),
+            _ => out.push(Stmt { node: n, said: if holds { Said.True } else { Said.False }, k: 0 }),
+        }
+    }
+}
+
+/// Whether n is made of nothing that is ever made anew.
+pub fn stays(g: Graph, ways: Ways, n: u32) -> bool {
+    match made_in(g, ways, n) { .Some(list) => list.is_empty(), .None => false }
+}
+
+/// The blocks in which a value that n is made of is made anew. None: it cannot be told, or too many.
+fn made_in(g: Graph, ways: Ways, n: u32) -> Option<Vec<u32>> {
+    let open: Vec<u32> = [n]
+    let out: Vec<u32> = []
+    let steps: u64 = 0
+    while steps < MOST_TRACED {
+        if open.is_empty() { return .Some(out) }
+        let m = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        steps += 1
+        let from: Option<u32> = match g.node(m) {
+            .Phi { block, .. } => { out.push(block); continue },
+            .Load { from, .. } | .Unknown { from, .. } | .Mix { from, .. } | .Into { from, .. } => .Some(from),
+            _ => .None,
+        }
+        if from is .Some(op) && op.to_u64() < ways.block_of.len() { out.push(ways.block_of[op.to_u64()]) }
+        g.parts(m, mut open)
+    }
+    .None
+}
+
+/// What holds where. None for a function that is too large.
+pub fn flow_of(g: Graph, ways: Ways, decides: [u32], needed: [u32]) -> Option<Flow> {
+    let blocks = ways.succs.len()
+    if blocks > MOST_BLOCKS_PROVED { return .None }
+    let stmts: Vec<Stmt> = []
+    let on: Vec<Vec<(u64, u64)>> = []
+    for b in 0..blocks {
+        let ranges: Vec<(u64, u64)> = []
+        let d = decides[b]
+        let targets = ways.succs[b].len()
+        for s in 0..targets {
+            let from = stmts.len()
+            if d != NONE && targets > 1 {
+                if ways.cases[b].is_empty() {
+                    if targets == 2 && ways.succs[b][0] != ways.succs[b][1] { take_apart(g, d, s == 0, mut stmts) }
+                } else if s < ways.cases[b].len() {
+                    stmts.push(Stmt { node: d, said: .Is, k: ways.cases[b][s] })
+                } else {
+                    for i in 0..std.num.min(ways.cases[b].len(), 16) {
+                        stmts.push(Stmt { node: d, said: .IsNot, k: ways.cases[b][i] })
+                    }
+                }
+            }
+            ranges.push((from, stmts.len()))
+        }
+        on.push(ranges)
+        if stmts.len() > MOST_STMTS { return .None }
+    }
+    let words = stmts.len() / 64 + 1
+    let edges: Vec<Vec<Vec<u64>>> = []
+    for b in 0..blocks {
+        let of: Vec<Vec<u64>> = []
+        for (from, to) in on[b] {
+            let set: Vec<u64> = Vec.filled(words, 0u64)
+            for i in from..to { set[i / 64] |= 1u64 << (i % 64) }
+            of.push(set)
+        }
+        edges.push(of)
+    }
+    // What is forgotten on coming to a block: the tests of a value that is made there.
+    let gone: Vec<Vec<u64>> = []
+    for _ in 0..blocks { gone.push(Vec.filled(words, 0u64)) }
+    for i in 0..stmts.len() {
+        let bit = 1u64 << (i % 64)
+        match made_in(g, ways, stmts[i].node) {
+            .Some(list) => for b in list { gone[b.to_u64()][i / 64] |= bit },
+            .None => for b in 0..blocks { gone[b][i / 64] |= bit },
+        }
+    }
+    let inside: Vec<Vec<u64>> = []
+    for b in 0..blocks {
+        let fill: u64 = if b == ways.order[0].to_u64() { 0 } else { u64.MAX }
+        inside.push(Vec.filled(words, fill))
+    }
+    let f = Flow { lins: sums_of(g, needed), stmts: move stmts, words, edges: move edges, inside: move inside }
+    let settled = false
+    let pass: u64 = 0
+    while !settled && pass < 32 {
+        pass += 1
+        settled = true
+        for i in 1..ways.order.len() {
+            let b = ways.order[i]
+            let n = b.to_u64()
+            let new: Vec<u64> = Vec.filled(words, u64.MAX)
+            for p in ways.preds[n] {
+                let way = f.along(ways, p, b)
+                for w in 0..words { new[w] &= way[w] }
+            }
+            for w in 0..words {
+                new[w] &= ~gone[n][w]
+                if new[w] != f.inside[n][w] {
+                    f.inside[n][w] = new[w]
+                    settled = false
+                }
+            }
+        }
+    }
+    if settled { .Some(move f) } else { .None }
+}

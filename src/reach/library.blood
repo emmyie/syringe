@@ -168,13 +168,31 @@ fn Walk.library_call(mut w: Walk, mut st: State, im: core.Image, job: Job, mut h
     match e.gives {
         .Fresh => .None,
         .Argument { index } => if index.to_u64() < h.values.len() { .Some(h.values[index.to_u64()]) } else { .None },
-        .Into { index } => if index.to_u64() < h.values.len() { .Some(w.g.into(h.op, h.values[index.to_u64()])) }
-        else { .None },
+        .Into { index } => {
+            if index.to_u64() >= h.values.len() { return .None }
+            let made = w.g.into(h.op, h.values[index.to_u64()])
+            if within_text(name) {
+                // strchr finds the byte that it is asked for, if it is there.
+                let found = (name == "strchr" || name == "strrchr") && h.values.len() > 1
+                    && w.g.number(w.counted(h.values[1], 8, false)) is .Some(k) && k != 0
+                w.within.insert(made, if found || name == "strpbrk" { 1u32 } else { 0u32 })
+            }
+            .Some(made)
+        },
         .Maybe { index } => if index.to_u64() < h.values.len() {
             let when = w.g.unknown(h.op, 0x300, 1)
             let other = w.g.unknown(h.op, 0x301, 64)
             .Some(w.g.select(when, h.values[index.to_u64()], other))
         } else { .None },
+    }
+}
+
+/// Whether what the function gives back, if anything, is an address inside the text that it was given: no byte in
+/// front of it is zero.
+fn within_text(name: view str) -> bool {
+    match name {
+        "strchr" | "strrchr" | "strchrnul" | "strstr" | "strcasestr" | "strpbrk" => true,
+        _ => false,
     }
 }
 

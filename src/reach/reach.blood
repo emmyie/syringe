@@ -86,15 +86,31 @@ pub fn explain(im: core.Image, f: core.Func, signature: core.Signature, known: c
     let needed = asked(values)
     let work = (values.events.len() + needed.len() * 4) * params.len()
     let s = sums(values.g, needed)
+    // What holds where is looked for once, and only if a bound is missing.
+    let flow: Option<Flow> = .None
+    let looked = false
     for i in params {
         let view: Option<View> = if work > MOST_WORK * 4 { Option.None } else { view_of(values.g, s, needed, i) }
-        let finding = match view {
-            .Some(view) => answer(values, needed, s, view, signature, i),
-            .None => unknown(signature, i, .Function),
+        let Some(view) = view else { out.push(unknown(signature, i, .Function)); continue }
+        let none: Option<Flow> = .None
+        let finding = answer(im, values, needed, s, view, signature, i, none)
+        if lacks_bound(finding) {
+            if !looked {
+                flow = flow_of(values.g, values.ways, values.decides, needed)
+                looked = true
+            }
+            if flow is .Some(_) { finding = answer(im, values, needed, s, view, signature, i, flow) }
         }
         out.push(finding)
     }
     out
+}
+
+/// Whether the answer says less than the tests on the way may show.
+fn lacks_bound(f: Finding) -> bool {
+    if f.why == .Unbounded || f.why == .TextFurtherOn { return true }
+    let r = f.reach
+    r.read.before && r.read.extent != .Unknown || r.write.before && r.write.extent != .Unknown
 }
 
 /// The nodes that the events speak of, and all that these are made of, in the order in which they were made.
@@ -128,18 +144,30 @@ fn asked(values: Values) -> Vec<u32> {
     out
 }
 
-/// What all events together say about one parameter.
-struct Total { read: core.Touch, write: core.Touch, used: bool, why: Why, out: Option<Out> }
+/// What all events together say about the reads or the writes through one parameter.
+struct Side {
+    /// All that was bounded, together.
+    touch: core.Touch = core.Touch.nothing()
+    /// Every access may still be one of a text: each is at an offset of which that can be asked.
+    textable: bool = true
+    /// The offsets in front of which no byte may be 0 for that, with the block of each.
+    fronts: Vec<(u32, Lin)> = []
+}
+
+struct Total { read: Side, write: Side, used: bool = false, why: Why = .Told, out: Option<Out> = .None }
 
 fn Total.add(mut t: Total, read: bool, write: bool, touch: core.Touch, why: Why) {
-    if read { t.read = t.read.union(touch) }
-    if write { t.write = t.write.union(touch) }
+    if read { t.read.touch = t.read.touch.union(touch) }
+    if write { t.write.touch = t.write.touch.union(touch) }
     if touch.extent == .Unknown && t.why == .Told { t.why = why }
 }
 
 fn Total.lose(mut t: Total, read: bool, write: bool, why: Why) {
     t.add(read, write, core.Touch.unknown(), why)
+    if read { t.read.textable = false }
+    if write { t.write.textable = false }
 }
+
 
 /// The bytes up to hi, counted from the parameter's address.
 fn extent_of(signature: core.Signature, hi: Upper) -> core.Extent {
@@ -161,42 +189,118 @@ fn extent_of(signature: core.Signature, hi: Upper) -> core.Extent {
 fn in_front(lo: Lower) -> bool { !lo.bounded || lo.low < 0 }
 
 /// An access of width bytes, count times, at an address that is made of the parameter.
-fn accessed(mut total: Total, values: Values, s: Sums, view: View, signature: core.Signature, t: Told, width: u32,
-    count: u32, backwards: u32, read: bool, write: bool) {
+fn accessed(mut total: Total, im: core.Image, values: Values, s: Sums, view: View, signature: core.Signature,
+    flow: Option<Flow>, mut proof: Proof, block: u32, address: u32, width: u32, count: u32, backwards: u32, read: bool,
+    write: bool) {
+    let g = values.g
+    let t = view.of(address)
     let span: Upper = if count == NONE {
         .Num { value: width.to_i64() }
     } else {
-        if values.g.number(count) == .Some(0) { return }
-        if values.g.number(backwards) != .Some(0) { total.lose(read, write, .Unbounded); return }
-        view.count_of(values.g, s, count).times(width.to_i64())
+        if g.number(count) == .Some(0) { return }
+        if g.number(backwards) != .Some(0) { total.lose(read, write, .Unbounded); return }
+        view.count_of(g, s, count).times(width.to_i64())
     }
     let extent = extent_of(signature, t.hi.plus(span))
-    total.add(read, write, core.Touch { extent, before: in_front(t.lo) }, .Unbounded)
+    let before = in_front(t.lo)
+    if count != NONE {
+        if read { total.read.textable = false }
+        if write { total.write.textable = false }
+    }
+    if flow is .Some(flow) {
+        let offset = flow.sum(address).plus(Lin.of(proof.p), -1)
+        if extent == .Unknown {
+            let end = if count == NONE { offset.shifted(width.to_i64()) } else {
+                let many = flow.sum(count)
+                let many = if many.k >= 0 && many.terms.all({ t => t.1 > 0 }) { many } else { Lin.of(count) }
+                offset.plus(many, width.to_i64())
+            }
+            if proof.most(g, view, values.ways, flow, block, end) is .Some(u) { extent = extent_of(signature, u) }
+        }
+        if before && proof.not_negative(g, view, values.ways, flow, block, offset) { before = false }
+        // A byte that is read stands behind those in front of it; one that is written must not have been 0 itself.
+        if read && count == NONE { total.read.fronts.push((block, offset.shifted(width.to_i64() - 1))) }
+        if write && count == NONE { total.write.fronts.push((block, offset.shifted(width.to_i64()))) }
+    }
+    total.add(read, write, core.Touch { extent, before }, .Unbounded)
 }
 
 /// What a callee does through the address it is handed, seen from the parameter.
-fn handed(mut total: Total, values: Values, s: Sums, view: View, signature: core.Signature, t: Told, d: Demand,
-    write: bool) {
+fn handed(mut total: Total, values: Values, s: Sums, view: View, signature: core.Signature, flow: Option<Flow>,
+    mut proof: Proof, block: u32, value: u32, d: Demand, write: bool) {
     if d.kind == .Nothing && !d.before { return }
+    let g = values.g
+    let t = view.of(value)
     if !t.is_address() {
         total.lose(!write, write, .Lost)
         return
     }
     total.used = true
     let before = d.before || in_front(t.lo)
+    let start = t.lo.bounded && t.lo.low == 0 && t.hi == (Upper.Num { value: 0 })
     let extent: core.Extent = match d.kind {
         .Nothing => .Nothing,
         .Bytes => if d.extra <= 0 { .Nothing } else { extent_of(signature, t.hi.plus(.Num { value: d.extra })) },
         // A text that begins further on stands behind bytes of which nothing says that they were read.
-        .Text => if t.lo.bounded && t.lo.low == 0 && t.hi == (Upper.Num { value: 0 }) { .Text } else { .Unknown },
+        .Text => if start { .Text } else { .Unknown },
         .Counted => {
-            let count = view.count_of(values.g, s, d.count).times(d.scale.to_i64())
+            let count = view.count_of(g, s, d.count).times(d.scale.to_i64())
             extent_of(signature, t.hi.plus(count).plus(.Num { value: d.extra }))
         },
         .Unknown => .Unknown,
     }
+    let textable = d.kind == .Text || d.kind == .Bytes || d.kind == .Nothing
+    if !textable { if write { total.write.textable = false } else { total.read.textable = false } }
+    if flow is .Some(flow) {
+        let offset = flow.sum(value).plus(Lin.of(proof.p), -1)
+        if extent == .Unknown && d.kind == .Bytes {
+            if proof.most(g, view, values.ways, flow, block, offset.shifted(d.extra)) is .Some(u) {
+                extent = extent_of(signature, u)
+            }
+        }
+        if extent == .Unknown && d.kind == .Counted {
+            let many = flow.sum(d.count)
+            if many.k >= 0 && many.terms.all({ t => t.1 > 0 }) {
+                let end = offset.plus(many, d.scale.to_i64()).shifted(d.extra)
+                if proof.most(g, view, values.ways, flow, block, end) is .Some(u) {
+                    extent = extent_of(signature, u)
+                }
+            }
+        }
+        if before && !d.before && proof.not_negative(g, view, values.ways, flow, block, offset) { before = false }
+        // The callee reads or writes within the text that begins there, or so many bytes from there on.
+        let front: Option<Lin> = match d.kind {
+            .Text => .Some(offset.duplicate()),
+            .Bytes => .Some(offset.shifted(if write { d.extra } else { d.extra - 1 })),
+            _ => .None,
+        }
+        if front is .Some(front) {
+            if write { total.write.fronts.push((block, front.duplicate())) }
+            else { total.read.fronts.push((block, front.duplicate())) }
+        }
+    }
     let why: Why = if d.kind == .Text { .TextFurtherOn } else if d.kind == .Unknown { .Callee } else { .Unbounded }
     total.add(!write, write, core.Touch { extent, before }, why)
+}
+
+/// Whether every byte that is written is shown not to be the first zero from the address on.
+fn spares_zero(writes: Side, im: core.Image, values: Values, flow: Option<Flow>, mut proof: Proof) -> bool {
+    if !writes.textable { return false }
+    let Some(flow) = flow else { return false }
+    for (block, front) in writes.fronts {
+        if !proof.in_text(values.g, im, values.ways, flow, block, front) { return false }
+    }
+    true
+}
+
+/// What one side comes to. What has no bound may still be a text.
+fn settled(side: Side, im: core.Image, values: Values, flow: Option<Flow>, mut proof: Proof) -> core.Touch {
+    if side.touch.extent != .Unknown || !side.textable { return side.touch }
+    let Some(flow) = flow else { return side.touch }
+    for (block, front) in side.fronts {
+        if !proof.in_text(values.g, im, values.ways, flow, block, front) { return side.touch }
+    }
+    core.Touch { extent: .Text, before: side.touch.before }
 }
 
 /// Whether the function does anything with the parameter's address but access memory from it, compare it with 0 and
@@ -295,19 +399,26 @@ fn based(s: Sums, g: Graph, address: u32) -> bool {
     s.of[address.to_u64()].add < 0x1000_0000 && s.of[address.to_u64()].add > -0x1000_0000
 }
 
-fn answer(values: Values, needed: [u32], s: Sums, view: View, signature: core.Signature, param: u32) -> Finding {
-    let total = Total {
-        read: core.Touch.nothing(), write: core.Touch.nothing(), used: false, why: .Told, out: Option.None,
+fn answer(im: core.Image, values: Values, needed: [u32], s: Sums, view: View, signature: core.Signature, param: u32,
+    flow: Option<Flow>) -> Finding {
+    let total = Total { read: Side {}, write: Side {} }
+    let proof = Proof.new(NONE)
+    for n in needed {
+        if values.g.node(n) == (Node.Param { index: param }) { proof = Proof.new(n) }
     }
-    for e in values.events {
-        match e {
+    // Without the parameter's own node nothing is counted from it.
+    let flow: Option<Flow> = if proof.p == NONE { Option.None } else { flow }
+    for i in 0..values.events.len() {
+        let block = values.at[i]
+        match values.events[i] {
             .Access { address, width, count, backwards, read, write } => {
                 let t = view.of(address)
                 if assembled(s, view, address) { total.lose(read, write, .Lost) }
                 if !t.reached || !t.touches() { continue }
                 if based(s, values.g, address) { total.used = true }
                 if !t.is_address() { total.lose(read, write, .Lost); continue }
-                accessed(mut total, values, s, view, signature, t, width, count, backwards, read, write)
+                accessed(mut total, im, values, s, view, signature, flow, mut proof, block, address, width, count,
+                    backwards, read, write)
             },
             .Escape { value, by } => {
                 let t = view.of(value)
@@ -319,14 +430,22 @@ fn answer(values: Values, needed: [u32], s: Sums, view: View, signature: core.Si
             .Handed { value, read, write } => {
                 let t = view.of(value)
                 if !t.reached || !t.touches() && !assembled(s, view, value) { continue }
-                handed(mut total, values, s, view, signature, t, read, false)
-                handed(mut total, values, s, view, signature, t, write, true)
+                handed(mut total, values, s, view, signature, flow, mut proof, block, value, read, false)
+                handed(mut total, values, s, view, signature, flow, mut proof, block, value, write, true)
             },
             .Number { .. } => {},
         }
     }
+    let read = settled(total.read, im, values, flow, mut proof)
+    let write = settled(total.write, im, values, flow, mut proof)
+    // A text is one only as long as nothing is written over the zero that ends it.
+    if read.extent == .Text && write.extent != .Nothing && !spares_zero(total.write, im, values, flow, mut proof) {
+        read = core.Touch { extent: .Unknown, before: read.before }
+        total.why = .Unbounded
+    }
+    if read.extent != .Unknown && write.extent != .Unknown && total.why != .Told { total.why = .Told }
     let place = signature.params[param.to_u64()].place
     let counts = used_as_number(values, needed, s, view)
-    let reach = core.Reach { place, read: total.read, write: total.write, counts }
+    let reach = core.Reach { place, read, write, counts }
     Finding { reach, used: total.used, why: total.why, out: total.out }
 }

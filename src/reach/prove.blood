@@ -1,0 +1,506 @@
+/// Two things are proven from the tests that a way has passed: that an access stays below a bound, in a loop by
+/// what holds every time round, and that it lies in a text, because no byte before it was zero.
+namespace reach
+
+/// The steps that the proofs about one parameter may take.
+const MOST_PROOF_STEPS: u64 = 100_000
+const PROOF_DEPTH: u64 = 4
+/// The values that come round loops and are looked at together, and what may be tried of one of them.
+const MOST_LOOP_VALUES: u64 = 12
+const MOST_CANDIDATES: u64 = 24
+/// A text that is known byte by byte is not longer than this.
+const MOST_SINGLE_BYTES: i64 = 64
+
+/// Sums that are not above 0, and sums that are not 0.
+pub struct Facts { le: Vec<Lin> = [], ne: Vec<Lin> = [] }
+
+/// A value that comes round a loop: what comes in on each way into its block, and by how much it moves.
+struct Turn {
+    node: u32
+    block: u32
+    args: Vec<Option<Lin>>
+    /// The greatest number that all moves round the loop are multiples of, 0 if there is no plain move.
+    step: i64
+}
+
+/// What has been found out for one parameter.
+pub struct Proof {
+    /// The node of the parameter.
+    p: u32
+    steps: u64 = 0
+    turns: Vec<Turn> = []
+    /// What holds of the value of a turn wherever it is: its number and a sum that is not above 0.
+    always: Vec<(u64, Lin)> = []
+    looked_at: std.Set<u32>
+    /// The values that are compared without a sign.
+    unsigned: std.Set<u32>
+    /// The values that come round loops and whose lowest byte is never 0, once they have been looked for.
+    bytes: Option<Vec<u32>> = .None
+}
+
+pub fn Proof.new(p: u32) -> Proof { Proof { p, looked_at: std.Set.new(), unsigned: std.Set.new() } }
+
+fn atom_max(view: View, p: u32, a: u32) -> Option<i64> {
+    let t = view.of(a)
+    if a == p || !t.reached || t.involved() || t.stale { return .None }
+    if t.hi is .Num { value } { .Some(value) } else { .None }
+}
+
+fn atom_min(view: View, p: u32, a: u32) -> Option<i64> {
+    let t = view.of(a)
+    if a == p || !t.reached || t.involved() || t.stale { return .None }
+    if t.lo.bounded { .Some(t.lo.low) } else { .None }
+}
+
+/// The most that the sum can be by what is known of each value alone.
+fn max_of(view: View, p: u32, l: Lin) -> Option<i64> {
+    let out = l.k
+    for (a, c) in l.terms {
+        let m = if c > 0 { atom_max(view, p, a)? } else { atom_min(view, p, a)? }
+        out = out.saturating_add(c.saturating_mul(m))
+    }
+    .Some(out)
+}
+
+/// The value of an atom that can be eliminated by the fact f: how often f has to be taken from l.
+fn times_to_cancel(l: Lin, f: Lin, a: u32) -> Option<i64> {
+    let (have, take) = (l.coeff(a), f.coeff(a))
+    if take == 0 || (have > 0) != (take > 0) || have % take != 0 { return .None }
+    .Some(have / take)
+}
+
+/// Whether the sum is not above 0.
+fn Proof.holds(mut proof: Proof, view: View, facts: Facts, goal: Lin, depth: u64) -> bool {
+    proof.steps += 1
+    if proof.steps > MOST_PROOF_STEPS { return false }
+    if goal.terms.is_empty() { return goal.k <= 0 }
+    if max_of(view, proof.p, goal) is .Some(m) && m <= 0 { return true }
+    if depth == 0 { return false }
+    for f in facts.le {
+        for (a, _) in f.terms {
+            let Some(times) = times_to_cancel(goal, f, a) else { continue }
+            // goal = (goal - times f) + times f, and times f is not above 0.
+            if proof.holds(view, facts, goal.plus(f, 0 - times), depth - 1) { return true }
+        }
+    }
+    false
+}
+
+/// The parameter and width that an atom is, if it is another parameter than the one looked at.
+fn param_atom(g: Graph, p: u32, a: u32) -> Option<(u32, u16)> {
+    if a == p { return .None }
+    match g.node(a) {
+        .Param { index } => .Some((index, 64)),
+        .Extract { from: 0, a: whole } => if g.node(whole) is .Param { index } { .Some((index, g.width(a))) }
+        else { .None },
+        _ => .None,
+    }
+}
+
+/// The smaller of two bounds, where they can be compared; else the one that needs no argument.
+fn better(a: Option<Upper>, b: Upper) -> Option<Upper> {
+    let Some(a) = a else { return .Some(b) }
+    .Some(match (a, b) {
+        (.Num { value: x }, .Num { value: y }) => if y < x { b } else { a },
+        (_, .Num { .. }) => b,
+        (.Counted { scale, add, .. }, .Counted { scale: other, add: more, .. }) =>
+            if other < scale || other == scale && more < add { b } else { a },
+        _ => a,
+    })
+}
+
+/// A bound of the sum that is a number, or a multiple of one other parameter and a number.
+fn Proof.bound(mut proof: Proof, g: Graph, view: View, facts: Facts, l: Lin, depth: u64) -> Option<Upper> {
+    proof.steps += 1
+    if proof.steps > MOST_PROOF_STEPS { return .None }
+    // What has to go: anything but other parameters, and all but one of those that count upwards.
+    let gone: Option<u32> = .None
+    let counted_by: Option<(u32, u16, bool, i64)> = .None
+    let rest = l.duplicate()
+    for (a, c) in l.terms {
+        match param_atom(g, proof.p, a) {
+            .Some((index, bits)) => if c > 0 {
+                // Widened without a sign it is the larger number, if one of the two readings is in doubt.
+                let with_sign = bits < 64 && !proof.unsigned.contains(a)
+                if counted_by is .None { counted_by = .Some((index, bits, with_sign, c)) } else { gone = .Some(a) }
+            } else if proof.holds(view, facts, Lin.number(0).plus(Lin.of(a), -1), 1) {
+                // It is not negative, so that leaving it out makes the sum no smaller.
+                rest.terms.retain { t => t.0 != a }
+            } else {
+                gone = .Some(a)
+            },
+            .None => gone = .Some(a),
+        }
+    }
+    let Some(a) = gone else {
+        return .Some(match counted_by {
+            .Some((index, bits, with_sign, scale)) => counted(index, bits, with_sign, scale, rest.k),
+            .None => number(rest.k),
+        })
+    }
+    if depth == 0 { return .None }
+    let best: Option<Upper> = .None
+    let c = l.coeff(a)
+    let limit: Option<i64> = if c > 0 { atom_max(view, proof.p, a) } else { atom_min(view, proof.p, a) }
+    if limit is .Some(m) {
+        let without = l.duplicate()
+        without.terms.retain { t => t.0 != a }
+        if proof.bound(g, view, facts, without.shifted(c.saturating_mul(m)), depth - 1) is .Some(u) {
+            best = better(best, u)
+        }
+    }
+    for f in facts.le {
+        let Some(times) = times_to_cancel(l, f, a) else { continue }
+        if proof.bound(g, view, facts, l.plus(f, 0 - times), depth - 1) is .Some(u) { best = better(best, u) }
+    }
+    if best == (Option.Some(Upper.Any)) { return .None }
+    best
+}
+
+/// A sum that can be read without a sign: it is made of values by adding them, so that it does not come round from
+/// below. A number may be taken off an address.
+fn natural(l: Lin, p: u32) -> bool {
+    l.terms.all({ t => t.1 > 0 }) && (l.k >= 0 || l.k >= -4096 && l.coeff(p) > 0)
+}
+
+/// One side of a comparison; unsigned: it is read without a sign.
+fn side(g: Graph, flow: Flow, n: u32, unsigned: bool) -> Option<Lin> {
+    if g.node(n) is .Const { value } {
+        if unsigned { return if value < (1u64 << 62) { .Some(Lin.number(value.to_i64())) } else { .None } }
+    }
+    .Some(flow.sum(n))
+}
+
+fn Proof.add(mut proof: Proof, g: Graph, flow: Flow, stmt: Stmt, mut facts: Facts) {
+    match (g.node(stmt.node), stmt.said) {
+        (_, .Is) => {
+            let d = flow.sum(stmt.node).shifted(0i64.saturating_sub(signed(stmt.k, g.width(stmt.node))))
+            facts.le.push(Lin.number(0).plus(d, -1))
+            facts.le.push(d)
+        },
+        (_, .IsNot) =>
+            facts.ne.push(flow.sum(stmt.node).shifted(0i64.saturating_sub(signed(stmt.k, g.width(stmt.node))))),
+        (.Compare { op, a, b }, said) => {
+            let (op, a, b) = if said == .True { (op, a, b) } else {
+                let Some((other, turn)) = opposite(op) else { return }
+                if turn { (other, b, a) } else { (other, a, b) }
+            }
+            let unsigned = op == .LessUnsigned || op == .LessEqualUnsigned
+            let Some(x) = side(g, flow, a, unsigned) else { return }
+            let Some(y) = side(g, flow, b, unsigned) else { return }
+            if unsigned {
+                for (atom, _) in x.terms { let _ = proof.unsigned.insert(atom) }
+                for (atom, _) in y.terms { let _ = proof.unsigned.insert(atom) }
+            }
+            let strict: i64 = if op == .LessSigned || op == .LessUnsigned { 1 } else { 0 }
+            match op {
+                .Equal => { facts.le.push(x.plus(y, -1)); facts.le.push(y.plus(x, -1)) },
+                .NotEqual => {
+                    facts.ne.push(x.plus(y, -1))
+                    // What is not 0 and not negative is at least 1.
+                    if g.number(b) == .Some(0) && natural(x, proof.p) { facts.le.push(Lin.number(1).plus(x, -1)) }
+                },
+                .LessSigned | .LessEqualSigned => facts.le.push(x.plus(y, -1).shifted(strict)),
+                .LessUnsigned | .LessEqualUnsigned => {
+                    if g.node(b) is .Const { .. } {
+                        // Below a number without a sign: not negative either.
+                        facts.le.push(x.plus(y, -1).shifted(strict))
+                        facts.le.push(Lin.number(0).plus(x, -1))
+                    } else if natural(x, proof.p) && natural(y, proof.p) {
+                        facts.le.push(x.plus(y, -1).shifted(strict))
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+}
+
+fn Proof.facts(mut proof: Proof, g: Graph, flow: Flow, set: [u64]) -> Facts {
+    let out = Facts {}
+    for stmt in flow.listed(set) { proof.add(g, flow, stmt, mut out) }
+    out
+}
+
+/// A sum that is not above 0 and is known not to be 0 is below it.
+fn tighten(mut facts: Facts, step: (Lin) -> i64) {
+    let more: Vec<Lin> = []
+    for n in facts.ne {
+        let other = Lin.number(0).plus(n, -1)
+        for f in facts.le {
+            if f.same(n) { more.push(n.shifted(step(n))) }
+            else if f.same(other) { more.push(other.shifted(step(n))) }
+        }
+    }
+    for l in move more { facts.le.push(move l) }
+}
+
+fn gcd(a: i64, b: i64) -> i64 {
+    let (x, y) = (std.num.max(a, 0 - a), std.num.max(b, 0 - b))
+    let steps: u64 = 0
+    while y != 0 && steps < 100 {
+        let rest = x % y
+        x = y
+        y = rest
+        steps += 1
+    }
+    x
+}
+
+/// Every value that the sum is made of moves in steps of some size, and it starts as a multiple of it: then the sum
+/// is one all the time. The largest such size that is found, 1 if none.
+fn step_of(turns: [Turn], n: Lin) -> i64 {
+    let size: i64 = 0
+    let start = n.duplicate()
+    for t in turns {
+        let c = start.coeff(t.node)
+        if c == 0 { continue }
+        if t.step == 0 { return 1 }
+        size = gcd(size, c.saturating_mul(t.step))
+        // Its value on entering the loop, which has to be the same on every way in.
+        let first: Option<Lin> = .None
+        for arg in t.args {
+            let Some(v) = arg else { return 1 }
+            if move_of(t.node, v) is .Some(_) { continue }
+            if v.coeff(t.node) != 0 { return 1 }
+            if first is .Some(f) && !f.same(v) { return 1 }
+            first = .Some(v.duplicate())
+        }
+        let Some(v) = first else { return 1 }
+        start = start.plus(Lin.of(t.node), 0 - c).plus(v, c)
+    }
+    if size <= 1 { return 1 }
+    if start.k % size != 0 || !start.terms.all({ t => t.1 % size == 0 }) { return 1 }
+    size
+}
+
+/// How far a plain move round the loop takes the value: the incoming value is it and a number.
+fn move_of(node: u32, v: Lin) -> Option<i64> {
+    if v.terms.len() == 1 && v.terms[0].0 == node && v.terms[0].1 == 1 { .Some(v.k) } else { .None }
+}
+
+fn turn_of(g: Graph, flow: Flow, node: u32) -> Option<Turn> {
+    let .Phi { block, .. } = g.node(node) else { return .None }
+    let Some(values) = g.phis.get_view(node) else { return .None }
+    let args: Vec<Option<Lin>> = []
+    let step: i64 = 0
+    for i in 0..values.len() {
+        let a = values[i]
+        // Where a way has no value, nothing is said of this one.
+        if a == NONE { return .None }
+        let v = flow.sum(a)
+        if move_of(node, v) is .Some(by) { step = gcd(step, by) }
+        args.push(Option.Some(v))
+    }
+    .Some(Turn { node, block, args, step })
+}
+
+/// Take the values of loops that these sums speak of into the proof, and find what holds of them every time round:
+/// of all that the tests of the function suggest, what every way into the block keeps true.
+fn Proof.study(mut proof: Proof, g: Graph, view: View, ways: Ways, flow: Flow, sums: [Lin]) {
+    let open: Vec<u32> = []
+    for l in sums { for (a, _) in l.terms { open.push(a) } }
+    let first = proof.turns.len()
+    while (try open.pop()) is .Ok(a) && proof.turns.len() < MOST_LOOP_VALUES {
+        if !proof.looked_at.insert(a) { continue }
+        let Some(turn) = turn_of(g, flow, a) else { continue }
+        for arg in turn.args {
+            if arg is .Some(v) { for (b, _) in v.terms { open.push(b) } }
+        }
+        proof.turns.push(turn)
+    }
+    if first == proof.turns.len() { return }
+    let all = Facts {}
+    for stmt in flow.stmts { proof.add(g, flow, stmt, mut all) }
+    let tried: Vec<(u64, Lin)> = []
+    for i in first..proof.turns.len() {
+        let t = proof.turns[i].node
+        let own: Vec<Lin> = []
+        // Not negative, and for an address not below the parameter's.
+        own.push(Lin.number(0).plus(Lin.of(t), -1))
+        own.push(Lin.of(proof.p).plus(Lin.of(t), -1))
+        let by = proof.turns[i].step
+        for f in all.le {
+            let c = f.coeff(t)
+            if c == 0 || own.len() >= MOST_CANDIDATES { continue }
+            own.push(f.duplicate())
+            // The test was of the value that comes round next.
+            for arg in proof.turns[i].args {
+                if arg is .Some(v) && move_of(t, v) is .Some(k) && k != 0 { own.push(f.shifted(0i64.saturating_sub(c.saturating_mul(k)))) }
+            }
+        }
+        for n in all.ne {
+            let c = n.coeff(t)
+            if c == 0 || own.len() >= MOST_CANDIDATES || by == 0 { continue }
+            for arg in proof.turns[i].args {
+                let Some(v) = arg else { continue }
+                let Some(k) = move_of(t, v) else { continue }
+                if k == 0 { continue }
+                // Going up it stays below what it is tested against, going down above it.
+                let below = if (c > 0) == (k > 0) { n.duplicate() } else { Lin.number(0).plus(n, -1) }
+                own.push(below.duplicate())
+                own.push(below.shifted(0i64.saturating_sub(below.coeff(t).saturating_mul(k))))
+            }
+        }
+        for l in own {
+            let block = proof.turns[i].block
+            if !l.terms.all({ term => moves_along(g, ways, flow, block, term.0) }) { continue }
+            if !tried.any({ e => e.0 == i && e.1.same(l) }) { tried.push((i, l.duplicate())) }
+        }
+    }
+    let alive: Vec<bool> = Vec.filled(tried.len(), true)
+    let changed = true
+    let round: u64 = 0
+    while changed && round < 8 {
+        changed = false
+        round += 1
+        for c in 0..tried.len() {
+            if !alive[c] { continue }
+            if !proof.kept(g, view, ways, flow, tried, alive, c) {
+                alive[c] = false
+                changed = true
+            }
+        }
+    }
+    // Without an end to the rounds nothing is proven.
+    if changed { return }
+    for c in 0..tried.len() {
+        if alive[c] { proof.always.push((tried[c].0, tried[c].1.duplicate())) }
+    }
+}
+
+/// Whether the value is new exactly when the values of the block are, or never.
+fn moves_along(g: Graph, ways: Ways, flow: Flow, block: u32, n: u32) -> bool {
+    if g.node(n) is .Phi { block: other, .. } { if other == block { return true } }
+    stays(g, ways, n)
+}
+
+/// What holds of pairs of values that move round one loop together: as much as the one, so much the other.
+fn Proof.together(proof: Proof, g: Graph, ways: Ways, mut facts: Facts) {
+    for i in 0..proof.turns.len() {
+        for j in i + 1..proof.turns.len() {
+            if proof.turns[i].block != proof.turns[j].block { continue }
+            if proof.turns[i].args.len() != proof.turns[j].args.len() { continue }
+            if related(g, ways, proof.turns[i], proof.turns[j]) is .Some(r) {
+                facts.le.push(Lin.number(0).plus(r, -1))
+                facts.le.push(r)
+            }
+        }
+    }
+}
+
+/// A sum of the two that is 0 on every way into the block: round the loop each moves, the one so much and the other
+/// so much, and on every way in they start at sums that nothing changes.
+fn related(g: Graph, ways: Ways, a: Turn, b: Turn) -> Option<Lin> {
+    let rate: Option<(i64, i64)> = .None
+    for k in 0..a.args.len() {
+        let Some(x) = a.args[k].clone() else { return .None }
+        let Some(y) = b.args[k].clone() else { return .None }
+        if x.coeff(a.node) != 1 || y.coeff(b.node) != 1 { continue }
+        let (by, other) = (x.plus(Lin.of(a.node), -1), y.plus(Lin.of(b.node), -1))
+        let none = Lin.number(0)
+        if by.same(none) && other.same(none) { continue }
+        if by.same(none) || other.same(none) { return .None }
+        let (s, t): (i64, i64) = if by.terms.is_empty() && other.terms.is_empty() {
+            if std.num.max(by.k, 0 - by.k) > 4096 || std.num.max(other.k, 0 - other.k) > 4096 { return .None }
+            (by.k, other.k)
+        } else if by.same(other) {
+            (1, 1)
+        } else if by.same(none.plus(other, -1)) {
+            (1, -1)
+        } else {
+            return .None
+        }
+        if rate is .Some((u, v)) { if s * v != u * t { return .None } } else { rate = .Some((s, t)) }
+    }
+    let (s, t) = rate?
+    let out: Option<Lin> = .None
+    for k in 0..a.args.len() {
+        let Some(x) = a.args[k].clone() else { return .None }
+        let Some(y) = b.args[k].clone() else { return .None }
+        let (moves, other) = (x.coeff(a.node) == 1, y.coeff(b.node) == 1)
+        if moves && other { continue }
+        // A way on which only one of them moves breaks the pair.
+        if moves || other { return .None }
+        if !x.terms.all({ term => stays(g, ways, term.0) }) || !y.terms.all({ term => stays(g, ways, term.0) }) {
+            return .None
+        }
+        let start = Lin.number(0).plus(Lin.of(a.node).plus(x, -1), t).plus(Lin.of(b.node).plus(y, -1), 0 - s)
+        if out is .Some(o) && !o.same(start) { return .None }
+        out = .Some(start)
+    }
+    out
+}
+
+/// What holds of the values of loops that the sum or the facts speak of; they are there, or nobody would.
+fn Proof.of_turns(proof: Proof, mut facts: Facts, sum: Lin) {
+    for (i, l) in proof.always {
+        let t = proof.turns[i].node
+        if sum.coeff(t) != 0 || facts.le.any({ f => f.coeff(t) != 0 }) || facts.ne.any({ f => f.coeff(t) != 0 }) {
+            facts.le.push(l.duplicate())
+        }
+    }
+}
+
+/// Whether candidate c holds on every way into the block of its value, if all that are alive hold before.
+fn Proof.kept(mut proof: Proof, g: Graph, view: View, ways: Ways, flow: Flow, tried: [(u64, Lin)], alive: [bool],
+    c: u64) -> bool {
+    let i = tried[c].0
+    let (node, block) = (proof.turns[i].node, proof.turns[i].block)
+    let preds = ways.preds[block.to_u64()].clone()
+    if preds.len() != proof.turns[i].args.len() { return false }
+    for k in 0..preds.len() {
+        let Some(v) = proof.turns[i].args[k] else { continue }
+        // Every value of the block comes anew at once: each is replaced by what comes in on this way.
+        let goal = Lin.number(tried[c].1.k)
+        for (a, by) in tried[c].1.terms {
+            if a == node { goal = goal.plus(v, by); continue }
+            if g.node(a) is .Phi { block: other, .. } && other == block {
+                let Some(t) = turn_of(g, flow, a) else { return false }
+                if k >= t.args.len() { return false }
+                let Some(w) = t.args[k].clone() else { return false }
+                goal = goal.plus(w, by)
+                continue
+            }
+            goal = goal.plus(Lin.of(a), by)
+        }
+        let facts = proof.facts(g, flow, flow.along(ways, preds[k], block))
+        proof.together(g, ways, mut facts)
+        // What is assumed of a value holds only where the value is: where the goal or a test on the way speaks of it.
+        let spoken: Vec<u32> = []
+        for (a, _) in goal.terms { spoken.push(a) }
+        for f in facts.le { for (a, _) in f.terms { spoken.push(a) } }
+        for e in 0..tried.len() {
+            if alive[e] && spoken.contains(proof.turns[tried[e].0].node) { facts.le.push(tried[e].1.duplicate()) }
+        }
+        for (j, l) in proof.always { if spoken.contains(proof.turns[j].node) { facts.le.push(l.duplicate()) } }
+        tighten(mut facts, { n => step_of(proof.turns, n) })
+        if !proof.holds(view, facts, goal, PROOF_DEPTH) { return false }
+    }
+    true
+}
+
+/// All that holds where the access is made, in block.
+fn Proof.at(mut proof: Proof, g: Graph, view: View, ways: Ways, flow: Flow, block: u32, sum: Lin) -> Facts {
+    proof.study(g, view, ways, flow, [sum.duplicate()])
+    let facts = proof.facts(g, flow, flow.inside[block.to_u64()])
+    let spoken: Vec<Lin> = [sum.duplicate()]
+    for f in facts.le { spoken.push(f.duplicate()) }
+    proof.study(g, view, ways, flow, spoken)
+    proof.together(g, ways, mut facts)
+    proof.of_turns(mut facts, sum)
+    tighten(mut facts, { n => step_of(proof.turns, n) })
+    facts
+}
+
+/// A bound of the sum where block is, and whether it is not negative there.
+pub fn Proof.most(mut proof: Proof, g: Graph, view: View, ways: Ways, flow: Flow, block: u32, sum: Lin) -> Option<Upper> {
+    let facts = proof.at(g, view, ways, flow, block, sum)
+    proof.bound(g, view, facts, sum, PROOF_DEPTH)
+}
+
+pub fn Proof.not_negative(mut proof: Proof, g: Graph, view: View, ways: Ways, flow: Flow, block: u32, sum: Lin) -> bool {
+    let facts = proof.at(g, view, ways, flow, block, sum)
+    proof.holds(view, facts, Lin.number(0).plus(sum, -1), PROOF_DEPTH)
+}

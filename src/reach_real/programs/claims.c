@@ -1,6 +1,7 @@
 /* What is to be told of each parameter, when compiled with -O2 by GCC and by Clang. A line "//! function register
    read TOUCH write TOUCH [counts yes|no]" says the whole entry, "//! function register unknown" that nothing may be
    told, and "//# function register yes", "no" or "unknown" only whether the address is used as a number. */
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -141,6 +142,72 @@ N long found_after(const char *s) { const char *at = strchr(s, 'x'); return at ?
 //! found_there rsi read none write none counts yes
 N long found_there(const char *s, const char *t) { return strchr(s, 'x') == t; }
 
+/* Loops: a bound that the code shows, and texts whose every byte is tested before the next is read. */
+//! length_by_pointer rdi read text write none counts no
+N long length_by_pointer(const char *s) { const char *p = s; while (*p) p++; return p - s; }
+//! length_by_index rdi read text write none counts no
+N long length_by_index(const char *s) { long i = 0; while (s[i]) i++; return i; }
+//! count_of_a rdi read text write none counts no
+N long count_of_a(const char *s) { long n = 0; for (; *s; s++) n += *s == 'a'; return n; }
+//! same_texts rdi read text write none counts no
+//! same_texts rsi read text write none counts no
+N int same_texts(const char *a, const char *b) { while (*a && *a == *b) a++, b++; return *a - *b; }
+//! begins_with rsi read text write none counts no
+N int begins_with(const char *s, const char *prefix) { long i = 0; int v = *prefix;
+    while (v) { if (s[i] != v) return 0; v = prefix[++i]; } return 1; }
+//! length_in_twos rdi read text write none counts no
+N long length_in_twos(const char *s) { long i = 0; for (;; i += 2) { if (!s[i]) return i; if (!s[i + 1]) return i + 1; } }
+//! upper rdi read text write text counts no
+N void upper(char *s) { for (; *s; s++) if (*s >= 'a' && *s <= 'z') *s -= 32; sink++; }
+//! hash_text rdi read text write none counts no
+N unsigned long hash_text(const char *s) { unsigned long h = 5381; for (; *s; s++) h = h * 33 + (unsigned char)*s; return h; }
+//! first_then_rest rdi read text write none counts no
+N long first_then_rest(const char *s) { if (s[0] != '-' || s[1] != '-') return 0; long i = 2; while (s[i] && s[i] != '=') i++; return i; }
+//# one_past rdi no
+N long one_past(const char *s) { long i = 0; while (s[i]) i++; return s[i + 1]; }
+//! capital rdi read any write 1 counts no
+N long capital(char *s) { s[0] = 'A'; long i = 0; while (s[i]) i++; return i; }
+//! sum_of rdi read times rsi 64 zero 8 0 write none counts no
+N long sum_of(const long *p, long n) { long s = 0;
+    /* Vectorised and unrolled loops are not yet told how far. */
+#pragma clang loop vectorize(disable) unroll(disable)
+    for (long i = 0; i < n; i++) s += p[i]; return s; }
+//! sum_of_ints rdi read times rsi 32 sign 4 0 write none counts no
+N long sum_of_ints(const int *p, int n) { long s = 0;
+#pragma clang loop vectorize(disable) unroll(disable)
+    for (int i = 0; i < n; i++) s += p[i] ^ i; return s; }
+//! fill_down rdi read none write times rsi 64 zero 1 0 counts no
+N void fill_down(char *p, long n) {
+#pragma clang loop unroll(disable)
+    while (n > 0) { ((volatile char *)p)[--n] = (char)n; } sink++; }
+//! write_out_all rsi read times rdx 64 zero 1 0 write none counts no
+N long write_out_all(int fd, const char *buf, long count) { long done = 0; while (count > 0) {
+    long w = write(fd, buf, count); if (w <= 0) return -1; done += w; buf += w; count -= w; } return done; }
+//! eight rdi read 64 write none counts no
+N long eight(const long *p) { long s = 0; for (int i = 0; i < 8; i++) s = s * 3 + p[i]; return s; }
+//! up_to rdi read times rsi 64 zero 1 0 write none counts no
+N long up_to(const char *p, size_t n) { size_t i = 0; while (i < n && p[i]) i++; return i; }
+//! table_walk rdi read text write none counts no
+static const unsigned char kind[256] = { ['a'] = 1, ['b'] = 1 };
+N long table_walk(const unsigned char *s) { long n = 0; while (kind[*s]) s++, n++; return n; }
+//! after_slash rdi read text write none counts no
+N long after_slash(const char *s) { const char *p = strrchr(s, '/'); if (p) return p[1]; return 0; }
+
+/* Further arguments that go to the library as a list. */
+//! say rdi read text write none counts no
+N void say(const char *pattern, ...) { va_list a; va_start(a, pattern); vprintf(pattern, a); va_end(a); sink++; }
+//! say_to rsi read text write none counts no
+N void say_to(int x, const char *pattern, ...) { va_list a; va_start(a, pattern); vfprintf(stderr, pattern, a); va_end(a); sink += x; }
+//! say_into rdx read text write none counts no
+N int say_into(char *to, size_t n, const char *pattern, ...) { va_list a; va_start(a, pattern); int r = vsnprintf(to, n, pattern, a); va_end(a); return r; }
+//! say_kept rdi unknown
+N void say_kept(const char *pattern, ...) { va_list a; kept = (char *)pattern; va_start(a, pattern); vprintf(pattern, a); va_end(a); }
+//! passed_on rdi read text write none counts no
+//! passed_on rsi read 24 write 24 counts no
+N void passed_on(const char *pattern, va_list a) { vprintf(pattern, a); sink++; }
+//! says rdi read text write none counts no
+N void says(const char *name) { say("%d\n", 1); puts(name); sink++; }
+
 int main(int argc, char **argv) {
     char buf[128]; long l[8]; int i[64] = {0};
     sink += text_length(argv[0]) + compared(argv[0]) + third(i) + in_front(argv[0] + 1) + by_byte(i, argc);
@@ -154,5 +221,12 @@ int main(int argc, char **argv) {
     sink += is_none(i) + is_none_too(i) + before_end(buf, argc) + behind_itself(buf, argc);
     sink += (long)copy_given(buf, apart) + copy_compared(buf, apart) + found(buf) + found_after(buf) + found_there(buf, apart);
     copied_apart(buf, argc); sink += changed_apart(buf, argc); low_byte(buf); sink += aligned(buf, buf + argc);
+    sink += length_by_pointer(argv[0]) + length_by_index(argv[0]) + count_of_a(argv[0]) + same_texts(argv[0], argv[0]);
+    sink += begins_with(argv[0], "x") + length_in_twos(argv[0]) + hash_text(argv[0]) + first_then_rest(argv[0]) + one_past(argv[0]);
+    upper(buf); sink += capital(buf); sink += sum_of(l, argc) + sum_of_ints(i, argc) + eight(l) + up_to(buf, argc);
+    fill_down(buf, argc); sink += write_out_all(1, buf, argc) + table_walk((const unsigned char *)argv[0]) + after_slash(argv[0]);
+    say("%d %s\n", argc, buf); say_to(1, "%d\n", 2); sink += say_into(buf, 8, "%d", argc); say_kept("x");
+    { va_list none; memset(&none, 0, sizeof none); if (argc > 100) passed_on("x", none); }
+    says(buf);
     return sink;
 }
