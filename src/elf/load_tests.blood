@@ -178,6 +178,8 @@ test "relocations that share bytes become one unknown value" {
 test "imports, their versions, slots and stubs" {
     let im = loaded(fixture())
     assert [i.name.clone() for i in im.imports] == ["puts", "__gmon_start__", "stdout"]
+    // __gmon_start__ may be missing. The program has its own copy of stdout.
+    assert [i.weak for i in im.imports] == [false, true, false]
     assert im.imports[0].version == "GLIBC_2.2.5"
     assert im.imports[0].kind == core.SymbolKind.Function
     assert im.imports[0].slot == Option.Some(core.Addr.at(0x1040))
@@ -357,4 +359,18 @@ test "damaged copies load or are refused" (seed: u64) {
             .Err(e) => assert e.reason.len() > 0,
         }
     }
+}
+
+test "an import may be missing only if every entry for it says so" {
+    let entry = Sym { name: 0, info: 0x22, section: SHN_UNDEF, value: 0, size: 0 }
+    let list: Vec<DynSym> = []
+    for (name, info) in [("", 0u8), ("both", 0x22u8), ("weak", 0x22u8), ("both", 0x12u8), ("weak", 0x20u8)] {
+        list.push(DynSym { sym: Sym { info, ..entry }, name: name.clone(), version: "", hidden: false })
+    }
+    let found = find_imports(list, [])
+    assert [i.name.clone() for i in found.list] == ["both", "weak"]
+    assert [i.weak for i in found.list] == [false, true]
+    // In the other order as well.
+    let turned: Vec<DynSym> = [list[0].clone(), list[3].clone(), list[1].clone()]
+    assert [i.weak for i in find_imports(turned, []).list] == [false]
 }
