@@ -24,6 +24,9 @@ priv struct Touch {
     listed: bool
     /// How far one step of the index goes. 0 if there is none, 1 if it is not known.
     step: u64
+    /// Nothing says that the index ever is 0, and so nothing says that home is in the object that is meant: for tab[n - 1]
+    /// compilers write the place in front of tab, where another object lies.
+    adrift: bool
 }
 
 /// Give every use of a global's or slot's address an operation of its own. The end of one array can be the start of
@@ -172,19 +175,22 @@ priv fn touches_of(f: core.Func, g: Graph, k: Facts, p: Plan, text_of: Vec<u32>,
     let out: Vec<Touch> = []
     // Those that a load or store takes as its address, by the operation that names the place.
     let direct: Vec<bool> = Vec.filled(f.ops.len(), false)
+    // By access and operand: another access at the same address may stand where nothing limits the index.
+    let bounds: Map<(u32, u64), u64> = Map.new()
+    for x in f.bounds { if f.bounded_address(x.access) is .Some((n, _)) { let _ = bounds.insert((x.access.raw, n), x.count) } }
     for b in g.order {
         for id in f.blocks[b.to_u64()].ops {
             let op = f.ops[id.index()]
             if !p.needed[id.index()] { continue }
             match op.kind {
-                .Store { .. } => touch(f, k, p, op.args[0], f.ops[op.args[1].index()].bits, true, 1, false, false, mut out, mut direct)
-                .Load { .. } => touch(f, k, p, op.args[0], op.bits, false, 1, false, false, mut out, mut direct)
-                .FillMemory => touch(f, k, p, op.args[0], f.ops[op.args[1].index()].bits, true, 0, false, true, mut out, mut direct)
+                .Store { .. } => touch(f, k, p, op.args[0], f.ops[op.args[1].index()].bits, true, 1, false, false, bounds.lookup((id.raw, 0)), op.block, mut out, mut direct)
+                .Load { .. } => touch(f, k, p, op.args[0], op.bits, false, 1, false, false, bounds.lookup((id.raw, 0)), op.block, mut out, mut direct)
+                .FillMemory => touch(f, k, p, op.args[0], f.ops[op.args[1].index()].bits, true, 0, false, true, bounds.lookup((id.raw, 0)), op.block, mut out, mut direct)
                 .CopyMemory { bits } => {
-                    touch(f, k, p, op.args[0], bits, true, 0, false, true, mut out, mut direct)
+                    touch(f, k, p, op.args[0], bits, true, 0, false, true, bounds.lookup((id.raw, 0)), op.block, mut out, mut direct)
                     let many = std.num.min(constant(f, op.args[2].raw) ?? 0, 0x1_0000)
                     let back = constant(f, op.args[3].raw) is .Some(0)
-                    touch(f, k, p, op.args[1], bits, false, many, !back, true, mut out, mut direct)
+                    touch(f, k, p, op.args[1], bits, false, many, !back, true, bounds.lookup((id.raw, 1)), op.block, mut out, mut direct)
                 }
                 _ => {}
             }
@@ -197,7 +203,7 @@ priv fn touches_of(f: core.Func, g: Graph, k: Facts, p: Plan, text_of: Vec<u32>,
             if text_of[id.index()] != NONE { continue }
             out.push(Touch {
                 op: id.raw, at, home: at, stack: f.ops[id.index()].kind is .Frame { .. }, size: 0, moving: false, even: true, write: false,
-                extent: extent_of_address(f, k, reads, id.raw), listed: is_word_walk(f, k, id.raw), step: step_from(f, k, p, id.raw),
+                extent: extent_of_address(f, k, reads, id.raw), listed: is_word_walk(f, k, id.raw), step: step_from(f, k, p, id.raw), adrift: false,
             })
         }
     }
@@ -205,8 +211,8 @@ priv fn touches_of(f: core.Func, g: Graph, k: Facts, p: Plan, text_of: Vec<u32>,
 }
 
 /// Note how a load, a store or a stretch reaches the global or slot in its address. stretch: it goes on from there, for
-/// count elements (0: nobody knows), back: or to the other side.
-priv fn touch(f: core.Func, k: Facts, p: Plan, address: core.OpId, bits: u16, write: bool, count: u64, back: bool, stretch: bool, mut out: Vec<Touch>, mut direct: Vec<bool>) {
+/// count elements (0: nobody knows), back: or to the other side. bound: only this many bytes from the global on are met.
+priv fn touch(f: core.Func, k: Facts, p: Plan, address: core.OpId, bits: u16, write: bool, count: u64, back: bool, stretch: bool, bound: Option<u64>, block: core.BlockId, mut out: Vec<Touch>, mut direct: Vec<bool>) {
     let size = (bits / 8).to_u64()
     let parts = parts_of(f, p, address)
     for n in 0..parts.terms.len() {
@@ -218,16 +224,34 @@ priv fn touch(f: core.Func, k: Facts, p: Plan, address: core.OpId, bits: u16, wr
         let extent = extent_of(f, k, parts.terms, size * count)
         if back { extent = .Unknown }
         if extent is .Bytes { .. } && count == 0 { extent = .Forward { sure: true } }
+        if parts.disp == 0 {
+            if bound is .Some(most) { extent = .Bytes { count: if extent is .Bytes { count: c } { std.num.min(c, most) } else { most } } }
+        }
         let stack = f.ops[t.to_u64()].kind is .Frame { .. }
         let there = at.wrapping_add(parts.disp.to_u64())
         out.push(Touch {
             op: t, at: there, home: if stack && slot_at(f, at).is_none() { there } else { at }, stack, size,
             moving: stretch || parts.terms.len() > 0, even, write, extent, listed: !stretch && size == 8 && is_word_index(f, parts.terms),
             step: step_of(f, parts.terms),
+            adrift: parts.terms.len() > 0 && !(extent is .Bytes { .. }) && !parts.terms.all { x => starts_at_zero(f, x.0, block) },
         })
         direct[t.to_u64()] = true
         return
     }
+}
+
+/// Whether an index is 0 in the first round of a loop, and used in each round: behind a test it may be used later only.
+priv fn starts_at_zero(f: core.Func, index: u32, block: core.BlockId) -> bool {
+    let i = index
+    for _ in 0..4 {
+        let o = f.ops[i.to_u64()]
+        match o.kind {
+            .ZeroExtend | .SignExtend | .Extract { from: 0 } => i = o.args[0].raw
+            .Phi => return o.block == block && o.args.any { a => constant(f, a.raw) is .Some(0) }
+            _ => return false
+        }
+    }
+    false
 }
 
 /// Where the memory around an address begins and ends, if the program's symbols say so.
@@ -381,17 +405,16 @@ priv fn find_objects(im: core.Image, known: core.Known, places: core.Places, mut
                 g.write = g.write || (h.write && !constants)
             }
             if touch.size != 0 { continue }
-            if constants && !im.executable(core.Addr.at(g.start)) && (!stays_address(m.f, m.k, m.p, touch.op) || is_counted(m, touch.op)) { g.write = true }
+            if constants && !im.executable(core.Addr.at(g.start)) && (!stays_address(m.f, m.k, m.p, touch.op) || is_counted(m, touch.op) || (g.symbol == NONE && gets_out(m, touch.op, false))) { g.write = true }
             if becomes_pointer(m.f, m.k, m.p, touch.op) {
                 g.loose = true
                 g.write = g.write || !constants
             }
         }
     }
-    groups = join_tables(im, groups, touches)
     find_lists(m.f, m.g, m.p, mut groups, touches)?
     for g in mut groups { check_code(im, known, m.f, mut g, touches)? }
-    for g in mut groups { fill_table(im, known, places, m.f, m.k, m.p, mut g, touches)? }
+    for g in mut groups { fill_table(im, places, mut g, touches)? }
     follow_tables(im, known, places, m, mut groups, touches)
     one_or_the_other(im, mut groups, touches)
     let reach = reach_of(m)
@@ -780,7 +803,7 @@ priv fn group(im: core.Image, f: core.Func, touches: Vec<Touch>, mut ends: Vec<(
     }
     ends.retain { e => holds_end(im, f, Touch {
         op: e.0, at: place_of(f.ops[e.0.to_u64()].kind) ?? 0, home: place_of(f.ops[e.0.to_u64()].kind) ?? 0, stack: f.ops[e.0.to_u64()].kind is .Frame { .. },
-        size: 0, moving: false, even: true, write: false, extent: .Forward { sure: true }, listed: false, step: 0 }, [e]) }
+        size: 0, moving: false, even: true, write: false, extent: .Forward { sure: true }, listed: false, step: 0, adrift: false }, [e]) }
     order.sort_unstable()
     let groups: Vec<Group> = []
     // How far the fixed accesses of the last group without a symbol go.

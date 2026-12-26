@@ -63,7 +63,6 @@ PLANTS = {
     "a table with texts of its own though their address counts": ("cells.blood", "let free = !address_counts(m, of, groups, n, texts)", "let free = true"),
     "copied and declared at once": ("tables.blood", "if at.wrapping_sub(g.start) <= g.data.len() { return true }", "if at.wrapping_sub(g.start) <= g.data.len() { return false }"),
     "a text in a table that is declared somewhere else": ("tables.blood", "if at.wrapping_sub(to) <= size { return true }", "if at.wrapping_sub(to) <= size { return false }"),
-    "the place without its index taken for a part of the object": ("objects.blood", "let claims = !t.moving\n", "let claims = true\n"),
     "two variables are one if they are near": ("objects.blood", "&& s.start < until))", "&& s.start < until + 8))"),
     "an address that the pointer can lead to taken for an end": ("objects.blood", "if from.len() > 0 && !leads_there && moves(f, other)", "if from.len() > 0"),
     "constants copied that are calculated with": ("objects.blood", """                    for x in from { if place_of(f.ops[x.to_u64()].kind) != at { return false } }
@@ -106,7 +105,7 @@ PLANTS = {
     "step of the pointer": ("print.blood", "part(mut p, m, to, if step { 15 } else { 14 }, false, 0)?", "part(mut p, m, to, 14, false, 0)?"),
     "a signed type that is too small": ("compute.blood", "while bits < 128 && !holds(signed(bits), e.below, e.reach) { bits = bits * 2 }", ""),
     "a place outside its object taken as inside": ("objects.blood", "{ groups[n].loose = true }", "{}"),
-    "constants whose address is a number": ("objects.blood", "&& (!stays_address(m.f, m.k, m.p, touch.op) || is_counted(m, touch.op)) { g.write = true }", "&& false { g.write = true }"),
+    "constants whose address is a number": ("objects.blood", "&& (!stays_address(m.f, m.k, m.p, touch.op) || is_counted(m, touch.op) || (g.symbol == NONE && gets_out(m, touch.op, false))) { g.write = true }", "&& false { g.write = true }"),
     "zeros behind a text left out": ("tables.blood", "let literal = ends && (gap == 0 ||", "let literal = ends && (gap >= 0 ||"),
     "more texts behind a text left out": ("tables.blood", "    if more < next {\n", "    if more < next && size > 1 { return Stretch { count: size, literal: true, why: \"\" } }\n    if more < next {\n"),
     "a pair the wrong way round": ("structure.blood", "add(mut m, .Pair, [parts[0], parts[1]])", "add(mut m, .Pair, [parts[1], parts[0]])"),

@@ -28,3 +28,50 @@ test "nothing looks into a list of open arguments" {
 "))
     assert has(c, ["refused: not supported yet: a list of arguments that the function looks into"]) == ""
 }
+
+fn take_one(id: u32, list: str, to: str) -> str {
+    "  v$id = intrinsic \"__builtin_va_arg\" [$list] reads(rdi) writes($to) reads_memory writes_memory\n"
+}
+
+test "arguments are taken from a list one after the other" {
+    let c = c_of(open_function("${take_one(3, "v1", "rax")}  v5:64 = after v3 rax
+${take_one(4, "v1", "rax")}  v6:64 = after v4 rax
+  v7:64 = sub v5 v6
+  return v7
+"))
+    assert has(c, ["= __builtin_va_arg(args, uint64_t);"]) == ""
+    // Two in one statement have no order.
+    for line in c.split("\n") { assert line.len - line.replace("__builtin_va_arg", "").len <= "__builtin_va_arg".len }
+}
+
+test "an argument that nobody wants is taken all the same" {
+    let c = c_of(open_function("${take_one(3, "v1", "eax")}${take_one(4, "v1", "rax")}  v6:64 = after v4 rax
+  return v6
+"))
+    assert has(c, ["    __builtin_va_arg(args, uint32_t);\n", "return __builtin_va_arg(args, uint64_t);"]) == ""
+}
+
+test "the caller's list is used itself and not a copy" {
+    let helper = "func 0x401000 ssa
+  signature (rdi:64) -> eax:32
+b0:
+  v0:64 = param 0
+${take_one(1, "v0", "eax")}  v2:32 = after v1 eax
+"
+    let c = c_of("$helper  return v2\n")
+    assert has(c, ["return __builtin_va_arg(*(__builtin_va_list *)a1, uint32_t);"]) == ""
+    let c = c_of("$helper  v3:32 = load v0\n  v4:32 = add v2 v3\n  return v4\n")
+    assert has(c, ["refused: not supported yet: a list of arguments that the function looks into"]) == ""
+}
+
+test "a list from nowhere is refused" {
+    let c = c_of("func 0x401000 ssa
+  signature (rdi:64) -> eax:32
+  slot -40 24
+b0:
+  v0:64 = frame -40
+${take_one(1, "v0", "eax")}  v2:32 = after v1 eax
+  return v2
+")
+    assert has(c, ["refused: not supported yet: a list of arguments that is not started here"]) == ""
+}
