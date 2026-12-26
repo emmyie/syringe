@@ -135,7 +135,7 @@ priv fn before_an_object(im: core.Image, order: Vec<u32>, r: Reach) -> Choice {
     }
     if !indexed { return keep }
     // A few elements before a named object, with an index that can be above 0, is what a[i - 1] gives.
-    let Some(after) = object_behind(im, order, r, step) else { return keep }
+    let Some(after) = object_behind(im, order, r, step) else { return close_in_front(im, order, r, step) }
     let elements = (after.start - r.at) / step
     match here {
         // No symbol covers the number. Padding between two objects is the usual case, but a table of the
@@ -151,6 +151,23 @@ priv fn before_an_object(im: core.Image, order: Vec<u32>, r: Reach) -> Choice {
             Choice { start, guessed: true, other, border: false }
         }
     }
+}
+
+/// A number in the middle of an object and close in front of the next one, at no whole number of elements from it,
+/// with an index of which nothing says how low it really is: an offset may have been added into the number, and then
+/// the number says nothing about where the access goes. If even the number itself would reach past its object, the
+/// next one is taken.
+@overflow(wrap)
+priv fn close_in_front(im: core.Image, order: Vec<u32>, r: Reach, step: u64) -> Choice {
+    let keep = Choice { start: r.at, guessed: false, other: r.at, border: false }
+    let Some(object) = object_at(im, order, r.at) else { return keep }
+    if object.start == r.at || object.size == 0 { return keep }
+    let Some(i) = symbol_after(im, order, r.at) else { return keep }
+    let next = im.symbols[i].at.offset
+    if next - r.at > std.num.max(MOST_BEFORE * step, LEAST_WINDOW) { return keep }
+    if r.offset.hi is .Some(hi) && (hi < 0 || r.at + hi.to_u64() < next) { return keep }
+    let start = if r.at + r.bytes > object.start + object.size { next } else { r.at }
+    Choice { start, guessed: true, other: if start == next { r.at } else { next }, border: false }
 }
 
 /// The largest power of two that the number is a multiple of.
@@ -204,7 +221,18 @@ priv fn choose(im: core.Image, order: Vec<u32>, places: core.Places, r: Reach, b
     let reached = r.at + off.to_u64()
     let here = object_at(im, order, r.at)
     if object_at(im, order, reached) is .Some(there) {
-        if here is .Some(h) && h.start == there.start { return keep }
+        // A bound below zero is no proof that the index ever gets there. Where the number lies in one object and
+        // the index may also be 0 or more, both objects can be meant: the one at the number is taken and that is
+        // said.
+        if off < 0 && !r.looped && here is .Some(h) && h.size > 0 && there.start != h.start
+            && r.offset.hi is .Some(hi) && hi >= 0 {
+            return Choice { start: r.at, guessed: true, other: there.start, border: false }
+        }
+        if here is .Some(h) && h.start == there.start {
+            // An index from in front of the number is not one from the number: the object is named by its start.
+            if off >= 0 || h.start == r.at { return keep }
+            return Choice { start: h.start, guessed: false, other: r.at, border: false }
+        }
         return Choice { start: there.start, guessed: false, other: r.at, border: false }
     }
     // The program itself refers to the reached place, or reads or writes something that holds it.
@@ -567,14 +595,24 @@ priv fn sized_at(im: core.Image, order: Vec<u32>, at: u64) -> bool {
 }
 
 /// One place for two numbers that the same index is added to: the object with a name and a size, if one of them
-/// was taken for it and both are close to it, else the lower of the two, so that each access lies inside.
-priv fn one_place(im: core.Image, order: Vec<u32>, a: Choice, b: Choice, apart: u64) -> Choice {
+/// was taken for it and both are close to it, or if the code shows it for one and only a guess says otherwise for
+/// the other. Else the lower of the two, so that each access lies inside. That stays a guess if it was one and the
+/// lower number lies in an object that ends before the other number.
+fn one_place(im: core.Image, order: Vec<u32>, a: Choice, b: Choice, apart: u64) -> Choice {
     let low = std.num.min(a.start, b.start)
     let high = std.num.max(a.start, b.start)
     if high - low <= apart && sized_at(im, order, high) {
         return Choice { start: high, guessed: a.guessed || b.guessed, other: low, border: false }
     }
-    Choice { start: low, guessed: false, other: high, border: false }
+    for pair in [(a, b), (b, a)] {
+        let (sure, doubtful) = pair
+        if !sure.guessed && doubtful.guessed && sized_at(im, order, sure.start) {
+            return Choice { start: sure.start, guessed: false, other: doubtful.start, border: false }
+        }
+    }
+    let apart_objects = object_at(im, order, low) is .Some(o) && o.size > 0 && high >= o.start + o.size
+    let guessed = apart_objects && ((a.start == low && a.guessed) || (b.start == low && b.guessed))
+    Choice { start: low, guessed, other: high, border: false }
 }
 
 /// Two numbers one or two elements apart that the same index is added to reach one object: a loop that was
