@@ -44,6 +44,10 @@ priv fn own_text(im: core.Image, places: core.Places, to: u64, starts: Set<u64>)
     .Some(if s.why.len > 0 { "more follows one of its texts, and is taken for something else" } else { "zeros follow one of its texts, and are taken for filling" })
 }
 
+priv fn names_once(im: core.Image, places: core.Places, at: u64) -> bool {
+    match address_at(im, at) { .Some(to) => is_named_once(places, to), .None => false }
+}
+
 /// Find what the tables lead to. Every function and variable among it becomes an object with a declaration.
 priv fn follow_tables(im: core.Image, known: core.Known, places: core.Places, m: Maker, mut groups: Vec<Group>, touches: Vec<Touch>) {
     let of: Map<u32, u64> = Map.new()
@@ -52,7 +56,8 @@ priv fn follow_tables(im: core.Image, known: core.Known, places: core.Places, m:
         let size = groups[n].data.len()
         if groups[n].entries.len() > 0 {
             let texts: Vec<bool> = [e.is_some() for e in groups[n].entries]
-            if !address_counts(m, of, groups, n, texts) { continue }
+            let shared: Vec<bool> = [groups[n].entries[k].is_some() && !names_once(im, places, groups[n].start + 8 * k) for k in 0..texts.len()]
+            if !address_counts(m, of, groups, n, texts, shared) { continue }
             let Some(all) = table_words(im, groups[n].start, size) else { continue }
             groups[n].entries = []
             groups[n].words = all
@@ -61,7 +66,8 @@ priv fn follow_tables(im: core.Image, known: core.Known, places: core.Places, m:
             let starts: Set<u64> = Set.new()
             for w in groups[n].words { if w is .Open { to } { let _ = starts.insert(to) } }
             let texts: Vec<bool> = [match w { .Open { to } => own_text(im, places, to, starts).is_some(), _ => false } for w in groups[n].words]
-            let free = !address_counts(m, of, groups, n, texts)
+            let shared: Vec<bool> = [texts[k] && !names_once(im, places, groups[n].start + 8 * k) for k in 0..texts.len()]
+            let free = !address_counts(m, of, groups, n, texts, shared)
             words_or_declared(im, known, places, m, mut groups, n, free)
         }
     }
@@ -132,8 +138,9 @@ priv fn target(im: core.Image, known: core.Known, m: Maker, mut groups: Vec<Grou
 }
 
 /// Whether the function does something with a text's address in table n that a text somewhere else would answer in another
-/// way: compares it, calculates with it, or takes only a part of it. texts: which of the words these are.
-priv fn address_counts(m: Maker, of: Map<u32, u64>, groups: Vec<Group>, n: u64, texts: Vec<bool>) -> bool {
+/// way: compares it, calculates with it, or takes only a part of it. texts: which of the words these are. shared: those that
+/// the program also names elsewhere: they may not get out either, for somebody may compare the two.
+priv fn address_counts(m: Maker, of: Map<u32, u64>, groups: Vec<Group>, n: u64, texts: Vec<bool>, shared: Vec<bool>) -> bool {
     if !texts.contains(true) { return false }
     for b in m.g.order {
         for id in m.f.blocks[b.to_u64()].ops {
@@ -147,6 +154,7 @@ priv fn address_counts(m: Maker, of: Map<u32, u64>, groups: Vec<Group>, n: u64, 
             if !(op.kind is .Load { .. }) || !comes_from(m.f, of, op.args[0], n) { continue }
             if !reads_text(m, of, groups, n, op.args[0], (op.bits / 8).to_u64(), texts) { continue }
             if op.bits != 64 || !only_reads(m, id.raw) { return true }
+            if shared.contains(true) && gets_out(m, id.raw, false) && reads_text(m, of, groups, n, op.args[0], 8, shared) { return true }
         }
     }
     false

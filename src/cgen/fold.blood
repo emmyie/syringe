@@ -100,13 +100,36 @@ priv fn needs_trap(f: core.Func, k: Facts, i: u64) -> bool {
     k.spread[op.args[0].index()] >= op.bits - 1
 }
 
+/// Whether a value is always 0, for reasons that a compiler sees at once: x - x, or anything made of such.
+priv fn comes_to_zero(f: core.Func, op: core.OpId) -> bool {
+    // Every one of these has to be 0. One that is met again, in a loop, says nothing new.
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [op.raw]
+    while work.try_pop() is .Some(i) {
+        if !seen.insert(i) { continue }
+        if seen.len() > 100 { return true }
+        if constant(f, i) is .Some(0) { continue }
+        let args = f.ops[i.to_u64()].args
+        match f.ops[i.to_u64()].kind {
+            .Binary { op: .Subtract } | .Binary { op: .Xor } if args[0] == args[1] => {}
+            .Compare { op: .NotEqual } | .Compare { op: .LessSigned } | .Compare { op: .LessUnsigned } if args[0] == args[1] => {}
+            .Binary { op: .Subtract } | .Binary { op: .Xor } | .Binary { op: .Add } | .Binary { op: .Or } | .Concat | .Phi => for a in args { work.push(a.raw) }
+            .Binary { op: .Multiply } | .Binary { op: .And } => work.push(if constant(f, args[1].raw) is .Some(0) { args[1].raw } else { args[0].raw })
+            .Select => { work.push(args[1].raw); work.push(args[2].raw) }
+            .Unary { op: .Negate } | .ZeroExtend | .SignExtend | .Extract { .. } | .Binary { op: .ShiftLeft } | .Binary { op: .ShiftRight } | .Binary { op: .ShiftRightSigned } => work.push(args[0].raw)
+            _ => return false
+        }
+    }
+    true
+}
+
 /// Compilers take x / x for 1 and 0 / x for 0 even if they do not optimize, and never divide. Nor does clang if the
 /// divisor is made of nothing but constants and comes to 0.
 priv fn folds_away(f: core.Func, i: u64) -> bool {
     if !(f.ops[i].kind is .Binary { .. }) || !can_fault(f.ops[i].kind) { return false }
     let args = f.ops[i].args
     if constant(f, args[1].raw) is .Some(c) { return c == 0 }
-    args[0] == args[1] || constant(f, args[0].raw) is .Some(0) || only_constants(f, args[1])
+    args[0] == args[1] || comes_to_zero(f, args[0]) || only_constants(f, args[1])
 }
 
 priv fn only_constants(f: core.Func, op: core.OpId) -> bool {

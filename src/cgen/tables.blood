@@ -53,8 +53,8 @@ priv fn is_counted(m: Maker, op: u32) -> bool {
 /// stored, or goes to a function of which nobody knows that it only uses it. Whoever has it may compare it with the same
 /// address from elsewhere. The C library has it from nowhere else.
 ///
-/// text: only where it is returned or stored outside of the stack. "red" in a call, or in a list of options that the
-/// function makes for a call, stays where it is read.
+/// text: not where it is stored in the stack. "red" in a list of options that the function makes for a call stays where it is
+/// read.
 priv fn gets_out(m: Maker, op: u32, text: bool) -> bool {
     let seen: Set<u32> = Set.new()
     let work: Vec<u32> = [op]
@@ -74,7 +74,7 @@ priv fn gets_out(m: Maker, op: u32, text: bool) -> bool {
                     for x in to { if !(m.f.ops[x.to_u64()].kind is .Frame { .. }) { return true } }
                 }
                 .Call { index } => {
-                    if text || m.library[index.to_u64()] != NONE { continue }
+                    if m.library[index.to_u64()] != NONE { continue }
                     for n in 0..o.args.len() { if o.args[n].raw == i && !m.only_used.contains((u, n.to_u32())) { return true } }
                 }
                 .Phi | .Select | .Concat | .Binary { op: .Add } | .Binary { op: .Subtract } => work.push(u)
@@ -575,6 +575,12 @@ priv fn where_it_begins(g: Group, touches: Vec<Touch>) -> str {
     if adrift { "nothing says that an index into it can be 0, so its neighbour may be meant" } else { "" }
 }
 
+/// Whether the symbols say that a variable begins at this address.
+priv fn begins_here(im: core.Image, at: u64) -> bool {
+    for s in im.symbols { if s.at.offset == at && s.at.space == core.MEMORY && s.kind == .Object { return true } }
+    false
+}
+
 /// How many bytes from its start on all the uses of a table can meet, or nothing where that is not known.
 priv fn known_count(im: core.Image, places: core.Places, g: Group, touches: Vec<Touch>) -> Option<u64> {
     let end = section_end(im, core.Addr { space: core.MEMORY, offset: g.start })?
@@ -583,8 +589,6 @@ priv fn known_count(im: core.Image, places: core.Places, g: Group, touches: Vec<
     let list = true
     for t in g.touches { list = list && touches[t.to_u64()].listed }
     if list { run = entry_run(im, g.start, end) }
-    // Two lists in one: then the first does not say where the second ends.
-    for t in g.touches { if touches[t.to_u64()].home >= g.start + run || touches[t.to_u64()].at >= g.start + run { run = 0 } }
     let cut = run > 0 && g.start + run < end
     if cut { end = g.start + run }
     let count: u64 = 0
@@ -592,7 +596,8 @@ priv fn known_count(im: core.Image, places: core.Places, g: Group, touches: Vec<
         let x = touches[t.to_u64()]
         let from = x.at.wrapping_sub(g.start)
         if is_before(x.at, g.start) || x.extent is .Forward { sure: false } | .Unknown { return .None }
-        // How far something goes can only be asked in front of the end.
+        // How far something goes can only be asked in front of the end. Of two lists in one, the first does not say where
+        // the second ends.
         if !(x.extent is .Bytes { .. }) && (x.at >= end || x.home >= end) { return .None }
         match x.extent {
             .Bytes { count: c } => count = std.num.max(count, from.wrapping_add(c))
@@ -602,18 +607,18 @@ priv fn known_count(im: core.Image, places: core.Places, g: Group, touches: Vec<
                 count = std.num.max(count, from.wrapping_add(s.count))
             }
             .Forward { .. } => {
-                // Only a list of texts says where it ends.
-                if !cut || next_place(places, x.home, end + 1) != end { return .None }
+                // Only a list of texts says where it ends, and only if something else has to begin there. A place that the
+                // program refers to can be a member of the same structure.
+                if !cut || !begins_here(im, end) { return .None }
                 count = std.num.max(count, run)
             }
             .Passed => {
                 let s = stretch_from(im, places, x.at, end)
                 count = std.num.max(count, from.wrapping_add(s.count))
-                // A list of texts that ends with 0 says itself where it ends, and one that ends with the last text too.
+                // Texts and a 0 behind them are a list, or the first members of a structure.
                 let last = x.at + s.count
-                // Only if the program goes on right there: {"red", 0, 5} is a structure.
                 let whole = s.count >= 8 && x.at % 8 == 0 && entry_run(im, x.at, last) == s.count
-                let closed = whole && im.constant(core.Addr.at(last - 8), 8) is .Some(0)
+                let closed = whole && im.constant(core.Addr.at(last - 8), 8) is .Some(0) && begins_here(im, last)
                 if s.why.len > 0 && !closed { return .None }
             }
             .Unknown => return .None

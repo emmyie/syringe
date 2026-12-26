@@ -135,7 +135,12 @@ const ELEMENTS: u64 = 4
 @derive(Copy, Eq)
 enum Field { Text, Number, Where }
 
-struct Table { fields: Vec<Field>, words: Vec<u64> }
+struct Table {
+    fields: Vec<Field>
+    words: Vec<u64>
+    /// A number among the texts of a list.
+    hole: Option<u64>
+}
 
 /// What only tables lead to: texts of 4 letters and more, and between them other constants, which begin with a byte that
 /// no text has.
@@ -168,7 +173,8 @@ fn tables() -> Vec<Table> {
     let others: Vec<u64> = []
     for (at, b) in led_to() { if b[0] < 0x20 { others.push(core.RANDOM_CONSTANTS + at) } else { texts.push(core.RANDOM_CONSTANTS + at) } }
     let shapes: Vec<Vec<Field>> = [
-        [.Text], [.Text, .Number], [.Number, .Text], [.Where], [.Text, .Number, .Where, .Text], [.Number, .Where],
+        // The first list is none, because a number is in it, the second goes on until a number comes.
+        [.Text], [.Text], [.Number, .Where], [.Text, .Number], [.Number, .Text], [.Where], [.Text, .Number, .Where, .Text], [.Number, .Where],
         [.Text, .Text], [.Number, .Number, .Text, .Where], [.Where, .Text],
     ]
     let out: Vec<Table> = []
@@ -188,7 +194,9 @@ fn tables() -> Vec<Table> {
                 })
             }
         }
-        out.push(Table { fields: fields.clone(), words })
+        let hole: Option<u64> = .None
+        if out.len() == 0 { words[1] = 5; hole = .Some(1) }
+        out.push(Table { fields: fields.clone(), words, hole })
     }
     out
 }
@@ -200,7 +208,7 @@ fn table_from(v: u64) -> Option<str> {
         let size = 8 * t.words.len()
         if v >= at && v < at + size {
             let out = ""
-            for n in (v - at) / 8..t.words.len() { out.push(if t.fields[n % t.fields.len()] == .Text { "t" } else { "n" }) }
+            for n in (v - at) / 8..t.words.len() { out.push(if t.fields[n % t.fields.len()] == .Text && t.hole != .Some(n) { "t" } else { "n" }) }
             return .Some(out)
         }
         at += size
@@ -214,7 +222,7 @@ fn table_from(v: u64) -> Option<str> {
 const AIMED: u64 = 0xe00
 
 /// From here on every function is of one of the two small kinds, to look for a fault that shows in few of them.
-const ONLY_SMALL: u64 = 9_000_000
+const ONLY_SMALL: u64 = 1 << 40
 
 fn is_aimed(id: u64) -> bool { if id >= ONLY_SMALL { id % 2 == 0 } else { id % 16 == 9 } }
 
@@ -257,6 +265,61 @@ b0:
         _ => out.push("  store v3 v6\n  store v4 v7\n  store $to $part\n  v8:$small = load v3\n  v10:$small = load v4\n  v11:$small = add v8 v10\n  v9:64 = zext v11\n")
     }
     out.push("  return $result\n")
+    let r: Result<core.Func, core.SyntaxError> = try { .Ok(core.parse(out, core.x86_64())?) } catch { e => .Err(e) }
+    assert r is .Ok(_)
+    let .Ok(f) = r else { return core.random_func(id, options(id)) }
+    f
+}
+
+fn is_walk(id: u64) -> bool { id < ONLY_SMALL && id % 16 == 5 }
+
+/// A loop over one or two arrays whose counter begins below zero and ends at 0, so that the arrays are named by their ends: a
+/// counter that is added to an address in every access, and is none. In some the counter goes from 0 upwards or is the
+/// pointer itself.
+fn walk(id: u64) -> core.Func {
+    let dice = core.noise(id, 0, 0x7c)
+    let w = 8u64 << (dice % 4)
+    let step = (w / 8) * [1u64, 2, 3][dice / 4 % 3]
+    let count = 1 + dice / 16 % 7
+    let all = step * count
+    let kind = dice / 128 % 4
+    let (from, last) = if kind == 3 { (0u64, all - step) } else { (all.wrapping_neg(), step.wrapping_neg()) }
+    let end = if kind == 3 { 0u64 } else { all }
+    // The second array: far away, or the same one a field further on.
+    let (other, far) = if dice / 512 % 2 == 0 { (core.RANDOM_DATA + 0xb00, end) } else { (core.RANDOM_DATA + 0xa40, end + w / 8 * (dice / 1024 % 2)) }
+    let out = "func 0x401000 ssa
+  signature (rdi:64 rsi:64) -> rax:64
+b0:
+  v0:64 = param 0
+  v1:64 = param 1
+  v2:64 = const $from
+  v3:64 = const 0
+  jump b1
+b1: preds b0 b1
+  v4:64 = phi v2 v25
+  v5:64 = phi v3 v24
+  v6:64 = global 0x${hex(core.RANDOM_DATA + 0xa40)}
+  v7:64 = const $end
+  v8:64 = add v6 v7
+  v9:64 = global 0x${hex(other)}
+  v10:64 = const $far
+  v11:64 = add v9 v10
+"
+    out.push(if kind == 2 { "  v12:64 = add v8 v4\n" } else { "  v12:64 = add v4 v8\n" })
+    out.push("  v13:$w = load v12\n  v14:64 = add v11 v4\n")
+    if dice / 2048 % 2 == 0 {
+        out.push(if w == 64 { "  v15:64 = add v1 v5\n" } else { "  v15:$w = extract v1 0\n" })
+        out.push("  store v14 v15\n  v29:64 = add v8 v4\n  v16:$w = load v29\n")
+    } else { out.push("  v16:$w = load v14\n") }
+    out.push(if w == 64 { "  v17:64 = or v13 v3\n  v18:64 = or v16 v3\n" } else { "  v17:64 = zext v13\n  v18:64 = zext v16\n" })
+    // The end of the array is also used by itself, so that it gets a variable, or the address is.
+    match dice / 4096 % 3 {
+        0 => out.push("  v19:64 = sub v12 v8\n")
+        1 => out.push("  v19:64 = xor v8 v6\n")
+        _ => out.push("  v19:64 = or v4 v3\n")
+    }
+    out.push("  v20:64 = const 31\n  v21:64 = mul v5 v20\n  v22:64 = add v21 v17\n  v23:64 = add v22 v18\n  v24:64 = add v23 v19\n")
+    out.push("  v26:64 = const $step\n  v25:64 = add v4 v26\n  v27:64 = const $last\n  v28:1 = ne v4 v27\n  branch v28 b1 b2\nb2: preds b1\n  return v24\n")
     let r: Result<core.Func, core.SyntaxError> = try { .Ok(core.parse(out, core.x86_64())?) } catch { e => .Err(e) }
     assert r is .Ok(_)
     let .Ok(f) = r else { return core.random_func(id, options(id)) }
@@ -388,7 +451,12 @@ fn places_for(id: u64, f: core.Func) -> core.Places {
     for t in tables() {
         let dice = core.noise(id, n, 0x92) % 100
         if dice > 5 { list.push(core.Referred { at: core.Addr.at(at), read: 0, write: 0, taken: true, maybe: false }) }
-        if dice % 3 == 0 { list.push(core.Referred { at: core.Addr.at(at + 8 * t.fields.len() * (1 + dice / 3 % 3) + 8 * (dice / 9 % t.fields.len())), read: 8, write: 0, taken: false, maybe: false }) }
+        let word = match t.hole {
+            // The number in it is a member of its own, as in struct { const char *name, *text; long value; }.
+            .Some(h) if dice / 27 % 2 == 0 => h
+            _ => t.fields.len() * (1 + dice / 3 % 3) + dice / 9 % t.fields.len()
+        }
+        if dice % 3 == 0 { list.push(core.Referred { at: core.Addr.at(at + 8 * word), read: 8, write: 0, taken: false, maybe: false }) }
         at += 8 * t.words.len()
         n += 1
     }
@@ -404,6 +472,8 @@ fn places_for(id: u64, f: core.Func) -> core.Places {
 /// How much of the constants at an address counts for somebody who is given it.
 fn counts_from(places: core.Places, v: u64) -> u64 {
     let at = v - core.RANDOM_CONSTANTS
+    // A 0 with something else right behind it is the empty text: linkers keep it as the end of another one.
+    if places.after(core.Addr.at(v)) is .Some(p) { if p.at.offset == v + 1 && constants().bytes[at] == 0 { return 1 } }
     for (start, size, _) in pieces() { if at >= start && at < start + size { return start + size - at } }
     let end = core.RANDOM_CONSTANTS + core.RANDOM_DATA_SIZE
     let next = match places.after(core.Addr.at(v)) { .Some(p) => p.at.offset, .None => end }
@@ -597,6 +667,7 @@ fn options(seed: u64) -> core.RandomOptions {
 fn made(id: u64) -> core.Func {
     if is_aimed(id) { return aimed(id) }
     if is_told(id) { return told(id) }
+    if is_walk(id) { return walk(id) }
     // C has no numbers of more than 128 bits, and a function with one of them says nothing about the others in it. One in
     // eight of the wide ones may keep them, to see that they are refused.
     let f = core.random_func(id, options(id))
@@ -846,6 +917,8 @@ fn hand_constants(mut f: core.Func, b: u64, dice: u64) {
     let first = dice % 64 + (if dice / 64 % 3 == 0 { dice / 256 % (all.len() - 63) } else { 0 })
     let (at, size, _) = all[first]
     let (other, far, _) = all[(first + dice / 64 % 3) % all.len()]
+    // What a table leads to is also handed on by itself.
+    if dice / 8 % 4 == 0 { let some = led_to(); at = some[dice % some.len()].0; size = 1 }
     let new: Vec<core.OpId> = []
     let done = false
     for o in f.blocks[b].ops.clone() {
@@ -1075,6 +1148,8 @@ fn read_table(mut f: core.Func, b: u64, dice: u64) {
             there = push_op(mut f, mut new, .Binary { op: .Add }, 64, [element, more])
         }
         let word = push_op(mut f, mut new, .Load { space: core.MEMORY }, 64, [there])
+        // Often somebody has found out how far this goes.
+        if dice / 12800 % 2 == 0 { f.bounds.push(core.Bound { access: word, count: 8 * all[which].words.len() - (if early { 8 * first } else { 0 }) }) }
         let what = dice / 1600 % 8
         let result = if fields[field] == .Text && what < 6 {
             // A letter of it.
@@ -1107,6 +1182,28 @@ fn part_of_address(mut f: core.Func, b: u64, dice: u64) {
 fn meet_constants(mut f: core.Func, b: u64, dice: u64) {
     let all = pieces()
     let (at, _, _) = all[dice % PIECES]
+    // Often some that this function also uses in another way, or that a table leads to.
+    let some = led_to()
+    if dice / 128 % 4 == 0 { at = some[dice % some.len()].0 }
+    let used: Vec<u64> = []
+    for o in f.ops {
+        let .Global { at } = o.kind else { continue }
+        if at.offset >= core.RANDOM_CONSTANTS && at.offset < core.RANDOM_CONSTANTS + core.RANDOM_DATA_SIZE { used.push(at.offset - core.RANDOM_CONSTANTS) }
+    }
+    for x in used {
+        // A text that a table used here leads to.
+        if dice / 128 % 4 != 0 || table_from(core.RANDOM_CONSTANTS + x) is .None { continue }
+        let start = TABLES_AT
+        for t in tables() {
+            let size = 8 * t.words.len()
+            if x >= start && x < start + size {
+                let to = t.words[dice / 512 % t.words.len()]
+                if to >= core.RANDOM_CONSTANTS && to < core.RANDOM_CONSTANTS + core.RANDOM_DATA_SIZE { at = to - core.RANDOM_CONSTANTS }
+            }
+            start += size
+        }
+    }
+    if used.len() > 0 && dice / 128 % 4 > 1 { at = used[dice % used.len()] + (if dice / 512 % 4 == 0 { 1 } else { 0 }) }
     let new: Vec<core.OpId> = []
     let place = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_DATA + 0x38) }, 64, [])
     let any = push_op(mut f, mut new, .Load { space: core.MEMORY }, 64, [place])
@@ -1115,8 +1212,13 @@ fn meet_constants(mut f: core.Func, b: u64, dice: u64) {
     let number = push_op(mut f, mut new, .Const { value: core.RANDOM_CONSTANTS + at }, 64, [])
     let far = push_op(mut f, mut new, .Binary { op: .Add }, 64, [number, bit])
     let here = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_CONSTANTS + at) }, 64, [])
-    let same = push_op(mut f, mut new, .Compare { op: if dice / 64 % 2 == 0 { .Equal } else { .LessUnsigned } }, 1, [far, here])
-    let wide = part_of(mut f, mut new, same, 64)
+    let wide = if dice / 64 % 3 == 2 {
+        // Or its address as a number.
+        push_op(mut f, mut new, .Binary { op: if dice / 192 % 2 == 0 { .Xor } else { .And } }, 64, [here, number])
+    } else {
+        let same = push_op(mut f, mut new, .Compare { op: if dice / 64 % 3 == 0 { .Equal } else { .LessUnsigned } }, 1, [far, here])
+        part_of(mut f, mut new, same, 64)
+    }
     keep(mut f, mut new, wide, 29)
     before_last(mut f, b, new)
 }
@@ -1391,15 +1493,35 @@ fn moved(f: core.Func, by: i64) -> core.Func {
     g
 }
 
+/// The same function with its variables on the stack in some other order, further down.
+fn in_disorder(f: core.Func, seed: u64) -> core.Func {
+    let order: Vec<(u64, u64)> = []
+    let at: i64 = 0
+    for n in 0..f.slots.len() { if f.slots[n].offset < 0 { order.push((core.noise(seed, n, 6), n)); at = std.num.min(at, f.slots[n].offset) } }
+    order.sort()
+    let down: Vec<i64> = [0 for _ in f.slots]
+    for (dice, n) in order {
+        at -= f.slots[n].size.to_i64() + 16 * (dice % 4).to_i64()
+        while (f.slots[n].offset - at) % 16 != 0 { at -= 1 }
+        down[n] = f.slots[n].offset - at
+    }
+    apart_by(f, down)
+}
+
 /// The same function with more room between its variables on the stack. They keep their order and what lies in them.
 fn with_gaps(f: core.Func, seed: u64) -> core.Func {
-    let g = f.clone()
     let down: Vec<i64> = []
     for s in f.slots {
         let by: i64 = 0
         for n in 0..f.slots.len() { if f.slots[n].offset < 0 && f.slots[n].offset >= s.offset { by += 16 * (core.noise(seed, n, 5) % 8).to_i64() } }
         down.push(by)
     }
+    apart_by(f, down)
+}
+
+/// The same function with each variable on the stack so much further down.
+fn apart_by(f: core.Func, down: Vec<i64>) -> core.Func {
+    let g = f.clone()
     for n in 0..f.slots.len() { g.slots[n].offset -= down[n] }
     for i in 0..g.ops.len() {
         let g_kind = f.ops[i].kind
@@ -1599,21 +1721,75 @@ fn renamed(c: core.Code, tail: str) -> str {
     out
 }
 
+/// What the functions called here do with constants that they are given: they read all that counts, compare it, and never
+/// look at the address. In half of the functions cgen is told that, for each parameter that gets nothing else.
+fn told_of_callees(id: u64, f: core.Func, places: core.Places) -> core.Known {
+    let known = core.Known.none()
+    if id / 2 % 2 == 0 { return known }
+    // By function and parameter: how far it reads, or None where it gets something else as well.
+    let far: Map<(u64, u64), Option<u64>> = Map.new()
+    let order: Vec<(u64, u64)> = []
+    let signatures: Map<u64, core.Signature> = Map.new()
+    for b in f.blocks {
+        for o in b.ops {
+            let op = f.ops[o.index()]
+            let .Call { index } = op.kind else { continue }
+            let c = f.calls[index.to_u64()]
+            let .Function { at } = c.to else { continue }
+            let .Some(s) = c.signature else { continue }
+            if signatures.lookup(at.offset) is .Some(old) { if old != s { return known } }
+            let _ = signatures.insert(at.offset, s.clone())
+            for n in 0..s.params.len() {
+                let v: Option<u64> = if n >= op.args.len() || s.params[n].bits != 64 { .None }
+                    else if f.ops[op.args[n].index()].kind is .Global { at: to } {
+                        if to.offset < core.RANDOM_CONSTANTS || to.offset >= core.RANDOM_CONSTANTS + core.RANDOM_DATA_SIZE { .None }
+                        else if table_from(to.offset) is .Some(kinds) { .Some(8 * kinds.len) } else { .Some(counts_from(places, to.offset)) }
+                    } else { .None }
+                let key = (at.offset, n)
+                let old = far.lookup(key)
+                if old is .None { order.push(key) }
+                let both: Option<u64> = match old {
+                    .None => v
+                    .Some(before) => if before is .Some(x) { if v is .Some(y) { .Some(std.num.max(x, y)) } else { .None } } else { .None }
+                }
+                let _ = far.insert(key, both)
+            }
+        }
+    }
+    order.sort()
+    for (at, n) in order {
+        let .Some(.Some(count)) = far.lookup((at, n)) else { continue }
+        if known.functions.len() == 0 || known.functions[known.functions.len() - 1].at.offset != at {
+            known.functions.push(core.KnownFunction { at: core.Addr.at(at), name: "", signature: .None, reach: [] })
+        }
+        let .Some(s) = signatures.lookup(at) else { continue }
+        known.functions[known.functions.len() - 1].reach.push(core.Reach {
+            place: s.params[n].place, read: core.Touch { extent: .Bytes { count }, before: false }, write: core.Touch.nothing(), counts: .No,
+        })
+    }
+    for k in 0..known.functions.len() { known.functions[k].reach.sort_by { a, b => a.place.rank().cmp(b.place.rank()) } }
+    known
+}
+
 fn one(mut out: str, id: u64, f: core.Func, im: core.Image, inputs: u64) {
     let made: Vec<str> = []
     let places = places_for(id, f)
+    let known = told_of_callees(id, f, places)
     let names = ""
     let refs: Vec<(str, u64)> = []
     for way in 0..2u64 {
         let tail = "_$id${if way == 0 { "a" } else { "b" }}"
-        let r: Result<core.Code, core.Refused> = try { .Ok(cgen.write_with(im, f.clone(), core.Known.none(), places, cgen.Options { only_gotos: way == 0 })?) } catch { e => .Err(e) }
+        let r: Result<core.Code, core.Refused> = try { .Ok(cgen.write_with(im, f.clone(), known, places, cgen.Options { only_gotos: way == 0 })?) } catch { e => .Err(e) }
         match r {
             .Err(e) => { out.push("#N $id ${e.reason}\n"); return }
             .Ok(c) => {
                 // What the lowest bits of an address on the stack decide is not the same in every run.
-                let open = false
-                for w in c.warnings { open = open || std.text.contains(w.text, "lowest 4 bits") }
-                made.push(if open { "// whose lowest 4 bits are always the same\n${renamed(c, tail)}" } else { renamed(c, tail) })
+                let (open, order) = (false, false)
+                for w in c.warnings {
+                    open = open || std.text.contains(w.text, "lowest 4 bits")
+                    order = order || std.text.contains(w.text, "lie to each other counts here")
+                }
+                made.push("${if open { "// whose lowest 4 bits are always the same\n" } else { "" }}${if order { "// how its variables lie counts\n" } else { "" }}${renamed(c, tail)}")
                 for x in c.refs { if is_from_library(x.name) { continue }; names.push("S ${x.name}$tail ${hex(x.at.offset)}\n"); refs.push(("${x.name}$tail", x.at.offset)) }
             }
         }
@@ -1661,7 +1837,7 @@ fn runs(mut out: str, id: u64, f: core.Func, im: core.Image, places: core.Places
 
 /// Whether it matters for this input where the frame lies, as far as many places tell. Linux puts the stack somewhere
 /// else in every run, so then nothing can be said about a difference.
-fn frame_matters(id: u64, n: u64, own_pages: bool, any: bool) -> bool {
+fn frame_matters(id: u64, n: u64, own_pages: bool, any: bool, order: bool) -> str {
     let f = made(id)
     let im = image(id / 16 % 2 == 1)
     let places = places_for(id, f)
@@ -1676,15 +1852,22 @@ fn frame_matters(id: u64, n: u64, own_pages: bool, any: bool) -> bool {
         let by = 0x200_0000 + (core.noise(id, n, 1000 + k) & steps)
         let g = moved(f, by.to_i64())
         let m = machine(g, im, variables, by.to_i64())
-        if a != trace(mut m, g, places, variables, input, 1) { return true }
+        if a != trace(mut m, g, places, variables, input, 1) { return "depends on where the stack lies" }
     }
     // Nor does a program decide how far its variables lie from each other.
     for k in 0..100 {
         let g = with_gaps(f, core.noise(id, n, 2000 + k))
         let m = machine(g, im, variables, 0)
-        if a != trace(mut m, g, places, variables, input, 1) { return true }
+        if a != trace(mut m, g, places, variables, input, 1) { return "depends on where the stack lies" }
     }
-    false
+    // Nor which of them comes first. The text has to say so where that counts.
+    let orders: u64 = if order { 50 } else { 0 }
+    for k in 0..orders {
+        let g = in_disorder(f, core.noise(id, n, 3000 + k))
+        let m = machine(g, im, variables, 0)
+        if a != trace(mut m, g, places, variables, input, 1) { return "depends on the order of variables on the stack, and the C warns of it" }
+    }
+    ""
 }
 
 fn pictures(mut out: str) {
@@ -1710,15 +1893,18 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } {
     if args[0] == "text" {
         let r: Result<core.Func, core.SyntaxError> = try { .Ok(core.parse(args[1], core.x86_64())?) } catch { e => .Err(e) }
         let .Ok(f) = r else { out.push("#N 0 not a function: ${r.err()}\n"); flush(mut out); return }
-        for p in core.verify(f, core.x86_64()) { out.push("$p\n") }
+        let wrong = core.verify(f, core.x86_64())
+        if wrong.len() > 0 { out.push("#N 0 does not verify: ${wrong[0]}\n"); flush(mut out); return }
         pictures(mut out)
-        one(mut out, 0, f, image(args[2] == "symbols"), number(args[3]))
+        // As the function of this number: what is told of its callees and how it is called goes by that.
+        let id = if args.len() > 4 { number(args[4]) } else { 0 }
+        one(mut out, id, f, image(id / 16 % 2 == 1 || args[2] == "symbols"), number(args[3]))
         flush(mut out)
         return
     }
     let first = number(args[1])
     if args[0] == "frame" {
-        out.push(if frame_matters(first, number(args[2]), args[3] == "A", args[4] == "any") { "matters\n" } else { "does not matter\n" })
+        out.push(frame_matters(first, number(args[2]), args[3] == "A", args[4] == "any", args[5] == "order"))
         flush(mut out)
         return
     }
@@ -1730,6 +1916,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } {
         return
     }
     pictures(mut out)
+    if args[0] == "joined" {
+        all_together(mut out, first, number(args[2]), number(args[3]))
+        return
+    }
     for id in first..first + number(args[2]) {
         let f = made(id)
         let wrong = core.verify(f, core.x86_64())
