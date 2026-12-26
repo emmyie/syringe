@@ -267,7 +267,10 @@ class Build:
             new = source.with_name(f'{function}_{compiler}{level}.o')
             # main is printed with the types the machine code shows, which only a freestanding compiler takes.
             own = ['-ffreestanding'] if function == 'main' else []
-            built = run(*COMPILERS[compiler], level, '-w', '-fno-stack-protector', '-fPIE' if self.pie else '-fno-pie', *own,
+            # -mstackrealign: GCC leaves the stack unaligned where it calls a function of its own that does not need it
+            # aligned. The C that stands in for that function may need it.
+            built = run(*COMPILERS[compiler], level, '-w', '-fno-stack-protector', '-mstackrealign',
+                        '-fPIE' if self.pie else '-fno-pie', *own,
                         '-c', source, '-o', new)
             if built.returncode != 0:
                 said_first = next((l for l in built.stderr.splitlines() if 'error' in l), built.stderr.strip())
