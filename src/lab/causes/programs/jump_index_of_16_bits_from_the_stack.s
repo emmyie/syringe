@@ -1,7 +1,8 @@
 # The index of a jump table is "and 7", so there are eight entries and no range check. It waits on the stack as a
-# 16-bit number while a call runs, and the frame stays memory because an address in it is handed to that call. With a
-# 32-bit or an 8-bit slot the decompiler ends the table where other data begins. With 16 bits it takes the width for
-# the range, reads past the table, and refuses.
+# 16-bit number while a call runs, and the frame stays memory because an address in it is handed to that call. So the
+# range is only known if the call is shown to leave the slot alone. Nothing refers to what stands behind the table
+# either, so nothing says where it ends, whatever the width of the slot. jump_index_of_16_bits_before_other_data is the
+# same with a reference to what stands behind.
         .text
         .globl  pick
         .type   pick, @function
