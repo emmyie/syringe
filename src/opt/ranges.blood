@@ -535,8 +535,42 @@ priv fn all_stored(f: core.Func, mut known: Indexes, offset: i64, bits: u16, dep
 /// The values of a whole number where it is used. A heuristic for choosing names: a counter is taken not to go round.
 fn span_of(f: core.Func, mut known: Indexes, v: core.OpId, depth: u32) -> Span {
     let out = span_anywhere(f, mut known, v, depth)
-    for one in known.passed { if one.0 == v { out = tested(out, one.1) } }
+    for one in known.passed {
+        if one.0 == v {
+            out = tested(out, one.1)
+        } else if apart_by(f, one.0, v) is .Some(by) {
+            out = tested_shifted(f, out, one.1, v, by)
+        }
+    }
     out
+}
+
+/// k where w is v + k, with the number on either side, or v - k with the sign turned.
+@overflow(wrap)
+priv fn apart_by(f: core.Func, w: core.OpId, v: core.OpId) -> Option<i64> {
+    let Some((op, a, b)) = binary(f, w) else { return .None }
+    if op == .Add && a == v { return signed_of(f, b) }
+    if op == .Add && b == v { return signed_of(f, a) }
+    if op == .Subtract && a == v && signed_of(f, b) is .Some(k) { return .Some(0 - k) }
+    .None
+}
+
+/// What a test of v + by leaves of the range of v. Only one that says that v + by, read without a sign, is at most
+/// some number says something: v is then from -by up to that number less by, going round at the width of v. That is
+/// one range where v has 64 bits, and at a lower width where it neither goes below zero nor turns negative.
+priv fn tested_shifted(f: core.Func, a: Span, t: Test, v: core.OpId, by: i64) -> Span {
+    if t.op != .LessUnsigned && t.op != .LessEqualUnsigned { return a }
+    let below = t.left == t.held
+    if !below || t.number < 0 || by == 0 || by < 0 - MOST_DISTANCE || by > MOST_DISTANCE { return a }
+    let most = if (t.op == .LessUnsigned) == t.held { t.number - 1 } else { t.number }
+    if most < 0 || most > MOST_DISTANCE { return a }
+    let (lo, hi) = (0 - by, most - by)
+    let bits = width(f, v)
+    if bits < 64 && (lo < 0 || bits == 0 || hi >= (1u64 << (bits - 1).to_u64()).to_i64()) { return a }
+    Span {
+        lo: .Some(if a.lo is .Some(x) && x > lo && x <= hi { x } else { lo }),
+        hi: .Some(lower(a.hi, hi)),
+    }
 }
 
 fn span_anywhere(f: core.Func, mut known: Indexes, v: core.OpId, depth: u32) -> Span {

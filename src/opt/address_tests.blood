@@ -736,12 +736,18 @@ priv fn stored_at_index(number: u64) -> str {
 }
 
 @timeout(ms: 600000)
-test "a number close in front of the next object, with an index from anywhere, is not taken without a word" {
+test "a number inside an object, with an index from anywhere, is not taken without a word" {
     let out = checked_with(stored_at_index(GLOBALS + 11), Rules.all(), neighbours(true), 100)
     assert out.f.warnings.len() > 0 && naming(out.f, GLOBALS + 16) > 0
-    // Far enough from the next one, the number is what it is.
-    let far = checked_with(stored_at_index(GLOBALS + 40), Rules.all(), neighbours(true), 100)
-    assert far.f.warnings.len() == 0
+    // However far the next object is.
+    let im = neighbours(true)
+    let third = core.Symbol { name: "third", at: core.Addr.at(GLOBALS + 96), size: 16, kind: .Object, global: true }
+    im.symbols.push(third)
+    let far = checked_with(stored_at_index(GLOBALS + 40), Rules.all(), im, 100)
+    assert far.f.warnings.len() > 0
+    // A number about which no name says anything is what it is.
+    let unnamed = checked_with(stored_at_index(GLOBALS + 11), Rules.all(), neighbours(false), 100)
+    assert unnamed.f.warnings.len() == 0
 }
 
 /// A choice of start, as a guess or not.
@@ -789,4 +795,101 @@ priv fn stored_two_less(number: u64) -> str {
 test "a bound below zero moves a number from the first byte of an object only with a warning" {
     let out = checked_with(stored_two_less(GLOBALS + 16), Rules.all(), neighbours(true), 100)
     assert out.f.warnings.len() > 0 && naming(out.f, GLOBALS) == 0
+}
+
+/// Clears thirty-two bytes at cleared, then reads an element from the number plus a parameter.
+priv fn cleared_and_read(cleared: u64, number: u64) -> str {
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = const 0\n  v2:64 = const 4\n  v3:1 = const 0\n  v4:64 = global $cleared\n  v10 = fillmemory v4 v1 v2 v3\n  v5:64 = const 8\n  v6:64 = mul v0 v5\n  v7:64 = global $number\n  v8:64 = add v6 v7\n  v9:64 = load v8\n  return v9\n"
+}
+
+@timeout(ms: 600000)
+test "a string instruction shows where an array begins: a number one element before it is its" {
+    let out = checked_with(cleared_and_read(GLOBALS + 64, GLOBALS + 56), Rules.all(), neighbours(false), 100)
+    assert out.f.warnings.len() > 0 && naming(out.f, GLOBALS + 56) == 0
+    // Too far in front of what was cleared, the number is what it is.
+    let far = checked_with(cleared_and_read(GLOBALS + 64, GLOBALS + 24), Rules.all(), neighbours(false), 100)
+    assert naming(far.f, GLOBALS + 24) > 0
+}
+
+/// Loads at the number plus eight times a counter from the start given, in the block where the counter is, or behind a
+/// condition that it may not pass the first time round.
+priv fn walked_from(start: view str, always: bool) -> str {
+    let load = "  v6:64 = mul v5 v3\n  v8:64 = add v1 v6\n  v9:64 = load v8\n  v21:64 = add v20 v9\n"
+    let loop_of = if always {
+        "b1: preds b0 b1\n  v5:64 = phi v2 v7\n  v20:64 = phi v2 v21\n$load  v7:64 = add v5 v10\n  v11:1 = lessequ v7 v4\n  branch v11 b1 b2\nb2: preds b1\n  return v21\n"
+    } else {
+        "b1: preds b0 b4\n  v5:64 = phi v2 v7\n  v20:64 = phi v2 v22\n  v12:64 = and v0 v10\n  v13:1 = eq v12 v10\n  branch v13 b3 b4\nb3: preds b1\n$load  jump b4\nb4: preds b1 b3\n  v22:64 = phi v20 v21\n  v7:64 = add v5 v10\n  v11:1 = lessequ v7 v4\n  branch v11 b1 b2\nb2: preds b4\n  return v22\n"
+    }
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = global ${GLOBALS + 40}\n  v2:64 = $start\n  v3:64 = const 8\n  v4:64 = const 2\n  v10:64 = const 1\n  jump b1\n$loop_of"
+}
+
+@timeout(ms: 600000)
+test "a number that a counter from 0 reads at the first time round is where the number lies" {
+    let im = neighbours(true)
+    im.symbols.push(core.Symbol {
+        name: "third", at: core.Addr.at(GLOBALS + 96), size: 16, kind: .Object, global: true,
+    })
+    let sure = checked_with(walked_from("const 0", true), Rules.all(), im, 100)
+    assert sure.f.warnings.len() == 0
+    let perhaps = checked_with(walked_from("const 0", false), Rules.all(), im, 100)
+    assert warned(perhaps.f, "may stand for")
+    let anywhere = checked_with(walked_from("add v0 v0", true), Rules.all(), im, 100)
+    assert warned(anywhere.f, "may stand for")
+}
+
+/// The test image with one object of 16 bytes, the last that has a name.
+priv fn one_object() -> core.Image {
+    let im = test_image(false)
+    im.symbols.push(core.Symbol {
+        name: "limits", at: core.Addr.at(GLOBALS), size: 16, kind: .Object, global: true,
+    })
+    im
+}
+
+/// What compilers make of a switch that returns constants: after a test of x + k the load is at 8x from a number
+/// that lies in front of the table, here in the middle of the object before it.
+priv fn switch_table(value: view str, compared: view str) -> str {
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n$value  v3:64 = const 8\n  v11:64 = const 9\n  v4:1 = $compared\n  branch v4 b1 b2\nb1: preds b0\n  v5:64 = mul v0 v3\n  v6:64 = global ${GLOBALS + 8}\n  v7:64 = add v6 v5\n  v8:64 = load v7\n  return v8\nb2: preds b0\n  v9:64 = const 0\n  return v9\n"
+}
+
+@timeout(ms: 600000)
+test "a test of x plus a number without sign gives a range for x" {
+    let below = "  v1:64 = const 0xffffffffffffffff\n  v2:64 = add v0 v1\n"
+    let other_side = "  v1:64 = const 0xffffffffffffffff\n  v2:64 = add v1 v0\n"
+    let taken = "  v1:64 = const 1\n  v2:64 = sub v0 v1\n"
+    for value in [below.clone(), other_side.clone(), taken.clone()] {
+        for compared in ["lessu v2 v11", "lessequ v2 v3"] {
+            let done = checked_with(switch_table(value, compared), Rules.all(), one_object(), 100)
+            assert done.f.warnings.len() == 0
+            assert naming(done.f, GLOBALS + 16) > 0
+        }
+    }
+    // With the sign, x - 1 at most 8 says nothing of how low x is: then the number is in doubt, and that is said.
+    let signed = checked_with(switch_table(below, "lesss v2 v11"), Rules.all(), one_object(), 100)
+    assert warned(signed.f, "may stand for")
+    assert naming(signed.f, GLOBALS + 16) == 0
+}
+
+@timeout(ms: 600000)
+test "a number in the middle of the last object is not taken without a word either" {
+    let anywhere = checked_with(stored_at_index(GLOBALS + 8), Rules.all(), one_object(), 100)
+    assert warned(anywhere.f, "may stand for")
+    // The same for an address that is handed on with an index that counts bytes.
+    let handed = address_function("  v1:64 = global ${GLOBALS + 8}\n  v2:64 = add v1 v0\n  v3 = call 0x500030 (rdi:64) [v2] keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n", "v0")
+    let passed = checked_with(handed, Rules.all(), one_object(), 100)
+    assert warned(passed.f, "may stand for")
+}
+
+@timeout(ms: 600000)
+test "an address that is handed on is named as one that is read would be" {
+    // One element in front of the second object, with an index times eight: passed on, returned and kept.
+    let number = "  v1:64 = const 8\n  v2:64 = mul v0 v1\n  v3:64 = global ${GLOBALS + 8}\n  v4:64 = add v3 v2\n"
+    let passed = "  v5 = call 0x500030 (rdi:64) [v4] keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n"
+    let kept = "  v5:64 = global ${GLOBALS + 80}\n  store v5 v4\n"
+    let im = two_objects(true, [(GLOBALS, 16), (GLOBALS + 16, 32)])
+    for (lines, result) in [(passed, "v0"), ("", "v4"), (kept, "v0")] {
+        let done = checked_with(address_function("$number$lines", result), Rules.all(), im, 100)
+        assert warned(done.f, "may stand for")
+        assert naming(done.f, GLOBALS + 16) > 0
+    }
 }
