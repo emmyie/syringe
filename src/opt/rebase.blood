@@ -115,7 +115,7 @@ priv fn against_first(im: core.Image, order: Vec<u32>, r: Reach, here: Object, s
 
 /// A number with an index about which nothing says where it starts.
 @overflow(wrap)
-priv fn before_an_object(im: core.Image, order: Vec<u32>, r: Reach) -> Choice {
+priv fn before_an_object(im: core.Image, order: Vec<u32>, shown: Vec<(u64, u64)>, r: Reach) -> Choice {
     let keep = Choice { start: r.at, guessed: false, other: r.at, border: false }
     let step = if r.stride != 0 { r.stride } else { r.bytes }
     let exact = r.offset.lo is .Some(lo) && r.offset.hi is .Some(hi) && lo == hi
@@ -133,9 +133,18 @@ priv fn before_an_object(im: core.Image, order: Vec<u32>, r: Reach) -> Choice {
         && object_at(im, order, r.at - 1) is .Some(front) && may_index(im, front, step) {
         return Choice { start: r.at, guessed: true, other: front.start, border: true }
     }
-    if !indexed { return keep }
+    if !indexed {
+        // An address that is only handed on, or indexed byte by byte: the number in the middle of an object says as
+        // little there.
+        return if step == 0 && !exact && upwards && !r.looped { close_in_front(im, order, r) } else { keep }
+    }
     // A few elements before a named object, with an index that can be above 0, is what a[i - 1] gives.
-    let Some(after) = object_behind(im, order, r, step) else { return close_in_front(im, order, r, step) }
+    let Some(after) = object_behind(im, order, r, step) else {
+        if here is .None && behind_shown(shown, r, step) is .Some(start) {
+            return Choice { start, guessed: true, other: r.at, border: false }
+        }
+        return close_in_front(im, order, r)
+    }
     let elements = (after.start - r.at) / step
     match here {
         // No symbol covers the number. Padding between two objects is the usual case, but a table of the
@@ -143,7 +152,8 @@ priv fn before_an_object(im: core.Image, order: Vec<u32>, r: Reach) -> Choice {
         .None => Choice { start: after.start, guessed: true, other: after.start, border: false }
         .Some(object) => {
             // The number is the start of an object of its own: a[i] is what that gives.
-            if object.start == r.at || elements > MOST_BEFORE { return keep }
+            if object.start == r.at { return keep }
+            if elements > MOST_BEFORE { return close_in_front(im, order, r) }
             // The last element of the object in front: an index above 0 leaves that object at once. Further
             // from its end an index into it is as likely.
             let start = if elements == 1 { after.start } else { r.at }
@@ -153,21 +163,67 @@ priv fn before_an_object(im: core.Image, order: Vec<u32>, r: Reach) -> Choice {
     }
 }
 
-/// A number in the middle of an object and close in front of the next one, at no whole number of elements from it,
-/// with an index of which nothing says how low it really is: an offset may have been added into the number, and then
-/// the number says nothing about where the access goes. If even the number itself would reach past its object, the
-/// next one is taken.
+/// A number in the middle of an object, with an index of which nothing says how low it really is: an offset may have
+/// been added into the number, and then the number says nothing about where the access goes. So it is said, however
+/// far the object's end is and whether or not another object is known behind it. If even the number itself would reach
+/// past its object, what lies behind is taken. Where no object with a symbol and a size holds the number, nothing is
+/// said: there the name says nothing but the address itself.
 @overflow(wrap)
-priv fn close_in_front(im: core.Image, order: Vec<u32>, r: Reach, step: u64) -> Choice {
+priv fn close_in_front(im: core.Image, order: Vec<u32>, r: Reach) -> Choice {
     let keep = Choice { start: r.at, guessed: false, other: r.at, border: false }
     let Some(object) = object_at(im, order, r.at) else { return keep }
     if object.start == r.at || object.size == 0 { return keep }
-    let Some(i) = symbol_after(im, order, r.at) else { return keep }
-    let next = im.symbols[i].at.offset
-    if next - r.at > std.num.max(MOST_BEFORE * step, LEAST_WINDOW) { return keep }
+    // Where the number itself is loaded or stored for certain, it lies in what is accessed.
+    if r.at_start && r.at + r.bytes <= object.start + object.size { return keep }
+    let end = object.start + object.size
+    let next = match symbol_after(im, order, r.at) { .Some(i) => im.symbols[i].at.offset, .None => end }
     if r.offset.hi is .Some(hi) && (hi < 0 || r.at + hi.to_u64() < next) { return keep }
-    let start = if r.at + r.bytes > object.start + object.size { next } else { r.at }
+    let start = if r.at + r.bytes > end { next } else { r.at }
     Choice { start, guessed: true, other: if start == next { r.at } else { next }, border: false }
+}
+
+/// The stretches of memory that string instructions with a known count go through: where each begins and ends. Such
+/// an instruction is an access like any other, and shows that an object begins there and how far it goes at least.
+@overflow(wrap)
+priv fn shown_stretches(f: core.Func) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let o = f.ops[id.index()]
+            let (addresses, bits): (u64, u16) = match o.kind {
+                .FillMemory => (1, width(f, o.args[1]))
+                .CopyMemory { bits } => (2, bits)
+                .CompareMemory { bits } => (2, bits)
+                _ => continue
+            }
+            if !(const_of(f, o.args[3]) is .Some(back) && back == 0) { continue }
+            let Some(count) = const_of(f, o.args[2]) else { continue }
+            if count == 0 || count >= 0x100_0000 { continue }
+            for k in 0..addresses {
+                if kind(f, o.args[k]) is .Global { at } && at.space == core.MEMORY && out.len() < MOST_STRETCHES {
+                    out.push((at.offset, at.offset + count * (bits.to_u64() / 8)))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The most of them that are looked at.
+const MOST_STRETCHES: u64 = 64
+
+/// The start of a stretch a few elements behind the number, which the index can reach.
+@overflow(wrap)
+priv fn behind_shown(shown: Vec<(u64, u64)>, r: Reach, step: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for stretch in shown {
+        let start = stretch.0
+        let distance = start - r.at
+        if start <= r.at || distance > std.num.max(MOST_BEFORE * step, LEAST_WINDOW) { continue }
+        if r.offset.hi is .Some(hi) && (hi < 0 || r.at + hi.to_u64() < start) { continue }
+        if !(found is .Some(x) && x <= start) { found = .Some(start) }
+    }
+    found
 }
 
 /// The largest power of two that the number is a multiple of.
@@ -209,14 +265,15 @@ priv fn others_settle(found: Vec<Reach>, n: u64) -> bool {
 }
 
 @overflow(wrap)
-priv fn choose(im: core.Image, order: Vec<u32>, places: core.Places, r: Reach, bound: Option<u64>) -> Choice {
+priv fn choose(im: core.Image, order: Vec<u32>, places: core.Places, shown: Vec<(u64, u64)>, r: Reach,
+    bound: Option<u64>) -> Choice {
     let keep = Choice { start: r.at, guessed: false, other: r.at, border: false }
     let off = match (r.offset.lo, r.offset.hi) {
         (.Some(lo), _) if lo != 0 => lo
         (_, .Some(hi)) if hi < 0 => hi
         // A pointer that walks down and is used above where it starts: compilers set it off like that.
         (.None, .Some(hi)) if hi > 0 => hi
-        _ => return before_an_object(im, order, r)
+        _ => return before_an_object(im, order, shown, r)
     }
     let reached = r.at + off.to_u64()
     let here = object_at(im, order, r.at)
@@ -238,6 +295,10 @@ priv fn choose(im: core.Image, order: Vec<u32>, places: core.Places, r: Reach, b
     // The program itself refers to the reached place, or reads or writes something that holds it.
     if referred_around(places, reached) is .Some(start) && (off < 0 || start > r.at) {
         return Choice { start, guessed: false, other: r.at, border: false }
+    }
+    // The lowest byte that is used lies behind the object at the number: whatever is accessed, it is not that object.
+    if r.offset.lo is .Some(lo) && lo > 0 && here is .Some(h) && h.size > 0 && reached >= h.start + h.size {
+        return Choice { start: reached, guessed: alignment(reached) < ARRAY_ALIGNMENT, other: r.at, border: false }
     }
     // Where everything that is used lies below the number, what is at the number has nothing to do with it.
     let below = r.offset.hi is .Some(hi) && hi < 0
@@ -298,41 +359,109 @@ priv fn warning_about(f: core.Func, base: core.OpId, at: u64, choice: Choice) ->
     core.Warning { at: place_in_code(f, base), text }
 }
 
+/// Whether the load or store is at the number itself the first time round a loop: its address is the number plus
+/// something made of a counter that starts at 0, and it stands in the block where the counter is, so that every entry
+/// into the loop runs it with the counter at 0.
+priv fn first_round_at(f: core.Func, access: core.OpId, k: u64, at: u64) -> bool {
+    let Some((op, a, b)) = binary(f, f.ops[access.index()].args[k]) else { return false }
+    if op != .Add { return false }
+    let term = if const_or_global(f, a) == .Some(at) { b }
+        else if const_or_global(f, b) == .Some(at) { a }
+        else { return false }
+    let v = term
+    // So many conversions and factors are looked through.
+    for _ in 0..4u64 {
+        let o = f.ops[v.index()]
+        if o.kind is .ZeroExtend | .SignExtend { v = o.args[0] }
+        else if binary(f, v) is .Some((made, x, by)) && (made == .Multiply || made == .ShiftLeft)
+            && const_of(f, by) is .Some(_) { v = x }
+        else { break }
+    }
+    let counter = f.ops[v.index()]
+    if !(counter.kind == core.Kind.Phi) || counter.block != f.ops[access.index()].block || counter.args.len() != 2 {
+        return false
+    }
+    for way in 0..2u64 {
+        let start = const_of(f, counter.args[way])
+        let next = binary(f, counter.args[1 - way])
+        if start == .Some(0) && next is .Some((step, from, by)) && step == .Add && from == v
+            && const_of(f, by) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn const_or_global(f: core.Func, v: core.OpId) -> Option<u64> {
+    if kind(f, v) is .Global { at } { return .Some(at.offset) }
+    const_of(f, v)
+}
+
+/// Whether operand k hands the value on: as an argument, as what is returned, or into memory. Whoever gets it may
+/// read at it.
+priv fn hands_on(f: core.Func, id: core.OpId, k: u64) -> bool {
+    match f.ops[id.index()].kind {
+        .Call { .. } => true
+        .Return => true
+        // A store into the frame keeps it in a variable of the function, from where it is used and counted.
+        .Store { space } => space == core.MEMORY && k == 1 && width(f, f.ops[id.index()].args[k]) == 64
+            && !(kind(f, f.ops[id.index()].args[0]) is .Frame { .. })
+        _ => false
+    }
+}
+
+/// Whether the number lies inside an object with a symbol and a size, and not at its start.
+priv fn in_the_middle(im: core.Image, order: Vec<u32>, at: u64) -> bool {
+    object_at(im, order, at) is .Some(object) && object.start != at && object.size > 0
+}
+
 /// What is loaded and stored through each source, as offsets from it: the list, and for each source 1 plus its
-/// place in it, or 0 if nothing is reached from it.
-priv fn reaches(f: core.Func, g: Graph) -> (Vec<Reach>, Vec<u64>) {
+/// place in it, or 0 if nothing is reached from it. Of a source through which nothing is loaded or stored here, an
+/// address that is handed on counts, without a width, where the number lies in the middle of an object and something
+/// that is not constant is added to it: what is read there is not seen here, and the name has to be right for it all
+/// the same. It says nothing about a source that is accessed: the pointer itself may well lie in front of all it reads.
+priv fn reaches(im: core.Image, order: Vec<u32>, f: core.Func, g: Graph) -> (Vec<Reach>, Vec<u64>) {
     let of_source: Vec<u64> = Vec.filled(g.sources.len(), 0u64)
     let out: Vec<Reach> = []
-    for b in 0..f.blocks.len() {
-        for id in f.blocks[b].ops {
-            for k in 0..address_operands(f, id) {
-                let p = contribution(f, g, id, k)
-                if p.into.len() == 0 { continue }
-                let stride = stride_of(f, f.ops[id.index()].args[k])
-                let bytes: u64 = match f.ops[id.index()].kind {
-                    .Load { .. } => f.ops[id.index()].bits.to_u64() / 8
-                    .Store { .. } => width(f, f.ops[id.index()].args[1]).to_u64() / 8
-                    _ => 0
-                }
-                for one in p.into {
-                    let i = one.source.to_u64()
-                    let at_start = bytes != 0 && one.offset.lo is .Some(lo) && lo == 0
-                        && one.offset.hi is .Some(hi) && hi == 0
-                    if of_source[i] != 0 {
-                        let n = of_source[i] - 1
-                        out[n].offset = spans_joined(out[n].offset, one.offset)
-                        out[n].stride = std.num.max(out[n].stride, stride)
-                        out[n].bytes = std.num.max(out[n].bytes, bytes)
-                        out[n].at_start = out[n].at_start || at_start
-                        out[n].shaky = out[n].shaky || p.shaky
-                    } else {
-                        let source = g.sources[i]
-                        let base = f.ops[source.user.index()].args[source.k]
-                        out.push(Reach {
-                            base, at: source.at, offset: one.offset, stride, via: source.user, bytes, source: i,
-                            looped: p.looped, at_start, shaky: p.shaky,
-                        })
-                        of_source[i] = out.len()
+    // First all that is accessed, then what is only handed on.
+    let read: u64 = 0
+    for handed in [false, true] {
+        if handed { read = out.len() }
+        for b in 0..f.blocks.len() {
+            for id in f.blocks[b].ops {
+                let accessed = address_operands(f, id)
+                for k in 0..f.ops[id.index()].args.len() {
+                    if handed != (k >= accessed) || (handed && !hands_on(f, id, k)) { continue }
+                    let p = contribution(f, g, id, k)
+                    if p.into.len() == 0 { continue }
+                    let stride = stride_of(f, f.ops[id.index()].args[k])
+                    let bytes: u64 = match f.ops[id.index()].kind {
+                        .Load { .. } if !handed => f.ops[id.index()].bits.to_u64() / 8
+                        .Store { .. } if !handed => width(f, f.ops[id.index()].args[1]).to_u64() / 8
+                        _ => 0
+                    }
+                    for one in p.into {
+                        let i = one.source.to_u64()
+                        let exact = one.offset.lo is .Some(lo) && lo == 0 && one.offset.hi is .Some(hi) && hi == 0
+                        if handed && (exact || (of_source[i] != 0 && of_source[i] <= read)
+                            || !in_the_middle(im, order, g.sources[i].at)) { continue }
+                        let at_start = bytes != 0 && (exact || first_round_at(f, id, k, g.sources[i].at))
+                        if of_source[i] != 0 {
+                            let n = of_source[i] - 1
+                            out[n].offset = spans_joined(out[n].offset, one.offset)
+                            out[n].stride = std.num.max(out[n].stride, stride)
+                            out[n].bytes = std.num.max(out[n].bytes, bytes)
+                            out[n].at_start = out[n].at_start || at_start
+                            out[n].shaky = out[n].shaky || p.shaky
+                        } else {
+                            let source = g.sources[i]
+                            let base = f.ops[source.user.index()].args[source.k]
+                            out.push(Reach {
+                                base, at: source.at, offset: one.offset, stride, via: source.user, bytes, source: i,
+                                looped: p.looped, at_start, shaky: p.shaky,
+                            })
+                            of_source[i] = out.len()
+                        }
                     }
                 }
             }
@@ -662,9 +791,10 @@ priv fn chosen(im: core.Image, order: Vec<u32>, places: core.Places, f: core.Fun
             }
         }
     }
+    let shown = shown_stretches(f)
     let choices: Vec<Choice> = []
     for n in 0..std.num.min(found.len(), MOST_NUMBERS) {
-        choices.push(choose(im, order, places, found[n], bounds[found[n].source]))
+        choices.push(choose(im, order, places, shown, found[n], bounds[found[n].source]))
     }
     joined_by_index(im, order, f, found, mut choices)
     for n in 0..choices.len() {
@@ -699,7 +829,7 @@ pub fn rebase_pass(im: core.Image, order: Vec<u32>, places: core.Places, mut f: 
     let known = Indexes { counters: counters_of(f), stores: frame_stores(f), reached: reached_by_others(f), steps: 0, unfollowed: false, passed: [] }
     let g = points_of(im, f, mut known)
     if g.sources.len() == 0 { return settled }
-    let (found, of_source) = reaches(f, g)
+    let (found, of_source) = reaches(im, order, f, g)
     let meets = meetings(f, g, of_source)
     let starts = [source.at for source in g.sources]
     let said: Vec<core.Warning> = []
