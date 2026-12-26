@@ -230,6 +230,12 @@ class Build:
         for name, where in answer.get("refs", {}).items():
             if name in self.known or name == answer["name"]:
                 continue
+            # A function that the compiler brought along, such as __popcountdi2: the new program has it too, by name.
+            helper = next((n for start, _, kind, n in self.table if start == int(where, 16) and kind in "tTW"
+                           and n.startswith("__")), None) if name.startswith("fn_") else None
+            if helper:
+                links.append(f"-Wl,--defsym={name}={helper}")
+                continue
             place = self.place(int(where, 16))
             if place is None:
                 lost.append(f"{name}={where}")
@@ -272,10 +278,11 @@ class Build:
 
     def lld(self, shuffled=True):
         """How a program with a replacement is linked, if asked with the variables in another order. lld, because the
-        GNU linker leaves an address unrelocated where --defsym names it for a position independent program."""
+        GNU linker leaves an address unrelocated where --defsym names it for a position independent program. Its -O0
+        keeps equal strings apart, where lld would otherwise have no address for a name inside one."""
         order = -1 if self.seed % 2 else self.seed % 1000 + 1
         shuffle = [f"-Wl,--shuffle-sections={s}={order}" for s in (".data*", ".bss*", ".rodata*")] if shuffled else []
-        return [str(CLANG), f"--ld-path={LLVM_BIN}/ld.lld", *self.config.link(), *shuffle]
+        return [str(CLANG), f"--ld-path={LLVM_BIN}/ld.lld", *self.config.link(), "-Wl,-O0", *shuffle]
 
     def apart(self, obj):
         """What makes objcopy lay every variable on a page of its own, so that none is behind its neighbour."""
