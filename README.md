@@ -27,6 +27,17 @@ build/bin/syringe decompile PROGRAM main     # one function, by name or address
 build/bin/syringe mcp                        # the MCP server, on standard input and output
 ```
 
+## What it takes for granted
+
+Machine code says less than the source did. Where Syringe cannot know what was meant, it warns. In four cases it decides without a warning:
+
+- **Arrays.** An address that is exactly the start of a named array or variable means that one, not the end of its neighbour.
+- **Indexes.** A parameter, a result or a loaded value that is used as an index is one: the program does not rely on it wrapping around.
+- **Callers.** A function's result is as wide as its callers use it, and `void` if none does. A caller can be missed if it is hidden behind data in the code, or if hand-written code puts the function's address together in several steps.
+- **Libraries.** A library that is given the address of one of the program's functions does not use a second part of that function's result.
+
+For a program that breaks one of these, the C can be wrong without a warning.
+
 ## Test
 
 ```sh
