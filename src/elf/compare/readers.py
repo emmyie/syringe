@@ -191,6 +191,15 @@ class Elf:
                 out.setdefault((s["name"], s["version"]), kinds.get(s["kind"], "other"))
         return out
 
+    def weak_imports(self):
+        """{(name, version): whether every entry for it is undefined and weak}"""
+        out, wanted = {}, self.imports()
+        for s in self.dynsym.values():
+            key = (s["name"], s["version"])
+            if key in wanted:
+                out[key] = out.get(key, True) and s["section"] == "UND" and s["bind"] == "WEAK"
+        return out
+
     def image_relocations(self):
         """{address: (bytes, what the image holds there or None, value)}. value: ("inside", a),
         ("import", (name, version), addend) or ("other", number of the type)."""

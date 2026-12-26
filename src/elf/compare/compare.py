@@ -47,7 +47,7 @@ def load(dumper, path):
             image["symbols"][(int(f[1], 16), f[5])] = (int(f[2], 16), f[3], f[4] == "1")
         elif f[0] == "I":
             image["imports"].append(dict(key=(f[6], f[4]), kind=f[2], slot=None if f[3] == "-" else int(f[3], 16),
-                                         stubs={int(a, 16) for a in f[5].split(",") if a}))
+                                         stubs={int(a, 16) for a in f[5].split(",") if a}, weak=f[7] == "1"))
         elif f[0] == "R":
             value = (f[4], int(f[5], 16)) if f[4] == "inside" else (f[4], int(f[5]), int(f[6]))
             image["relocations"][int(f[1], 16)] = (int(f[2]), int(f[3], 16), value)
@@ -110,6 +110,7 @@ def compare(image, elf):
     if len(imports) != len(image["imports"]):
         out.append(("import listed twice", None))
     maps("import", {k: i["kind"] for k, i in imports.items()}, elf.imports(), out)
+    maps("import that may be missing", {k: i["weak"] for k, i in imports.items()}, elf.weak_imports(), out)
     for name in sorted(elf.llvm_imports() - {k[0] for k in imports}):
         out.append(("import that llvm-readelf lists: missing", name))
     maps("slot", {k: i["slot"] for k, i in imports.items() if i["slot"] is not None}, elf.slots(), out)
