@@ -335,6 +335,8 @@ priv struct Group {
     touches: Vec<u32>
     /// Reached through an index or a pointer, so that it may be next to what the address says.
     loose: bool
+    /// Its address goes to a function that compilers know.
+    handed: bool = false
     write: bool
     /// Constants of which only the address counts: declared, and their values are not in the text.
     outside: bool
@@ -358,14 +360,27 @@ priv fn find_objects(im: core.Image, known: core.Known, places: core.Places, mut
     let touches = touches_of(m.f, m.g, m.k, m.p, m.text_of, m.reads)
     let ends = ends_of(m.f, m.g, m.p)
     let groups = group(im, m.f, touches, mut ends)?
+    let handed = handed_to_library(m)
+    let starts: Vec<u64> = [if g.stack { u64.MAX } else { g.start } for g in groups]
+    starts.push(u64.MAX)
+    let next: u64 = 0
     for g in mut groups {
+        next += 1
+        // Constants cannot be written, whatever becomes of their address. As a number it must not change.
+        let constants = !g.stack && stays_same(im, g.start)
         for t in g.touches {
             let touch = touches[t.to_u64()]
             g.write = g.write || touch.write
             g.loose = g.loose || touch.moving
+            if handed.lookup(touch.op) is .Some(h) {
+                g.handed = true
+                // The start of a variable with a name and a size: then the function stays inside of it.
+                let named = g.symbol != NONE && g.size > 0 && touch.at == g.start && !h.sum
+                let told = !h.sum && h.far <= starts[next].wrapping_sub(touch.at)
+                g.loose = g.loose || !(named || told)
+                g.write = g.write || (h.write && !constants)
+            }
             if touch.size != 0 { continue }
-            // Constants cannot be written, whatever becomes of their address. As a number it must not change.
-            let constants = !g.stack && stays_same(im, g.start)
             if constants && !im.executable(core.Addr.at(g.start)) && !stays_address(m.f, m.k, m.p, touch.op) { g.write = true }
             if becomes_pointer(m.f, m.k, m.p, touch.op) {
                 g.loose = true
@@ -376,7 +391,7 @@ priv fn find_objects(im: core.Image, known: core.Known, places: core.Places, mut
     groups = join_tables(im, groups, touches)
     find_lists(m.f, m.g, m.p, mut groups, touches)?
     for g in mut groups { check_code(im, known, m.f, mut g, touches)? }
-    for g in mut groups { fill_table(im, places, m.f, m.k, m.p, mut g, touches)? }
+    for g in mut groups { fill_table(im, known, places, m.f, m.k, m.p, mut g, touches)? }
     follow_tables(im, known, places, m, mut groups, touches)
     one_or_the_other(im, mut groups, touches)
     let reach = reach_of(m)
@@ -390,6 +405,39 @@ priv fn find_objects(im: core.Image, known: core.Known, places: core.Places, mut
     for o in mut m.objects { o.shape = .Words }
     for n in 0..m.objects.len() { m.objects[n].shape = shape_of(m.objects, m.objects[n].words) }
     ends
+}
+
+/// What a function of the C library does with an address of this function: whether it writes there, whether it gets it as
+/// part of a sum or a choice, and how many bytes from there on it touches at most.
+@derive(Copy)
+priv struct Handed { write: bool, sum: bool, far: u64 }
+
+/// The Globals and Frames that go to functions of the C library, themselves or as part of a sum or a choice. Compilers
+/// know these functions: that memset writes there and nowhere else, and that strlen finds the zero inside of the object.
+/// Of the program's own functions they know nothing.
+priv fn handed_to_library(m: Maker) -> Map<u32, Handed> {
+    let out: Map<u32, Handed> = Map.new()
+    for b in m.g.order {
+        for id in m.f.blocks[b.to_u64()].ops {
+            let op = m.f.ops[id.index()]
+            let .Call { index } = op.kind else { continue }
+            let l = m.library[index.to_u64()]
+            if l == NONE { continue }
+            let params = m.known[l.to_u64()].params
+            let by = length_argument(m.known[l.to_u64()].name) ?? op.args.len()
+            let told: u64 = if by < op.args.len() { constant(m.f, op.args[by].raw) ?? u64.MAX } else { u64.MAX }
+            for n in 0..op.args.len() {
+                let far = if n < std.num.min(by, 2) { told } else { u64.MAX }
+                // Nobody knows what becomes of an argument behind the dots, unless a format says that it is a text.
+                let write = !m.reads.contains((id.raw, n.to_u32())) && (n >= params.len() || !std.text.starts_with(params[n], "const "))
+                for o in origins(m.f, op.args[n]) {
+                    let old = out.lookup(o) ?? Handed { write: false, sum: false, far: 0 }
+                    let _ = out.insert(o, Handed { write: write || old.write, sum: old.sum || o != op.args[n].raw, far: std.num.max(old.far, far) })
+                }
+            }
+        }
+    }
+    out
 }
 
 /// How many bytes at once the function writes and reads through pointers of which nobody knows where they lead.
@@ -435,7 +483,9 @@ priv fn reach_of(m: Maker) -> Reach {
 priv fn length_argument(name: str) -> Option<u64> {
     match name {
         "memcpy" | "memmove" | "mempcpy" | "memset" | "memcmp" | "bcmp" | "bcopy" | "memchr" => .Some(2)
-        "strncpy" | "stpncpy" | "strncmp" | "strncat" => .Some(2)
+        "strncpy" | "stpncpy" | "strncmp" => .Some(2)
+        // It begins behind a text of unknown length, so no argument says how far it goes.
+        "strncat" => .Some(1000)
         "bzero" => .Some(1)
         _ => .None
     }
@@ -724,7 +774,8 @@ priv fn group(im: core.Image, f: core.Func, touches: Vec<Touch>, mut ends: Vec<(
         for i in groups[n].touches {
             let t = touches[i.to_u64()]
             // Out of its object, and so perhaps in another one that has a name of its own.
-            let behind = n + 1 < groups.len() && !groups[n + 1].stack && t.at.wrapping_add(t.size) > groups[n + 1].start
+            let far = match t.extent { .Bytes { count } if t.size == 0 => count, _ => t.size }
+            let behind = n + 1 < groups.len() && !groups[n + 1].stack && t.at.wrapping_add(far) > groups[n + 1].start
             if !t.stack && (is_before(t.at, groups[n].start) || behind) { groups[n].loose = true }
         }
     }
@@ -826,7 +877,7 @@ priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: 
         Elem { bits: (size * 8).to_u16(), signed: g.words.len() == 0 && element_sign(m, g, touches) > 0, loose: !own && size > 1, kept }
     } else { Elem { kept, ..BYTE } }
     let array = !g.list && (g.data.len() > 0 || !plain || many || (g.size > size && g.size > 0) || (passed && size == 0)
-        || (!own && g.size == 0 && known_word.len() == 0 && (reach.write > size || (write && reach.read > size))))
+        || (!own && g.size == 0 && known_word.len() == 0 && (g.handed || reach.write > size || (write && reach.read > size))))
     let name = if g.list { list_name(mut n, m.f.entry, g.start.to_i64()) } else if g.stack { stack_name(mut n, m.f.entry, g.start.to_i64(), array) } else {
         if code { function_name(im, known, mut n, place) } else if g.data.len() > 0 { table_name(mut n, place) } else if m.outside.lookup(g.start) is .Some(o) { outside_name(mut n, o) } else { global_name(im, mut n, place, g.symbol) }
     }
