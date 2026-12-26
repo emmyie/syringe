@@ -53,13 +53,15 @@ pub struct Graph {
     frame: Map<u32, i64>
     /// Whether a parameter can be in the value: false only if it certainly is not.
     carries: Vec<bool>
+    /// A phi's place in the frame has changed: place_again.
+    moved: bool
     /// Where the call was made, the stack pointer was a multiple of 16; it is this much lower at the first
     /// instruction.
     pushed: u64
 }
 
 pub fn Graph.new(pushed: u64) -> Graph {
-    Graph { nodes: [], bits: [], index: Map.new(), phis: Map.new(), frame: Map.new(), carries: [], pushed }
+    Graph { nodes: [], bits: [], index: Map.new(), phis: Map.new(), frame: Map.new(), carries: [], moved: false, pushed }
 }
 
 fn key_of(n: Node, bits: u16) -> Key {
@@ -134,16 +136,65 @@ fn Graph.intern(mut g: Graph, n: Node, bits: u16) -> u32 {
     g.nodes.push(n)
     g.bits.push(bits)
     g.index.insert(key, made)
-    // What may be one address of the frame or another, or lies within a text there, is one of the frame as well:
-    // loads and stores through it reach what lies there. Without this, what a slot holds would get out unseen.
-    let low: Option<i64> = match n {
-        .Select { a, b, .. } | .Among { a, b } => g.lower_base(a, b),
+    if g.placed(made) is .Some(found) { let _ = g.in_frame(made, found) }
+    made
+}
+
+/// The lowest offset in the frame that a value may stand at, or lie behind, from what it is made of. What holds an
+/// address of the frame, may be one of two, or a part of one, counts as one: loads and stores through it reach what
+/// lies there, and whoever gets it may too. Without this, what a slot holds would get out unseen. Vector registers
+/// carry two addresses at once. i64.MIN: anywhere.
+fn Graph.placed(g: Graph, n: u32) -> Option<i64> {
+    match g.node(n) {
+        .Frame { offset } => .Some(offset),
+        .Unary { a, .. } | .ZeroExtend { a } | .SignExtend { a } | .Extract { a, .. } => g.frame_base(a),
+        .Concat { high: a, low: b } | .Select { a, b, .. } | .Among { a, b } => g.lower_base(a, b),
         .Mix { a, b, .. } => if b == NONE { g.frame_base(a) } else { g.lower_base(a, b) },
         .Into { base, .. } => g.frame_base(base),
-        _ => .None,
+        .Binary { op, a, b } => {
+            let (x, y) = (g.frame_base(a), g.frame_base(b))
+            if x is .None && y is .None { return .None }
+            if op != .Add || g.width(n) != 64 { return .Some(i64.MIN) }
+            // An index may be negative: then nothing bounds it from below.
+            let (base, other) = match x { .Some(low) => (low, b), .None => (y ?? i64.MIN, a) }
+            match g.signed_number(other) { .Some(by) => .Some(base.saturating_add(by)), .None => .Some(i64.MIN) }
+        },
+        // An address that goes further down every time round has no lowest value.
+        .Phi { .. } => {
+            let low: Option<i64> = .None
+            if g.phis.get_view(n) is .Some(args) {
+                for a in args[0..args.len()] {
+                    if a == NONE || a == n { continue }
+                    if g.frame_base(a) is .Some(b) { low = .Some(if low is .Some(l) { std.num.min(l, b) } else { b }) }
+                }
+            }
+            match (low, g.frame_base(n)) {
+                (.Some(found), .Some(was)) => .Some(if found < was { i64.MIN } else { was }),
+                (.Some(found), .None) => .Some(found),
+                (.None, was) => was,
+            }
+        },
+        .Const { .. } | .Global { .. } | .Param { .. } | .Unknown { .. } | .Load { .. } | .Compare { .. }
+            | .Stale { .. } => .None,
     }
-    if low is .Some(found) && bits == 64 { let _ = g.in_frame(made, found) }
-    made
+}
+
+/// A phi's place in the frame can change after other values were made of it, which were placed by what was known of
+/// it then. True if anything had to be moved.
+pub fn Graph.place_again(mut g: Graph) -> bool {
+    let any = false
+    while g.moved {
+        g.moved = false
+        for k in 0..g.nodes.len() {
+            let n = k.to_u32()
+            let Some(low) = g.placed(n) else { continue }
+            if g.frame_base(n) is .Some(was) && was <= low { continue }
+            let _ = g.in_frame(n, low)
+            g.moved = true
+            any = true
+        }
+    }
+    any
 }
 
 /// The lower of the places in the frame where two values stand, if one of them does.
@@ -350,8 +401,7 @@ pub fn Graph.binary(mut g: Graph, op: core.Binary, a: u32, b: u32) -> u32 {
     if bits == 1 {
         if g.flags(op, a, b) is .Some(n) { return n }
     }
-    let n = g.intern(.Binary { op, a, b }, bits)
-    g.note_frame(n, op, a, b)
+    g.intern(.Binary { op, a, b }, bits)
 }
 
 fn folded(op: core.Binary, a: u64, b: u64, bits: u16) -> Option<u64> {
@@ -395,26 +445,6 @@ fn Graph.flags(mut g: Graph, op: core.Binary, a: u32, b: u32) -> Option<u32> {
     .None
 }
 
-/// Where a sum or difference stands in the frame, if one of the two does.
-fn Graph.note_frame(mut g: Graph, n: u32, op: core.Binary, a: u32, b: u32) -> u32 {
-    if g.width(n) != 64 { return n }
-    let (x, y) = (g.frame_base(a), g.frame_base(b))
-    match op {
-        .Add => {
-            if x is .Some(low) {
-                let by: i64 = g.signed_number(b) ?? 0
-                return g.in_frame(n, low.saturating_add(by))
-            }
-            if y is .Some(low) { return g.in_frame(n, low) }
-        },
-        // What is taken away may be anything.
-        .Subtract => if x is .Some(_) { return g.in_frame(n, i64.MIN) },
-        .And | .Or => if x is .Some(_) || y is .Some(_) { return g.in_frame(n, i64.MIN) },
-        _ => {},
-    }
-    n
-}
-
 pub fn Graph.frame_at(mut g: Graph, offset: i64) -> u32 {
     let n = g.intern(.Frame { offset }, 64)
     g.in_frame(n, offset)
@@ -449,19 +479,13 @@ pub fn Graph.among(mut g: Graph, a: u32, b: u32) -> u32 {
 /// taken yet.
 pub fn Graph.phi(mut g: Graph, block: u32, cell: u32, bits: u16, move args: Vec<u32>) -> u32 {
     let n = g.intern(.Phi { block, cell }, bits)
-    let low: Option<i64> = .None
-    for a in args {
-        if a == NONE || a == n { continue }
-        if g.frame_base(a) is .Some(b) {
-            low = .Some(if low is .Some(l) { std.num.min(l, b) } else { b })
-        }
-    }
-    if low is .Some(found) {
-        // An address that goes further down every time round has no lowest value.
-        let was = g.frame_base(n)
-        let _ = g.in_frame(n, if was is .Some(w) && found < w { i64.MIN } else { was ?? found })
-    }
+    let was = g.frame_base(n)
     g.phis.insert(n, move args)
+    if g.placed(n) is .Some(low) && was != .Some(low) {
+        let _ = g.in_frame(n, low)
+        // Something may have been made of it already.
+        if n.to_u64() + 1 < g.nodes.len() { g.moved = true }
+    }
     n
 }
 

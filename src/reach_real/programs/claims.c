@@ -2,12 +2,16 @@
    read TOUCH write TOUCH [counts yes|no]" says the whole entry, "//! function register unknown" that nothing may be
    told, and "//# function register yes", "no" or "unknown" only whether the address is used as a number. */
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 #define N __attribute__((noinline))
+/* Without the canary: its call on failure looks as if it were handed what lies at the bottom of the frame, which
+   would hide what is to be seen here. */
+#define BARE __attribute__((noinline, no_stack_protector))
 /* For a shape that the compiler would otherwise straighten out. */
 #ifdef __clang__
 #define AS_WRITTEN __attribute__((noinline, optnone))
@@ -240,15 +244,85 @@ N long length_from_second(const char *p) { return strlen(p + 1) + 1; }
 //! either rdi unknown
 //! either rsi unknown
 N void keeps_one(char **x) { kept = *x; }
-N void either(char *p, char *q, int c) { char *a = p, *b = q; keeps_one(c ? &a : &b); sink++; }
+BARE long either(char *p, char *q, int c) { char *a = p, *b = q; keeps_one(c ? &a : &b); return ++sink; }
 
 /* The same without a call: what is loaded through the chosen address is what was in the slot. */
 //! one_of_two rdi unknown
 //! one_of_two rsi unknown
-N void one_of_two(char *p, char *q, int c) {
+BARE long one_of_two(char *p, char *q, int c) {
     char *volatile a = p, *volatile b = q;
     char *volatile *s = c ? &a : &b;
     kept = *s;
+    return ++sink;
+}
+
+/* These return a number so that no address of the frame is left where a result would be.
+
+   Further ways in which the address of a slot comes about or goes elsewhere: the slot holds p in each, and somebody
+   gets to read it. */
+/* Two of them put away with one instruction. */
+struct two { char **a, **b; } held;
+N void keep_two(void) { kept = *held.a; kept = *held.b; sink++; }
+//! both_slots rdi unknown
+//! both_slots rsi unknown
+BARE long both_slots(char *p, char *q) { char *a = p, *b = q; held.a = &a; held.b = &b; keep_two(); held.a = 0; held.b = 0; return ++sink; }
+/* Changed places with what was there. */
+char **swapped;
+N void keep_swapped(void) { kept = *swapped; sink++; }
+//! exchanged_in rdi unknown
+BARE long exchanged_in(char *p) { char *a = p; __atomic_exchange_n(&swapped, &a, __ATOMIC_SEQ_CST); keep_swapped(); swapped = 0; return ++sink; }
+/* A place in an array of the frame, rounded to a boundary with a mask. */
+//! rounded rdi unknown
+BARE long rounded(char *p) {
+    char room[128];
+    char **m = (char **)(((uintptr_t)room + 63) & ~(uintptr_t)63);
+    *m = p;
+    keeps_one(m);
+    return ++sink;
+}
+/* The address is put into the frame as one value and read back as two halves. */
+//! in_halves rdi unknown
+BARE long in_halves(char *p) {
+    char *a = p;
+    union { char **whole; uint32_t half[2]; } u;
+    u.whole = &a;
+    __asm__ volatile("" : : "r"(&u) : "memory");
+    uint64_t low = u.half[0], high = u.half[1];
+    keeps_one((char **)(uintptr_t)(high << 32 | low));
+    return ++sink;
+}
+/* A structure that holds it is copied elsewhere as a whole. */
+struct big { char **slot; long rest[40]; } big_one;
+N void keep_big(void) { kept = *big_one.slot; sink++; }
+//! copied_whole rdi unknown
+BARE long copied_whole(char *p) {
+    char *a = p;
+    struct big s = { &a, { 1 } };
+    memcpy(&big_one, &s, sizeof s);
+    keep_big();
+    big_one.slot = 0;
+    return ++sink;
+}
+/* One of several addresses of the frame, by an index. */
+//! by_index rdi unknown
+//! by_index rsi unknown
+BARE long by_index(char *p, char *q, int i) { char *a = p, *b = q; char **v[2] = { &a, &b }; keeps_one(v[i & 1]); return ++sink; }
+/* An index that may be negative, from the middle of an array of the frame. */
+//! below_the_base rdi unknown
+BARE long below_the_base(char *p, long i) { char *v[3] = { p, 0, 0 }; keeps_one(v + 2 + i); return ++sink; }
+
+/* A pointer that goes down round a loop, and what is read lies a step below it. */
+//! walking_down rdi unknown
+BARE long walking_down(char *p, long n) {
+    char *v[8] = { p, 0, 0, 0, 0, 0, 0, 0 };
+    __asm__ volatile("" : : "r"(v) : "memory");
+    char **x = v + 8;
+    for (long i = 0; i < n; i++) {
+        kept = *(x - 2);
+        x--;
+        __asm__ volatile("" : : : "memory");
+    }
+    return ++sink;
 }
 
 int main(int argc, char **argv) {
@@ -276,6 +350,14 @@ int main(int argc, char **argv) {
     static char wide[200];
     two_starts(wide, argc);
     either(buf, buf, argc);
+    both_slots(buf, buf);
+    exchanged_in(buf);
+    rounded(buf);
+    in_halves(buf);
+    copied_whole(buf);
+    by_index(buf, buf, argc);
+    below_the_base(buf, -2);
+    walking_down(buf, argc);
     one_of_two(buf, buf, argc);
     sink += length_from_second(buf);
     return sink;
