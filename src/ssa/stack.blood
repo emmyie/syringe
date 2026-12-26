@@ -31,8 +31,6 @@ priv struct Frame {
     /// Values that stand for memory nobody had written, and for what a call may have written over.
     unwritten: Vec<core.OpId>
     lost: Vec<core.OpId>
-    /// Returns that find in the second place for results what an instruction popped that only takes room away.
-    popped: Set<u32>
     /// The instructions that make room on the stack, by their source.
     pushed: Set<u32>
     /// An argument register was pushed that is popped as the function's result, unless that only made room.
@@ -42,7 +40,7 @@ priv struct Frame {
 /// Work out the stack pointer everywhere. It has to be a constant distance from where it started at every call, every
 /// return and every change.
 priv fn frame_of(im: core.Image, mut f: core.Func, r: Renamer, plans: Vec<Plan>, offered: Offered, ends: Ends, own: Option<core.Signature>) -> Frame fails { core.Refused } {
-    let out = Frame { at_call: Vec.filled(f.calls.len(), 0), bottom: 0, apart: [], slots: [], touched: 0, leaves: false, fixed: true, spilled: [], unwritten: [], lost: [], popped: Set.new<u32>(), pushed: Set.new<u32>(), doubtful: false }
+    let out = Frame { at_call: Vec.filled(f.calls.len(), 0), bottom: 0, apart: [], slots: [], touched: 0, leaves: false, fixed: true, spilled: [], unwritten: [], lost: [], pushed: Set.new<u32>(), doubtful: false }
     for m in r.moves {
         let .Frame { offset } = f.ops[m.after.index()].kind else {
             fail refusal(f, m.after, "the stack pointer moves by an amount that is not known")
@@ -62,8 +60,6 @@ priv fn frame_of(im: core.Image, mut f: core.Func, r: Renamer, plans: Vec<Plan>,
                 }
                 .Return => {
                     let sp = f.ops[f.ops[id.index()].args[0].index()].kind
-                    let second = if ends.second is .Some(k) { f.ops[id.index()].args[1 + k] } else { id }
-                    if moves_stack(f, r, second) { let _ = out.popped.insert(id.raw) }
                     if sp != (core.Kind.Frame { offset: 0 }) {
                         fail refusal(f, id, "the stack pointer is not back where it started at the return")
                     }
@@ -75,14 +71,6 @@ priv fn frame_of(im: core.Image, mut f: core.Func, r: Renamer, plans: Vec<Plan>,
     drop_garbage(im, mut f, r, plans, room_made(im, f, r, plans, stack_arguments(im, f, plans, offered, out.at_call), ends, own), mut out)
     if out.touched > end_of_arguments(im) { fail core.Refused { reason: TOO_FAR.clone() } }
     out
-}
-
-/// Whether a value is loaded by an instruction that moves the stack pointer besides. Taking arguments off the stack again
-/// that way is shorter than an addition, and needs some register that is free.
-priv fn moves_stack(f: core.Func, r: Renamer, v: core.OpId) -> bool {
-    if direct(f, v).is_none() { return false }
-    let source = f.ops[v.index()].source
-    source != core.NO_SOURCE && r.moves.any({ m => f.ops[m.by.index()].source == source })
 }
 
 /// No compiler has to allow more than 127 arguments. A single store far up must not make a list without end.

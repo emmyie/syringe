@@ -1,40 +1,107 @@
 namespace ssa
 
-/// What is said about a function that returns 1 in rax after this.
-fn doubts_about(lines: str, own: Option<core.Signature>) -> bool needs { std.test.Asserts } {
-    let f = read_func("func 0x1000 machine\nb0:\n$lines  v90:64 = const 1\n  put rax v90\n  return\n")
+/// How many bits of a second register a function gives back that returns 1 in rax after this.
+fn second_bits(lines: str, own: Option<core.Signature>) -> str needs { std.test.Asserts } {
+    let f = read_func("func 0x1000 machine\n  source 1 = 0x1000\n  source 2 = 0x1002\n  source 3 = 0x1007\nb0:\n$lines  v90:64 = const 1\n  put rax v90\n  return\n")
     let g = f.clone()
     let refused = try { convert(test_image(), mut g, random_known(), own)?
         "" } catch { e => e.reason.clone() }
     if refused != "" { std.test.fail_msg(refused) }
-    g.warnings.any { w => w.text == "the function may return more than one register" }
+    let doubt = if g.warnings.any({ w => w.text == "the function may return more than one register" }) { ", in doubt" } else { "" }
+    let bits: u16 = match g.signature { .Some(s) => match s.second { .Some(c) => c.bits, .None => 0 }, .None => 0 }
+    let problem = trouble_between(test_image(), f, g, [], 10, 1)
+    if problem != "" { std.test.fail_msg(problem) }
+    "$bits$doubt"
 }
 
-test "a second register that is set for nothing else is told" {
-    assert doubts_about("  v1:64 = const 3\n  put rdx v1\n", .None)
-    assert doubts_about("  v1:64 = get rsi\n  put rdx v1\n", .None)
+const CALL: str = "keeps(rbx, rsp, rbp, r12, r13, r14, r15)"
+
+test "a second register that is set for nothing else is a part of the result" {
+    std.test.assert_eq("number", second_bits("  v1:64 = const 3\n  put rdx v1\n", .None), "64")
+    std.test.assert_eq("argument", second_bits("  v1:64 = get rsi\n  put rdx v1\n", .None), "64")
+    std.test.assert_eq("narrow", second_bits("  v1:32 = get esi\n  v2:64 = get rdx\n  v3:32 = extract v2 32\n  v4:64 = concat v3 v1\n  put rdx v4\n", .None), "64")
     // What was needed for something else explains itself, and so does what a call destroyed.
-    assert !doubts_about("  v1:64 = get rsi\n  put rdx v1\n  v2:64 = get rdx\n  v3:64 = global 0x600000\n  store v3 v2\n", .None)
-    assert !doubts_about("  v1:64 = const 3\n  put rdx v1\n  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n", .None)
-    assert !doubts_about("", .None)
+    std.test.assert_eq("needed", second_bits("  v1:64 = get rsi\n  put rdx v1\n  v2:64 = get rdx\n  v3:64 = global 0x600000\n  store v3 v2\n", .None), "0")
+    std.test.assert_eq("destroyed", second_bits("  v1:64 = const 3\n  put rdx v1\n  call 0x9000 $CALL\n", .None), "0")
+    std.test.assert_eq("nothing", second_bits("", .None), "0")
     // Set on one way, and left alone on the other, where it is what the function was given.
     let ways = "  v1:64 = get rdi\n  v2:64 = const 0\n  v3:1 = eq v1 v2\n  branch v3 b1 b2\nb1: preds b0\n  v4:64 = const 3\n  put rdx v4\n  jump b2\nb2: preds b0 b1\n"
-    assert doubts_about(ways, .None)
+    std.test.assert_eq("one way", second_bits(ways, .None), "64")
     // Set on one way, and destroyed by a call on the other: then no caller can want it.
-    let destroyed = "  v1:64 = get rdi\n  v2:64 = const 0\n  v3:1 = eq v1 v2\n  branch v3 b1 b2\nb1: preds b0\n  v4:64 = const 3\n  put rdx v4\n  jump b3\nb2: preds b0\n  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  jump b3\nb3: preds b1 b2\n"
-    assert !doubts_about(destroyed, .None)
-    // Pushed as an argument, and popped only to get rid of it.
-    let pushed = "  v1:64 = get rsp\n  v2:64 = const -8\n  v3:64 = add v1 v2 @1\n  put rsp v3 @1\n  v4:64 = const 5\n  store v3 v4 @1\n  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n"
-    assert !doubts_about("$pushed  v5:64 = get rsp @3\n  v6:64 = load v5 @3\n  v7:64 = const 8 @3\n  v8:64 = add v5 v7 @3\n  put rsp v8 @3\n  put rdx v6 @3\n", .None)
+    let destroyed = "  v1:64 = get rdi\n  v2:64 = const 0\n  v3:1 = eq v1 v2\n  branch v3 b1 b2\nb1: preds b0\n  v4:64 = const 3\n  put rdx v4\n  jump b3\nb2: preds b0\n  call 0x9000 $CALL\n  jump b3\nb3: preds b1 b2\n"
+    std.test.assert_eq("destroyed on one way", second_bits(destroyed, .None), "0")
 }
 
-test "doubts are also told if the signature was read from the same code before" {
+/// Pushes an argument for a call and pops it into rdx. between is what stands in front of the pop.
+fn popped(between: str) -> str {
+    "  v1:64 = get rsp @1\n  v2:64 = const -8 @1\n  v3:64 = add v1 v2 @1\n  put rsp v3 @1\n  v4:64 = const 5 @1\n  store v3 v4 @1\n$between  v5:64 = get rsp @3\n  v6:64 = load v5 @3\n  v7:64 = const 8 @3\n  v8:64 = add v5 v7 @3\n  put rsp v8 @3\n  put rdx v6 @3\n"
+}
+
+test "what is popped only to get rid of it is no result" {
+    let call = "  call 0x9000 $CALL @2\n"
+    std.test.assert_eq("argument", second_bits(popped(call), .None), "0")
+    // The short way to write a number into a register.
+    std.test.assert_eq("number", second_bits(popped(""), .None), "64")
+    // The same if it only happens on one way, and on the other the register was needed.
+    let ways = "  v20:64 = const 77\n  put rdx v20\n  v21:64 = get rdi\n  v22:64 = get rdx\n  v23:1 = eq v21 v22\n  branch v23 b1 b2\nb1: preds b0\n${popped(call)}  jump b2\nb2: preds b0 b1\n"
+    std.test.assert_eq("one way", second_bits(ways, .None), "0")
+}
+
+test "what may have been meant for a call is in doubt" {
+    // Set in front of a branch, for a call that only one way gets to and whose callee is not known.
+    let early = "  v1:64 = const 3\n  put rdx v1\n  v2:64 = get rdi\n  v3:64 = const 0\n  v4:1 = eq v2 v3\n  branch v4 b1 b2\nb1: preds b0\n  call 0x7000 $CALL\n  stop\nb2: preds b0\n"
+    std.test.assert_eq("early", second_bits(early, .None), "0, in doubt")
+    // The call leaves rdx alone, and nothing says that its callee has a third parameter that it never reads.
+    std.test.assert_eq("kept", second_bits("  v1:64 = const 3\n  put rdx v1\n  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15, rdx)\n", .None), "0, in doubt")
+}
+
+test "a signature with a second part is kept to, on both sides" {
     let f = read_func("func 0x1000 machine\nb0:\n  v1:64 = const 3\n  put rdx v1\n  v90:64 = const 1\n  put rax v90\n  return\n")
     let s = try { summarise(test_image(), f, random_known())? } catch { e => {
         std.test.fail_msg(e.reason.clone())
         return
     } }
-    assert doubts_about("  v1:64 = const 3\n  put rdx v1\n", .Some(s.clone()))
+    std.test.assert_eq("the same", second_bits("  v1:64 = const 3\n  put rdx v1\n", .Some(s.clone())), "64")
+    std.test.assert_eq("known", second_bits("  v1:64 = const 3\n  put rdx v1\n", .Some(core.Signature { origin: .Debug, ..s.clone() })), "64")
     // Somebody knows better.
-    assert !doubts_about("  v1:64 = const 3\n  put rdx v1\n", .Some(core.Signature { origin: .Debug, ..s.clone() }))
+    std.test.assert_eq("less", second_bits("  v1:64 = const 3\n  put rdx v1\n", .Some(core.Signature { second: .None, origin: .Debug, ..s.clone() })), "0")
+    // The caller finds it where the callee puts it, and nothing is said about that.
+    let known = core.Known { functions: [core.KnownFunction { at: core.Addr.at(0x9100), name: "pair", signature: .Some(s) }] }
+    let caller = read_func("func 0x1000 machine\nb0:\n  call 0x9100 $CALL\n  v1:64 = get rax\n  v2:64 = get rdx\n  v3:64 = sub v1 v2\n  put rax v3\n  return\n")
+    let what = trouble(test_image(), caller, known, [], 10, 1)
+    std.test.assert_eq("caller", what, "")
+    assert must_convert(test_image(), caller, known).warnings.len() == 0
+}
+
+/// Signature of a function that calls 0x9100, which gives back two registers, and then does this.
+fn behind_a_pair(lines: str) -> str needs { std.test.Asserts } {
+    let results = test_image().abi.integer_results
+    let both = [core.Carrier { place: .Register { loc: results[n] }, bits: 64 } for n in 0..2u64]
+    let s = core.Signature { params: [], result: .Some(both[0]), second: .Some(both[1]), variadic: false, stops: false, kept: [], origin: .Inferred }
+    let known = core.Known { functions: [core.KnownFunction { at: core.Addr.at(0x9100), name: "pair", signature: .Some(s) }] }
+    let text = "func 0x1000 machine\nb0:\n  call 0x9100 $CALL\n$lines  return\n"
+    let what = trouble(test_image(), read_func(text), known, [], 10, 1)
+    if what != "" { std.test.fail_msg(what) }
+    match must_convert(test_image(), read_func(text), known).signature { .Some(t) => if t.second.is_some() { "both" } else { "one" }, .None => "none" }
+}
+
+test "both parts of a call's result are handed on together" {
+    std.test.assert_eq("as they are", behind_a_pair(""), "both")
+    // rdx is what it was, but nobody says that it belongs to this number.
+    std.test.assert_eq("another number", behind_a_pair("  v0:64 = const 5\n  put rax v0\n"), "one")
+    std.test.assert_eq("only looked at", behind_a_pair("  v0:64 = get rdx\n  put rax v0\n"), "one")
+}
+
+test "an argument that only stands beside a part of the result is a guess" {
+    let text = "func 0x1000 machine\nb0:\n  v0:64 = get rdx\n  v1:64 = const 0xffffffff00000000\n  v2:64 = and v0 v1\n  v3:64 = const 7\n  v4:64 = or v2 v3\n  put rdx v4\n  v5:64 = get rdi\n  put rax v5\nMORE  return\n"
+    let guess = "whether the function takes rdx is a guess"
+    let g = check_text(text.replace("MORE", ""), 1)
+    assert takes(g) == [reg("rdi").offset, reg("rsi").offset, reg("rdx").offset]
+    assert g.warnings.any({ w => w.text == guess })
+    // The same on two ways that meet.
+    let ways = "func 0x1000 machine\nb0:\n  v0:64 = get rdi\n  v1:64 = const 0\n  v2:1 = eq v0 v1\n  v3:64 = get rdx\n  v4:64 = const 0xffffffff00000000\n  v5:64 = and v3 v4\n  put rax v0\n  branch v2 b1 b2\nb1: preds b0\n  v6:64 = const 7\n  v7:64 = or v5 v6\n  put rdx v7\n  jump b3\nb2: preds b0\n  put rdx v5\n  jump b3\nb3: preds b1 b2\n  return\n"
+    assert check_text(ways, 1).warnings.any({ w => w.text == guess })
+    // Something else wants it.
+    let more = "  v6:64 = global 0x600000\n  store v6 v0\n"
+    assert !check_text(text.replace("MORE", more), 1).warnings.any({ w => w.text == guess })
 }

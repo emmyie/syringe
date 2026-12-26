@@ -1,0 +1,97 @@
+namespace ssa
+
+// The second part of a result, as C structures of two numbers have it. Every function can use that register for its own
+// purposes, and mostly does. So it only counts if something was put there for the return and for nothing else.
+
+/// What the values are that the returns find in the second register for results.
+@derive(Copy)
+priv struct Second {
+    /// On some way one was put there that has no other explanation.
+    clear: bool = false
+    /// On some way one was put there of which that is not known.
+    unclear: bool = false
+    /// On some way both registers hold the two parts that one call gave back. The function may only want the first, and
+    /// nothing shows that. But the machine code does leave the second there: a caller that ignores it loses nothing, while
+    /// one that wants it and gets none is wrong.
+    whole: bool = false
+}
+
+/// all are the traits of the definitions.
+priv fn second_of(im: core.Image, f: core.Func, r: Renamer, ends: Ends, all: Vec<Traits>) -> Second {
+    let out = Second {}
+    let Some(place) = ends.second else { return out }
+    let at = ends.reads[place]
+    // If a call leaves the register alone, what was in it may have been meant for the callee. Its signature does not tell
+    // that, if the callee never reads it.
+    let blind = f.calls.any { c => c.preserved.any({ l => l.overlaps(at) }) }
+    let (from, firsts): (Vec<u32>, Vec<u32>) = ([], [])
+    let handed: Vec<u32> = []
+    let n: u64 = 0
+    while n < r.offers.len() {
+        let op = r.offers[n].op
+        let first = n
+        while n < r.offers.len() && r.offers[n].op == op { n += 1 }
+        if f.ops[op.index()].kind == core.Kind.Return {
+            if first + 1 + place < n { from.push(r.offers[first + 1 + place].definition) }
+            if ends.integer is .Some(k) { if first + 1 + k < n { firsts.push(r.offers[first + 1 + k].definition) } }
+            continue
+        }
+        for k in first..n { handed.push(r.offers[k].definition) }
+    }
+    let passed = behind(f, r, handed)
+    let cleared = clearing_pops(f, r)
+    let given = behind(f, r, from)
+    let first_part = behind(f, r, firsts)
+    let calls = Set.new<u32>()
+    for d in 0..r.definitions.len() { if first_part[d] && all[d].result { if r.definitions[d].by is .Lost { op } { let _ = calls.insert(op.raw) } } }
+    for d in 0..r.definitions.len() {
+        if !given[d] { continue }
+        if all[d].result { if r.definitions[d].by is .Lost { op } { out.whole = out.whole || calls.contains(op.raw) } }
+        if !all[d].only_here { continue }
+        let .Written { op } = r.definitions[d].by else { continue }
+        if cleared.contains(f.ops[op.index()].source.raw) { continue }
+        // What a call was offered, on this way or on another, may have been put there for the call.
+        if blind || passed[d] { out.unclear = true } else { out.clear = true }
+    }
+    out
+}
+
+/// These definitions and everything that phis bring to them.
+priv fn behind(f: core.Func, r: Renamer, start: Vec<u32>) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(r.definitions.len(), false)
+    let work = start.clone()
+    while work.try_pop() is .Some(d) {
+        if out[d.to_u64()] { continue }
+        out[d.to_u64()] = true
+        let .Joined { block, first } = r.definitions[d.to_u64()].by else { continue }
+        for k in 0..f.blocks[block.to_u64()].preds.len() { work.push(r.joined[first + k]) }
+    }
+    out
+}
+
+/// The instructions, by their source, that take something off the stack only to be rid of it: arguments of a call, or room
+/// that nobody filled. What was stored there since the last call in the same block is wanted.
+priv fn clearing_pops(f: core.Func, r: Renamer) -> Set<u32> {
+    let up = Set.new<u32>()
+    for m in r.moves {
+        if f.ops[m.before.index()].kind is .Frame { offset: old } && f.ops[m.after.index()].kind is .Frame { offset: new } {
+            if new > old && f.ops[m.by.index()].source != core.NO_SOURCE { let _ = up.insert(f.ops[m.by.index()].source.raw) }
+        }
+    }
+    let out = Set.new<u32>()
+    if up.len() == 0 { return out }
+    for b in f.blocks {
+        let stored = Set.new<i64>()
+        for id in b.ops {
+            if f.ops[id.index()].kind is .Call { .. } { stored = Set.new<i64>() }
+            let Some((offset, _)) = direct(f, id) else { continue }
+            if f.ops[id.index()].kind is .Store { .. } {
+                let _ = stored.insert(offset)
+                continue
+            }
+            let source = f.ops[id.index()].source.raw
+            if up.contains(source) && !stored.contains(offset) { let _ = out.insert(source) }
+        }
+    }
+    out
+}
