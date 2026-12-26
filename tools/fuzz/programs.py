@@ -6,6 +6,7 @@ import random
 import re
 import subprocess
 
+import gaps
 import library
 import shapes
 import walks
@@ -283,14 +284,16 @@ class Program:
 
     @classmethod
     def generate(cls, seed, kind=None):
-        """kind: csmith, shapes, walks or library; by default the odd seeds are shapes and the even seeds csmith."""
+        """kind: csmith, shapes, walks, library or gaps; by default the odd seeds are shapes and the even seeds csmith."""
         kind = kind or ("shapes" if seed % 2 else "csmith")
         if kind == "csmith":
             tree = prune(parse(csmith(seed)))
         else:
-            tree = parse(preprocess({"shapes": shapes, "walks": walks, "library": library}[kind].source(seed)))
+            tree = parse(preprocess({"shapes": shapes, "walks": walks, "library": library, "gaps": gaps}[kind].source(seed)))
         r = random.Random(f"choices {seed}")
-        notes = r.random() < 0.6 and kind != "walks"      # they stay as small as they are written
+        # walks stay as small as they are written. gaps leave open in which order a C compiler makes calls, and how often
+        # the library calls a comparison, so the order of what is announced means nothing there.
+        notes = r.random() < 0.6 and kind not in ("walks", "gaps")
         # A weak function is neither put into its callers nor looked into by them.
         weak = sorted(name for name in functions(tree) if r.random() < 0.8)
         if notes:
