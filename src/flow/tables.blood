@@ -80,6 +80,95 @@ enum End {
 struct Solver {
     layout: Layout
     start: u64
+    /// What long calculations of table entries gave, by how they are written.
+    known: Map<Vec<u64>, Worked>
+    /// How many numbers are kept there.
+    kept: u64 = 0
+}
+
+fn Solver.new(move layout: Layout, start: u64) -> Solver { Solver { layout, start, known: Map.new() } }
+
+/// What a calculation gave for the numbers of its index: the words read, the targets, and why it stopped, if it did.
+struct Worked { words: Vec<u64>, targets: Vec<u64>, failed: str }
+
+/// Calculations for fewer numbers than this are cheaper done again than kept.
+priv const LEAST_KEPT: u64 = 256
+/// No more numbers than this are kept for one function.
+priv const MOST_KEPT: u64 = 8_000_000
+
+/// The calculation from x to the target, written so that two that do the same read the same: what each step is and
+/// what it takes. Nothing else that work_out looks at.
+priv fn written(v: Values, parts: Vec<u32>, x: u32, target: u32) -> Vec<u64> {
+    let steps: Vec<u32> = []
+    let depends: std.Set<u32> = std.Set.new()
+    depends.insert(x)
+    for n in parts {
+        let t = v.term(n)
+        if n == x || !(depends.contains(t.a) || depends.contains(t.b) || depends.contains(t.c)) { continue }
+        depends.insert(n)
+        steps.push(n)
+        if steps.len() > MOST_DEPENDENT { break }
+    }
+    let out: Vec<u64> = [v.width(x).to_u64(), steps.len()]
+    for k in 0..=steps.len() {
+        // Behind the last step stands the target itself.
+        let takes: Vec<u32> = if k < steps.len() {
+            let t = v.term(steps[k])
+            let key = term_key(t)
+            out.push(key.code.to_u64())
+            out.push(key.value)
+            out.push(t.bits.to_u64())
+            [t.a, t.b, t.c]
+        } else {
+            [target]
+        }
+        for i in 0..takes.len() {
+            let part = takes[i]
+            let step: Option<u64> = .None
+            for j in 0..std.num.min(k, steps.len()) { if steps[j] == part { step = .Some(j) } }
+            let (tag, value): (u64, u64) = if part == NONE {
+                (0, 0)
+            } else if part == x {
+                (1, 0)
+            } else if step is .Some(j) {
+                (2, j)
+            } else if v.number(part) is .Some(n) {
+                (3, n)
+            } else {
+                (4, 0)
+            }
+            out.push(tag)
+            out.push(value)
+            out.push(v.width(part).to_u64())
+        }
+    }
+    out
+}
+
+/// work_out for the first numbers of a set, which are values. The same calculation for the same numbers is met on way
+/// after way and again in every round: what a long one gave is kept.
+fn Solver.worked(mut s: Solver, p: Program, im: core.Image, v: Values, parts: Vec<u32>, x: u32, target: u32,
+    set: Set, values: Vec<u64>, mut words: Vec<u64>, mut targets: Vec<u64>) -> Result<(), str> {
+    if values.len() < LEAST_KEPT { return work_out(p, im, v, parts, x, target, values.clone(), mut words, mut targets) }
+    let key = written(v, parts, x, target)
+    key.push(values.len())
+    for piece in set.pieces {
+        key.push(piece.lo)
+        key.push(piece.hi)
+    }
+    if s.known.get_view(key) is .Some(found) {
+        for w in found.words { words.push(w) }
+        for t in found.targets { targets.push(t) }
+        return if found.failed.is_empty() { .Ok(()) } else { .Err(found.failed.clone()) }
+    }
+    let done = work_out(p, im, v, parts, x, target, values.clone(), mut words, mut targets)
+    let failed: str = match done { .Ok(_) => "", .Err(why) => why.clone() }
+    let size = words.len() + targets.len()
+    if s.kept + size <= MOST_KEPT {
+        s.kept += size + key.len()
+        s.known.insert(move key, Worked { words: words.clone(), targets: targets.clone(), failed })
+    }
+    done
 }
 
 /// What is solved for: where the jump at the end of a block goes, or the value that a register has there.
@@ -127,7 +216,7 @@ struct Ways {
     register: Option<core.Loc>
 }
 
-fn Solver.solve(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Heights, block: u64) -> Solution
+fn Solver.solve(mut s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Heights, block: u64) -> Solution
     needs { core.Cpu } {
     let found = s.solve_as_read(p, im, g, c, h, block)
     let guessed = found is .Table { guessed: .Some(_), .. }
@@ -144,7 +233,7 @@ fn Solver.solve(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Hei
 }
 
 /// The same with everything read once and every table bounded.
-fn Solver.solve_as_read(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Heights, block: u64) -> Solution
+fn Solver.solve_as_read(mut s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Heights, block: u64) -> Solution
     needs { core.Cpu } {
     let here = Sought { block, register: .None }
     let first = s.follow_back(p, im, g, c, h, here, Leeway {})
@@ -177,7 +266,7 @@ priv fn computed_before(im: core.Image, f: core.Func, h: Heights, block: u64) ->
     if def == block { .None } else { .Some(Sought { block: def, register: .Some(loc) }) }
 }
 
-fn Solver.follow_back(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Heights, sought: Sought,
+fn Solver.follow_back(mut s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Heights, sought: Sought,
     leeway: Leeway) -> Solution needs { core.Cpu } {
     let ways = Ways { ends: [], paths: 0, waiting: 0, leeway, register: sought.register }
     let _ = s.way(p, im, g, c, h, [sought.block], mut ways)
@@ -186,7 +275,7 @@ fn Solver.follow_back(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, 
 }
 
 /// Follow the ways back that end as path does, and note what each shows. True if one of them has a checked bound.
-fn Solver.way(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Heights, taken: Vec<u64>,
+fn Solver.way(mut s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Heights, taken: Vec<u64>,
     mut ways: Ways) -> bool needs { core.Cpu } {
     let path = taken.clone()
     lengthen(g.f, mut path)
@@ -441,7 +530,7 @@ fn Solver.walk(s: Solver, p: Program, im: core.Image, g: Graph, h: Heights, path
     constraints
 }
 
-fn Solver.along(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Heights, path: Vec<u64>,
+fn Solver.along(mut s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Heights, path: Vec<u64>,
     register: Option<core.Loc>, leeway: Leeway) -> End needs { core.Cpu } {
     let m = Run.new()
     m.trusting = leeway.trusting
@@ -788,7 +877,7 @@ priv fn early_holders(s: Solver, im: core.Image, mut m: Run, node: u32) -> Vec<c
     out
 }
 
-fn Solver.table(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, mut m: Run,
+fn Solver.table(mut s: Solver, p: Program, im: core.Image, g: Graph, c: Code, mut m: Run,
     constraints: Vec<Constraint>, target: u32) -> Result<End, str> needs { core.Cpu } {
     let Some(parts) = parts_of(m.values, target) else { return .Err("its target is too long a calculation") }
     let at_hand: Map<u32, u8> = Map.new()
@@ -821,14 +910,16 @@ fn Solver.table(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, mut m:
         // to shows the end.
         let many = std.num.min(16u64, size)
         let values = tried[k].values.first(many)
-        let done = work_out(p, im, m.values, parts, x, target, values.clone(), mut words, mut targets)
+        let set = tried[k].values.duplicate()
+        let done = s.worked(p, im, m.values, parts, x, target, set, values, mut words, mut targets)
         while done is .Ok(_) && many < size
             && !(open && (stride(words) is .None || p.entries_before_the_next(words) is .Some(_))) {
             many = if open { std.num.min(many * 4, size) } else { size }
             values = tried[k].values.first(many)
             words.clear()
             targets.clear()
-            done = work_out(p, im, m.values, parts, x, target, values.clone(), mut words, mut targets)
+            done = s.worked(p, im, m.values, parts, x, target, tried[k].values.duplicate(), values, mut words,
+                mut targets)
         }
         // A byte with no check at all, and not every byte has an entry: the compiler knows more of the value than can
         // be seen here, and the table ends where the next thing begins that the program refers to. So with a wider

@@ -22,10 +22,11 @@ pub fn build_in(mut p: Program, im: core.Image, at: core.Addr) -> core.Func
         refuse("a piece that the compiler split off another function, and no function of its own")?
     }
     let facts = Facts.new()
+    let solver = Solver.new(Layout.new(im.arch), at.offset)
     for _ in 0..MOST_ROUNDS {
         let c = discover(mut p, im, at.offset, facts)?
         let g = lift_code(p, im, at.offset, facts, c)?
-        if analyse(mut p, im, at.offset, c, mut g, mut facts)? {
+        if analyse(mut p, im, at.offset, c, mut g, mut facts, mut solver)? {
             let Graph { f, .. } = move g
             return f
         }
@@ -35,7 +36,8 @@ pub fn build_in(mut p: Program, im: core.Image, at: core.Addr) -> core.Func
 }
 
 /// Look at what was lifted. True if nothing new was found, and g then holds the finished function.
-priv fn analyse(mut p: Program, im: core.Image, start: u64, c: Code, mut g: Graph, mut facts: Facts) -> bool
+priv fn analyse(mut p: Program, im: core.Image, start: u64, c: Code, mut g: Graph, mut facts: Facts,
+    mut solver: Solver) -> bool
     needs { core.Cpu } fails { core.Refused } {
     let h = heights(im, g.f)
     if im.arch.call_pushes > 0 {
@@ -46,7 +48,6 @@ priv fn analyse(mut p: Program, im: core.Image, start: u64, c: Code, mut g: Grap
     if !check_handovers(mut p, im, c, g, h, mut facts)? { return false }
     if !name_calls(mut p, im, mut g, h, mut facts) { return false }
     if !calls_that_give_up(p, im, g, h, mut facts) { return false }
-    let solver = Solver { layout: Layout.new(im.arch), start }
     let solutions: Vec<Solution> = []
     let settled = true
     for j in 0..g.jumps.len() {
@@ -320,7 +321,7 @@ priv fn only_saved(f: core.Func, read: u64) -> bool {
 priv fn name_calls(mut p: Program, im: core.Image, mut g: Graph, h: Heights, mut facts: Facts) -> bool
     needs { core.Cpu } {
     let settled = true
-    let solver = Solver { layout: Layout.new(im.arch), start: 0 }
+    let solver = Solver.new(Layout.new(im.arch), 0)
     for b in 0..g.f.blocks.len() {
         let through_value = g.f.blocks[b].ops.any { id =>
             if g.f.ops[id.index()].kind is .Call { index } { g.f.calls[index.to_u64()].to == .Value } else { false }
@@ -370,7 +371,7 @@ priv fn calls_that_give_up(p: Program, im: core.Image, g: Graph, h: Heights, mut
     needs { core.Cpu } {
     let settled = true
     if im.abi.integer_args.is_empty() { return true }
-    let solver = Solver { layout: Layout.new(im.arch), start: 0 }
+    let solver = Solver.new(Layout.new(im.arch), 0)
     for b in 0..g.f.blocks.len() {
         for k in 0..g.f.blocks[b].ops.len() {
             let id = g.f.blocks[b].ops[k]
