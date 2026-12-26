@@ -542,7 +542,49 @@ fn span_of(f: core.Func, mut known: Indexes, v: core.OpId, depth: u32) -> Span {
             out = tested_shifted(f, out, one.1, v, by)
         }
     }
+    if f.ops[v.index()].kind == core.Kind.Phi { out = on_its_steps(f, v, out) }
     out
+}
+
+/// A counter holds only what its steps lead to from its start: one that goes down by 2 from 8 is never 1, so that
+/// `i > 0` says at least 2. Where every start is a number, and these and the steps have a common measure, the bounds
+/// are moved onto it. A heuristic as the rest of this: a counter is taken not to go round.
+priv fn on_its_steps(f: core.Func, v: core.OpId, a: Span) -> Span {
+    let Some(leaves) = leaves_of(f, v) else { return a }
+    let measure: i64 = 0
+    for step in leaves.steps { measure = common_measure(measure, step) }
+    let first: Option<i64> = .None
+    for start in leaves.starts {
+        let Some(c) = signed_of(f, start.0) else { return a }
+        let Some(number) = bounded(c) else { return a }
+        let Some(value) = bounded(number + start.1) else { return a }
+        match first {
+            .Some(other) => measure = common_measure(measure, value - other)
+            .None => first = .Some(value)
+        }
+    }
+    let Some(c) = first else { return a }
+    if leaves.steps.len() == 0 || measure < 2 { return a }
+    let lo: Option<i64> = match a.lo {
+        .Some(x) => if bounded(x) is .Some(_) { .Some(x + ((c - x) % measure + measure) % measure) } else { a.lo }
+        .None => .None
+    }
+    let hi: Option<i64> = match a.hi {
+        .Some(x) => if bounded(x) is .Some(_) { .Some(x - ((x - c) % measure + measure) % measure) } else { a.hi }
+        .None => .None
+    }
+    Span { lo, hi }
+}
+
+priv fn common_measure(a: i64, b: i64) -> i64 {
+    let x = if a < 0 { 0 - a } else { a }
+    let y = if b < 0 { 0 - b } else { b }
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x
 }
 
 /// k where w is v + k, with the number on either side, or v - k with the sign turned.
