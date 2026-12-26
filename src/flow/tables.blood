@@ -101,16 +101,24 @@ priv fn lengthen(f: core.Func, mut path: Vec<u64>) {
     }
 }
 
+/// How much is taken for granted on the ways back. Each is tried only where those before it give nothing.
+@derive(Copy)
+struct Leeway {
+    /// The nearest table without a checked bound stands where no way back shows a checked one.
+    nearest: bool = false,
+    /// What was read is read again the same after a store through another address.
+    trusting: bool = false,
+    /// An index that nothing bounds has a table that ends where the next thing in the data begins.
+    open: bool = false
+}
+
 /// The ways back from one jump, as far as they have been followed.
 struct Ways {
     ends: Vec<End>
     paths: u64
     /// Ways that are waiting to be followed.
     waiting: u64
-    /// Whether the nearest table without a checked bound stands where no way back shows a checked one.
-    nearest: bool
-    /// Whether what was read is taken to be read again the same after a store through another address.
-    trusting: bool
+    leeway: Leeway
     /// Where what is sought is a register as the block ends and not the target of its jump.
     register: Option<core.Loc>
 }
@@ -120,25 +128,30 @@ fn Solver.solve(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Hei
     let found = s.solve_as_read(p, im, g, c, h, block)
     let guessed = found is .Table { guessed: .Some(_), .. }
     if !(found is .Unknown { .. }) && !guessed { return found }
+    let here = Sought { block, register: .None }
     // What was checked may be read again after a store through another address. A compiler does that only where it
     // knows that the two are apart. It is believed only where the table ends where the check says.
-    let again = s.follow_back(p, im, g, c, h, Sought { block, register: .None }, false, true)
-    if again is .Table { guessed: .None, .. } || (!guessed && again is .Table { .. }) { again } else { found }
+    let again = s.follow_back(p, im, g, c, h, here, Leeway { trusting: true })
+    if again is .Table { guessed: .None, .. } || (!guessed && again is .Table { .. }) { return again }
+    if guessed { return found }
+    // A compiler also leaves the check out where it knows from the types of the source what the index can be.
+    let open = s.follow_back(p, im, g, c, h, here, Leeway { open: true })
+    if open is .Table { .. } { open } else { found }
 }
 
-/// The same with everything read once.
+/// The same with everything read once and every table bounded.
 fn Solver.solve_as_read(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Heights, block: u64) -> Solution
     needs { core.Cpu } {
     let here = Sought { block, register: .None }
-    let first = s.follow_back(p, im, g, c, h, here, false, false)
+    let first = s.follow_back(p, im, g, c, h, here, Leeway {})
     if !(first is .Unknown { .. }) { return first }
     // Ways further back may each have their index somewhere else. What bounds it before the jump by its own shape,
     // as a mask does, then holds for all of them, and the table it gives there is the answer for all.
-    let second = s.follow_back(p, im, g, c, h, here, true, false)
+    let second = s.follow_back(p, im, g, c, h, here, Leeway { nearest: true })
     if !(second is .Unknown { .. }) { return second }
     // The target may have been worked out once, before a loop, and lie in a register since.
     let Some(before) = computed_before(im, g.f, h, block) else { return first }
-    let third = s.follow_back(p, im, g, c, h, before, false, false)
+    let third = s.follow_back(p, im, g, c, h, before, Leeway {})
     if third is .Table { .. } { third } else { first }
 }
 
@@ -161,8 +174,8 @@ priv fn computed_before(im: core.Image, f: core.Func, h: Heights, block: u64) ->
 }
 
 fn Solver.follow_back(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Heights, sought: Sought,
-    nearest: bool, trusting: bool) -> Solution needs { core.Cpu } {
-    let ways = Ways { ends: [], paths: 0, waiting: 0, nearest, trusting, register: sought.register }
+    leeway: Leeway) -> Solution needs { core.Cpu } {
+    let ways = Ways { ends: [], paths: 0, waiting: 0, leeway, register: sought.register }
     let _ = s.way(p, im, g, c, h, [sought.block], mut ways)
     if ways.paths > MOST_PATHS { return .Unknown { why: "too many ways lead to it" } }
     combine(std.mem.take(mut ways.ends))
@@ -176,7 +189,7 @@ fn Solver.way(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Heigh
     ways.paths += 1
     if ways.paths > MOST_PATHS { return false }
     let block = path[0]
-    let found = s.along(p, im, g, c, h, path, ways.register, ways.trusting)
+    let found = s.along(p, im, g, c, h, path, ways.register, ways.leeway)
     let end = only_from_the_chain(g.f, block, found)
     // What is in registers there may be gone when the jump comes: only what an operation made is still at hand.
     let end = if ways.register is .Some(_) { only_made(move end) } else { end }
@@ -204,7 +217,7 @@ fn Solver.way(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Heigh
             longer.push(preds[preds.len() - 1 - k])
             if s.way(p, im, g, c, h, longer, mut ways) { checked = true }
         }
-        if ways.nearest && !checked && end is .Table { .. } {
+        if ways.leeway.nearest && !checked && end is .Table { .. } {
             ways.ends.truncate(before)
             ways.ends.push(move end)
         }
@@ -424,9 +437,10 @@ fn Solver.walk(s: Solver, p: Program, im: core.Image, g: Graph, h: Heights, path
 }
 
 fn Solver.along(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, h: Heights, path: Vec<u64>,
-    register: Option<core.Loc>, trusting: bool) -> End needs { core.Cpu } {
+    register: Option<core.Loc>, leeway: Leeway) -> End needs { core.Cpu } {
     let m = Run.new()
-    m.trusting = trusting
+    m.trusting = leeway.trusting
+    m.open = leeway.open
     let constraints = s.walk(p, im, g, h, path, mut m)
     let count = g.f.blocks[path[0]].ops.len()
     let jump = g.f.blocks[path[0]].ops[count - 1]
@@ -534,6 +548,30 @@ priv fn only_through(v: Values, root: u32, x: u32) -> bool {
         work.push(t.c)
     }
     used
+}
+
+/// More entries than this are not looked for where nothing bounds the index.
+priv const MOST_OPEN: u64 = 1024
+
+/// The indexes of the tables that the target is read from: a part by which memory at a fixed place is read in steps of
+/// an entry, and through which everything unknown goes.
+priv fn unbounded(v: Values, parts: Vec<u32>, target: u32) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    for n in parts {
+        let t = v.term(n)
+        if !(t.kind is .Memory { .. }) { continue }
+        let address = v.term(t.a)
+        if address.kind != (TermKind.Binary { op: .Add }) || v.number(address.b) is .None { continue }
+        let scaled = v.term(address.a)
+        let Some(by) = v.number(scaled.b) else { continue }
+        let steps = (scaled.kind == (TermKind.Binary { op: .Multiply }) && (by == 4 || by == 8))
+            || (scaled.kind == (TermKind.Binary { op: .ShiftLeft }) && (by == 2 || by == 3))
+        let x = scaled.a
+        if !steps || v.number(x) is .Some(_) || v.width(x) < 32 || v.width(x) > 64 { continue }
+        if !only_through(v, target, x) { continue }
+        out.push(Candidate { node: x, values: Set.between(0, MOST_OPEN - 1, v.width(x)), checked: false })
+    }
+    out
 }
 
 /// A part of the target that may be the index, with its values and whether a branch bounds them.
@@ -735,6 +773,8 @@ fn Solver.table(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, mut m:
         }
     }
     let tried = candidates(m.values, parts, constraints, target, at_hand)
+    let open = tried.is_empty() && m.open
+    let tried = if open { unbounded(m.values, parts, target) } else { tried }
     if tried.is_empty() { return .Err("no bound on the table index was found") }
     // Where the values of one do not give the targets, as with the mask of an index into a table that can change,
     // the next is tried: a value computed from it may be what a table that cannot change is read with. Any of them
@@ -750,15 +790,20 @@ fn Solver.table(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, mut m:
         let targets: Vec<u64> = []
         let done = work_out(p, im, m.values, parts, x, target, values, mut words, mut targets)
         // A byte with no check at all, and not every byte has an entry: the compiler knows more of the value than can
-        // be seen here, and the table ends where the next thing begins that the program refers to.
+        // be seen here, and the table ends where the next thing begins that the program refers to. So with a wider
+        // index that nothing bounds.
         let all = targets.len() == values.len() && targets.all { t => plausible(p, im, c, s.start, t) }
-        let cut: Option<u64> = if !checked && values.len() == 256 && !all {
+        let cut: Option<u64> = if !checked && (values.len() == 256 || open) && !all {
             match p.entries_before_the_next(words) {
-                .Some(n) => if n <= targets.len() { .Some(n) } else { .None },
+                .Some(n) => if n <= targets.len() && (!open || n >= 2) { .Some(n) } else { .None },
                 .None => .None
             }
         } else {
             .None
+        }
+        if open && cut is .None {
+            failed = "no bound on the table index was found"
+            continue
         }
         if cut is .None && done is .Err(why) {
             if failed.is_empty() { failed = why.clone() }
