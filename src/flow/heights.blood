@@ -472,10 +472,14 @@ priv fn levels(im: core.Image, f: core.Func, own: bool, move stores: Map<u32, (i
         let values: Map<u32, i64> = Map.new()
         let most: Map<u32, u64> = Map.new()
         let _ = through(im, f, b, own, stores, mut out, mut values, mut most)
+        let told = equal_after(im, f, b, out)
+        let plain = out
         for s in f.blocks[b].succs {
             let i = s.index()
+            let out = plain.duplicate()
+            if told is .Some(t) && t.0 == i && out.number(t.1) is .None { out.fixed.push((t.1, t.2)) }
             let changed = match at[i] {
-                .None => { at[i] = .Some(out.duplicate()); true }
+                .None => { at[i] = .Some(move out); true }
                 .Some(old) => {
                     let both: Vec<(u32, i64)> = [e for e in old.regs if out.find(e.0) == .Some(e.1)]
                     let same: Vec<(u32, u64)> = [e for e in old.fixed if out.number(e.0) == .Some(e.1)]
@@ -513,6 +517,93 @@ priv fn levels(im: core.Image, f: core.Func, own: bool, move stores: Map<u32, (i
     }
     Heights { at, own, stores }
 }
+
+/// The register that one way out of a block shows to hold a number, as after "if it is 6": the block that the way
+/// leads to, the register and the number. out is what is known where the block ends. A number so learnt is kept only
+/// as far as every way agrees on it, through a loop too: whatever writes the register there takes it away.
+priv fn equal_after(im: core.Image, f: core.Func, block: u64, out: Level) -> Option<(u64, u32, u64)> {
+    let ops = f.blocks[block].ops
+    let succs = f.blocks[block].succs
+    if ops.is_empty() || succs.len() != 2 || succs[0] == succs[1] { return .None }
+    let last = f.ops[ops[ops.len() - 1].index()]
+    if !(last.kind is .Branch) { return .None }
+    // Which of the two ways is taken where the two are equal.
+    let way: u64 = 0
+    let c = last.args[0]
+    // Past negations, and past the flag that the comparison was kept in.
+    for _ in 0..4u64 {
+        match f.ops[c.index()].kind {
+            .Unary { op: .Not } => {
+                way = 1 - way
+                c = f.ops[c.index()].args[0]
+            }
+            .Get { loc } => {
+                let Some(value) = put_before(f, ops, c, loc) else { return .None }
+                c = value
+            }
+            _ => break
+        }
+    }
+    match f.ops[c.index()].kind {
+        .Compare { op: .Equal } => {}
+        .Compare { op: .NotEqual } => { way = 1 - way }
+        _ => return .None
+    }
+    let (first, second) = (f.ops[c.index()].args[0], f.ops[c.index()].args[1])
+    let .Const { value } = f.ops[second.index()].kind else { return .None }
+    // A difference from a number that is 0, a value put together with itself that is 0, or equal to a number.
+    let x = first
+    let number = value
+    let o = f.ops[first.index()]
+    if value == 0 && o.kind is .Binary { op } {
+        if op == .Subtract && f.ops[o.args[1].index()].kind is .Const { value } {
+            x = o.args[0]
+            number = value
+        } else if (op == .And || op == .Or) && f.ops[o.args[0].index()].kind == f.ops[o.args[1].index()].kind {
+            x = o.args[0]
+        }
+    }
+    let .Get { loc } = f.ops[x.index()].kind else { return .None }
+    if written_after(f, ops, x, loc) { return .None }
+    // What is compared is the whole register, or a lower part of it with nothing above.
+    if loc.bits < im.arch.pointer_bits
+        && !(loc.bits < 64 && out.most(loc.offset) is .Some(m) && m < (1u64 << loc.bits.to_u64())) {
+        return .None
+    }
+    .Some((succs[way].index(), loc.offset, number))
+}
+
+/// What a block had last put into a place when it read it, if it put anything there.
+priv fn put_before(f: core.Func, ops: Vec<core.OpId>, read: core.OpId, loc: core.Loc) -> Option<core.OpId> {
+    let found: Option<core.OpId> = .None
+    for id in ops {
+        if id == read { break }
+        if f.ops[id.index()].kind is .Put { loc: to } && overlap(to, loc) {
+            found = if to == loc { .Some(f.ops[id.index()].args[0]) } else { .None }
+        }
+    }
+    found
+}
+
+/// Whether a block may write a register after it has read it.
+priv fn written_after(f: core.Func, ops: Vec<core.OpId>, read: core.OpId, loc: core.Loc) -> bool {
+    let behind = false
+    for id in ops {
+        if id == read {
+            behind = true
+            continue
+        }
+        if !behind { continue }
+        match f.ops[id.index()].kind {
+            .Put { loc: to } => { if overlap(to, loc) { return true } }
+            .Call { .. } | .Intrinsic { .. } => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn overlap(a: core.Loc, b: core.Loc) -> bool { a.offset < b.offset + b.bytes() && b.offset < a.offset + a.bytes() }
 
 /// The smallest number of all ones that is at least x.
 priv fn ones_up_to(x: u64) -> u64 {
