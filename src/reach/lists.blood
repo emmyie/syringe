@@ -1,0 +1,101 @@
+/// The functions of the C library that take their further arguments as a va_list: what they do with the format and
+/// with the list. Only for the convention of x86-64, where the list is a structure of 24 bytes whose pointers lead
+/// to the arguments.
+namespace reach
+
+const LIST_BYTES: i64 = 24
+/// The most that the registers saved for a list take.
+const MOST_SAVED: i64 = 176
+
+/// What is done with one argument in front of the list.
+@derive(Copy)
+enum Before {
+    /// A number: what it says is all that is done with it.
+    Plain
+    /// Something of which nothing is known, such as a stream.
+    Lost
+    Format
+    /// Written from its start: nothing says how far.
+    Written
+    /// As many bytes are written as the argument says.
+    WrittenUpTo { arg: u32 }
+    /// An address is stored there.
+    Given
+}
+
+/// The arguments of the function, the list being the one after them.
+fn before_list(name: view str) -> Option<Vec<Before>> {
+    let found: Vec<Before> = match name {
+        "vprintf" | "vwarn" | "vwarnx" => [.Format],
+        "vfprintf" => [.Lost, .Format],
+        "vdprintf" | "vsyslog" | "verr" | "verrx" | "__vprintf_chk" => [.Plain, .Format],
+        "__vfprintf_chk" => [.Lost, .Plain, .Format],
+        "__vdprintf_chk" | "__vsyslog_chk" => [.Plain, .Plain, .Format],
+        "vsprintf" => [.Written, .Format],
+        "vasprintf" => [.Given, .Format],
+        "__vasprintf_chk" => [.Given, .Plain, .Format],
+        "vsnprintf" => [.WrittenUpTo { arg: 1 }, .Plain, .Format],
+        "__vsprintf_chk" => [.Written, .Plain, .Plain, .Format],
+        "__vsnprintf_chk" => [.WrittenUpTo { arg: 1 }, .Plain, .Plain, .Plain, .Format],
+        _ => return .None,
+    }
+    .Some(found)
+}
+
+/// Whether the call is one of these, and if so what it does.
+fn Walk.list_call(mut w: Walk, mut st: State, im: core.Image, job: Job, h: Handover, name: view str) -> bool {
+    if job.ssa || im.abi.name != "sysv-x86-64" { return false }
+    let Some(before) = before_list(name) else { return false }
+    let count = before.len()
+    if count >= im.abi.integer_args.len() { return false }
+    for i in 0..count {
+        let value = w.get(st, im.abi.integer_args[i])
+        match before[i] {
+            .Plain => if w.g.may_carry(value) { w.note(.Number { value, how: .Yes }) },
+            .Lost => w.escape(value, .Library),
+            .Format => w.hand(value, Demand.of(.Text), Demand.nothing(), true),
+            .Written => w.hand(value, Demand.nothing(), Demand.unknown(false), true),
+            .WrittenUpTo { arg } => {
+                let most = w.get(st, im.abi.integer_args[arg.to_u64()])
+                let counted = w.counted(most, 64, false)
+                let write = Demand { kind: .Counted, count: counted, scale: 1, extra: 0, before: false }
+                w.hand(value, Demand.nothing(), write, true)
+            },
+            .Given => w.hand(value, Demand.nothing(), Demand.bytes(8), true),
+        }
+    }
+    let list = w.get(st, im.abi.integer_args[count])
+    w.list(mut st, h.op, list)
+    true
+}
+
+/// The list is read and moved on, and what its pointers lead to is read.
+fn Walk.list(mut w: Walk, mut st: State, op: u32, value: u32) {
+    let whole = Demand.bytes(LIST_BYTES)
+    let Some(offset) = (match w.g.node(value) { .Frame { offset } => .Some(offset), _ => .None }) else {
+        // A list that someone else made is 24 bytes of theirs. One at an address that is not followed in the frame
+        // may be anything there.
+        if w.g.frame_base(value) is .Some(_) { w.hand(value, Demand.unknown(true), Demand.unknown(true), true) }
+        else { w.hand(value, whole, whole, false) }
+        return
+    }
+    if offset > i64.MAX - LIST_BYTES { w.failed = true; return }
+    let pointers: Vec<u32> = []
+    for i in first_behind(st.stack, offset)..st.stack.len() {
+        if st.stack[i].offset >= offset + LIST_BYTES { break }
+        w.steps += 1
+        pointers.push(st.stack[i].node)
+    }
+    for p in pointers {
+        let Some(low) = w.g.frame_base(p) else {
+            // Nothing that va_start makes is an address that was handed in.
+            if w.g.may_carry(p) { w.escape(p, .Library) }
+            continue
+        }
+        // What the saved arguments hold is used as the format says, which is not looked at here.
+        let high = low.saturating_add(MOST_SAVED)
+        w.escape_held(st, low, high)
+        w.expose(low, high)
+    }
+    w.weaken(mut st, offset, offset + LIST_BYTES, false, op)
+}
