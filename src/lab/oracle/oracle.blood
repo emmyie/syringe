@@ -1,0 +1,462 @@
+/// oracle BINARY SYMBOLS IRFILE[:INPUT,INPUT...]...: each IRFILE holds `syringe stage simple` of one function of
+/// BINARY. SYMBOLS is the same program with its names. The function runs on the program's data as laid out, and again
+/// with every variable on a place of its own, its Globals pointing there. Calls are answered the same way both times.
+/// Another result shows that a Global was named after something else than what the machine code means. The first
+/// parameter takes each INPUT in turn. The driver is tools/fuzz/oracle.py, which also tests this.
+///
+/// Where the moved run faults at an access whose address is one Global, which is exactly the start of a variable, one
+/// index scaled by the width of the access or more, and constants, the line ends in " A1 NAME": nothing short of
+/// knowing the index could have told that the access is not in that variable.
+namespace lab.oracle
+
+const FUEL: u64 = 20_000
+const MOVED: u64 = 0x3000_0000
+const APART: u64 = 0x10_0000
+
+@derive(Copy)
+struct Piece {
+    start: u64
+    size: u64
+}
+
+fn executable(im: core.Image, n: u64) -> bool { im.segments[n].access.execute }
+
+fn holds_data(name: str) -> bool {
+    name == ".rodata" || name == ".data" || name == ".bss" || name == ".data.rel.ro"
+}
+
+/// The data cut at where each variable begins and ends.
+fn pieces(im: core.Image, named: core.Image) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    // Only the sections that hold what the program's own code names: a word elsewhere that looks like an address,
+    // such as two small numbers that read as one in the file's headers, is none.
+    for section in im.sections {
+        if !holds_data(section.name) { continue }
+        let start = section.range.start.offset
+        let end = start + section.range.size
+        if section.range.size == 0 { continue }
+        let cuts: Vec<u64> = [start, end]
+        for s in named.symbols {
+            // A label that a compiler gave to a constant of its own, such as a switch's table, has no size.
+            if s.size == 0 && !std.text.starts_with(s.name, ".L") { continue }
+            if s.at.space != core.MEMORY || s.at.offset < start || s.at.offset >= end { continue }
+            cuts.push(s.at.offset)
+        }
+        // What follows a variable within its padding stays with it: a compiler may read that far. More than that
+        // is data of its own, without a name.
+        for s in named.symbols {
+            let after = s.at.offset + s.size
+            if s.size == 0 || s.at.space != core.MEMORY || s.at.offset < start || after >= end { continue }
+            let near = named.symbols.any({ o => o.size > 0 && o.at.offset >= after && o.at.offset < after + 16 })
+            if !near && after + 16 < end { cuts.push((after + 15) / 16 * 16) }
+        }
+        cuts.sort_unstable()
+        for k in 1..cuts.len() {
+            if cuts[k] > cuts[k - 1] && cuts[k] - cuts[k - 1] < APART - 0x1000 {
+                out.push(Piece { start: cuts[k - 1], size: cuts[k] - cuts[k - 1] })
+            }
+        }
+    }
+    out
+}
+
+fn to_moved(all: Vec<Piece>, x: u64) -> u64 {
+    for i in 0..all.len() {
+        if x >= all[i].start && x - all[i].start < all[i].size { return MOVED + i * APART + (x - all[i].start) }
+    }
+    for i in 0..all.len() {
+        if x == all[i].start + all[i].size { return MOVED + i * APART + all[i].size }
+    }
+    x
+}
+
+/// The address as of the program as laid out, if it is one of a moved piece or just behind it; else as it is.
+fn to_original(all: Vec<Piece>, x: u64) -> u64 {
+    if x < MOVED { return x }
+    let i = (x - MOVED) / APART
+    if i < all.len() && x - MOVED - i * APART <= all[i].size { all[i].start + (x - MOVED - i * APART) } else { x }
+}
+
+fn word_at(bytes: Vec<u8>, at: u64) -> u64 {
+    let v = 0u64
+    for k in 0..8u64 { v = v | (bytes[at + k].to_u64() << (8 * k)) }
+    v
+}
+
+/// The program with every piece of data moved, the addresses that lie in the data with it; without moved, the same
+/// pieces where they were. Both runs have mapped only what is in such a piece, in code or in the loader's tables, so
+/// that a number which is no address faults in both.
+fn lay_out(mut im: core.Image, all: Vec<Piece>, moved: bool) {
+    let segments: Vec<core.Segment> = []
+    for n in 0..im.segments.len() {
+        if executable(im, n) {
+            segments.push(core.Segment { start: im.segments[n].start, size: im.segments[n].size,
+                bytes: im.segments[n].bytes.clone(), access: im.segments[n].access })
+        }
+    }
+    // The loader's own tables stay where they are.
+    for section in im.sections {
+        if section.range.size == 0 || holds_data(section.name) { continue }
+        let Some(n) = im.segment_of(section.range.start) else { continue }
+        if executable(im, n) { continue }
+        segments.push(core.Segment { start: section.range.start, size: section.range.size,
+            bytes: im.read(section.range.start, section.range.size), access: im.segments[n].access })
+    }
+    for i in 0..all.len() {
+        let bytes = im.read(core.Addr.at(all[i].start), all[i].size)
+        let at = if moved { (8 - all[i].start % 8) % 8 } else { bytes.len() }
+        while at + 8 <= bytes.len() {
+            let w = word_at(bytes, at)
+            let to = to_moved(all, w)
+            if to != w {
+                for k in 0..8u64 { bytes[at + k] = ((to >> (8 * k)) & 0xff).to_u8() }
+            }
+            at += 8
+        }
+        let n = im.segment_of(core.Addr.at(all[i].start)) ?? 0
+        let to = if moved { MOVED + i * APART } else { all[i].start }
+        segments.push(core.Segment { start: core.Addr.at(to), size: all[i].size, bytes: move bytes,
+            access: im.segments[n].access })
+    }
+    im.segments = move segments
+}
+
+struct Trace {
+    log: Vec<u64>
+    /// 0 it returned, 1 it faulted, 2 it ran out of fuel, 3 the interpreter does not run it.
+    end: u64
+    why: str
+    /// The operation that faulted, as its index; only if end is 1.
+    at: u64
+}
+
+@overflow(wrap)
+fn roll(a: u64, b: u64) -> u64 { std.rand.splitmix_mix(a * 0x9e3779b97f4a7c15 + b) }
+
+fn back(all: Vec<Piece>, moved: bool, x: u64) -> u64 { if moved { to_original(all, x) } else { x } }
+
+/// Whether x lies in a piece, as the run that asks sees the pieces.
+fn address(all: Vec<Piece>, moved: bool, x: u64) -> bool {
+    let y = back(all, moved, x)
+    if moved && y == x { return false }
+    for piece in all {
+        if y >= piece.start && y - piece.start <= piece.size { return true }
+    }
+    false
+}
+
+/// What a callee does: it sees its arguments and writes one byte where each pointer points, but not into an address
+/// that is stored there, which would then be an address no longer. It returns a small number, or, for the calls whose
+/// bit is set in onward, a little behind the first address among its arguments, as one that searches does.
+fn serve(mut m: core.Machine, f: core.Func, index: u32, args: Vec<core.Bits>, n: u64, all: Vec<Piece>,
+    moved: bool, onward: u64, mut log: Vec<u64>) {
+    let top = m.entry_stack()
+    log.push(1)
+    for a in args { log.push(back(all, moved, a.words[0])) }
+    let found: Option<u64> = .None
+    for a in args {
+        let p = a.words[0]
+        let framed = p < top && p >= top - 0x10000
+        let data = back(all, moved, p)
+        if a.width != 64 || !(framed || (data >= 0x1000 && data < 0x7000_0000)) { continue }
+        if found is .None && address(all, moved, p) { found = .Some(p) }
+        if m.read(core.Addr.at(p & ~7), 8) is .Some(there) && address(all, moved, there.words[0]) { continue }
+        let _ = m.write(core.Addr.at(p), core.Bits.from_u64(roll(n, 7) & 3, 8))
+    }
+    m.clobber(f.calls[index.to_u64()].preserved)
+    if f.calls[index.to_u64()].signature is .Some(sig) && sig.result is .Some(carrier) {
+        let value = roll(n, 9) % 5
+        if found is .Some(p) && index < 64 && (onward >> index) & 1 == 1 { value += p }
+        if carrier.place is .Register { loc } { m.set_register(loc, core.Bits.from_u64(value, 64)) }
+    }
+}
+
+fn run(mut m: core.Machine, f: core.Func, input: u64, all: Vec<Piece>, moved: bool, onward: u64) -> Trace {
+    m.reset(1)
+    if f.signature is .Some(sig) {
+        for i in 0..sig.params.len() {
+            if sig.params[i].place is .Register { loc } {
+                m.set_register(loc, core.Bits.from_u64(if i == 0 { input } else { roll(input, i) % 4 }, 64))
+            }
+        }
+    }
+    let t = Trace { log: [], end: 0, why: "", at: 0 }
+    let calls = 0u64
+    let fuel = FUEL
+    loop {
+        match m.step_until(f, FUEL) {
+            .Returned { value } => {
+                if value is .Some(v) { t.log.push(back(all, moved, v.words[0])) }
+                break
+            }
+            .Call { index, args, .. } => {
+                serve(mut m, f, index, args, calls, all, moved, onward, mut t.log)
+                calls += 1
+                if calls > 200 {
+                    t.end = 2
+                    break
+                }
+            }
+            .Intrinsic { .. } => {}
+            .Stopped { .. } => break
+            .Jumped { .. } => break
+            .Fault { op, fault } => {
+                t.at = op.index()
+                t.end = 1
+                t.why = "$fault"
+                break
+            }
+            .OutOfFuel => {
+                t.end = 2
+                break
+            }
+            .NotSupported { why } => {
+                t.end = 3
+                t.why = why.clone()
+                break
+            }
+        }
+    }
+    t
+}
+
+/// What the data holds after a run, addresses given as of the program as laid out.
+fn data_after(m: core.Machine, all: Vec<Piece>, moved: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..all.len() {
+        let at = if moved { MOVED + i * APART } else { all[i].start }
+        let k = (8 - all[i].start % 8) % 8
+        for j in 0..std.num.min(k, all[i].size) {
+            out.push(match m.read(core.Addr.at(at + j), 1) { .Some(v) => v.words[0], .None => 0 })
+        }
+        while k + 8 <= all[i].size {
+            let w = match m.read(core.Addr.at(at + k), 8) { .Some(v) => v.words[0], .None => 0 }
+            out.push(back(all, moved, w))
+            k += 8
+        }
+        for j in std.num.min(k, all[i].size)..all[i].size {
+            out.push(match m.read(core.Addr.at(at + j), 1) { .Some(v) => v.words[0], .None => 0 })
+        }
+    }
+    out
+}
+
+fn same(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// The start of the piece that word n of data_after belongs to.
+fn piece_of(all: Vec<Piece>, n: u64) -> u64 {
+    let before = 0u64
+    for i in 0..all.len() {
+        let k = std.num.min((8 - all[i].start % 8) % 8, all[i].size)
+        let words = (all[i].size - k) / 8
+        before += k + words + (all[i].size - k - 8 * words)
+        if n < before { return all[i].start }
+    }
+    0
+}
+
+/// An address expression taken apart: the constant part, how many Globals are in it, and the rest.
+struct Parts {
+    base: u64
+    /// The address of the Global, the last one if there are several.
+    named: u64
+    globals: u64
+    /// For every other term, what it is multiplied by.
+    scales: Vec<u64>
+}
+
+fn constant(f: core.Func, i: u64) -> Option<u64> {
+    if f.ops[i].kind is .Const { value } { return .Some(value) }
+    .None
+}
+
+@overflow(wrap)
+fn take_apart(f: core.Func, i: u64, depth: u64, mut p: Parts) {
+    if depth < 12 {
+        match f.ops[i].kind {
+            .Global { at } => {
+                p.base += at.offset
+                p.named = at.offset
+                p.globals += 1
+                return
+            }
+            .Const { value } => {
+                p.base += value
+                return
+            }
+            .Binary { op } => {
+                let a = f.ops[i].args[0].index()
+                let b = f.ops[i].args[1].index()
+                if op is .Add {
+                    take_apart(f, a, depth + 1, mut p)
+                    take_apart(f, b, depth + 1, mut p)
+                    return
+                }
+                if op is .Subtract && constant(f, b) is .Some(c) {
+                    p.base -= c
+                    take_apart(f, a, depth + 1, mut p)
+                    return
+                }
+                if op is .Multiply && constant(f, b) is .Some(c) {
+                    p.scales.push(c)
+                    return
+                }
+                if op is .ShiftLeft && constant(f, b) is .Some(c) {
+                    p.scales.push(1u64 << (c & 63))
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+    p.scales.push(1)
+}
+
+/// What can be said about the access at operation i: " at BASE (NAME+OFFSET)", and " A1 NAME" if it is that kind.
+@overflow(wrap)
+fn about(f: core.Func, i: u64, named: core.Image) -> str {
+    let width = match f.ops[i].kind {
+        .Load { .. } => f.ops[i].bits.to_u64() / 8
+        .Store { .. } => f.ops[f.ops[i].args[1].index()].bits.to_u64() / 8
+        _ => return ""
+    }
+    let p = Parts { base: 0, named: 0, globals: 0, scales: [] }
+    take_apart(f, f.ops[i].args[0].index(), 0, mut p)
+    if p.globals != 1 { return " at an address with ${p.globals} Globals" }
+    let scale = if p.scales.len() == 1 { p.scales[0] } else { 0 }
+    let out = " terms ${p.scales.len()} scale $scale width $width plus ${p.base - p.named}"
+    for s in named.symbols {
+        if s.size == 0 || s.at.space != core.MEMORY || p.named < s.at.offset || p.named - s.at.offset >= s.size { continue }
+        let inside = p.named - s.at.offset
+        let exact = inside == 0 && scale >= width && scale != 0 && s.size % scale == 0
+        let kind = if exact { " A1 ${s.name}" } else { "" }
+        return " global ${s.name}+$inside$out$kind"
+    }
+    " global ${p.named} in no variable$out"
+}
+
+/// The two runs for one input.
+enum Outcome {
+    /// The function does not come back as laid out: nothing to compare with.
+    Nothing
+    /// Both runs did the same.
+    Returned
+    NotRun(str)
+    /// "FAIL ..."
+    Differs(str)
+}
+
+fn compare(f: core.Func, moved: core.Func, mut a: core.Machine, mut b: core.Machine, all: Vec<Piece>,
+    named: core.Image, input: u64, onward: u64) -> Outcome {
+    let first = run(mut a, f, input, all, false, onward)
+    if first.end == 3 { return .NotRun(first.why.clone()) }
+    if first.end != 0 { return .Nothing }
+    let second = run(mut b, moved, input, all, true, onward)
+    if second.end == 1 { return .Differs("FAIL input $input: ${second.why}${about(f, second.at, named)}") }
+    if second.end != 0 { return .Differs("FAIL input $input: with the variables apart it ends with ${second.end} ${second.why}") }
+    if !same(first.log, second.log) { return .Differs("FAIL input $input: another result") }
+    let (x, y) = (data_after(a, all, false), data_after(b, all, true))
+    if !same(x, y) {
+        for i in 0..std.num.min(x.len(), y.len()) {
+            if x[i] != y[i] { return .Differs("FAIL input $input: other data, in the piece at ${piece_of(all, i)}: ${x[i]} and ${y[i]}") }
+        }
+        return .Differs("FAIL input $input: other data")
+    }
+    .Returned
+}
+
+/// "ok", "skip ..." or "FAIL ..."
+fn judge(f: core.Func, mut moved: core.Func, im: core.Image, apart: core.Image, named: core.Image, all: Vec<Piece>,
+    inputs: Vec<u64>) -> str {
+    for i in 0..moved.ops.len() {
+        if moved.ops[i].kind is .Global { at } && at.space == core.MEMORY {
+            moved.ops[i].kind = core.Kind.Global { at: core.Addr.at(to_moved(all, at.offset)) }
+        }
+    }
+    let a = core.Machine.new(f, im.arch)
+    let b = core.Machine.new(moved, im.arch)
+    a.load_image(im)
+    b.load_image(apart)
+    let compared = 0u64
+    for input in inputs {
+        let one = compare(f, moved, mut a, mut b, all, named, input, 0)
+        if !(one is .Nothing) { compared += 1 }
+        if one is .NotRun(why) { return "skip not run: $why" }
+        let .Differs(said) = one else { continue }
+        // The oracle does not know what a callee returns: an address or a number. An address named wrongly fails
+        // whatever the calls return, so every mix for the first six calls is tried before it is believed.
+        let mixes = 1u64 << std.num.min(f.calls.len(), 6)
+        let explained = false
+        for mix in 1..mixes {
+            if compare(f, moved, mut a, mut b, all, named, input, mix) is .Returned {
+                explained = true
+                break
+            }
+        }
+        if !explained { return said }
+    }
+    if compared == 0 { "skip no input returns" } else { "ok" }
+}
+
+fn tell(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out_no_sigpipe(s)? } catch { std.sys.IoError { .. } => {} }
+}
+
+fn image_of(path: str) -> Option<core.Image> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    try { .Some(elf.load(bytes)?) } catch { elf.Bad { .. } => .None }
+}
+
+fn text_of(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => ""
+        _ => ""
+    }
+}
+
+fn check(words: [str]) needs { std.sys.Fs, std.sys.Stdio } {
+    let Some(im) = image_of(words[0].clone()) else { tell("cannot read the program\n"); return }
+    let Some(named) = image_of(words[1].clone()) else { tell("cannot read the symbols\n"); return }
+    let all = pieces(im, named)
+    let Some(apart) = image_of(words[0].clone()) else { return }
+    lay_out(mut apart, all, true)
+    let Some(as_linked) = image_of(words[0].clone()) else { return }
+    lay_out(mut as_linked, all, false)
+    for k in 2..words.len() {
+        let inputs: Vec<u64> = []
+        let parts = words[k].split(":")
+        let path = parts[0u64].clone()
+        if parts.len() == 2u64 {
+            for word in parts[1u64].split(",") {
+                let v = std.num.parse_u64(word) catch { _ => continue }
+                inputs.push(v)
+            }
+        }
+        if inputs.len() == 0 {
+            for v in [0u64, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 100, 0xffff_ffff] { inputs.push(v) }
+        }
+        let text = text_of(path.clone())
+        try {
+            let f = core.parse(text.clone(), im.arch)?
+            let g = core.parse(text, im.arch)?
+            let said = judge(f, mut g, as_linked, apart, named, all, inputs)
+            tell("$path $said\n")
+        } catch {
+            e => tell("$path skip not read: ${e.message}\n")
+        }
+    }
+}
+
+/// `lab oracle BINARY SYMBOLS IRFILE...`
+pub fn main(words: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if words.len() < 3 {
+        tell("usage: lab oracle BINARY SYMBOLS IRFILE...\n")
+        return 2
+    }
+    check(words)
+    0
+}
