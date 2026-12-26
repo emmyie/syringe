@@ -8,7 +8,8 @@ check.py [NAME...] [--syringe PATH] [-j THREADS] [--show]     Run . .tools/env.s
 Each program is built, then one function after the other is decompiled and put in the place of its machine code; the
 program must print the same and end with the same status. Each time the globals are laid out in three ways: as
 linked, in the opposite order, and far apart from each other. So C that names the neighbour of an array, or keeps an
-address of the old program, is caught. list.json says for every function what is expected:
+address of the old program, is caught. Once more it is built so that it stops where C leaves the behaviour undefined, as
+where signed numbers overflow. list.json says for every function what is expected:
 
     right                    right, warns: PART [| PART]      (every warning holds a part, every part is in one)
     refused: PART            wrong / no build (both may add  , warns: PART)
@@ -28,6 +29,8 @@ from mixed import COMPILERS, run  # noqa: E402
 BUILDS = ['gcc-O0', 'gcc-O2', 'clang-O0', 'clang-O2']
 LAYOUTS = ['linked', 'turned', 'apart']
 DATA = ('.data.', '.bss.', '.rodata.')
+# Stops where the behaviour is undefined. What a compiler makes of that today can be right by luck.
+TRAPS = ['-fsanitize=undefined', '-fsanitize-trap=all']
 # What the C may count on: no system header but these.
 HEADERS = ''.join(f'#include <{name}.h>\n' for name in ('stdint', 'stddef', 'stdbool'))
 
@@ -268,13 +271,13 @@ class Build:
             weakened[layout] = [self.work / f'weak_{function}_{obj.name}_{layout}.o' for obj in objects]
             for obj, weak in zip(objects, weakened[layout]):
                 must('objcopy', f'--weaken-symbol={function}', obj, weak)
-        for compiler, level in self.use:
-            new = source.with_name(f'{function}_{compiler}{level}.o')
+        for compiler, level, traps in [(*use, []) for use in self.use] + [('clang', '-O1', TRAPS)]:
+            new = source.with_name(f'{function}_{compiler}{level}{"_traps" if traps else ""}.o')
             # main is printed with the types the machine code shows, which only a freestanding compiler takes.
             own = ['-ffreestanding'] if function == 'main' else []
             # -mstackrealign: GCC leaves the stack unaligned where it calls a function of its own that does not need it
             # aligned. The C that stands in for that function may need it.
-            built = run(*COMPILERS[compiler], level, '-w', '-fno-stack-protector', '-mstackrealign',
+            built = run(*COMPILERS[compiler], level, '-w', '-fno-stack-protector', '-mstackrealign', *traps,
                         '-fPIE' if self.pie else '-fno-pie', *own,
                         '-c', source, '-o', new)
             if built.returncode != 0:
@@ -286,19 +289,21 @@ class Build:
                     must('objcopy', *(f'--globalize-symbol={label}' for label, _ in found.values()), weak)
             names = names + [f'-Wl,--defsym={name}={label}+{off}' for name, (label, off) in found.items()]
             for layout, (_, told) in self.layouts.items():
+                if traps and layout != 'linked':
+                    continue
                 second = self.work / 'second'
                 second.unlink(missing_ok=True)
                 linked = run(*self.linker([new, *weakened[layout]], [*told, *names], second, QUICK))
                 if linked.returncode != 0:
                     self.sound(layout)
                     kind = 'no build'
-                    detail.append(f'{compiler} {level}, {layout}: ' + ' '.join(linked.stderr.split())[-200:])
+                    detail.append(f'{compiler} {level}{" with traps" if traps else ""}, {layout}: ' + ' '.join(linked.stderr.split())[-200:])
                     continue
                 said = outcome(second)
                 if said != self.wanted:
                     self.sound(layout)
                     kind = 'wrong' if kind == 'right' else kind
-                    detail.append(f'{compiler} {level}, {layout}: {str(said)[:80]} instead of {str(self.wanted)[:80]}')
+                    detail.append(f'{compiler} {level}{" with traps" if traps else ""}, {layout}: {str(said)[:80]} instead of {str(self.wanted)[:80]}')
         return kind, '', warnings, '; '.join(detail[:3])
 
 
