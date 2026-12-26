@@ -50,3 +50,59 @@ test "an index that lost its upper bits is none" {
     // A shift that brings in zeros, of a number that may be negative.
     assert has(at_index(2, "  v30:64 = const 1\n  v9:64 = shr v2 v30"), ["*(u16 *)((uint64_t)a1 + "]) == ""
 }
+
+test "only what is shown to be an address is the pointer" {
+    // Both terms come from a caller, and nothing tells which one is the array.
+    let unclear = c_of("func 0x401000 ssa
+  signature (rdi:64, rsi:64) -> rax:64
+b0:
+  v0:64 = param 0
+  v1:64 = param 1
+  v2:64 = add v1 v0
+  v3:8 = load v2
+  v4:64 = zext v3
+  return v4
+")
+    assert has(unclear, ["*(uint8_t *)(a2 + a1)"]) == ""
+    // The first is also read through by itself.
+    let shown = c_of("func 0x401000 ssa
+  signature (rdi:64, rsi:64) -> rax:64
+b0:
+  v0:64 = param 0
+  v1:64 = param 1
+  v5:8 = load v0
+  v6:64 = zext v5
+  v2:64 = add v1 v0
+  v3:8 = load v2
+  v4:64 = zext v3
+  v7:64 = add v4 v6
+  return v7
+")
+    assert has(shown, ["a1[(int64_t)a2]"]) == ""
+}
+
+test "a counter from below zero is a number and the end of the array the pointer" {
+    let c = c_of("func 0x401000 ssa
+  signature (rdi:64) -> rax:64
+b0:
+  v0:64 = param 0
+  v1:64 = const 0xffffffffffffffc0
+  v2:64 = const 0
+  jump b1
+b1: preds b0 b1
+  v3:64 = phi v1 v9
+  v4:64 = phi v2 v7
+  v5:64 = add v3 v0
+  v6:64 = load v5
+  v7:64 = add v4 v6
+  v8:64 = const 8
+  v9:64 = add v3 v8
+  v10:64 = const 0
+  v11:1 = ne v9 v10
+  branch v11 b1 b2
+b2: preds b1
+  return v7
+")
+    assert has(c, ["u64 *a1", "uint64_t i = 0xffffffffffffffc0ul;"]) == ""
+    assert lacks(c, ["*)i", "p1"]) == ""
+}

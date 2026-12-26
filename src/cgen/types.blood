@@ -51,8 +51,111 @@ priv fn made_votes(kind: core.Kind) -> i64 {
 @derive(Copy)
 priv struct Pointed { bits: u16 = 0, mixed: bool = false, votes: i64 = 0 }
 
-/// Choose the pointer in every address, and a type for every variable.
+/// Whether a value is an address, as far as its making shows.
+@derive(Copy, Eq)
+priv enum Sort {
+    /// Not looked at yet.
+    Open
+    /// Made of constants alone: a counter, or the 0 that stands for no address.
+    Constant
+    Number
+    /// From a global or a piece of the stack.
+    Address
+    /// From elsewhere, or sometimes this and sometimes that.
+    Unclear
+}
+
+priv fn either_sort(a: Sort, b: Sort) -> Sort {
+    if a == b || b == .Open { a } else if a == .Open { b }
+    // A pointer can also be 0.
+    else if a == .Constant && b != .Unclear { b } else if b == .Constant && a != .Unclear { a }
+    else { .Unclear }
+}
+
+priv fn sort_of(f: core.Func, k: Facts, s: Vec<Sort>, shown: Set<u32>, i: u64) -> Sort {
+    let op = f.ops[i]
+    if op.bits != 64 { return .Number }
+    if shown.contains(i.to_u32()) { return .Address }
+    match op.kind {
+        .Global { .. } | .Frame { .. } => .Address
+        .Const { .. } => .Constant
+        .Phi => { let all: Sort = .Open; for a in op.args { all = either_sort(all, s[a.index()]) }; all }
+        .Select => either_sort(s[op.args[1].index()], s[op.args[2].index()])
+        .Binary { op: what } => {
+            let (a, b) = (s[op.args[0].index()], s[op.args[1].index()])
+            if a == .Open || b == .Open { return .Open }
+            match what {
+                .Add => if a == .Address || b == .Address { .Address } else if a == .Unclear || b == .Unclear { .Unclear } else { either_sort(a, b) }
+                .Subtract => if a == .Address { if b == .Address { .Number } else { .Address } } else if a == .Unclear { .Unclear }
+                    else if b == .Constant { a } else { .Number }
+                // p & -16
+                .And => if b == .Constant { a } else { .Number }
+                _ => .Number
+            }
+        }
+        .Param { .. } | .Load { .. } | .After { .. } | .Atomic { .. } => if k.high[i] < 64 || k.spread[i] < 63 { .Number } else { .Unclear }
+        _ => .Number
+    }
+}
+
+/// Values from elsewhere that are addresses, because they are used as one: read or written through by themselves, or handed to
+/// a function of the library that takes a pointer there. And the pointers that such functions give.
+priv fn used_as_addresses(m: Maker) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    for b in m.g.order {
+        for id in m.f.blocks[b.to_u64()].ops {
+            let op = m.f.ops[id.index()]
+            match op.kind {
+                .Load { .. } | .Store { .. } => {
+                    let parts = parts_of(m.f, m.p, op.args[0])
+                    if parts.terms.len() == 1 && parts.terms[0].1 == 1 && signed_length(parts.disp) <= 12 && comes_in(m.f, parts.terms[0].0) { let _ = out.insert(parts.terms[0].0) }
+                }
+                .Call { index } => if proto_of_library(m, index.to_u64()) is .Some(p) {
+                    for n in 0..std.num.min(p.params.len(), op.args.len()) { if is_pointer(p.params[n]) && comes_in(m.f, op.args[n].raw) { let _ = out.insert(op.args[n].raw) } }
+                }
+                .After { loc } => {
+                    let .Call { index } = m.f.ops[op.args[0].index()].kind else { continue }
+                    let Some(p) = proto_of_library(m, index.to_u64()) else { continue }
+                    let Some(s) = m.f.calls[index.to_u64()].signature else { continue }
+                    let first = if s.result is .Some(r) { if r.place is .Register { loc: l } { l.offset == loc.offset } else { false } } else { false }
+                    if first && p.result is .Some(t) { if is_pointer(t) { let _ = out.insert(id.raw) } }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+priv fn comes_in(f: core.Func, op: u32) -> bool { f.ops[op.to_u64()].kind is .Param { .. } | .Load { .. } | .After { .. } }
+
+priv fn proto_of_library(m: Maker, call: u64) -> Option<Proto> {
+    if m.library[call] == NONE { return .None }
+    library_proto(m.known[m.library[call].to_u64()], m.f.calls[call].signature.clone()?)
+}
+
+/// A value is looked at again whenever one that it is made of changes, and none changes more than three times.
+priv fn sorts_of(f: core.Func, g: Graph, k: Facts, shown: Set<u32>) -> Vec<Sort> {
+    let s: Vec<Sort> = Vec.filled(f.ops.len(), .Open)
+    let work: Vec<u32> = []
+    for b in g.order { for id in f.blocks[b.to_u64()].ops { work.push(id.raw) } }
+    work.reverse()
+    while work.try_pop() is .Some(x) {
+        let i = x.to_u64()
+        let new = either_sort(s[i], sort_of(f, k, s, shown, i))
+        if new == s[i] { continue }
+        s[i] = new
+        for u in users(k, x) { work.push(u) }
+    }
+    s
+}
+
+/// Choose the pointer in every address, and a type for every variable. Only what is shown to be an address can be the pointer:
+/// it comes from a global or the stack, it is read through by itself, or everything else in the sum is a number. C adds an
+/// index to a pointer, and goes wrong where the pointer is a number.
 priv fn find_types(mut m: Maker) {
+    let shown = used_as_addresses(m)
+    let sorts = sorts_of(m.f, m.g, m.k, shown)
     let count = m.h.variables.len()
     let pointed: Vec<Pointed> = Vec.filled(count, Pointed {})
     let open: Vec<u32> = []
@@ -62,23 +165,22 @@ priv fn find_types(mut m: Maker) {
             if !m.p.needed[id.index()] || !(op.kind is .Load { .. } | .Store { .. }) { continue }
             let parts = parts_of(m.f, m.p, op.args[0])
             if take_object(m, mut parts) is .Some(_) { continue }
-            let near: Vec<u32> = [t.0 for t in parts.terms if t.1 == 1]
+            // The sum is an address, so if all terms but one are numbers, that one is it.
+            let near: Vec<u32> = [t.0 for t in parts.terms if t.1 == 1 && (sorts[t.0.to_u64()] == .Address || sorts[t.0.to_u64()] == .Unclear)]
             if near.len() == 1 { m.base[id.index()] = near[0]; point(m, mut pointed, id, near[0]) }
             else if near.len() > 1 { open.push(id.raw) }
         }
     }
-    // Where two terms could be the pointer, one that is a pointer elsewhere is it, or the first argument, or the first.
+    // Where two terms could be the pointer, it is the one that is an address, or a pointer elsewhere.
     for id in open {
         let parts = parts_of(m.f, m.p, m.f.ops[id.to_u64()].args[0])
         let best = NONE
-        let most: i64 = -100
+        let most: i64 = 0
         for (t, by) in parts.terms {
             if by != 1 { continue }
             let v = m.h.of[t.to_u64()]
-            let score: i64 = if v == NONE { if m.f.ops[t.to_u64()].kind is .Load { .. } | .After { .. } { 3 } else { 0 } }
-                else if pointed[v.to_u64()].bits != 0 { 5 }
-                else if m.k.high[t.to_u64()] < 64 || m.k.spread[t.to_u64()] < 63 { -1 }
-                else if m.f.ops[t.to_u64()].kind is .Param { .. } { 2 } else { 1 }
+            let score: i64 = if sorts[t.to_u64()] == .Address { 2 }
+                else if sorts[t.to_u64()] == .Unclear && v != NONE && pointed[v.to_u64()].bits != 0 { 1 } else { 0 }
             if score > most { best = t; most = score }
         }
         if best != NONE { m.base[id.to_u64()] = best; point(m, mut pointed, core.OpId { raw: id }, best) }

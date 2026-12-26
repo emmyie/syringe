@@ -178,19 +178,23 @@ priv fn touches_of(f: core.Func, g: Graph, k: Facts, p: Plan, text_of: Vec<u32>,
     // By access and operand: another access at the same address may stand where nothing limits the index.
     let bounds: Map<(u32, u64), u64> = Map.new()
     for x in f.bounds { if f.bounded_address(x.access) is .Some((n, _)) { let _ = bounds.insert((x.access.raw, n), x.count) } }
+    let anchored: Set<u32> = Set.new()
+    // That a range has 0 in it, or that nothing lies below, does not say that the program ever uses the index 0.
+    for x in f.anchors { if x.reached { let _ = anchored.insert(x.access.raw) } }
     for b in g.order {
         for id in f.blocks[b.to_u64()].ops {
             let op = f.ops[id.index()]
             if !p.needed[id.index()] { continue }
+            let shown = anchored.contains(id.raw)
             match op.kind {
-                .Store { .. } => touch(f, k, p, op.args[0], f.ops[op.args[1].index()].bits, true, 1, false, false, bounds.lookup((id.raw, 0)), op.block, mut out, mut direct)
-                .Load { .. } => touch(f, k, p, op.args[0], op.bits, false, 1, false, false, bounds.lookup((id.raw, 0)), op.block, mut out, mut direct)
-                .FillMemory => touch(f, k, p, op.args[0], f.ops[op.args[1].index()].bits, true, 0, false, true, bounds.lookup((id.raw, 0)), op.block, mut out, mut direct)
+                .Store { .. } => touch(f, k, p, op.args[0], f.ops[op.args[1].index()].bits, true, 1, false, false, bounds.lookup((id.raw, 0)), shown, op.block, mut out, mut direct)
+                .Load { .. } => touch(f, k, p, op.args[0], op.bits, false, 1, false, false, bounds.lookup((id.raw, 0)), shown, op.block, mut out, mut direct)
+                .FillMemory => touch(f, k, p, op.args[0], f.ops[op.args[1].index()].bits, true, 0, false, true, bounds.lookup((id.raw, 0)), shown, op.block, mut out, mut direct)
                 .CopyMemory { bits } => {
-                    touch(f, k, p, op.args[0], bits, true, 0, false, true, bounds.lookup((id.raw, 0)), op.block, mut out, mut direct)
+                    touch(f, k, p, op.args[0], bits, true, 0, false, true, bounds.lookup((id.raw, 0)), shown, op.block, mut out, mut direct)
                     let many = std.num.min(constant(f, op.args[2].raw) ?? 0, 0x1_0000)
                     let back = constant(f, op.args[3].raw) is .Some(0)
-                    touch(f, k, p, op.args[1], bits, false, many, !back, true, bounds.lookup((id.raw, 1)), op.block, mut out, mut direct)
+                    touch(f, k, p, op.args[1], bits, false, many, !back, true, bounds.lookup((id.raw, 1)), shown, op.block, mut out, mut direct)
                 }
                 _ => {}
             }
@@ -212,7 +216,7 @@ priv fn touches_of(f: core.Func, g: Graph, k: Facts, p: Plan, text_of: Vec<u32>,
 
 /// Note how a load, a store or a stretch reaches the global or slot in its address. stretch: it goes on from there, for
 /// count elements (0: nobody knows), back: or to the other side. bound: only this many bytes from the global on are met.
-priv fn touch(f: core.Func, k: Facts, p: Plan, address: core.OpId, bits: u16, write: bool, count: u64, back: bool, stretch: bool, bound: Option<u64>, block: core.BlockId, mut out: Vec<Touch>, mut direct: Vec<bool>) {
+priv fn touch(f: core.Func, k: Facts, p: Plan, address: core.OpId, bits: u16, write: bool, count: u64, back: bool, stretch: bool, bound: Option<u64>, shown: bool, block: core.BlockId, mut out: Vec<Touch>, mut direct: Vec<bool>) {
     let size = (bits / 8).to_u64()
     let parts = parts_of(f, p, address)
     for n in 0..parts.terms.len() {
@@ -233,7 +237,7 @@ priv fn touch(f: core.Func, k: Facts, p: Plan, address: core.OpId, bits: u16, wr
             op: t, at: there, home: if stack && slot_at(f, at).is_none() { there } else { at }, stack, size,
             moving: stretch || parts.terms.len() > 0, even, write, extent, listed: !stretch && size == 8 && is_word_index(f, parts.terms),
             step: step_of(f, parts.terms),
-            adrift: parts.terms.len() > 0 && !(extent is .Bytes { .. }) && !parts.terms.all { x => starts_at_zero(f, x.0, block) },
+            adrift: parts.terms.len() > 0 && !shown && !parts.terms.all { x => starts_at_zero(f, x.0, block) },
         })
         direct[t.to_u64()] = true
         return

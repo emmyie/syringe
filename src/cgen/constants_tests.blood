@@ -28,10 +28,10 @@ fn told(im: core.Image, text: str, next: Vec<u64>) -> str { told_with(im, text, 
 fn told_with(im: core.Image, text: str, next: Vec<u64>, reach: str) -> str {
     let r: Result<core.Func, core.SyntaxError> = try { .Ok(core.parse(text, core.x86_64())?) } catch { e => .Err(e) }
     let .Ok(f) = r else { return "not a function: ${r.err()}" }
-    // From 1000 on: a number that may be an address.
+    // From 1000 on: a number that may be an address. From 2000 on: the only place that names this text.
     let list: Vec<core.Referred> = []
     for n in next {
-        list.push(core.Referred { at: core.Addr.at(0x61_0000 + n % 1000), read: 0, write: 0, taken: n < 1000, maybe: n >= 1000 })
+        list.push(core.Referred { at: core.Addr.at(0x61_0000 + n % 1000), read: 0, write: 0, taken: n / 1000 != 1, maybe: n / 1000 == 1, once: n >= 2000 })
     }
     let known = core.Known.none()
     if reach.len() > 0 {
@@ -360,11 +360,15 @@ fn with_texts(movable: bool) -> core.Image {
 test "a table of texts is printed with its texts" {
     for movable in [false, true] {
         let im = with_texts(movable)
-        let c = told(im, picks("  return v7\n"), [0x20, 0x24, 0x29, 0x40])
+        let c = told(im, picks("  return v7\n"), [2032, 2036, 0x29, 0x40])
         assert has(c, ["static const char *const ", "[2] = {\"red\", \"blue\"};", "return (uint64_t)"]) == ""
         assert has(c, ["WARNING ", "zeros follow one of its texts"]) == ""
         im.segments[3].bytes[0x29] = 7
-        assert lacks(told(im, picks("  return v7\n"), [0x20, 0x24, 0x29, 0x40]), ["zeros follow"]) == ""
+        assert lacks(told(im, picks("  return v7\n"), [2032, 2036, 0x29, 0x40]), ["zeros follow"]) == ""
+        // Whoever gets the address may compare it with that of the same text from elsewhere.
+        assert has(told(im, picks("  return v7\n"), [0x20, 2036, 0x29, 0x40]), ["[2] = {(uint64_t)data_610020, (uint64_t)data_610024};"]) == ""
+        // Read here, it needs no address of its own.
+        assert has(told(im, picks("  v8:8 = load v7\n  v9:64 = zext v8\n  return v9\n"), [0x20, 0x24, 0x29, 0x40]), ["[2] = {\"red\", \"blue\"};"]) == ""
         // What is compared with an address from elsewhere has to be the program's own.
         let c = told(im, picks("  v8:1 = eq v7 v1\n  v9:64 = zext v8\n  return v9\n"), [0x20, 0x24, 0x29, 0x40])
         assert has(c, ["extern const uint8_t ", "[2] = {(uint64_t)", "WARNING ", " is only declared: a table here leads to it"]) == ""
@@ -374,7 +378,7 @@ test "a table of texts is printed with its texts" {
         assert lacks(c, [")\"blue\"", "refused", "not a function", "not right"]) == ""
         // The second one is no text.
         im.segments[3].bytes[0x24] = 1
-        let c = told(im, picks("  return v7\n"), [0x20, 0x24, 0x29, 0x40])
+        let c = told(im, picks("  return v7\n"), [2032, 0x24, 0x29, 0x40])
         assert has(c, ["[2] = {(uint64_t)\"red\", (uint64_t)data_610024};"]) == ""
     }
 }
@@ -450,7 +454,7 @@ b0:
 
 test "a table of structures is printed with all its words" {
     let im = with_pairs()
-    let c = told(im, PAIRS.replace("MASK", "1").replace("WHERE", "0x610020"), [0x20, 0x40, 0x44, 0x49])
+    let c = told(im, PAIRS.replace("MASK", "1").replace("WHERE", "0x610020"), [0x20, 2064, 2068, 0x49])
     assert has(c, ["static const uint64_t ", "[3] = {(uint64_t)\"red\", 51, (uint64_t)\"blue\"};"]) == ""
     // Nobody knows how far the index goes.
     let c = told(im, PAIRS.replace("  v1:64 = const MASK\n  v2:64 = and v0 v1\n", "").replace("shl v2", "shl v0").replace("WHERE", "0x610020"), [0x20, 0x40, 0x44, 0x49])
@@ -649,4 +653,61 @@ test "an index that starts at 0 says where constants and variables begin" {
     let v = ROUNDS.replace("0x610000", "0x600010")
     assert lacks(told(im, v.replace("FROM", "0"), []), ["WARNING"]) == ""
     assert has(told(im, v.replace("FROM", "1"), []), ["600010: nothing says that an index"]) == ""
+}
+
+/// Reads a letter of one of the texts in the list at 0x610040, by an index of which nobody knows how far it goes, and hands
+/// WHAT to a function that reads 4 bytes there.
+const LISTED: str = "func 0x401000 ssa
+  signature (edi:32) -> rax:64
+b0:
+  v10:32 = param 0
+  v0:64 = zext v10
+  v1:64 = const 8
+  v2:64 = mul v0 v1
+  v3:64 = global 0x610040
+  v4:64 = add v3 v2
+  v5:64 = load v4
+  v6:8 = load v5
+  v7:64 = global WHAT
+  v8 = call 0x500000 (rdi:64) [v7]
+  v9:64 = zext v6
+  return v9
+"
+
+fn listed(what: str, behind: str, next: Vec<u64>, counts: str = "no", text: str = LISTED, named: bool = true) -> str {
+    let im = with_texts(true)
+    if named { im.symbols.push(core.Symbol { name: "behind", at: core.Addr.at(0x61_0050), size: 6, kind: .Object, global: true }) }
+    let b: [u8] = behind
+    for _ in 0..64 { im.segments[3].bytes.push(7) }
+    let size = im.segments[3].bytes.len()
+    im.segments[3].size = size
+    im.sections[0].range.size = size
+    for n in 0..b.len() { im.segments[3].bytes[0x50 + n] = b[n] }
+    told_with(im, text.replace("WHAT", what), next, "rdi read 4 write none counts $counts")
+}
+
+test "constants whose address is calculated with have one address in the text" {
+    let c = told_with(with_texts(true), "func 0x401000 ssa
+  signature () -> rax:64
+b0:
+  v0:64 = global 0x610020
+  v1 = call 0x500000 (rdi:64) [v0]
+  v2:64 = const 0x5555
+  v3:64 = xor v0 v2
+  return v3
+", [2032, 2036, 0x29, 0x40], "rdi read 4 write none counts no")
+    assert has(c, ["extern const uint8_t data_610020[]; /* \"red\" */", "fn_500000(data_610020);", "(uint64_t)data_610020 ^ 0x5555"]) == ""
+}
+
+test "a list of texts ends where the symbols say that something else begins" {
+    let copied = "[2] = {\"red\", \"blue\"};"
+    assert has(listed("0x610060", "words\0", [0x20, 0x24, 0x29, 0x40, 0x50, 0x60]), [copied]) == ""
+    // Without the symbol the program only refers to what stops it, and that may be a member: {"red", "blue", 5}.
+    assert has(listed("0x610060", "words\0", [0x20, 0x24, 0x29, 0x40, 0x50, 0x60], "no", LISTED, false), ["extern const u64 data_610040[];"]) == ""
+    // Another access starts behind the texts, so they are not all that there is.
+    let more = LISTED.replace("  v6:8 = load v5\n", "  v6:8 = load v5\n  v11:64 = const 16\n  v15:64 = global 0x610040\n  v16:64 = add v15 v11\n  v12:64 = add v16 v2\n  v13:64 = load v12\n  v14:8 = load v13\n")
+    assert has(listed("0x610060", "words\0", [0x20, 0x24, 0x29, 0x40, 0x50, 0x60], "no", more), ["extern const u64 data_610040[];"]) == ""
+    // One of its texts is declared, so a copy of it would be the same constant at two addresses.
+    let c = listed("0x610021", "words\0", [0x20, 0x21, 0x24, 0x29, 0x40, 0x50, 0x60], "yes")
+    assert has(c, ["extern const u64 data_610040[];", "extern const uint8_t data_610021[]"]) == ""
 }

@@ -57,10 +57,9 @@ PLANTS = {
     "a part of an address taken for all of it": ("conditions.blood", "if w == 64 && is_pointer(x.ty)", "if is_pointer(x.ty)"),
     "constants copied whose address counts": ("tables.blood", "    if g.write {\n        for t in g.touches", "    g.write = false\n    if g.write {\n        for t in g.touches"),
     "a table of structures ends at its first text": ("tables.blood", "list = list && touches[t.to_u64()].listed", "list = list || touches[t.to_u64()].listed"),
-    "the end of one list taken for the end of the next": ("tables.blood", ">= g.start + run { run = 0 } }", ">= g.start + run { run = run + 0 } }",
-        # Else such a function is refused.
-        "tables.blood", "&& (x.at >= end || x.home >= end)", "&& false"),
-    "a list of texts ends at the first word that is none": ("tables.blood", "if !cut || next_place(places, x.home, end + 1) != end { return .None }", "if !cut { return .None }"),
+    "the end of one list taken for the end of the next": ("tables.blood", "&& (x.at >= end || x.home >= end)", "&& false"),
+    "a reference into a list of texts taken for its end": ("tables.blood", "if !cut || !begins_here(im, end) { return .None }", "if !cut || next_place(places, x.home, end + 1) != end { return .None }"),
+    "a list of texts ends at the first word that is none": ("tables.blood", "if !cut || !begins_here(im, end) { return .None }", "if !cut { return .None }"),
     "a table with texts of its own though their address counts": ("cells.blood", "let free = !address_counts(m, of, groups, n, texts)", "let free = true"),
     "copied and declared at once": ("tables.blood", "if at.wrapping_sub(g.start) <= g.data.len() { return true }", "if at.wrapping_sub(g.start) <= g.data.len() { return false }"),
     "a text in a table that is declared somewhere else": ("tables.blood", "if at.wrapping_sub(to) <= size { return true }", "if at.wrapping_sub(to) <= size { return false }"),
@@ -90,6 +89,7 @@ PLANTS = {
     "an index in a signed type without a proof": ("address.blood", "if product || unknown > 1 || known > 1u64 << 62 { .Bare } else { .Signed }", ".Signed"),
     "an index that lost its upper bits": ("address.blood", "if size > 1 && (m.k.cut[id.to_u64()] || signed_length(by) > FAR) { return .Number }", ""),
     "a shortened number is not followed": ("facts.blood", "if through { k.cut[i] = true; work.push(u) }", "let _ = through"),
+    "the other term is the pointer": ("types.blood", "if t.1 == 1 && (sorts[t.0.to_u64()] == .Address || sorts[t.0.to_u64()] == .Unclear)]", "if t.1 == 1 && !(sorts[t.0.to_u64()] == .Address)]"),
     "signed overflow": ("compute.blood", "!(bits >= w && (on_bits || !is_signed(ty)))", "!(bits >= w)"),
     "product of small numbers as int": ("compute.blood", "reach: a.reach + b.reach + (if a.below && b.below { 1 } else { 0 })", "reach: std.num.min(a.reach + b.reach, 31)"),
     "signed shift by the width": ("express.blood", "let last = literal(mut m, (w - 1).to_u64(), false)", "let last = literal(mut m, w.to_u64(), false)"),
@@ -122,7 +122,6 @@ PLANTS = {
 """),
     "constants that say where a shared variable lies": ("cells.blood", "secret = secret || m.objects[object.to_u64()].through != NONE", "secret = false"),
     "an address that goes to the library reaches no other variable": ("objects.blood", "g.loose = g.loose || !(named || told)", "g.loose = g.loose"),
-    "zeros cut off by a number": ("tables.blood", "far - at < MOST_BYTES && im", "places.find(core.Addr.at(far)).is_none() && im"),
     "zeros behind an address in the same field left out": ("tables.blood", "let ends = next == end || ", "let ends = true || "),
     "a case that its type does not have": ("structure.blood", "if !fits { e =", "if false { e ="),
     "a foreign object takes an ordinary type": ("objects.blood", "loose: !own && size > 1", "loose: false"),
@@ -156,6 +155,11 @@ def package_test_that_notices(plant):
     return failed and failed.group(1)
 
 
+# Whether cgen can put many functions into one text yet, and has the program that tries it.
+CAN_JOIN = (HERE.parent / "join.blood").exists() and (HERE / "joined.blood.txt").exists()
+NO_JOIN = "fn all_together(mut out: str, first: u64, count: u64, inputs: u64) needs { std.sys.Stdio } {}\n"
+
+
 def build(plant=None):
     """The generator, from generate.blood.txt and the packages of the workspace, with or without a mistake in cgen."""
     OUT.mkdir(parents=True, exist_ok=True)
@@ -172,6 +176,7 @@ def build(plant=None):
         (package / "package.blood").write_text(
             f'Package {{\n    name: "{NAME}"\n    entry: "{NAME}.main"\n    deps: [Dep {{ name: "core" }}, Dep {{ name: "cgen" }}]\n}}\n')
         (package / "main.blood").write_text((HERE / "generate.blood.txt").read_text())
+        (package / "joined.blood").write_text((HERE / "joined.blood.txt").read_text() if CAN_JOIN else NO_JOIN)
         workspace.write_text(listed.replace("members: [", f'members: ["{NAME}", '))
         subprocess.run(["sh", "-c", '. "$1"; cd "$2"; exec blood build --release "$3" -o "$4"', "sh",
                         str(ROOT / ".tools" / "env.sh"), str(WORKSPACE), NAME, str(binary)], check=True, env=env)
@@ -188,7 +193,7 @@ def build(plant=None):
 def split(text):
     """Memory, {layout: {id: runs}}, {(id, way): C}, {layout: names}, refusals. T: the variables are where they were, A:
     each has a page of its own."""
-    memory, runs, code, names, refused, left_out = "", {"T": {}, "A": {}}, {}, {"T": {}, "A": {}}, {}, 0
+    memory, runs, code, names, refused, left_out, heads = "", {"T": {}, "A": {}}, {}, {"T": {}, "A": {}}, {}, 0, {}
     for part in re.split(r"^#", text, flags=re.M)[1:]:
         head, _, body = part.partition("\n")
         kind, _, rest = head.partition(" ")
@@ -200,13 +205,24 @@ def split(text):
         elif kind == "C":
             number, way = rest.split()
             code[int(number), way] = body
+        elif kind == "H":
+            number, way = rest.split()
+            heads[int(number), way] = body
+        elif kind == "S":
+            names["T"] |= {l.split()[1]: l.split()[2] for l in body.splitlines()}
         else:
             lines = body.splitlines()
             names[kind] |= {l.split()[1]: l.split()[2] for l in lines if l.startswith("S ")}
             left_out += sum(int(l.split()[1]) for l in lines if l.startswith("L "))
             runs[kind][int(rest.split()[0])] = f"T {rest}\n" + "".join(l + "\n" for l in lines if l[0] in "WRCZ")
-    return memory, runs, code, names, refused, left_out
+    return memory, runs, code, names, refused, left_out, heads
 
+
+JOINED = 16      # as in the generator
+# Breaking these makes no wrong C, so no run can notice it. They stay here so that nobody tries again.
+NO_FAULT = {
+    "zeros cut off by a number": "tables.blood, 'far - at < MOST_BYTES && im' with places.find(far).is_none(): constants whose end is less certain are declared, not copied",
+}
 
 NARROW = {"bool": "b", "uint8_t": "b", "int8_t": "B", "uint16_t": "w", "int16_t": "W"}
 
@@ -238,14 +254,16 @@ def compile_way(way, folder, parts):
 
 
 def frame_matters(command, text, code, line, layout):
-    """Whether this input depends on where the stack lies, which no program decides: asked of the machine, at 400 places."""
+    """What about the stack this input depends on, though no program decides it: asked of the machine, at 400 places. Empty if
+    it does not."""
     found = re.match(r"(\d+)([ab]) input (\d+): ", line)
-    if not found or command[1] != "run" or int(found[1]) % 5:
-        return False
+    if not found or command[1] not in ("run", "joined") or int(found[1]) % 5:
+        return ""
     bits = "any" if "whose lowest 4 bits are always the same" in code[int(found[1]), found[2]] else "16"
+    order = "order" if "how its variables lie counts" in code[int(found[1]), found[2]] else "same"
     kept = re.findall(r"^I (\d+)$", re.search(rf"^#{layout} {found[1]} \d+\n(.*?)^#", text, re.M | re.S)[1], re.M)
-    said = subprocess.run([str(command[0]), "frame", found[1], kept[int(found[3]) - 1], layout, bits], check=True, capture_output=True, text=True).stdout
-    return said == "matters\n"
+    said = subprocess.run([str(command[0]), "frame", found[1], kept[int(found[3]) - 1], layout, bits, order], check=True, capture_output=True, text=True).stdout
+    return said.strip()
 
 
 def batch(command, ways, totals, folder, without=frozenset()):
@@ -254,7 +272,7 @@ def batch(command, ways, totals, folder, without=frozenset()):
     if done.returncode:
         sys.exit(f"the generator ended with {done.returncode}: {done.stderr}")
     text = done.stdout
-    memory, runs, code, names, refused, left_out = split(text)
+    memory, runs, code, names, refused, left_out, heads = split(text)
     runs = {k: {i: r for i, r in all.items() if i not in without} for k, all in runs.items()}
     code = {k: c for k, c in code.items() if k[0] not in without}
     names = {k: {n: a for n, a in all.items() if int(re.search(r"_(\d+)[ab]$", n)[1]) not in without} for k, all in names.items()}
@@ -273,8 +291,13 @@ def batch(command, ways, totals, folder, without=frozenset()):
     if not keys:
         return False
     parts = [keys[n::CHUNKS] for n in range(CHUNKS)]
-    for n, part in enumerate(parts):
-        (folder / f"part{n}.c").write_text(PRELUDE + PAIR + "\n".join(code[k].replace(PAIR, "") for k in part))
+    texts = ["\n".join(code[k] for k in part) for part in parts]
+    if heads:
+        # Functions in one text stay together, behind the declarations for all of them.
+        groups = ["\n".join([heads[h]] + [code[k] for k in keys if (k[0] // JOINED * JOINED, k[1]) == h]) for h in sorted(heads)]
+        texts = ["\n".join(groups[n::CHUNKS]) for n in range(CHUNKS)]
+    for n, body in enumerate(texts):
+        (folder / f"part{n}.c").write_text(PRELUDE + PAIR + body.replace(PAIR, ""))
     own = [f"fn_401000_{i}{w}" for i, w in keys]
     (folder / "table.c").write_text("".join(f"extern char {n}[];\n" for n in own) + "char *const table[] = {"
                                     + ",".join(own) + "};\nconst char *const narrow[] = {"
@@ -324,9 +347,9 @@ def batch(command, ways, totals, folder, without=frozenset()):
                         continue
                     if line.startswith("skipped "):
                         totals[f"faults not compared, {way}"] += int(line.split()[1])
-                    elif frame_matters(command, text, code, line, layout):
-                        print(f"{way} {line.split(':')[0]}: depends on where the stack lies: not compared")
-                        totals["depends on where the stack lies"] += 1
+                    elif excuse := frame_matters(command, text, code, line, layout):
+                        print(f"{way} {line.split(':')[0]}: {excuse}: not compared")
+                        totals[f"not compared: {excuse}"] += 1
                     else:
                         wrong += 1
                         if wrong <= 12:
@@ -343,6 +366,8 @@ def batch(command, ways, totals, folder, without=frozenset()):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--first", type=int, default=0)
+    p.add_argument("--small", action="store_true", help="only the two small kinds of function, for a fault that shows in few of them")
+    p.add_argument("--joined", action="store_true", help="16 functions at a time in one text, with one declaration for each name")
     p.add_argument("--count", type=int, default=1000)
     p.add_argument("--inputs", type=int, default=20)
     p.add_argument("--batch", type=int, default=1000)
@@ -355,6 +380,8 @@ def main():
     p.add_argument("--no-build", action="store_true")
     p.add_argument("--no-warnings", action="store_true", help="compile without -Wall -Wextra, which take gcc most of its time")
     o = p.parse_args()
+    if o.small:
+        o.first += 1 << 40
     if o.no_warnings:
         FLAGS[:] = [f for f in FLAGS if f not in ("-Wall", "-Wextra")] + ["-w"]
     if o.plant:
@@ -386,7 +413,11 @@ def main():
                 missed.append(name)
             print(f"{'noticed' if noticed else 'MISSED '}  {name}: {lines[0][:150] if lines else ''} ({totals['functions']} functions)", flush=True)
         print(f"{'ERROR: ' if missed else ''}{len(names) - len(missed)} of {len(names)} plants noticed ({by_package} only by the package's tests), {len(missed)} missed" + "".join(f"\n    {m}" for m in missed))
+        for name, why in NO_FAULT.items():
+            print(f"no fault  {name}: {why}")
         return 1 if missed else 0
+    if o.joined and not CAN_JOIN:
+        sys.exit("--joined: this cgen cannot put many functions into one text: join.blood or tests/joined.blood.txt is missing")
     generate = OUT / "generate" if o.no_build else build()
     if o.show is not None:
         subprocess.run([str(generate), "show", str(o.show)], check=True)
@@ -396,14 +427,14 @@ def main():
         return 0
     totals, bad, ways = collections.Counter(), 0, o.ways.split(",")
     if o.file:
-        command = [generate, "text", pathlib.Path(o.file).read_text(), "plain", o.inputs]
+        command = [generate, "text", pathlib.Path(o.file).read_text(), "plain", o.inputs, o.first]
         text = subprocess.run([str(c) for c in command], check=True, capture_output=True, text=True).stdout
         for (_, way), c in split(text)[2].items():
             print(f"// {way}\n{c}")
         bad = batch(command, ways, totals, OUT / "file")
         o.count = 0
     for first in range(o.first, o.first + o.count, o.batch):
-        bad += batch([generate, "run", first, min(o.batch, o.first + o.count - first), o.inputs], ways, totals, OUT / "batch")
+        bad += batch([generate, "joined" if o.joined else "run", first, min(o.batch, o.first + o.count - first), o.inputs], ways, totals, OUT / "batch")
         print(f"up to {min(first + o.batch, o.first + o.count)}: {totals['functions']} functions, {totals['runs']} runs, "
               f"{bad} batches with something wrong", flush=True)
         if bad >= 3:
