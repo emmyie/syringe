@@ -21,10 +21,70 @@ priv fn left_by(im: core.Image, f: core.Func, plans: Vec<Plan>, call: core.OpId,
     if bits > 0 || starts_at(im.abi.integer_results, loc) || starts_at(im.abi.float_results, loc) { loc.bits } else { 0 }
 }
 
+/// The addresses of jump tables. The jump is a Switch by now, and in front of it stands what is left of reading the table:
+/// a load at a fixed address plus the number that chooses the way, whose value nobody uses. A jump table is no object of the
+/// program, so where its address stays in a register nobody meant that.
+priv fn jump_tables(f: core.Func, users: Users) -> Set<u32> {
+    let out = Set.new<u32>()
+    for b in f.blocks {
+        let last = f.ops[b.ops[b.ops.len() - 1].index()]
+        if !(last.kind is .Switch { .. }) { continue }
+        let chosen = behind_widths(f, last.args[0])
+        for id in b.ops {
+            if !(f.ops[id.index()].kind is .Load { space: 0 }) || !leads_nowhere(f, users, id) { continue }
+            let sum = f.ops[f.ops[id.index()].args[0].index()]
+            if sum.kind != (core.Kind.Binary { op: .Add }) { continue }
+            for k in 0..2 {
+                let (base, index) = (sum.args[k], sum.args[1 - k])
+                if is_address(f, base) && scaled(f, index) == chosen { let _ = out.insert(base.raw) }
+            }
+        }
+    }
+    out
+}
+
+priv fn is_address(f: core.Func, v: core.OpId) -> bool { f.ops[v.index()].kind is .Global { .. } || f.constant_value(v).is_some() }
+
+/// The value that an index into an array is made of.
+priv fn scaled(f: core.Func, v: core.OpId) -> core.OpId {
+    let op = f.ops[v.index()]
+    let times = op.kind == (core.Kind.Binary { op: .Multiply }) || op.kind == (core.Kind.Binary { op: .ShiftLeft })
+    behind_widths(f, if times && f.constant_value(op.args[1]).is_some() { op.args[0] } else { v })
+}
+
+/// The value without what only makes it wider or narrower.
+priv fn behind_widths(f: core.Func, v: core.OpId) -> core.OpId {
+    let at = v
+    for _ in 0..8 {
+        if !(f.ops[at.index()].kind is .ZeroExtend | .SignExtend | .Extract { from: 0 }) { break }
+        at = f.ops[at.index()].args[0]
+    }
+    at
+}
+
+/// Whether nothing that does something depends on a value.
+priv fn leads_nowhere(f: core.Func, users: Users, v: core.OpId) -> bool {
+    let work: Vec<core.OpId> = [v]
+    let seen = Set.new<u32>()
+    while work.try_pop() is .Some(x) {
+        if !seen.insert(x.raw) { continue }
+        if seen.len() > 64 { return false }
+        for n in users.first[x.index()]..users.first[x.index() + 1] {
+            let u = core.OpId { raw: users.list[n.to_u64()] }
+            if f.ops[u.index()].kind == core.Kind.Dead { continue }
+            if !only_calculates(f, u) { return false }
+            work.push(u)
+        }
+    }
+    true
+}
+
 /// For each value the bits that nobody has set on any path. None if that takes too long to find out.
 priv fn unset_bits(im: core.Image, f: core.Func, plans: Vec<Plan>) -> Option<Vec<core.Bits>> {
     let out: Vec<core.Bits> = []
     let work: Vec<core.OpId> = []
+    let users = Users.of(f)
+    let tables = jump_tables(f, users)
     for n in 0..f.ops.len() {
         let op = f.ops[n]
         // So many of the lowest bits say something.
@@ -37,11 +97,10 @@ priv fn unset_bits(im: core.Image, f: core.Func, plans: Vec<Plan>) -> Option<Vec
                 work.push(core.OpId.of(n))
                 0
             }
-            _ => op.bits
+            _ => if tables.contains(n.to_u32()) { 0 } else { op.bits }
         }
         out.push(core.eval_unary(.Not, lowest(set, op.bits)))
     }
-    let users = Users.of(f)
     let queued: Vec<bool> = Vec.filled(f.ops.len(), false)
     for id in work { queued[id.index()] = true }
     let left = 64 * f.ops.len() + 1024

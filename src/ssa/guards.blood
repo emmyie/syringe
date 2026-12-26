@@ -2,50 +2,133 @@ namespace ssa
 
 // Values that are only there because a register is never empty. A variable that is set on some ways only, and used only
 // if a flag says that it was, starts with whatever its register held: an argument that does not exist, or what a call left.
-// The machine code reads it, but it cannot matter. This finds the flag and shows it: on every way on which the old value
-// stays, the flag has a number that the comparison in front of the use excludes. Then the old value becomes 0.
+// The machine code reads it, but it cannot matter.
+//
+// The question is always the same: on every way on which the value is really used, was it set? To answer it, the function is
+// followed forwards with two things in hand: the numbers that a flag and what is calculated from it have, and which values
+// may still be the old one. Where ways meet with different numbers, both are followed on, so that a branch on the flag
+// is taken only as the numbers say. If the old value reaches no use in this way, it becomes 0.
 
-/// One value that nobody meant, and what depends on it through phis and calculations.
-priv struct Leftover { of: core.OpId, touched: Set<u32> }
+/// One value that nobody meant, and the values that can be made of it: through phis, calculations and, if cells is not
+/// empty, places in the frame.
+priv struct Leftover {
+    of: core.OpId
+    touched: Vec<core.OpId>
+    /// Position in touched.
+    index: Map<u32, u32>
+    /// Offset and size of the places in the frame that the old value itself is stored in.
+    cells: Vec<(i64, i64)>
+}
 
-/// Block and all it dominates are only reached if a condition came out as yes. steps are the operations that make it from
-/// flag and from constants, the condition last.
-priv struct Guard { flag: core.OpId, steps: Vec<core.OpId>, yes: bool, block: u32 }
+/// What is known where a block begins, or further on in it.
+priv struct Moment {
+    /// The number of each member of the flag, if it is known.
+    known: Vec<Option<u64>>
+    /// Which of the touched values, and behind them of the cells, may still be the old one: a bit for each.
+    old: Vec<u64>
+}
 
-priv const MOST_PARTS: u64 = 16
+/// What is looked up again and again.
+priv struct Ground {
+    users: Users
+    /// Position in its block, by operation.
+    place: Vec<u32>
+    /// Loads and stores at a constant place in the frame.
+    local: Vec<core.OpId>
+}
+
+/// The operations in one block that say something, in order.
+priv struct Path { phis: Vec<core.OpId>, rest: Vec<core.OpId> }
+
+priv fn Moment.has(m: Moment, k: u64) -> bool { ((m.old[k / 64] >> (k % 64)) & 1) == 1 }
+
+priv fn Moment.mark(mut m: Moment, k: u64, yes: bool) {
+    let bit = 1u64 << (k % 64)
+    if m.has(k) != yes { m.old[k / 64] = m.old[k / 64] ^ bit }
+}
+
+priv const MOST_MEMBERS: u64 = 24
 priv const MOST_TOUCHED: u64 = 256
-priv const MOST_CLAIMS: u64 = 1024
+priv const MOST_USES: u64 = 256
+priv const MOST_CELLS: u64 = 16
+/// With how many different numbers of the flag a block is looked at.
+priv const MOST_MOMENTS: u64 = 16
+/// How many flags are tried for one use.
+priv const MOST_FLAGS: u64 = 12
+/// How many operations are looked at for one value, and for all of a function.
+priv const STEPS_EACH: u64 = 20_000
+priv const STEPS_ALL: u64 = 200_000
 
-/// Replace what cannot matter where phis take it. Says whether there was something.
-priv fn forget_guarded(im: core.Image, mut f: core.Func, tree: Tree) -> bool {
-    let sources: Vec<core.OpId> = []
+/// Replace what cannot matter where phis take it, and, if stays, where it is stored in the frame. What is stored there then
+/// is all memory that nothing was found out about. Says whether there was something.
+priv fn forget_guarded(im: core.Image, mut f: core.Func, tree: Tree, stays: bool) -> bool {
+    let sources = sources_of(im, f, stays)
+    if sources.len() == 0 { return false }
+    let g = Ground { users: Users.of(f), place: Vec.filled(f.ops.len(), 0), local: [] }
+    for b in f.blocks {
+        for n in 0..b.ops.len() {
+            g.place[b.ops[n].index()] = n.to_u32()
+            if stays && direct(f, b.ops[n]).is_some() { g.local.push(b.ops[n]) }
+        }
+    }
+    let gone = Set.new<u32>()
+    let steps = STEPS_ALL
+    for e in sources {
+        if meant(f, g.users, e) { continue }
+        let left = std.num.min(steps, STEPS_EACH)
+        steps -= left
+        if leftover(im, f, g, e, stays, mut left) is .Some(l) {
+            if never_used(f, tree, g, l, mut left) { let _ = gone.insert(e.raw) }
+        }
+        steps += left
+    }
+    if gone.len() == 0 { return false }
+    replace_old(im, mut f, gone, stays)
+    true
+}
+
+/// The values that nobody set and that a phi takes, or that lie in the frame.
+priv fn sources_of(im: core.Image, f: core.Func, stays: bool) -> Vec<core.OpId> {
+    let out: Vec<core.OpId> = []
     let seen = Set.new<u32>()
     for b in f.blocks {
         for id in b.ops {
-            if f.ops[id.index()].kind != core.Kind.Phi { continue }
-            for a in f.ops[id.index()].args { if was_there(f, a) && seen.insert(a.raw) { sources.push(a) } }
+            if f.ops[id.index()].kind == core.Kind.Phi {
+                for a in f.ops[id.index()].args { if was_there(f, a) && seen.insert(a.raw) { out.push(a) } }
+            } else if stays && puts_away(im, f, id) {
+                let a = f.ops[id.index()].args[1]
+                if seen.insert(a.raw) { out.push(a) }
+            }
         }
     }
-    if sources.len() == 0 { return false }
-    let guards = guards_of(f)
-    if guards.len() == 0 { return false }
-    let users = Users.of(f)
-    let gone = Set.new<u32>()
-    for e in sources {
-        let Some(l) = leftover(f, users, e) else { continue }
-        if all_guarded(f, guards, tree, l) { let _ = gone.insert(e.raw) }
-    }
-    if gone.len() == 0 { return false }
+    out
+}
+
+/// Whether this stores a register in the frame that no caller has to set. An argument that is stored there may be meant for
+/// somebody who gets the address, and so may what a call left.
+priv fn puts_away(im: core.Image, f: core.Func, id: core.OpId) -> bool {
+    if !(f.ops[id.index()].kind is .Store { .. }) || direct(f, id).is_none() { return false }
+    let .Entry { loc } = f.ops[f.ops[id.index()].args[1].index()].kind else { return false }
+    loc.offset < ON_STACK && !im.abi.integer_args.any({ l => l.overlaps(loc) }) && !im.abi.float_args.any({ l => l.overlaps(loc) })
+}
+
+/// Put 0 where the old values were.
+priv fn replace_old(im: core.Image, mut f: core.Func, gone: Set<u32>, stays: bool) {
     // One zero for each width, at the very start.
     let zeros: Map<u16, core.OpId> = Map.new<u16, core.OpId>()
     let made: Vec<core.OpId> = []
+    let told: Vec<(core.OpId, core.Loc)> = []
     for b in 0..f.blocks.len() {
         for n in 0..f.blocks[b].ops.len() {
-            let op = f.blocks[b].ops[n].index()
-            if f.ops[op].kind != core.Kind.Phi { continue }
-            for k in 0..f.ops[op].args.len() {
-                if !gone.contains(f.ops[op].args[k].raw) { continue }
-                let bits = f.ops[op].bits
+            let id = f.blocks[b].ops[n]
+            let op = id.index()
+            let away = stays && puts_away(im, f, id)
+            if f.ops[op].kind != core.Kind.Phi && !away { continue }
+            for k in (if away { 1u64 } else { 0 })..f.ops[op].args.len() {
+                let old = f.ops[op].args[k]
+                if !gone.contains(old.raw) { continue }
+                if away && f.ops[old.index()].kind is .Entry { loc } { told.push((id, loc)) }
+                let bits = f.ops[old.index()].bits
                 let zero = zeros.lookup(bits) ?? loose(mut f, core.BlockId { raw: 0 }, core.NO_SOURCE, f.constant_kind(core.Bits.zero(bits)), bits, [])
                 if zeros.lookup(bits).is_none() {
                     zeros.insert(bits, zero)
@@ -57,7 +140,12 @@ priv fn forget_guarded(im: core.Image, mut f: core.Func, tree: Tree) -> bool {
     }
     for id in f.blocks[0].ops { made.push(id) }
     f.blocks[0].ops = move made
-    true
+    for (id, loc) in told {
+        let name = im.arch.register_name(loc) ?? "a register"
+        // Then it was put away to be given back, and that is said already.
+        if f.warnings.any({ w => w.text == not_given_back(name) }) { continue }
+        warn(mut f, id, "reads $name, which nothing has set")
+    }
 }
 
 /// Whether a value is what some register held without being set, or a part of that.
@@ -73,23 +161,77 @@ priv fn was_there(f: core.Func, v: core.OpId) -> bool {
     false
 }
 
-/// What depends on a value that phis take. Nothing if no phi does, or if it is too much.
-priv fn leftover(f: core.Func, users: Users, e: core.OpId) -> Option<Leftover> {
-    let touched = Set.new<u32>()
+/// Take the cost of some work from what is left. Not possible if it is more than that.
+priv fn pay(mut left: u64, cost: u64) -> bool {
+    if left < cost {
+        left = 0
+        return false
+    }
+    left -= cost
+    true
+}
+
+/// Whether what the register held is also used without any phi in between. Then it is a real argument or a real result, and
+/// it is there in any case.
+priv fn meant(f: core.Func, users: Users, e: core.OpId) -> bool {
+    let root = e
+    for _ in 0..4 {
+        if !(f.ops[root.index()].kind is .Extract { .. } | .ZeroExtend | .SignExtend) { break }
+        root = f.ops[root.index()].args[0]
+    }
+    let work: Vec<core.OpId> = [root]
+    let seen: u64 = 0
+    while work.try_pop() is .Some(x) {
+        for n in users.first[x.index()]..users.first[x.index() + 1] {
+            let u = core.OpId { raw: users.list[n.to_u64()] }
+            seen += 1
+            if seen > 256 { return true }
+            match f.ops[u.index()].kind {
+                .Phi | .Dead => {}
+                .Extract { .. } | .ZeroExtend | .SignExtend => work.push(u)
+                // Putting it away is no use, and what it gives back at the end was the caller's.
+                .Store { .. } => if f.ops[u.index()].args[0] == x || direct(f, u).is_none() { return true }
+                .Return => {}
+                _ => return true
+            }
+        }
+    }
+    false
+}
+
+/// What depends on a value that phis take or that is put away in the frame. Nothing if it is too much.
+priv fn leftover(im: core.Image, f: core.Func, g: Ground, e: core.OpId, stays: bool, mut left: u64) -> Option<Leftover> {
+    let out = Leftover { of: e, touched: [], index: Map.new<u32, u32>(), cells: [] }
     let work: Vec<core.OpId> = []
-    for n in users.first[e.index()]..users.first[e.index() + 1] {
-        let u = core.OpId { raw: users.list[n.to_u64()] }
+    if !pay(mut left, (g.users.first[e.index() + 1] - g.users.first[e.index()]).to_u64()) { return .None }
+    for n in g.users.first[e.index()]..g.users.first[e.index() + 1] {
+        let u = core.OpId { raw: g.users.list[n.to_u64()] }
         if f.ops[u.index()].kind == core.Kind.Phi { work.push(u) }
+        if stays && puts_away(im, f, u) { if direct(f, u) is .Some(cell) { if !out.cells.contains(cell) { out.cells.push(cell) } } }
+    }
+    if work.len() == 0 && out.cells.len() == 0 || out.cells.len() > MOST_CELLS { return .None }
+    if out.cells.len() > 0 {
+        if !pay(mut left, g.local.len()) { return .None }
+        for id in g.local { if f.ops[id.index()].kind is .Load { .. } && meets(f, id, out.cells) { work.push(id) } }
     }
     while work.try_pop() is .Some(v) {
-        if v == e || !touched.insert(v.raw) { continue }
-        if touched.len() > MOST_TOUCHED { return .None }
-        for n in users.first[v.index()]..users.first[v.index() + 1] {
-            let u = core.OpId { raw: users.list[n.to_u64()] }
+        if v == e || out.index.contains(v.raw) { continue }
+        if out.touched.len() == MOST_TOUCHED { return .None }
+        if !pay(mut left, 1 + (g.users.first[v.index() + 1] - g.users.first[v.index()]).to_u64()) { return .None }
+        out.index.insert(v.raw, out.touched.len().to_u32())
+        out.touched.push(v)
+        for n in g.users.first[v.index()]..g.users.first[v.index() + 1] {
+            let u = core.OpId { raw: g.users.list[n.to_u64()] }
             if only_calculates(f, u) { work.push(u) }
         }
     }
-    if touched.len() == 0 { .None } else { .Some(Leftover { of: e, touched }) }
+    .Some(out)
+}
+
+/// Whether a load or store at a constant place in the frame touches one of the cells.
+priv fn meets(f: core.Func, id: core.OpId, cells: [(i64, i64)]) -> bool {
+    let Some((at, size)) = direct(f, id) else { return false }
+    cells.any { c => at < c.0 + c.1 && c.0 < at + size }
 }
 
 /// An operation that does nothing but make its value from its operands.
@@ -97,129 +239,322 @@ priv fn only_calculates(f: core.Func, id: core.OpId) -> bool {
     f.ops[id.index()].bits > 0 && !has_effect(f, id) && !can_fault(f, id) && !(f.ops[id.index()].kind is .After { .. } | .Load { .. })
 }
 
-/// Whether every use that does something stands behind a comparison that fails as long as the old value is there.
-priv fn all_guarded(f: core.Func, guards: Vec<Guard>, tree: Tree, l: Leftover) -> bool {
-    let checked = Set.new<(u32, u32)>()
-    let left = MOST_CLAIMS
-    for b in tree.order {
-        for id in f.blocks[b.to_u64()].ops {
-            if only_calculates(f, id) { continue }
-            for a in f.ops[id.index()].args {
-                if !l.touched.contains(a.raw) || !checked.insert((a.raw, b)) { continue }
-                let found = false
-                for g in guards {
-                    if left == 0 { return false }
-                    left -= 1
-                    if !tree.dominates(g.block, b) { continue }
-                    if excludes(f, tree, l, g, a, mut left) {
-                        found = true
-                        break
-                    }
-                }
-                if !found { return false }
-            }
+/// Whether the old value reaches no use that does something. For each use one flag has to show it.
+priv fn never_used(f: core.Func, tree: Tree, g: Ground, l: Leftover, mut left: u64) -> bool {
+    // Nothing can be said about a function that takes too long.
+    let Some(uses) = uses_of(f, tree, g, l, mut left) else { return false }
+    while uses.len() > 0 {
+        let first = uses[0]
+        let shown = false
+        for c in conditions_before(f, f.ops[first.index()].block.index()) {
+            let members = members_of(f, g.users, c, mut left)
+            if members.len() == 0 { continue }
+            let found = reached(f, tree, g, l, members, .Some(first), mut left)
+            if left == 0 { return false }
+            let Some(still) = found else { continue }
+            uses.retain { u => still.contains(u) }
+            shown = true
+            break
         }
+        if !shown { return false }
     }
     true
 }
 
-/// The conditions of all branches that depend on one phi only.
-priv fn guards_of(f: core.Func) -> Vec<Guard> {
-    let out: Vec<Guard> = []
-    for b in 0..f.blocks.len() {
-        if f.blocks[b].preds.len() != 1 { continue }
-        let from = f.blocks[b].preds[0].index()
-        let last = f.blocks[from].ops[f.blocks[from].ops.len() - 1]
-        if f.ops[last.index()].kind != core.Kind.Branch || f.blocks[from].succs[0] == f.blocks[from].succs[1] { continue }
-        let steps: Vec<core.OpId> = []
-        let Some(flag) = flag_behind(f, f.ops[last.index()].args[0], mut steps) else { continue }
-        out.push(Guard { flag, steps: move steps, yes: f.blocks[from].succs[0].index() == b, block: b.to_u32() })
+/// The uses that do something, whether the old value can reach them or not. What is put away in the frame has to be followed
+/// for that.
+priv fn uses_of(f: core.Func, tree: Tree, g: Ground, l: Leftover, mut left: u64) -> Option<Vec<core.OpId>> {
+    if l.cells.len() > 0 { return reached(f, tree, g, l, [], .None, mut left) }
+    let out: Vec<core.OpId> = []
+    let seen = Set.new<u32>()
+    for v in l.touched {
+        for n in g.users.first[v.index()]..g.users.first[v.index() + 1] {
+            let u = core.OpId { raw: g.users.list[n.to_u64()] }
+            if f.ops[u.index()].kind == core.Kind.Dead || only_calculates(f, u) || !seen.insert(u.raw) { continue }
+            if out.len() == MOST_USES { return .None }
+            out.push(u)
+        }
+    }
+    .Some(out)
+}
+
+/// The conditions of the branches on the ways to a block, the closest first.
+priv fn conditions_before(f: core.Func, block: u64) -> Vec<core.OpId> {
+    let out: Vec<core.OpId> = []
+    let seen = Set.new<u64>()
+    let next: Vec<u64> = [block]
+    let at: u64 = 0
+    while at < next.len() && at < 8 * MOST_FLAGS && out.len() < MOST_FLAGS {
+        for p in f.blocks[next[at]].preds {
+            if !seen.insert(p.index()) { continue }
+            next.push(p.index())
+            let last = f.blocks[p.index()].ops[f.blocks[p.index()].ops.len() - 1]
+            if !(f.ops[last.index()].kind is .Branch | .Switch { .. }) { continue }
+            let c = f.ops[last.index()].args[0]
+            if !out.contains(c) { out.push(c) }
+        }
+        at += 1
     }
     out
 }
 
-/// The only phi that a condition is calculated from, if there is nothing else but constants.
-priv fn flag_behind(f: core.Func, root: core.OpId, mut steps: Vec<core.OpId>) -> Option<core.OpId> {
-    let flag: Option<core.OpId> = .None
-    let work: Vec<(core.OpId, bool)> = [(root, false)]
-    while work.try_pop() is .Some((id, ready)) {
-        if steps.contains(id) { continue }
-        if f.ops[id.index()].kind == core.Kind.Phi {
-            if flag.is_some() && flag != .Some(id) { return .None }
-            flag = .Some(id)
-            continue
-        }
-        if ready {
-            if steps.len() == MOST_PARTS { return .None }
-            steps.push(id)
-            continue
-        }
-        if !only_calculates(f, id) || work.len() > 4 * MOST_PARTS { return .None }
-        if f.ops[id.index()].args.len() == 0 && f.constant_value(id).is_none() { return .None }
-        work.push((id, true))
-        for a in f.ops[id.index()].args { work.push((a, false)) }
+/// What a condition is made of, through calculations and phis, and what else is calculated from that alone: a flag can be
+/// looked at in more than one place. Of what is left out nothing is known. Empty if no phi
+/// among them ever gets a constant, since then no way says more about it than another.
+priv fn members_of(f: core.Func, users: Users, condition: core.OpId, mut left: u64) -> Vec<core.OpId> {
+    let out: Vec<core.OpId> = []
+    let next: Vec<core.OpId> = [condition]
+    let at: u64 = 0
+    let phis = false
+    while at < next.len() && out.len() < MOST_MEMBERS {
+        let v = next[at]
+        at += 1
+        if out.contains(v) || f.constant_value(v).is_some() || f.ops[v.index()].bits > 64 || !only_calculates(f, v) { continue }
+        if f.ops[v.index()].kind == core.Kind.Phi && f.ops[v.index()].args.any({ a => f.constant_value(a).is_some() }) { phis = true }
+        out.push(v)
+        for a in f.ops[v.index()].args { next.push(a) }
     }
-    flag
+    if !phis {
+        out.clear()
+        return out
+    }
+    let k: u64 = 0
+    while k < out.len() {
+        if !pay(mut left, (users.first[out[k].index() + 1] - users.first[out[k].index()]).to_u64()) { return out }
+        for n in users.first[out[k].index()]..users.first[out[k].index() + 1] {
+            if out.len() >= MOST_MEMBERS { return out }
+            let u = core.OpId { raw: users.list[n.to_u64()] }
+            if f.ops[u.index()].kind == core.Kind.Phi || f.ops[u.index()].bits > 64 || !only_calculates(f, u) || out.contains(u) { continue }
+            if f.ops[u.index()].args.all({ a => out.contains(a) || f.constant_value(a).is_some() }) { out.push(u) }
+        }
+        k += 1
+    }
+    out
 }
 
-/// Whether nobody gets past a guard while its flag has this value, which is a constant.
-priv fn contradicts(f: core.Func, g: Guard, v: core.OpId) -> bool {
-    let Some(n) = f.constant_value(v) else { return false }
-    let had: Vec<core.Bits> = []
-    for id in g.steps {
-        if f.constant_value(id) is .Some(c) {
-            had.push(c)
-            continue
-        }
-        let args: Vec<core.Bits> = []
-        for a in f.ops[id.index()].args {
-            if a == g.flag { args.push(n.clone()) } else if g.steps.find_index({ x => x == a }) is .Some(k) { args.push(had[k].clone()) } else { return false }
-        }
-        let Some(.Ok(c)) = core.evaluate(f.ops[id.index()].kind, f.ops[id.index()].bits, args) else { return false }
-        had.push(c)
-    }
-    let last = if had.len() == 0 { n } else { had[had.len() - 1].clone() }
-    last.is_zero() == g.yes
-}
-
-/// Whether this holds: as long as value depends on the leftover, the flag has a number with which nobody gets past the guard.
-///
-/// The claim is followed from phi to phi together with the flag, and what is met again is taken for granted: the claims
-/// are about one step on the way each, so if every step keeps them, they are true after any number of steps.
-priv fn excludes(f: core.Func, tree: Tree, l: Leftover, g: Guard, value: core.OpId, mut left: u64) -> bool {
-    let seen = Set.new<(u32, u32)>()
-    let work: Vec<(core.OpId, core.OpId)> = [(value, g.flag)]
-    while work.try_pop() is .Some((v, flag)) {
-        if !seen.insert((v.raw, flag.raw)) { continue }
-        if left == 0 { return false }
-        left -= 1
-        let op = f.ops[v.index()]
-        let other = f.ops[flag.index()]
-        // Always the one that was set last is followed back: only then both are looked at in the same moment.
-        if other.kind == core.Kind.Phi && other.block != op.block && tree.dominates(op.block.raw, other.block.raw) {
-            for there in other.args {
-                if contradicts(f, g, there) { continue }
-                if f.constant_value(there).is_some() { return false }
-                work.push((v, there))
+/// The uses that do something and that the old value may reach. None if it reaches the one that is asked for, if it takes too long, or if the flag has too many
+/// different numbers.
+priv fn reached(f: core.Func, tree: Tree, g: Ground, l: Leftover, members: Vec<core.OpId>, wanted: Option<core.OpId>, mut left: u64) -> Option<Vec<core.OpId>> {
+    let paths = paths_of(f, g, l, members, mut left)?
+    let moments: Map<u32, Vec<Moment>> = Map.new<u32, Vec<Moment>>()
+    let hit: Vec<core.OpId> = []
+    let had = Set.new<u32>()
+    moments.insert(0, [Moment { known: Vec.filled(members.len(), .None), old: Vec.filled((l.touched.len() + l.cells.len()) / 64 + 1, 0u64) }])
+    let work: Vec<(u32, u64)> = [(0, 0)]
+    let waits = Set.new<(u32, u64)>()
+    while work.try_pop() is .Some((b, n)) {
+        let _ = waits.remove((b, n))
+        let Some(there) = moments.get_view(b) else { continue }
+        let m = there[n].clone()
+        let cost = 1 + (if paths.get_view(b) is .Some(p) { p.phis.len() + p.rest.len() } else { 0 })
+        if !pay(mut left, cost) { return .None }
+        if hit.len() > MOST_USES { return .None }
+        if wanted is .Some(w) { if had.contains(w.raw) { return .None } }
+        if paths.get_view(b) is .Some(p) { for id in p.rest { step(f, l, members, id, mut m, mut hit, mut had) } }
+        for (s, way) in ways_on(f, members, b, m) {
+            let to = f.blocks[b.to_u64()].succs[s]
+            for k in 0..f.blocks[to.index()].preds.len() {
+                if f.blocks[to.index()].preds[k].raw != b { continue }
+                let next = entered(f, tree, l, members, paths, to.raw, k, way)
+                let had_there = moments.remove(to.raw) ?? []
+                let news = merge(mut had_there, next)
+                moments.insert(to.raw, had_there)
+                let Some(at) = news else { continue }
+                if at >= MOST_MOMENTS { return .None }
+                if waits.insert((to.raw, at)) { work.push((to.raw, at)) }
             }
-            continue
-        }
-        if op.kind != core.Kind.Phi {
-            for a in op.args { if l.touched.contains(a.raw) { work.push((a, flag)) } }
-            continue
-        }
-        let together = other.kind == core.Kind.Phi && other.block == op.block
-        for k in 0..op.args.len() {
-            let a = op.args[k]
-            if a != l.of && !l.touched.contains(a.raw) { continue }
-            let there = if together { other.args[k] } else { flag }
-            if contradicts(f, g, there) { continue }
-            // The old value itself comes with a flag that says nothing, or with one that allows the use.
-            if a == l.of || f.constant_value(there).is_some() { return false }
-            work.push((a, there))
         }
     }
-    true
+    if wanted is .Some(w) { if had.contains(w.raw) { return .None } }
+    .Some(hit)
+}
+
+/// Add what is known on a way into a block. The position if that is news, nothing if it is not.
+priv fn merge(mut had: Vec<Moment>, next: Moment) -> Option<u64> {
+    for n in 0..had.len() {
+        if had[n].known != next.known { continue }
+        let news = false
+        for k in 0..next.old.len() {
+            if (next.old[k] | had[n].old[k]) != had[n].old[k] {
+                had[n].old[k] = had[n].old[k] | next.old[k]
+                news = true
+            }
+        }
+        return if news { .Some(n) } else { .None }
+    }
+    had.push(next.clone())
+    .Some(had.len() - 1)
+}
+
+/// The operations of each block that the flag or the old value has to do with.
+priv fn paths_of(f: core.Func, g: Ground, l: Leftover, members: Vec<core.OpId>, mut left: u64) -> Option<Map<u32, Path>> {
+    let all: Vec<core.OpId> = []
+    let seen = Set.new<u32>()
+    for v in members { if seen.insert(v.raw) { all.push(v) } }
+    for v in l.touched {
+        if seen.insert(v.raw) { all.push(v) }
+        for n in g.users.first[v.index()]..g.users.first[v.index() + 1] {
+            let u = core.OpId { raw: g.users.list[n.to_u64()] }
+            if seen.insert(u.raw) { all.push(u) }
+        }
+    }
+    if l.cells.len() > 0 {
+        if !pay(mut left, g.local.len()) { return .None }
+        for id in g.local { if f.ops[id.index()].kind is .Store { .. } && meets(f, id, l.cells) && seen.insert(id.raw) { all.push(id) } }
+    }
+    if !pay(mut left, all.len()) { return .None }
+    all.sort_by_key { id => (f.ops[id.index()].block.raw, g.place[id.index()]) }
+    let out: Map<u32, Path> = Map.new<u32, Path>()
+    let now = Path { phis: [], rest: [] }
+    for n in 0..all.len() {
+        let id = all[n]
+        if f.ops[id.index()].kind == core.Kind.Phi { now.phis.push(id) } else { now.rest.push(id) }
+        if n + 1 == all.len() || f.ops[all[n + 1].index()].block != f.ops[id.index()].block {
+            out.insert(f.ops[id.index()].block.raw, std.mem.replace(mut now, Path { phis: [], rest: [] }))
+        }
+    }
+    .Some(out)
+}
+
+/// Go over one operation.
+priv fn step(f: core.Func, l: Leftover, members: Vec<core.OpId>, id: core.OpId, mut m: Moment, mut hit: Vec<core.OpId>, mut had: Set<u32>) {
+    let op = f.ops[id.index()]
+    let old = op.args.any { a => is_old(l, m, a) }
+    if l.index.lookup(id.raw) is .Some(t) {
+        let yes = if op.kind is .Load { .. } { any_cell(f, l, m, id) } else { old }
+        m.mark(t.to_u64(), yes)
+    }
+    if members.find_index({ v => v == id }) is .Some(k) { m.known[k] = number(f, members, m, id) }
+    if op.kind is .Store { .. } && meets(f, id, l.cells) {
+        let Some((at, size)) = direct(f, id) else { return }
+        // Only the stored value counts: the address is a number.
+        let stays = is_old(l, m, op.args[1])
+        for c in 0..l.cells.len() {
+            let (from, long) = l.cells[c]
+            let whole = at <= from && from + long <= at + size
+            if at < from + long && from < at + size && (stays || whole) { m.mark(l.touched.len() + c, stays) }
+        }
+        // More than the cell holds would be written with it.
+        if stays && op.args[1] != l.of && had.insert(id.raw) { hit.push(id) }
+        return
+    }
+    if old && !only_calculates(f, id) && had.insert(id.raw) { hit.push(id) }
+}
+
+priv fn is_old(l: Leftover, m: Moment, v: core.OpId) -> bool {
+    if v == l.of { return true }
+    if l.index.lookup(v.raw) is .Some(t) { m.has(t.to_u64()) } else { false }
+}
+
+priv fn any_cell(f: core.Func, l: Leftover, m: Moment, load: core.OpId) -> bool {
+    for c in 0..l.cells.len() { if m.has(l.touched.len() + c) && meets(f, load, [l.cells[c]]) { return true } }
+    false
+}
+
+/// The number that a member has, from those of its operands.
+priv fn number(f: core.Func, members: Vec<core.OpId>, m: Moment, id: core.OpId) -> Option<u64> {
+    let args: Vec<core.Bits> = []
+    for a in f.ops[id.index()].args {
+        let v = number_now(f, members, m, a)?
+        args.push(core.Bits.from_u64(v, f.ops[a.index()].bits))
+    }
+    let .Ok(v) = core.evaluate(f.ops[id.index()].kind, f.ops[id.index()].bits, args)? else { return .None }
+    .Some(v.low())
+}
+
+priv fn number_now(f: core.Func, members: Vec<core.OpId>, m: Moment, v: core.OpId) -> Option<u64> {
+    if f.ops[v.index()].bits > 64 { return .None }
+    if f.constant_value(v) is .Some(c) { return .Some(c.low()) }
+    m.known[members.find_index({ x => x == v })?]
+}
+
+/// The ways out of a block that its last operation leaves open, with what each says about the numbers.
+priv fn ways_on(f: core.Func, members: Vec<core.OpId>, b: u32, m: Moment) -> Vec<(u64, Moment)> {
+    let block = f.blocks[b.to_u64()]
+    let last = f.ops[block.ops[block.ops.len() - 1].index()]
+    let out: Vec<(u64, Moment)> = []
+    if last.kind == core.Kind.Branch {
+        let c = last.args[0]
+        let n = number_now(f, members, m, c)
+        for (s, value) in [(0u64, 1u64), (1, 0)] {
+            if n is .Some(v) { if v != value { continue } }
+            let way = m.clone()
+            learn(f, members, mut way, c, value)
+            out.push((s, move way))
+        }
+        return out
+    }
+    if last.kind is .Switch { index } {
+        if number_now(f, members, m, last.args[0]) is .Some(v) {
+            let cases = f.switches[index.to_u64()]
+            out.push((cases.find_index({ x => x == v }) ?? cases.len(), m.clone()))
+            return out
+        }
+    }
+    for s in 0..block.succs.len() { out.push((s, m.clone())) }
+    out
+}
+
+/// A condition came out as this number: what follows for what it is made of.
+priv fn learn(f: core.Func, members: Vec<core.OpId>, mut m: Moment, condition: core.OpId, value: u64) {
+    let (v, n) = (condition, value)
+    for _ in 0..4 {
+        let Some(k) = members.find_index({ x => x == v }) else { return }
+        m.known[k] = .Some(n)
+        let op = f.ops[v.index()]
+        match op.kind {
+            .Unary { op: .Not } => if op.bits != 1 { return } else { v = op.args[0]; n = 1 - n }
+            .Compare { op: how } => {
+                if (how is .Equal) != (n == 1) || !(how is .Equal | .NotEqual) { return }
+                let Some(c) = f.constant_value(op.args[1]) else { return }
+                v = op.args[0]
+                n = c.low()
+            }
+            _ => return
+        }
+    }
+}
+
+/// What is known at the start of a block, coming in by its way k.
+priv fn entered(f: core.Func, tree: Tree, l: Leftover, members: Vec<core.OpId>, paths: Map<u32, Path>, b: u32, k: u64, m: Moment) -> Moment {
+    let out = m.clone()
+    // What does not stand above the block is over: a later round makes it anew.
+    for n in 0..members.len() { if !stands_above(f, tree, members[n], b) { out.known[n] = .None } }
+    for w in 0..out.old.len() {
+        // Few of them are the old one at any time.
+        let bits = out.old[w]
+        while bits != 0 {
+            let n = 64 * w + bits.trailing_zeros()
+            bits = bits & (bits - 1)
+            if n < l.touched.len() && !stands_above(f, tree, l.touched[n], b) { out.mark(n, false) }
+        }
+    }
+    let Some(p) = paths.get_view(b) else { return out }
+    for id in p.phis {
+        // All of them take their values at the same moment: from what was, not from what they become.
+        let a = f.ops[id.index()].args[k]
+        if members.find_index({ v => v == id }) is .Some(n) { out.known[n] = if is_plain(f, a) { number_now(f, members, m, a) } else { .None } }
+        if l.index.lookup(id.raw) is .Some(t) { out.mark(t.to_u64(), is_old(l, m, a)) }
+    }
+    out
+}
+
+priv fn stands_above(f: core.Func, tree: Tree, v: core.OpId, b: u32) -> bool {
+    let from = f.ops[v.index()].block.raw
+    from != b && tree.dominates(from, b)
+}
+
+/// Whether a value can only be one of a few numbers if its operands are. Counting would give a new one in every round.
+priv fn is_plain(f: core.Func, v: core.OpId) -> bool {
+    let at = v
+    for _ in 0..4 {
+        match f.ops[at.index()].kind {
+            .Binary { op: .Add | .Subtract | .Multiply | .ShiftLeft } | .Unary { op: .Negate } => return false
+            .ZeroExtend | .SignExtend | .Extract { .. } => at = f.ops[at.index()].args[0]
+            _ => return true
+        }
+    }
+    false
 }
 
 /// Say so if an argument may not exist. A variable that is set on some ways only looks just like an argument that gets

@@ -66,3 +66,54 @@ test "a part written on one way, or again and again" {
     let h = must_convert(test_image(), read_func(round), core.Known.none())
     assert is_half(h) && h.warnings.len() == 0
 }
+
+/// Reads a jump table whose address is in rdx, and writes only dx on both ways. used is done with what the table says.
+fn beside_table(used: str) -> str {
+    r#"func 0x1000 machine
+b0:
+  v0:32 = get edi
+  v1:32 = const 1
+  v2:32 = and v0 v1
+  v3:64 = zext v2
+  v4:64 = global 0x600000
+  put rdx v4
+  v5:64 = const 4
+  v6:64 = mul v3 v5
+  v7:64 = add v4 v6
+  v8:32 = load v7
+  USED
+  switch v2 [0 b1] b2
+b1: preds b0
+  v10:16 = get si
+  put dx v10
+  jump b3
+b2: preds b0
+  v11:16 = get si
+  v13:16 = const 7
+  v14:16 = add v11 v13
+  put dx v14
+  jump b3
+b3: preds b1 b2
+  v12:32 = get edx
+  put eax v12
+  return
+"#.replace("  USED\n", used)
+}
+
+test "the address of a jump table is nothing that a function returns a part of" {
+    let g = must_convert(test_image(), read_func(beside_table("")), core.Known.none())
+    assert result_bits_of(g) == 16
+    assert g.warnings.len() == 0
+    // Somebody reads what stands there: then it is an array, and its address a number like any other.
+    let other = must_convert(test_image(), read_func(beside_table("  v9:64 = const 0x600100\n  store v9 v8\n")), core.Known.none())
+    assert result_bits_of(other) == 32
+    // The same if the load has nothing to do with the choice.
+    let apart = beside_table("").replace("  v6:64 = mul v3 v5", "  v9:64 = get rcx\n  v6:64 = mul v9 v5")
+    assert result_bits_of(must_convert(test_image(), read_func(apart), core.Known.none())) == 32
+}
+
+fn result_bits_of(g: core.Func) -> u16 {
+    let Some(s) = g.signature else { return 0 }
+    let Some(c) = s.result else { return 0 }
+    c.bits
+}
