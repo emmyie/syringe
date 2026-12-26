@@ -424,9 +424,24 @@ priv fn near(im: core.Image, order: Vec<u32>, walking: Points, start: u64, e: u6
     }
 }
 
-/// Names the number of a meeting after the array of the other side, or says that there are several.
+/// The starts of the arrays that the pointer walks which end at the number.
+priv fn ending_at(im: core.Image, order: Vec<u32>, targets: Vec<u64>, e: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for t in targets {
+        if object_at(im, order, t) is .Some(o) && o.size > 0 && o.start == t && t + o.size == e { out.push(t) }
+    }
+    out
+}
+
+/// Says that the number of a meeting may belong to the array at other, and where it was taken to.
+priv fn say_meeting(f: core.Func, op: core.OpId, e: u64, taken: u64, other: u64, mut said: Vec<core.Warning>) {
+    if said.len() >= MOST_ADDRESS_WARNINGS { return }
+    said.push(warning_about(f, op, e, Choice { start: taken, guessed: true, other, border: false }))
+}
+
+/// Names the number of a meeting after the array of the other side, or says that there is a doubt.
 priv fn settle_meeting(im: core.Image, order: Vec<u32>, f: core.Func, g: Graph, m: Meeting, of_source: Vec<u64>,
-    mut starts: Vec<u64>, mut said: Vec<core.Warning>) {
+    mut starts: Vec<u64>, mut said: Vec<core.Warning>, mut settled: Vec<u64>) {
     let targets: Vec<u64> = []
     for one in m.walking.into {
         let start = starts[one.source.to_u64()]
@@ -435,17 +450,35 @@ priv fn settle_meeting(im: core.Image, order: Vec<u32>, f: core.Func, g: Graph, 
     for one in m.fixed.into {
         let i = one.source.to_u64()
         // What is loaded or stored through is a pointer of its own.
-        if of_source[i] != 0 { continue }
+        if of_source[i] != 0 || targets.len() == 0 { continue }
         let e = g.sources[i].at
+        let ends = ending_at(im, order, targets, e)
         let named = object_at(im, order, e) is .Some(there) && targets.contains(there.start)
-        if named || targets.contains(e) || targets.len() == 0 { continue }
-        if targets.len() == 1 && !m.walking.many && !m.walking.other {
-            if near(im, order, m.walking, targets[0], e) { starts[i] = targets[0] }
-        } else if near(im, order, m.walking, targets[0], e) && said.len() < MOST_ADDRESS_WARNINGS {
-            let choice = Choice { start: e, guessed: true, other: targets[0], border: false }
-            said.push(warning_about(f, m.op, e, choice))
+        if named || targets.contains(e) {
+            // The start of one of the arrays walked and the end of another: either can be meant.
+            if ends.len() > 0 && !targets.contains(starts[i]) { continue }
+            if ends.len() > 0 { say_meeting(f, m.op, e, starts[i], ends[0], mut said) }
+            continue
         }
+        let one_array = !m.walking.many && (targets.len() == 1 || ends.len() == 1)
+        let to = if ends.len() > 0 { ends[0] } else { targets[0] }
+        let close = ends.len() > 0 || one_near(im, order, m.walking, targets, e)
+        if !close { continue }
+        if !one_array {
+            say_meeting(f, m.op, e, e, to, mut said)
+            continue
+        }
+        starts[i] = to
+        // The pointer can also be something else, which the number would then not belong to.
+        if m.walking.other { say_meeting(f, m.op, e, to, e, mut said) }
+        // Where a pointer that is read or written through stops: an address as well.
+        if !none_reached(m.walking, of_source) { settled.push(e) }
     }
+}
+
+priv fn one_near(im: core.Image, order: Vec<u32>, walking: Points, targets: Vec<u64>, e: u64) -> bool {
+    for t in targets { if near(im, order, walking, t, e) { return true } }
+    false
 }
 
 /// Writes the source's number as its offset from the object that starts at start.
@@ -602,20 +635,28 @@ priv fn chosen(im: core.Image, order: Vec<u32>, places: core.Places, f: core.Fun
     }
 }
 
-/// Names every address that is used for an array after that array.
-pub fn rebase_pass(im: core.Image, order: Vec<u32>, places: core.Places, mut f: core.Func, mut s: State) {
-    if im.arch.pointer_bits != 64 { return }
-    let known = Indexes { counters: counters_of(f), stores: frame_stores(f), steps: 0 }
+/// Names every address that is used for an array after that array. Returns the numbers that what is done with them
+/// shows to be addresses.
+pub fn rebase_pass(im: core.Image, order: Vec<u32>, places: core.Places, mut f: core.Func, mut s: State) -> Vec<u64> {
+    let settled: Vec<u64> = []
+    if im.arch.pointer_bits != 64 { return settled }
+    let known = Indexes { counters: counters_of(f), stores: frame_stores(f), taken: taken_slots(f), steps: 0 }
     let g = points_of(im, f, mut known)
-    if g.sources.len() == 0 { return }
+    if g.sources.len() == 0 { return settled }
     let (found, of_source) = reaches(f, g)
     let meets = meetings(f, g, of_source)
     let starts = [source.at for source in g.sources]
     let said: Vec<core.Warning> = []
     chosen(im, order, places, f, found, meets, g, mut starts, mut said)
-    for m in meets { settle_meeting(im, order, f, g, m, of_source, mut starts, mut said) }
+    for m in meets { settle_meeting(im, order, f, g, m, of_source, mut starts, mut said, mut settled) }
+    warn_unanswered(im, order, f, g, of_source, starts, mut said)
+    // A pointer that starts at the number and is read or written through makes it an address.
+    for r in found {
+        if r.at_start || (r.looped && r.offset.lo is .Some(0)) { settled.push(r.at) }
+    }
     for i in 0..g.sources.len() {
         if starts[i] != g.sources[i].at { rename(mut f, mut s, g.sources[i], starts[i]) }
     }
     for w in said { f.warnings.push(w.clone()) }
+    settled
 }

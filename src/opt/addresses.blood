@@ -180,7 +180,7 @@ fn text_starts(im: core.Image, v: u64) -> bool {
     false
 }
 
-priv fn printable(byte: u8) -> bool { (byte >= 0x20 && byte < 0x7f) || byte == 9 || byte == 10 || byte == 13 || byte == 27 }
+fn printable(byte: u8) -> bool { (byte >= 0x20 && byte < 0x7f) || byte == 9 || byte == 10 || byte == 13 || byte == 27 }
 
 /// The widest access an instruction makes, in bytes.
 const WIDEST_ACCESS: u64 = 64
@@ -383,11 +383,17 @@ priv fn judge_use(f: core.Func, uses: Vec<Vec<Use>>, based: Vec<bool>, u: Use, k
     .Address
 }
 
-priv fn warn(f: core.Func, mut said: Vec<core.Warning>, at: core.OpId, v: u64, rest: view str) {
-    if said.len() >= MOST_ADDRESS_WARNINGS { return }
+/// A warning about a number, not yet given.
+pub struct Doubt {
+    number: u64
+    warning: core.Warning
+}
+
+priv fn warn(f: core.Func, mut said: Vec<Doubt>, at: core.OpId, v: u64, rest: view str) {
+    if said.len() >= MOST_NUMBERS { return }
     let number = core.Bits.from_u64(v, 64).hex()
     let text = "the number $number $rest"
-    said.push(core.Warning { at: place_in_code(f, at), text })
+    said.push(Doubt { number: v, warning: core.Warning { at: place_in_code(f, at), text } })
 }
 
 /// The phis and selects of 32 bits under v whose values are all constants, if that is what v is and one of them is
@@ -454,7 +460,7 @@ priv fn widen(im: core.Image, order: Vec<u32>, mut f: core.Func, mut s: State, i
 }
 
 /// Puts Global where a constant is used as an address may be.
-priv fn name_places(im: core.Image, order: Vec<u32>, places: core.Places, mut f: core.Func, mut s: State, mut said: Vec<core.Warning>) {
+priv fn name_places(im: core.Image, order: Vec<u32>, places: core.Places, mut f: core.Func, mut s: State, mut said: Vec<Doubt>) {
     let uses = uses_in(f)
     let based = based_values(f)
     let accessed = accessed_places(f)
@@ -504,7 +510,7 @@ priv fn name_places(im: core.Image, order: Vec<u32>, places: core.Places, mut f:
 }
 
 /// A 128-bit constant that is two addresses, or an address and a number, as compilers store two pointers at once.
-priv fn split_pairs(im: core.Image, order: Vec<u32>, places: core.Places, mut f: core.Func, mut s: State, mut said: Vec<core.Warning>) {
+priv fn split_pairs(im: core.Image, order: Vec<u32>, places: core.Places, mut f: core.Func, mut s: State, mut said: Vec<Doubt>) {
     let uses = uses_in(f)
     let accessed = accessed_places(f)
     let pairs: Vec<core.OpId> = []
@@ -547,9 +553,11 @@ priv fn split_pairs(im: core.Image, order: Vec<u32>, places: core.Places, mut f:
 }
 
 /// Numbers that are addresses become Global, after everything else has been worked out. In a program that can be
-/// loaded anywhere no number is one of its addresses.
-pub fn numbers_pass(im: core.Image, order: Vec<u32>, places: core.Places, mut f: core.Func, mut s: State) {
-    if im.movable || im.arch.pointer_bits != 64 { return }
+/// loaded anywhere no number is one of its addresses. Returns what is in doubt: the pass that looks at what is done
+/// with the pointers can settle some of it.
+pub fn numbers_pass(im: core.Image, order: Vec<u32>, places: core.Places, mut f: core.Func, mut s: State) -> Vec<Doubt> {
+    let said: Vec<Doubt> = []
+    if im.movable || im.arch.pointer_bits != 64 { return said }
     let extensions: Vec<core.OpId> = []
     for b in 0..f.blocks.len() {
         for id in f.blocks[b].ops {
@@ -559,8 +567,7 @@ pub fn numbers_pass(im: core.Image, order: Vec<u32>, places: core.Places, mut f:
     let widened = false
     for id in extensions { widened = widen(im, order, mut f, mut s, id) || widened }
     if widened { s.materialize(mut f) }
-    let said: Vec<core.Warning> = []
     name_places(im, order, places, mut f, mut s, mut said)
     split_pairs(im, order, places, mut f, mut s, mut said)
-    for w in said { f.warnings.push(w.clone()) }
+    said
 }

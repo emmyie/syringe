@@ -1,0 +1,115 @@
+/// Numbers that are where one thing ends and another begins: named right where that can be told, and said where
+/// it cannot.
+namespace opt
+
+/// front is 16 bytes at GLOBALS, back 32 bytes behind it.
+priv fn said_of(body: view str) -> bool {
+    let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n$body"
+    let out = checked_with(text, Rules.all(), neighbours(true), 100)
+    for w in out.f.warnings { if std.text.contains(w.text.clone(), "may stand for") { return true } }
+    false
+}
+
+priv fn compared_with(number: u64) -> str {
+    "  v1:64 = global $number\n  v2:1 = ne v0 v1\n  v3:64 = zext v2\n  return v3\n"
+}
+
+@timeout(ms: 600000)
+test "a comparison with where one object ends and the next begins is said when the other side is not known" {
+    assert said_of(compared_with(GLOBALS + 16))
+    // In front of the first object and behind the last there is nothing else to mean.
+    assert !said_of(compared_with(GLOBALS))
+    assert !said_of(compared_with(GLOBALS + 48))
+    assert !said_of(compared_with(GLOBALS + 24))
+    // A pointer that can only be one of two places is compared with one of them, not with where the first ends.
+    let either = "  v5:64 = global $GLOBALS\n  v6:64 = global ${GLOBALS + 16}\n  v7:64 = const 0\n  v8:1 = ne v0 v7\n  v9:64 = select v8 v5 v6\n"
+    assert !said_of("$either  v1:64 = global ${GLOBALS + 16}\n  v2:1 = ne v9 v1\n  v3:64 = zext v2\n  return v3\n")
+    // How far there is still to go.
+    assert said_of("  v1:64 = global ${GLOBALS + 16}\n  v2:64 = sub v1 v0\n  return v2\n")
+}
+
+@timeout(ms: 600000)
+test "the start and the end of an array handed on together are said, one or the other of two is not" {
+    let front = "  v1:64 = global $GLOBALS\n  v2:64 = global ${GLOBALS + 16}\n"
+    let slot = "  v5:64 = global ${GLOBALS + 40}\n"
+    assert said_of("$front$slot  store v5 v1\n  store v5 v2\n  return v0\n")
+    assert !said_of("$front$slot  store v5 v2\n  return v0\n")
+    let either = "  v3:64 = const 0\n  v4:1 = ne v0 v3\n  v6:64 = select v4 v1 v2\n"
+    assert !said_of("$front$either$slot  store v5 v6\n  return v0\n")
+}
+
+/// Two texts that touch, in memory that is not written.
+priv fn two_texts() -> core.Image {
+    let im = test_image(false)
+    for i in 0..DATA_SIZE { im.segments[0].bytes[i] = 0 }
+    for i in 0..8u64 { im.segments[0].bytes[8 + i] = [104u8, 105u8, 0u8, 121u8, 111u8, 0u8, 0u8, 0u8][i] }
+    im
+}
+
+@timeout(ms: 600000)
+test "where one text ends and the next begins nothing is in doubt" {
+    let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = global ${CONSTANTS + 8}\n  v5:64 = global $GLOBALS\n  store v5 v1\n  v2:64 = global ${CONSTANTS + 11}\n  v3:1 = ne v0 v2\n  v4:64 = zext v3\n  return v4\n"
+    let out = checked_with(text, Rules.all(), two_texts(), 100)
+    assert out.f.warnings.len() == 0
+}
+
+/// A walk through front with the pointer in the frame at -24, and variables of 1, 2 and 4 bytes around it.
+priv fn beside_narrow() -> str {
+    let back = GLOBALS + 16
+    let narrow = "  v40:64 = frame -28\n  v41:64 = frame -30\n  v42:64 = frame -25\n  v43:32 = const 7\n  v44:16 = const 8\n  v45:8 = const 9\n  store v40 v43\n  store v41 v44\n  store v42 v45\n"
+    // They are read again, so the stores stay.
+    let again = "  v50:32 = load v40\n  v51:16 = load v41\n  v52:8 = load v42\n  v53:64 = zext v50\n  v54:64 = zext v51\n  v55:64 = zext v52\n  v56:64 = add v53 v54\n  v57:64 = add v56 v55\n  v58:64 = add v30 v57\n"
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\n  slot -32 24\nb0:\n  v0:64 = param 0\n  v1:64 = frame -24\n  v2:64 = frame -16\n  v3:64 = global $GLOBALS\n  store v1 v3\n  v5:64 = const 0\n  store v2 v5\n$narrow  jump b2\nb1: preds b2\n  v10:64 = load v1\n  v11:64 = load v10\n  v12:64 = load v2\n  v13:64 = add v12 v11\n  store v2 v13\n  v15:64 = load v1\n  v16:64 = const 8\n  v17:64 = add v15 v16\n  store v1 v17\n  jump b2\nb2: preds b0 b1\n  v20:64 = load v1\n  v21:64 = global $back\n  v22:1 = ne v20 v21\n  branch v22 b1 b3\nb3: preds b2\n  v30:64 = load v2\n$again  return v58\n"
+}
+
+@timeout(ms: 600000)
+test "a narrow variable that ends before a pointer in the frame has nothing to do with it" {
+    for symbols in [true, false] {
+        let out = checked_with(beside_narrow(), Rules.all(), neighbours(symbols), 100)
+        let said = if naming(out.f, GLOBALS + 16) == 0 && out.f.warnings.len() == 0 { "" } else { shown(out.f) }
+        assert said == ""
+    }
+    // One that reaches into it does.
+    let inside = std.text.replace(beside_narrow(), "v41:64 = frame -30", "v41:64 = frame -23")
+    let out = checked_with(inside, Rules.all(), neighbours(true), 100)
+    assert out.f.warnings.len() > 0
+}
+
+/// do a[1] = a[i]; while (++i < 2), after the loop's test was rewritten: i is -1 or 0 to go on. a is at GLOBALS + 16.
+priv fn loop_of_two(test_of_i: view str) -> str {
+    let a = GLOBALS + 16
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:32 = const 0\n  v20:64 = const 0\n  jump b1\nb1: preds b0 b1\n  v1:32 = phi v0 v4\n  v2:64 = zext v1\n  v3:64 = add v2 v2\n  v5:64 = global $a\n  v6:64 = add v3 v5\n  v7:16 = load v6\n  v8:64 = global ${a + 2}\n  store v8 v7\n  v30:32 = const 1\n  v4:32 = add v1 v30\n$test_of_i  branch v13 b1 b2\nb2: preds b1\n  return v20\n"
+}
+
+@timeout(ms: 600000)
+test "a test that only mentions the number below zero does not show a counter that ends at zero" {
+    let either = "  v9:32 = const 0xffffffff\n  v10:1 = eq v1 v9\n  v11:1 = eq v1 v0\n  v13:1 = or v10 v11\n"
+    for symbols in [true, false] {
+        let out = checked_with(loop_of_two(either), Rules.all(), neighbours(symbols), 100)
+        let said = if naming(out.f, GLOBALS + 16) == 1 { "" } else { shown(out.f) }
+        assert said == ""
+    }
+    // The test of the loop's head is passed on every way round, but the counter starts at 0.
+    let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:32 = const 0\n  v20:64 = const 0\n  jump b1\nb1: preds b0 b2\n  v1:32 = phi v0 v4\n  v9:32 = const 0xffffffff\n  v10:1 = eq v1 v9\n  branch v10 b3 b2\nb2: preds b1\n  v2:64 = zext v1\n  v3:64 = add v2 v2\n  v5:64 = global ${GLOBALS + 16}\n  v6:64 = add v3 v5\n  v7:16 = load v6\n  v8:64 = global ${GLOBALS + 18}\n  store v8 v7\n  v30:32 = const 1\n  v4:32 = add v1 v30\n  v31:32 = const 3\n  v13:1 = lessu v4 v31\n  branch v13 b1 b3\nb3: preds b1 b2\n  return v20\n"
+    let out = checked_with(text, Rules.all(), neighbours(true), 100)
+    assert naming(out.f, GLOBALS + 16) == 1
+}
+
+/// Steps of 8 from start to zero; the way back is tested, or one of two ways back is not.
+priv fn steps_to_zero(start: view str, way_back: view str) -> i64 {
+    let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = const $start\n  v2:64 = const 0\n  v3:64 = const 8\n  jump b1\n$way_back"
+    let f = parsed(text)
+    let sum: i64 = 0
+    for one in counters_of(f) { sum += one }
+    sum
+}
+
+test "a counter ends at zero only if every way round passes that test and it starts below" {
+    let tested = "b1: preds b0 b1\n  v5:64 = phi v1 v8\n  v8:64 = add v5 v3\n  v11:1 = eq v8 v2\n  branch v11 b2 b1\nb2: preds b1\n  return v5\n"
+    assert steps_to_zero("0xfffffffffffffff0", tested) == 8
+    assert steps_to_zero("0", tested) == 0
+    // Twelve steps over zero.
+    assert steps_to_zero("0xfffffffffffffff4", tested) == 0
+    let skipped = "b1: preds b0 b2 b3\n  v5:64 = phi v1 v8 v8\n  v8:64 = add v5 v3\n  v20:1 = eq v0 v2\n  branch v20 b2 b3\nb2: preds b1\n  jump b1\nb3: preds b1\n  v11:1 = eq v8 v2\n  branch v11 b4 b1\nb4: preds b3\n  return v5\n"
+    assert steps_to_zero("0xfffffffffffffff0", skipped) == 0
+}
