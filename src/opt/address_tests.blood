@@ -42,6 +42,7 @@ priv fn expect(text: str, places: u64, said: view str) -> str {
 
 const TAKEN: str = "is taken for an address"
 const KEPT_NUMBER: str = "kept as a number"
+const AS_IT_STANDS: str = "kept as it stands"
 
 @timeout(ms: 600000)
 test "a number that is used as an address may be is one" {
@@ -90,11 +91,9 @@ test "a number stays a number" {
         let said = expect(address_function(lines, "v2"), 0, "")
         assert said == ""
     }
-    // Behind the sections, and in front of them: headers and gaps are no data.
-    for place in [GLOBALS + 56, CONSTANTS + 60, 0x60_2000] {
-        let said = expect(address_function("  v1:64 = const $place\n", "v1"), 0, "")
-        assert said == ""
-    }
+    // Behind the sections, and in front of them: headers and gaps are no data. Far from any, nothing is said.
+    let said = expect(address_function("  v1:64 = const ${0x60_2000u64}\n", "v1"), 0, "")
+    assert said == ""
     // In a program that can be loaded anywhere.
     let moved = checked_with(address_function("  v1:64 = const $inside\n", "v1"), Rules.all(), placed_image(true), 100)
     assert named(moved.f) == 0 && moved.f.warnings.len() == 0
@@ -133,6 +132,43 @@ test "addresses loaded with 32-bit moves" {
     let picked = "func 0x10 ssa\n  signature (edi:32) -> rax:64\nb0:\n  v0:32 = param 0\n  v1:32 = const $one\n  v3:32 = const 0\n  v4:1 = eq v0 v3\n  v5:32 = select v4 v1 v3\n  v6:64 = zext v5\n  return v6\n"
     let out = checked_with(picked, Rules.all(), placed_image(false), 100)
     assert named(out.f) == 1
+}
+
+/// Just beside the data a number may be a pointer to one past an array or one in front of it, which a name in
+/// another place would have to move with: it stays, and that is said.
+@timeout(ms: 600000)
+test "a number beside the data that is handed on is warned of" {
+    for place in [GLOBALS + 56, CONSTANTS + 60] {
+        let said = expect(address_function("  v1:64 = const $place\n", "v1"), 0, AS_IT_STANDS)
+        assert said == ""
+        let through = "  v4:32 = load v0\n  v5:64 = zext v4\n  v1:64 = const $place\n  v2:1 = eq v0 v1\n"
+        let said = expect(address_function("$through  v3:64 = zext v2\n  v6:64 = add v3 v5\n", "v6"), 0, AS_IT_STANDS)
+        assert said == ""
+    }
+}
+
+/// b[(n - 1 + b) - b] with the number that is one in front of b added in 32 bits, as a loop that turns an array
+/// round computes it.
+@timeout(ms: 600000)
+test "a number in an index that a pointer is taken from again is named" {
+    let start = GLOBALS + 16
+    let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = global $start\n  v2:64 = const 7\n  v3:64 = and v0 v2\n  v4:32 = extract v3 0\n  v5:32 = const ${start - 1}\n  v6:32 = add v4 v5\n  v7:32 = extract v1 0\n  v8:32 = sub v6 v7\n  v9:64 = sext v8\n  v10:64 = add v1 v9\n  v11:8 = load v10\n  v12:64 = zext v11\n  return v12\n"
+    let out = checked_with(text, Rules.all(), neighbours(true), 100)
+    let left = count_ops(out.f) { kind => kind is .Const { value } && value + 1 == start }
+    let said = if left == 0 && warned(out.f, "may stand for") { "" } else { shown(out.f) }
+    assert said == ""
+}
+
+/// i + (the low bits of a pointer) - (the low bits of where it started), as a count made from a pointer is.
+@timeout(ms: 600000)
+test "the low bits of an address as a number go with the address" {
+    let start = GLOBALS + 16
+    let low = start & 0xffff
+    let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = global $start\n  v2:64 = const 7\n  v3:64 = and v0 v2\n  v4:64 = add v1 v3\n  v5:16 = extract v4 0\n  v6:16 = const $low\n  v7:16 = sub v5 v6\n  v8:64 = zext v7\n  return v8\n"
+    let out = checked_with(text, Rules.all(), neighbours(true), 100)
+    let left = count_ops(out.f) { kind => kind is .Const { value } && value == low }
+    let said = if left == 0 && (out.f.warnings.len() == 0 || warned(out.f, "may stand for")) { "" } else { shown(out.f) }
+    assert said == ""
 }
 
 /// Two pointers that a compiler wrote with one vector store.
