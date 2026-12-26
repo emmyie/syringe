@@ -57,13 +57,13 @@ fn handed_over(text: str, known: core.Known) -> (u64, bool) needs { std.test.Ass
 }
 
 test "whoever calls a function that may take more hands over what is sure and what seems to be meant" {
-    // rsi is only passed on.
+    // All that the function was given is passed on, so nothing can be missing.
     let passes = "func 0x1000 machine\nb0:\n  v0:64 = const 3\n  put rdi v0\n  call 0x9000 $KEEPS\n  return\n"
-    assert handed_over(passes, maybe_more(2)) == (2, true)
-    // Without that knowledge it is lost.
-    assert handed_over(passes, core.Known.none()) == (1, false)
+    assert handed_over(passes, maybe_more(2)) == (6, false)
+    // Somebody of whom nothing is known gets as much.
+    assert handed_over(passes, core.Known.none()) == (6, false)
     let sets = "func 0x1000 machine\nb0:\n  v0:64 = const 3\n  put rdx v0\n  call 0x9000 $KEEPS\n  return\n"
-    assert handed_over(sets, maybe_more(2)) == (3, true)
+    assert handed_over(sets, maybe_more(2)) == (6, false)
 }
 
 test "nothing more is handed over for sure if an earlier call destroyed the next places" {
@@ -73,4 +73,53 @@ test "nothing more is handed over for sure if an earlier call destroyed the next
     // On one of two ways it is still what the caller gave.
     let one = "func 0x1000 machine\nb0:\n  v1:32 = get edi\n  v2:32 = const 3\n  v3:1 = eq v1 v2\n  branch v3 b1 b2\nb1: preds b0\n  call 0x8000 $KEEPS\n  jump b2\nb2: preds b0 b1\n$set  call 0x9000 $KEEPS\n  return\n"
     assert handed_over(one, maybe_more(1)) == (1, true)
+}
+
+/// A function of which it is only known that it is there.
+fn nobody_can_tell(at: u64) -> core.Known {
+    core.Known { functions: [core.KnownFunction { at: core.Addr.at(at), name: "f", signature: .None }] }
+}
+
+test "functions that only hand something around in a circle do not take it" {
+    let around = "func 0x1000 machine\nb0:\n  call 0x9000 $KEEPS\n  return\n"
+    let im = test_image()
+    // As long as nobody has looked at the other one, it is left out.
+    let first = summarise(im, read_func(around), core.Known.none())?
+    assert first.params.len() == 0 && !first.more
+    // Then it turns out to take nothing, or that nobody can tell what it takes.
+    let known = core.Known { functions: [core.KnownFunction { at: core.Addr.at(0x9000), name: "f", signature: .Some(first) }] }
+    assert !summarise(im, read_func(around), known)?.more
+    let told = summarise(im, read_func(around), nobody_can_tell(0x9000))?
+    assert told.params.len() == 0 && told.more
+    // Whoever wants the C of this function gets all that may matter, and hears of it.
+    let g = must_convert(im, read_func(around), core.Known.none())
+    let Some(s) = g.signature else { return }
+    assert s.params.len() == 6 && g.warnings.len() > 0
+}
+
+test "what stands in a register for another reason is no proof of an argument" {
+    // rdx is what the caller gave or a number that was compared, and rdi is set for the call. rsi just stands between.
+    let f = "func 0x1000 machine\nb0:\n  v0:64 = get rdi\n  v1:64 = const 3\n  v2:1 = eq v0 v1\n  branch v2 b1 b2\nb1: preds b0\n  v3:64 = global 0x600000\n  v4:64 = load v3\n  put rdx v4\n  v5:64 = get rdx\n  store v3 v5\n  jump b2\nb2: preds b0 b1\n  put rdi v1\n  call 0x9000 $KEEPS\n  return\n"
+    let s = summarise(test_image(), read_func(f), nobody_can_tell(0x9000))?
+    assert taken_by(.Some(s.clone())) == [reg("rdi").offset]
+    assert s.more
+    // It does if it is made into something for the call.
+    let made = f.replace("  put rdi v1\n", "  put rdi v1\n  v6:64 = get rsi\n  v7:64 = add v6 v1\n  put rsi v7\n")
+    assert taken_by(.Some(summarise(test_image(), read_func(made), nobody_can_tell(0x9000))?)) == [reg("rdi").offset, reg("rsi").offset]
+}
+
+test "a function calls itself the way it is, whatever was said about it before" {
+    // It hands rsi and the rest on without touching them, and looks at the whole of rdi.
+    let text = "func 0x1000 machine\nb0:\n  v0:64 = get rdi\n  v1:64 = load v0\n  v2:1 = eq v1 v0\n  branch v2 b1 b2\nb1: preds b0\n  put rdi v1\n  call 0x1000 $KEEPS\n  return\nb2: preds b0\n  call 0x9000 $KEEPS\n  return\n"
+    let im = test_image()
+    let s = summarise(im, read_func(text), nobody_can_tell(0x9000))?
+    assert s.params.len() == 1 && s.more
+    let narrow = [core.Carrier { bits: 32, ..c } for c in s.params]
+    for own in [s.clone(), core.Signature { more: false, ..s.clone() }, core.Signature { params: narrow, ..s.clone() }] {
+        let f = read_func(text)
+        convert(im, mut f, nobody_can_tell(0x9000), .Some(own.clone()))?
+        assert core.verify(f, im.arch).len() == 0
+        assert f.signature is .Some(made) && made.params.len() == 6 && made.params[0].bits == 64
+        assert f.calls[0].signature == f.signature
+    }
 }

@@ -74,8 +74,36 @@ fn Program.machine(p: Program, at: core.Addr, known: core.Known) -> core.Func ne
 
 /// What the function takes and gives back, given what is known of those it calls. None if it cannot be told.
 pub fn Program.summarise(p: Program, at: core.Addr, known: core.Known) -> Option<core.Signature> needs { core.Cpu } {
-    let told = p.told(known)
-    try { .Some(ssa.summarise(p.im, p.machine(at, known)?, told)?) } catch { core.Refused { .. } => .None }
+    try {
+        let f = p.machine(at, known)?
+        .Some(ssa.summarise(p.im, f, p.told_about(f, known))?)
+    } catch { core.Refused { .. } => .None }
+}
+
+/// The same as told, for a function whose callees may not all have been looked at. Whoever asks knows of the calls in
+/// p.uses and leaves out the callees that it will only tell about later: they stay left out. Of every other callee that
+/// known does not hold nobody will ever tell more, and that has to be said, or its arguments would be dropped in silence.
+fn Program.told_about(p: Program, f: core.Func, known: core.Known) -> core.Known {
+    let later: Vec<core.Addr> = []
+    let (lo, hi) = (0u64, p.uses.calls.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if p.uses.calls[mid].from < f.entry { lo = mid + 1 } else { hi = mid }
+    }
+    for n in lo..p.uses.calls.len() {
+        let c = p.uses.calls[n]
+        if c.from != f.entry { break }
+        if c.to != f.entry && known.find(c.to).is_none() && p.found.any({ x => x.at == c.to }) { later.push(c.to) }
+    }
+    let out = p.told(known)
+    out.functions.retain { k => !later.contains(k.at) }
+    for c in f.calls {
+        let .Function { at } = c.to else { continue }
+        if out.find(at).is_some() || later.contains(at) { continue }
+        out.functions.push(core.KnownFunction { at, name: "", signature: .None })
+        out.functions.sort_by_key { k => k.at }
+    }
+    out
 }
 
 /// The function after the stages up to a certain one, for tests and for looking into a fault.

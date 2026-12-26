@@ -11,7 +11,7 @@ fn image_with(text: view str) -> core.Image {
     let bytes = bytes_of(text)
     bytes.push(0)
     im.segments.push(core.Segment { start: core.Addr.at(0x2000), size: 4096, bytes, access: core.Access { read: true } })
-    for name in ["printf", "sscanf", "open", "exit", "nobody_knows", "dcgettext"] {
+    for name in ["printf", "sscanf", "open", "exit", "nobody_knows", "dcgettext", "time", "strcmp"] {
         im.imports.push(core.Import { name: name.clone(), version: "", kind: .Function, slot: .None, stubs: [] })
     }
     im
@@ -85,8 +85,8 @@ b0:
 "#)
     let g = must_convert(im, f, core.Known.none())
     let Some(s) = g.calls[0].signature else { return }
-    // rsi is set, so rdi, which holds the first argument still, is one too.
-    if s.params.len() != 2 { std.test.fail_msg(core.show(g, im.arch)) }
+    // rsi is set, so rdi, which holds the first argument still, is one too. What stands in the others can be meant.
+    if s.params.len() != 6 { std.test.fail_msg(core.show(g, im.arch)) }
     assert s.result == .Some(core.Carrier { place: .Register { loc: reg("rax") }, bits: 32 })
     assert g.warnings.len() == 1
     assert bits_looked_at(g) == [32]
@@ -323,4 +323,72 @@ test "a vector register that copied something is no argument" {
     assert first_takes(must_convert(test_image(), read_func("$copy$set$call"), core.Known.none())) == 1
 }
 
-fn first_takes(g: core.Func) -> u64 { if g.calls[0].signature is .Some(s) { s.params.len() } else { 99 } }
+/// How many vector registers the first call takes.
+fn first_takes(g: core.Func) -> u64 {
+    let Some(s) = g.calls[0].signature else { return 99 }
+    s.params.filter({ c => if c.place is .Register { loc } { starts_at(test_image().abi.float_args, loc) } else { false } }).len()
+}
+
+/// The registers of the arguments, and 1 if there is no signature.
+fn taken_by(s: Option<core.Signature>) -> Vec<u32> {
+    let Some(s) = s else { return [1] }
+    [if c.place is .Register { loc } { loc.offset } else { 0 } for c in s.params]
+}
+
+test "what a function was given is handed on to somebody unknown" {
+    let im = test_image()
+    // long run(long x, ...) { return hook(x, ...) + 1; }, where nothing in the code touches the arguments.
+    let hands_on = "func 0x1000 machine\nb0:\n  v1:64 = global 0x600000\n  v2:64 = load v1\n  call v2 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  v3:64 = get rax\n  v4:64 = const 1\n  v5:64 = add v3 v4\n  put rax v5\n  return\n"
+    let six: Vec<u32> = [l.offset for l in im.abi.integer_args]
+    let g = must_convert(im, read_func(hands_on), core.Known.none())
+    assert taken_by(g.signature) == six
+    assert taken_by(g.calls[0].signature) == six
+    // Each gets what came in at its place.
+    let calls = g.blocks[0].ops.filter { id => g.ops[id.index()].kind is .Call { .. } }
+    let given: [core.OpId] = g.ops[calls[0].index()].args
+    for k in 0..6 { assert g.ops[given[k + 1].index()].kind == (core.Kind.Param { index: k.to_u32() }) }
+    // Callers hear that none of them is certain.
+    let s = summarise(im, read_func(hands_on), core.Known.none())?
+    assert s.params.len() == 0 && s.more
+    // With that summary the function itself still has what it hands on.
+    let own = read_func(hands_on)
+    convert(im, mut own, core.Known.none(), .Some(s))?
+    assert taken_by(own.signature) == six
+
+    // Nothing behind a register that a call destroyed is handed on.
+    let broken = hands_on.replace("  v1:64 = global", "  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  v1:64 = global")
+    let h = must_convert(im, read_func(broken), core.Known.none())
+    let none: Vec<u32> = []
+    assert taken_by(h.calls[1].signature) == none
+}
+
+test "a whole program hands on no more than it is given" {
+    let im = test_image()
+    let text = "func 0x1000 machine\nb0:\n  v0:64 = const 3\n  put rdi v0\n  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  v3:64 = const 0\n  put rax v3\n  return\n"
+    let known = named("main")
+    // main has three arguments, whether its signature was worked out before or not.
+    let three: Vec<u32> = [im.abi.integer_args[k].offset for k in 0..3]
+    let g = must_convert(im, read_func(text), known)
+    assert taken_by(g.calls[0].signature) == three
+    let own = read_func(text)
+    convert(im, mut own, known, .Some(summarise(im, read_func(text), known)?))?
+    assert taken_by(own.calls[0].signature) == three
+}
+
+test "an argument that was not set in front of one that was is 0" {
+    let im = test_image()
+    // clang does not set an argument that the callee does not look at.
+    let text = "func 0x1000 machine\nb0:\n  call 0x8000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  v0:64 = const 3\n  put rsi v0\n  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  return\n"
+    let g = must_convert(im, read_func(text), core.Known.none())
+    let two: Vec<u32> = [im.abi.integer_args[k].offset for k in 0..2]
+    assert taken_by(g.calls[1].signature) == two
+    let calls = g.blocks[0].ops.filter { id => g.ops[id.index()].kind is .Call { .. } }
+    let given: [core.OpId] = g.ops[calls[1].index()].args
+    assert g.ops[given[0].index()].kind == (core.Kind.Const { value: 0 })
+    assert g.ops[given[1].index()].kind == (core.Kind.Const { value: 3 })
+    assert !g.warnings.any({ w => w.text.contains("what a call left") })
+    // What served for something else does not say that.
+    let used = text.replace("  put rsi v0\n", "  put rsi v0\n  v1:64 = get rsi\n  v2:64 = global 0x600000\n  store v2 v1\n")
+    let none: Vec<u32> = []
+    assert taken_by(must_convert(im, read_func(used), core.Known.none()).calls[1].signature) == none
+}

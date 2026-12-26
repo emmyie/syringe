@@ -1,0 +1,130 @@
+namespace ssa
+
+// Writing the low part of a register leaves the rest as it was. If nobody had set that, the program cannot count on it,
+// even if it then copies the whole register, or saves it on the stack: a value is only as wide as what was written. The
+// rest becomes Undefined, and 0 as soon as it is decided how wide the function's result is.
+
+/// A value that keeps what stood beside the part that was written. The operations from first up to end are those that
+/// put the two together.
+@derive(Copy)
+priv struct Beside { piece: core.OpId, first: u64, end: u64 }
+
+/// How many of the lowest bits of a register can say something after a call. By the convention only a result does, and
+/// what is known of the C library's functions says how many results they have, and how wide they are. Another function of
+/// the program can keep to rules of its own, and nothing says so here.
+priv fn left_by(im: core.Image, f: core.Func, plans: Vec<Plan>, call: core.OpId, loc: core.Loc) -> u16 {
+    let .Call { index } = f.ops[call.index()].kind else { return loc.bits }
+    let plan = plans[index.to_u64()]
+    if plan.own || f.calls[index.to_u64()].to is .Function { .. } { return loc.bits }
+    let bits = result_bits(im, plan, loc)
+    if plan.signature is .Some(s) && !(s.origin is .Inferred) { return bits }
+    if bits > 0 || starts_at(im.abi.integer_results, loc) || starts_at(im.abi.float_results, loc) { loc.bits } else { 0 }
+}
+
+/// For each value the bits that nobody has set on any path. None if that takes too long to find out.
+priv fn unset_bits(im: core.Image, f: core.Func, plans: Vec<Plan>) -> Option<Vec<core.Bits>> {
+    let out: Vec<core.Bits> = []
+    let work: Vec<core.OpId> = []
+    for n in 0..f.ops.len() {
+        let op = f.ops[n]
+        // So many of the lowest bits say something.
+        let set: u16 = match op.kind {
+            .Undefined => 0
+            .Entry { loc } => if starts_at(im.abi.integer_args, loc) || starts_at(im.abi.float_args, loc) { op.bits } else { 0 }
+            .After { loc } => std.num.min(left_by(im, f, plans, op.args[0], loc), op.bits)
+            // To begin with. Only what is wrong about it is taken away below.
+            .Phi | .Concat | .Extract { .. } => {
+                work.push(core.OpId.of(n))
+                0
+            }
+            _ => op.bits
+        }
+        out.push(core.eval_unary(.Not, lowest(set, op.bits)))
+    }
+    let users = Users.of(f)
+    let queued: Vec<bool> = Vec.filled(f.ops.len(), false)
+    for id in work { queued[id.index()] = true }
+    let left = 64 * f.ops.len() + 1024
+    while work.try_pop() is .Some(id) {
+        if left == 0 { return .None }
+        left -= 1
+        let i = id.index()
+        queued[i] = false
+        let m = out[i]
+        match f.ops[i].kind {
+            .Phi => for a in f.ops[i].args { m = mask_and(m, out[a.index()]) }
+            .Extract { from } => m = mask_and(m, move_down(out[f.ops[i].args[0].index()], from).resize(m.width))
+            .Concat => {
+                let low = out[f.ops[i].args[1].index()]
+                m = mask_and(m, both_masks(low.resize(m.width), move_up(out[f.ops[i].args[0].index()].resize(m.width), low.width)))
+            }
+            _ => continue
+        }
+        if m == out[i] { continue }
+        out[i] = m
+        for n in users.first[i]..users.first[i + 1] {
+            let u = core.OpId { raw: users.list[n.to_u64()] }
+            if !(f.ops[u.index()].kind is .Phi | .Concat | .Extract { .. }) || queued[u.index()] { continue }
+            queued[u.index()] = true
+            work.push(u)
+        }
+    }
+    .Some(move out)
+}
+
+/// Cut off what stands beside the written parts as far as nobody has set it, from the top down. Gives back what took its
+/// place.
+priv fn cut_halves(im: core.Image, mut f: core.Func, plans: Vec<Plan>, halves: Vec<Beside>) -> Vec<core.OpId> {
+    let made: Vec<core.OpId> = []
+    if halves.len() == 0 { return made }
+    let Some(unset) = unset_bits(im, f, plans) else { return made }
+    let by_width: Map<u16, core.OpId> = Map.new<u16, core.OpId>()
+    // What has to stand in front of an operation.
+    let front: Map<u32, Vec<core.OpId>> = Map.new<u32, Vec<core.OpId>>()
+    let blocks = Set.new<u32>()
+    for h in halves {
+        let bits = f.ops[h.piece.index()].bits
+        // Whole bytes stay.
+        let set = std.num.min(((core.eval_unary(.CountOnes, up_to_highest(core.eval_unary(.Not, unset[h.piece.index()]))).low().to_u16() + 7) / 8) * 8, bits)
+        if set == bits { continue }
+        for n in h.first..h.end {
+            for k in 0..f.ops[n].args.len() {
+                if f.ops[n].args[k] != h.piece { continue }
+                let new = by_width.lookup(bits - set) ?? loose(mut f, core.BlockId { raw: 0 }, core.NO_SOURCE, .Undefined, bits - set, [])
+                if by_width.lookup(bits - set).is_none() {
+                    by_width.insert(bits - set, new)
+                    made.push(new)
+                }
+                if set > 0 {
+                    let at = Spot { block: f.ops[n].block, source: f.ops[n].source, out: [] }
+                    let low = part(mut f, mut at, h.piece, 0, set)
+                    new = make(mut f, mut at, .Concat, bits, [new, low])
+                    let _ = blocks.insert(f.ops[n].block.raw)
+                    front.insert(n.to_u32(), std.mem.take(mut at.out))
+                }
+                f.ops[n].args[k] = new
+            }
+        }
+    }
+    for b in 0..f.blocks.len() {
+        if !blocks.contains(b.to_u32()) { continue }
+        let old = std.mem.take(mut f.blocks[b].ops)
+        let ops: Vec<core.OpId> = []
+        for id in old {
+            if front.remove(id.raw) is .Some(before) { for x in before { ops.push(x) } }
+            ops.push(id)
+        }
+        f.blocks[b].ops = move ops
+    }
+    if made.len() > 0 {
+        let ops = made.clone()
+        for id in f.blocks[0].ops { ops.push(id) }
+        f.blocks[0].ops = move ops
+    }
+    made
+}
+
+/// From here on the parts that nobody has set are 0.
+priv fn settle_halves(mut f: core.Func, made: Vec<core.OpId>) {
+    for id in made { if f.ops[id.index()].kind == core.Kind.Undefined { f.ops[id.index()].kind = f.constant_kind(core.Bits.zero(f.ops[id.index()].bits)) } }
+}

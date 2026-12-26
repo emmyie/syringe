@@ -44,8 +44,8 @@ pub fn variables_of(of: core.Addr, code: core.Code) -> Variables {
     Variables { of, known }
 }
 
-/// Put names into C. A name of the user that the text already uses for something else is shown with the address after
-/// it, and the answer is marked: two things must never look like one.
+/// Put names into C and into its warnings. A name of the user that the text already uses for something else is shown
+/// with the address after it, and the answer is marked: two things must never look like one.
 pub fn rename_code(f: Facts, mut code: core.Code, at: core.Addr) {
     // Which entity owns each identifier that keeps its name.
     let taken: Map<str, core.Entity> = Map.new()
@@ -55,10 +55,13 @@ pub fn rename_code(f: Facts, mut code: core.Code, at: core.Addr) {
         }
     }
     let clashed: Vec<str> = []
+    let changed: Vec<(str, str)> = []
+    let seen: Set<str> = Set.new()
     for i in 0..code.tokens.len() {
         if !names(code.tokens[i].kind) { continue }
         let what = code.tokens[i].what
         let Some(name) = user_name(f, what) else { continue }
+        let old = code.tokens[i].text.clone()
         if taken.get_view_str(name) is .Some(other) && other.to_owned() != what {
             if !clashed.contains(name) { clashed.push(name.clone()) }
             let tail: u64 = match what { .Local { key, .. } => key, _ => (address_of(what) ?? core.Addr.at(0)).offset }
@@ -66,7 +69,11 @@ pub fn rename_code(f: Facts, mut code: core.Code, at: core.Addr) {
         } else {
             code.tokens[i].text = name.clone()
         }
+        // A number or a text is no name that a warning could mention.
+        let named = code.tokens[i].kind != .Number && code.tokens[i].kind != .Text
+        if named && seen.insert(old.clone()) { changed.push((old, code.tokens[i].text.clone())) }
     }
+    for w in 0..code.warnings.len() { code.warnings[w].text = core.with_names(code.warnings[w].text, changed) }
     for name in clashed {
         code.warnings.push(core.Warning { at, text: "the name $name is used here already: it is shown with a number" })
     }
