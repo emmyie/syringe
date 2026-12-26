@@ -74,12 +74,16 @@ pub enum Event {
     Escape { value: u32, by: Out }
     /// An address is handed to a function of which something is known.
     Handed { value: u32, read: Demand, write: Demand }
+    /// The value is used as a number, or handed to someone who may do so.
+    Number { value: u32, how: core.Counts }
 }
 
 /// What happens in a function with its values.
 pub struct Values {
     g: Graph
     events: Vec<Event>
+    /// The value that each block branches or switches on, NONE if it does neither.
+    decides: Vec<u32>
 }
 
 /// A stretch of the frame whose address got out. Others may read and write it at any time.
@@ -105,6 +109,7 @@ struct Walk {
     results: Map<u32, u32>
     exposed: Vec<Span>
     grown: bool
+    decides: Vec<u32>
     sticky: bool
     steps: u64
     failed: bool
@@ -319,13 +324,21 @@ fn Walk.escape_held(mut w: Walk, st: State, low: i64, high: i64) {
     }
 }
 
-/// Someone else may have written these bytes of the frame: they hold what they held, or anything.
-fn Walk.weaken(mut w: Walk, mut st: State, low: i64, high: i64, from: u32) {
+/// Someone else may have written these bytes of the frame: they hold what they held, or anything. in_part: fewer
+/// bytes at once than an address has, so that one may be left that is neither.
+fn Walk.weaken(mut w: Walk, mut st: State, low: i64, high: i64, in_part: bool, from: u32) {
     let first = first_behind(st.stack, low)
     for i in first..st.stack.len() {
         if st.stack[i].offset >= high { break }
         w.steps += 1
         let old = st.stack[i].node
+        if in_part {
+            if !(w.g.node(old) is .Mix { b: NONE, .. }) && w.g.may_carry(old) {
+                let bits = w.g.width(old)
+                st.stack[i].node = w.g.mix(from, old, NONE, bits)
+                continue
+            }
+        }
         if w.g.node(old) is .Select { when, .. } && w.g.node(when) is .Unknown { part: 1, .. } { continue }
         let bits = w.g.width(old)
         let when = w.g.unknown(from, 1, 1)
@@ -337,7 +350,7 @@ fn Walk.weaken(mut w: Walk, mut st: State, low: i64, high: i64, from: u32) {
 fn Walk.weaken_exposed(mut w: Walk, mut st: State, from: u32) {
     for k in 0..w.exposed.len() {
         let s = w.exposed[k]
-        w.weaken(mut st, s.low, s.high, from)
+        w.weaken(mut st, s.low, s.high, false, from)
     }
 }
 
@@ -355,9 +368,24 @@ fn Walk.load(mut w: Walk, mut st: State, id: u32, space: u16, address: u32, bits
         return w.fitted(value, bits)
     }
     w.note(.Access { address, width: bytes, count: NONE, backwards: NONE, read: true, write: false })
-    // It may be any part of the frame from the base on. Less than a whole address is taken to be data.
-    if w.g.frame_base(address) is .Some(low) && bytes >= 8 { w.escape_held(st, low, i64.MAX) }
-    w.g.load(id, address, bits)
+    let value = w.g.load(id, address, bits)
+    // It may be any part of the frame from the base on. A whole address that may be read there gets out; of a few
+    // bytes it is told what becomes of them, for they may be a part of one.
+    if w.g.frame_base(address) is .Some(low) {
+        if bytes >= 8 { w.escape_held(st, low, i64.MAX) }
+        else { value = w.among_held(st, value, low) }
+    }
+    value
+}
+
+/// value, or bytes of what the frame holds from low on.
+fn Walk.among_held(mut w: Walk, st: State, value: u32, low: i64) -> u32 {
+    let out = value
+    for i in first_behind(st.stack, low)..st.stack.len() {
+        w.steps += 1
+        if w.g.may_carry(st.stack[i].node) { out = w.g.among(out, st.stack[i].node) }
+    }
+    out
 }
 
 fn Walk.store(mut w: Walk, mut st: State, id: u32, space: u16, address: u32, value: u32) {
@@ -373,7 +401,7 @@ fn Walk.store(mut w: Walk, mut st: State, id: u32, space: u16, address: u32, val
     let bytes = (w.g.width(value).to_u32() + 7) / 8
     w.note(.Access { address, width: bytes, count: NONE, backwards: NONE, read: false, write: true })
     w.escape(value, .Stored)
-    if w.g.frame_base(address) is .Some(low) { w.weaken(mut st, low, i64.MAX, id) }
+    if w.g.frame_base(address) is .Some(low) { w.weaken(mut st, low, i64.MAX, bytes < 8, id) }
     else { w.weaken_exposed(mut st, id) }
 }
 
@@ -392,14 +420,14 @@ fn Walk.bulk(mut w: Walk, mut st: State, id: u32, address: u32, width: u32, coun
     if w.g.node(address) is .Frame { .. } {
         let (low, high) = w.stretch(address, width, count, backwards)
         if read { w.escape_held(st, low, high) }
-        if write { w.weaken(mut st, low, high, id) }
+        if write { w.weaken(mut st, low, high, width < 8, id) }
         return
     }
     w.note(.Access { address, width, count, backwards, read, write })
     if w.g.frame_base(address) is .Some(_) {
         let (low, high) = w.stretch(address, width, count, backwards)
         if read { w.escape_held(st, low, high) }
-        if write { w.weaken(mut st, low, high, id) }
+        if write { w.weaken(mut st, low, high, width < 8, id) }
     } else if write {
         w.weaken_exposed(mut st, id)
     }
@@ -462,6 +490,8 @@ fn Walk.plain(mut w: Walk, mut st: State, im: core.Image, f: core.Func, id: u32)
         },
         .CompareExchange { space } => {
             let address = w.arg_value(op, 0)
+            let expected = w.arg_value(op, 1)
+            if w.g.may_carry(expected) { w.note(.Number { value: expected, how: .Yes }) }
             w.escape(w.arg_value(op, 2), .Stored)
             w.indivisible(mut st, id, space, address, bits)
         },

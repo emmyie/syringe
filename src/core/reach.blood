@@ -28,6 +28,20 @@ pub struct Touch {
     before: bool
 }
 
+/// Whether a function does something with the number that an address is, so that the memory cannot be moved
+/// elsewhere without the function doing another thing.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Counts {
+    /// Shown not to: it is only accessed from, compared with 0, and compared with addresses made from the same
+    /// parameter. It does not get out either.
+    No
+    /// It does: it is compared with something else, taken from something else or something else from it, its bits are
+    /// looked at or used as a number, or it is handed to a function of which this is so.
+    Yes
+    /// Nobody can tell. So it is for one that is stored or returned, for whoever gets it may compare it.
+    Unknown
+}
+
 /// What a function does through one parameter. An address that is stored, returned or handed to something unknown is
 /// Unknown both ways, with before set.
 @derive(Copy, Eq, Show, bind.Pack)
@@ -36,6 +50,8 @@ pub struct Reach {
     place: Place
     read: Touch
     write: Touch
+    /// Whether the address itself is used as a number.
+    counts: Counts = .Unknown
 }
 
 /// A longer reach than this is not told: it is Unknown.
@@ -51,7 +67,16 @@ pub fn Touch.is_nothing(a: Touch) -> bool { a.extent == .Nothing && !a.before }
 
 pub fn Reach.unknown(place: Place) -> Reach { Reach { place, read: Touch.unknown(), write: Touch.unknown() } }
 
-pub fn Reach.is_unknown(r: Reach) -> bool { r.read == Touch.unknown() && r.write == Touch.unknown() }
+pub fn Reach.is_unknown(r: Reach) -> bool {
+    r.read == Touch.unknown() && r.write == Touch.unknown() && r.counts == .Unknown
+}
+
+/// Of two ways or two answers: one that does is enough, and one that nobody can tell outweighs one that does not.
+pub fn Counts.union(a: Counts, b: Counts) -> Counts {
+    if a == .Yes || b == .Yes { .Yes }
+    else if a == .Unknown || b == .Unknown { .Unknown }
+    else { .No }
+}
 
 /// What the list says about the parameter at this place.
 pub fn reach_at(list: [Reach], place: Place) -> Reach {
@@ -138,7 +163,7 @@ fn check_extent(e: Extent, s: Signature, i: u64, mut out: Vec<str>) {
 // The text form, one entry to a part:
 //
 //   REACH   [ENTRY (; ENTRY)...]
-//   ENTRY   PLACE read TOUCH write TOUCH
+//   ENTRY   PLACE read TOUCH write TOUCH [counts yes|no]
 //   TOUCH   EXTENT [before]
 //   EXTENT  none | text | any | NUMBER | times PLACE BITS zero|sign SCALE EXTRA
 //   PLACE   a register name of 64 bits or more, or stack+OFFSET
@@ -152,6 +177,11 @@ pub fn show_reach(list: [Reach], arch: Arch) -> str {
         push_touch(mut out, list[i].read, arch)
         out.push(" write")
         push_touch(mut out, list[i].write, arch)
+        match list[i].counts {
+            .No => out.push(" counts no"),
+            .Yes => out.push(" counts yes"),
+            .Unknown => {},
+        }
     }
     out
 }
@@ -197,7 +227,14 @@ pub fn parse_reach(text: view str, arch: Arch) -> Option<Vec<Reach>> {
         let read = read_touch(words, mut at, arch)?
         if word_at(words, mut at)? != "write" { return .None }
         let write = read_touch(words, mut at, arch)?
-        out.push(Reach { place, read, write })
+        let counts: Counts = .Unknown
+        if at < words.len() && words[at] == "counts" {
+            at += 1
+            let word = word_at(words, mut at)?
+            if word != "yes" && word != "no" { return .None }
+            counts = if word == "yes" { Counts.Yes } else { Counts.No }
+        }
+        out.push(Reach { place, read, write, counts })
     }
     .Some(out)
 }

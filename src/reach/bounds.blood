@@ -1,6 +1,9 @@
 /// What a value has to do with one parameter, and how large it can be. A value is either an address that is the
 /// parameter plus an offset, or has nothing to do with it, or has in a way that is not followed. The bounds are of the
 /// offset in the first case and of the value itself in the second.
+///
+/// Some of the bytes or bits of an address are a number like any other, to compare or to count with, but they can be
+/// put together to the address again. Such a value does no harm as long as it is not left anywhere.
 namespace reach
 
 /// Sums with more terms than this are kept as one value of their own.
@@ -100,6 +103,10 @@ pub struct Told {
     stale: bool
     lo: Lower
     hi: Upper
+    /// Made of a part of the parameter's address, which may be any of it.
+    piece: bool = false
+    /// An address of the parameter on some ways only, and something else on others.
+    mixed: bool = false
 }
 
 fn bottom() -> Told { Told { reached: false, times: 0, lost: false, stale: false, lo: unbounded(), hi: .Any } }
@@ -118,6 +125,17 @@ pub fn Told.touches(t: Told) -> bool { t.lost || t.stale || t.times != 0 }
 
 /// An address at a known sort of place in the parameter's memory.
 pub fn Told.is_address(t: Told) -> bool { t.times == 1 && !t.lost && !t.stale }
+
+/// Has to do with the parameter's address in any way but as garbage.
+pub fn Told.involved(t: Told) -> bool { t.reached && (t.depends() || t.piece) }
+
+/// An address of the parameter on every way, and nothing else of it.
+pub fn Told.is_plain(t: Told) -> bool { t.is_address() && !t.piece && !t.mixed }
+
+/// The number 0, as a way that leads to no address gives it.
+fn Told.is_zero(t: Told) -> bool {
+    !t.depends() && !t.piece && !t.stale && t.lo == at_least(0) && t.hi == (Upper.Num { value: 0 })
+}
 
 /// A sum of values, each so many times, and a number.
 struct Sum { terms: Vec<(u32, i64)>, add: i64 }
@@ -217,6 +235,9 @@ fn View.join(v: View, values: [u32]) -> Told {
         if !out.reached { out = t; continue }
         let lost_ = out.lost || t.lost || (out.times != t.times && out.times != 0 && t.times != 0)
         let stale = out.stale || t.stale
+        let piece = out.piece || t.piece
+        let mixed = out.mixed || t.mixed
+            || out.times != t.times && (out.times == 0 && !out.is_zero() || t.times == 0 && !t.is_zero())
         if out.times == t.times {
             out.lo = out.lo.either(t.lo)
             out.hi = out.hi.either(t.hi)
@@ -227,6 +248,8 @@ fn View.join(v: View, values: [u32]) -> Told {
         }
         out.lost = lost_
         out.stale = stale
+        out.piece = piece
+        out.mixed = mixed
     }
     out
 }
@@ -247,7 +270,10 @@ fn View.phi(mut v: View, g: Graph, n: u32) -> Told {
             if hi != old.hi { hi = .Any }
         }
     }
-    Told { reached: true, times: new.times, lost: old.lost || new.lost, stale: old.stale || new.stale, lo, hi }
+    Told {
+        reached: true, times: new.times, lost: old.lost || new.lost, stale: old.stale || new.stale, lo, hi,
+        piece: old.piece || new.piece, mixed: old.mixed || new.mixed,
+    }
 }
 
 fn View.summed(v: View, g: Graph, s: Sums, n: u32) -> Told {
@@ -261,6 +287,8 @@ fn View.summed(v: View, g: Graph, s: Sums, n: u32) -> Told {
         if !t.reached { return bottom() }
         out.lost = out.lost || t.lost
         out.stale = out.stale || t.stale
+        out.piece = out.piece || t.piece
+        out.mixed = out.mixed || t.mixed
         out.times = out.times.saturating_add(t.times.saturating_mul(c))
         let size = if c < 0 { 0i64.saturating_sub(c) } else { c }
         let (lo, hi) = if c > 0 {
@@ -296,6 +324,24 @@ fn low_of_param(g: Graph, n: u32) -> Option<(u32, u16)> {
 
 /// A value that is not a sum of others.
 fn View.atom(v: View, g: Graph, n: u32) -> Told {
+    let out = v.made(g, n)
+    // What is read through an address is not the address, and neither is the outcome of a comparison. What a call
+    // need not have kept is garbage.
+    let of: Vec<u32> = []
+    match g.node(n) {
+        .Load { .. } | .Compare { .. } | .Phi { .. } | .Stale { .. } => return out,
+        .Select { a, b, .. } => { of.push(a); of.push(b) },
+        _ => g.parts(n, mut of),
+    }
+    for a in of {
+        let t = v.told[a.to_u64()]
+        if t.piece || t.depends() && !out.depends() { out.piece = true }
+        if t.mixed && !(g.node(n) is .Select { .. }) { out.mixed = true }
+    }
+    out
+}
+
+fn View.made(v: View, g: Graph, n: u32) -> Told {
     let bits = g.width(n)
     match g.node(n) {
         .Const { value } => if value <= FAR.to_u64() { between(value.to_i64(), value.to_i64()) } else { anything() },
@@ -321,6 +367,7 @@ fn View.atom(v: View, g: Graph, n: u32) -> Told {
             let t = v.of(base)
             Told { reached: t.reached, times: t.times, lost: t.lost, stale: t.stale, lo: t.lo, hi: .Any }
         },
+        .Among { a, .. } => v.of(a),
         .Select { a, b, .. } => v.join([a, b]),
         .Extract { from, a } => v.extracted(g, n, from, a),
         .ZeroExtend { a } => {

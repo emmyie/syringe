@@ -116,16 +116,17 @@ fn Walk.before_format(mut w: Walk, h: Handover, lib: core.LibraryFunction, at: u
         let v = argument_or_none(h, i)
         if v == NONE { continue }
         if i == 0 && (name == "sprintf" || name == "__sprintf_chk") {
-            w.hand(v, Demand.nothing(), Demand.unknown(false))
+            w.hand(v, Demand.nothing(), Demand.unknown(false), true)
         } else if i == 0 && (name == "snprintf" || name == "__snprintf_chk") {
             let count = w.counted(argument_or_none(h, 1), 64, false)
-            w.hand(v, Demand.nothing(), Demand { kind: .Counted, count, scale: 1, extra: 0, before: false })
+            w.hand(v, Demand.nothing(), Demand { kind: .Counted, count, scale: 1, extra: 0, before: false }, true)
         } else if i == 0 && (name == "asprintf" || name == "__asprintf_chk") {
-            w.hand(v, Demand.nothing(), Demand.bytes(8))
+            w.hand(v, Demand.nothing(), Demand.bytes(8), true)
         } else if !takes_a_number(lib, i.to_u64()) {
             // A stream, which the library keeps and changes.
             w.escape(v, .Library)
         }
+        if takes_a_number(lib, i.to_u64()) && w.g.may_carry(v) { w.note(.Number { value: v, how: .Yes }) }
     }
 }
 
@@ -145,7 +146,7 @@ fn Walk.format_call(mut w: Walk, mut st: State, im: core.Image, job: Job, h: Han
     if at.to_u64() >= h.values.len() { w.unknown_call(mut st, im, job, h); return }
     let format = h.values[at.to_u64()]
     w.before_format(h, lib, at)
-    w.hand(format, Demand.of(.Text), Demand.nothing())
+    w.hand(format, Demand.of(.Text), Demand.nothing(), true)
     // Only a list of arguments that follows the format can be read off it.
     let asked: Option<Vec<Asked>> = if !s.variadic || at.to_u64() + 1 != s.params.len() { Option.None }
     else {
@@ -185,16 +186,16 @@ fn Walk.format_call(mut w: Walk, mut st: State, im: core.Image, job: Job, h: Han
         if value == NONE { continue }
         used += 1
         match a {
-            .Text => w.hand(value, Demand.of(.Text), Demand.nothing()),
+            .Text => w.hand(value, Demand.of(.Text), Demand.nothing(), true),
             .TextUpTo { most } => match most {
-                .Some(n) => w.hand(value, Demand.bytes(n), Demand.nothing()),
+                .Some(n) => w.hand(value, Demand.bytes(n), Demand.nothing(), true),
                 .None => {
                     // A negative precision counts as none.
                     let count = w.counted(before, 32, true)
-                    w.hand(value, Demand { kind: .Counted, count, scale: 1, extra: 0, before: false }, Demand.nothing())
+                    w.hand(value, Demand { kind: .Counted, count, scale: 1, extra: 0, before: false }, Demand.nothing(), true)
                 },
             },
-            .Count { bytes } => w.hand(value, Demand.nothing(), Demand.bytes(bytes)),
+            .Count { bytes } => w.hand(value, Demand.nothing(), Demand.bytes(bytes), true),
             .Number | .Float => w.escape(value, .Library),
             .Star => before = value,
         }
