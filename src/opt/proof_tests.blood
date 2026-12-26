@@ -1,0 +1,170 @@
+/// Which names are proven, which one thing is taken for granted, and what is warned as a guess. The image is that of
+/// address_tests with two objects side by side: "front" at GLOBALS with 16 bytes, "back" behind it with 32.
+namespace opt
+
+const GUESS: str = "may stand for"
+
+/// Places of the program that refers to both objects.
+priv fn both() -> core.Places {
+    core.Places { list: [
+        core.Referred { at: core.Addr.at(GLOBALS), read: 0, write: 0, taken: true, maybe: false },
+        core.Referred { at: core.Addr.at(GLOBALS + 16), read: 0, write: 0, taken: true, maybe: false },
+    ] }
+}
+
+/// The function after all rules, checked against itself before on some runs.
+priv fn simplified(text: view str, im: core.Image, places: core.Places) -> core.Func {
+    let before = parsed(text)
+    let after = parsed(text)
+    let _ = report_with(im, places, mut after, Rules.all(), true)
+    let (_, difference) = compare_runs(before, after, im, 100)
+    assert difference == ""
+    after
+}
+
+/// How many anchors there are of one kind.
+priv fn anchored(f: core.Func, reached: bool) -> u64 {
+    let n: u64 = 0
+    for a in f.anchors { if a.reached == reached { n += 1 } }
+    n
+}
+
+priv fn said(f: core.Func, places: u64, named: u64, warned_of: bool) -> str {
+    if naming(f, places) == named && warned(f, GUESS) == warned_of { return "" }
+    let warnings = ""
+    for w in f.warnings { warnings.push("${w.text}\n") }
+    "expected $named names at $places: $warnings${shown(f)}"
+}
+
+/// s += *(i32 *)(number + 4 * i) for i from `from` below `below` of the variable in the frame, as compiled without
+/// optimization. `skip`: the first so many rounds do not read.
+priv fn slot_loop(number: u64, from: u64, below: u64, skip: u64) -> str {
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\n  slot -16 8\n  slot -8 8\nb0:\n  v1:64 = frame -8\n  v2:64 = frame -16\n  v3:64 = const $from\n  store v1 v3\n  v4:64 = const 0\n  store v2 v4\n  jump b1\nb1: preds b0 b4\n  v5:64 = load v1\n  v6:64 = const $below\n  v7:1 = lessu v5 v6\n  branch v7 b2 b5\nb2: preds b1\n  v20:64 = load v1\n  v21:64 = const $skip\n  v22:1 = lessu v20 v21\n  branch v22 b4 b3\nb3: preds b2\n  v8:64 = load v1\n  v9:64 = const 4\n  v10:64 = mul v8 v9\n  v11:64 = const $number\n  v12:64 = add v11 v10\n  v13:32 = load v12\n  v14:64 = zext v13\n  v15:64 = load v2\n  v16:64 = add v15 v14\n  store v2 v16\n  jump b4\nb4: preds b2 b3\n  v17:64 = load v1\n  v18:64 = const 1\n  v19:64 = add v17 v18\n  store v1 v19\n  jump b1\nb5: preds b1\n  v23:64 = load v2\n  return v23\n"
+}
+
+@timeout(ms: 600000)
+test "the first round of a loop proves the object of a counter in the frame" {
+    let start = GLOBALS + 16
+    // From 0, and a[i - 1] from 1 with the number one element in front.
+    for (number, from) in [(start, 0u64), (start - 4, 1)] {
+        let out = simplified(slot_loop(number, from, 8, 0), neighbours(true), both())
+        let ok = said(out, start, 1, false)
+        assert ok == ""
+        // The anchor is on the name: where the number was moved to the start of the array, too.
+        assert anchored(out, true) == 1 && out.assumed == 0
+    }
+    // How many rounds do not read is not known: nothing shows where the array begins.
+    let unknown = std.text.replace(slot_loop(start - 4, 1, 8, 2), "  v21:64 = const 2\n", "  v21:64 = add v0 v4\n")
+    let unknown = std.text.replace(unknown, "b0:\n  v1:64", "b0:\n  v0:64 = param 0\n  v1:64")
+    let out = simplified(unknown, neighbours(true), both())
+    assert warned(out, GUESS) && anchored(out, true) == 0
+}
+
+/// *(i32 *)(number + 4 * i) where the test `i - low <u count` has been passed.
+priv fn switched(number: u64, low: u64, count: u64) -> str {
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = const $low\n  v2:64 = sub v0 v1\n  v3:64 = const $count\n  v4:1 = lessu v2 v3\n  branch v4 b1 b2\nb1: preds b0\n  v5:64 = const 4\n  v6:64 = mul v0 v5\n  v7:64 = const $number\n  v8:64 = add v7 v6\n  v9:32 = load v8\n  v10:64 = zext v9\n  return v10\nb2: preds b0\n  v11:64 = const 0\n  return v11\n"
+}
+
+@timeout(ms: 600000)
+test "a range that tests leave proves an object, or with no names where the use begins" {
+    let start = GLOBALS + 16
+    // Cases 4 to 11 of a switch read from 16 bytes in front of the table.
+    let out = simplified(switched(start - 16, 4, 8), neighbours(true), both())
+    let ok = said(out, start, 1, false)
+    assert ok == ""
+    assert anchored(out, false) == 1 && out.assumed == 0
+    // One case more than the object holds.
+    let out = simplified(switched(start - 16, 4, 9), neighbours(true), both())
+    assert warned(out, GUESS)
+    // No names: the number moves to the lowest byte that the range leads to, and the anchor says so. That the byte
+    // is ever used nothing shows, so it is warned.
+    let out = simplified(switched(start - 16, 4, 8), neighbours(false), core.Places { list: [] })
+    let ok = said(out, start, 1, true)
+    assert ok == ""
+    assert anchored(out, false) == 1
+    // An index from 4 on never reaches the number itself: it is no lowest byte.
+    let out = simplified(switched(start, 4, 4), neighbours(false), core.Places { list: [] })
+    assert out.anchors.len() == 0
+    // An index of which nothing is known is not a range: no anchor.
+    let out = simplified(switched(start, 0, 0xffff_ffff_ffff_ffff), neighbours(false), core.Places { list: [] })
+    assert out.anchors.len() == 0
+}
+
+/// *(i32 *)(number + 4 * p) with p a parameter nobody says anything of.
+priv fn unknown_index(number: u64) -> str {
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = const 4\n  v2:64 = mul v0 v1\n  v3:64 = const $number\n  v4:64 = add v3 v2\n  v5:32 = load v4\n  v6:64 = zext v5\n  return v6\n"
+}
+
+/// *(i32 *)(number + 4 * i) with i from 4 to 19.
+priv fn above_zero(number: u64) -> str {
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = const 15\n  v2:64 = and v0 v1\n  v3:64 = const 4\n  v4:64 = add v2 v3\n  v5:64 = mul v4 v3\n  v6:64 = const $number\n  v7:64 = add v6 v5\n  v8:32 = load v7\n  v9:64 = zext v8\n  return v9\n"
+}
+
+@timeout(ms: 600000)
+test "the start of an object with an index into it is taken for granted, within limits" {
+    // An array of ten elements, and another object a little behind it that the program refers to as well.
+    let apart = two_objects(true, [(GLOBALS, 40), (GLOBALS + 48, 16)])
+    let out = simplified(unknown_index(GLOBALS), apart, used(apart))
+    let ok = said(out, GLOBALS, 1, false)
+    assert ok == "" && out.assumed == 1 && out.anchors.len() == 0
+    // Where one object ends and the next begins, only the sign of the index says which is meant.
+    let out = simplified(unknown_index(GLOBALS + 16), neighbours(true), both())
+    assert warned(out, GUESS) && out.assumed == 0
+    // Nothing else refers to the object beside it: this access may be what uses that one.
+    let only = core.Places { list: [core.Referred { at: core.Addr.at(GLOBALS), read: 0, write: 0, taken: true, maybe: false }] }
+    let out = simplified(unknown_index(GLOBALS), apart, only)
+    assert warned(out, GUESS) && out.assumed == 0
+    // A table that a compiler made from a switch is read with its lowest case in the number.
+    let im = two_objects(true, [(GLOBALS, 40), (GLOBALS + 48, 16)])
+    im.symbols[0].name = "CSWTCH.3"
+    let out = simplified(unknown_index(GLOBALS), im, used(im))
+    assert warned(out, GUESS) && out.assumed == 0
+    // An index that begins above 0: the number is no start that is taken for granted.
+    let out = simplified(above_zero(GLOBALS), apart, used(apart))
+    assert warned(out, GUESS) && out.assumed == 0
+    // Inside an object, and not at its start.
+    let out = simplified(unknown_index(GLOBALS + 8), apart, used(apart))
+    assert warned(out, GUESS) && out.assumed == 0
+}
+
+/// A pointer steps from `from` until it meets a number; nothing is loaded or stored through it.
+priv fn walk_unread(from: u64, stop: u64) -> str {
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = const $from\n  v2:64 = const 8\n  v3:64 = const $stop\n  jump b1\nb1: preds b0 b2\n  v4:64 = phi v1 v6\n  v5:1 = ne v4 v3\n  branch v5 b2 b3\nb2: preds b1\n  store v0 v4\n  v6:64 = add v4 v2\n  jump b1\nb3: preds b1\n  v7:64 = const 0\n  return v7\n"
+}
+
+@timeout(ms: 600000)
+test "what a walk that nothing is read through is compared with is not taken as it stands" {
+    let out = simplified(walk_unread(GLOBALS + 16, GLOBALS), neighbours(true), both())
+    assert warned(out, GUESS)
+    // Too far behind the walk's array for the walk to be measured by it, and still beside data.
+    let out = simplified(walk_unread(GLOBALS, GLOBALS + 100), neighbours(true), both())
+    assert warned(out, GUESS)
+}
+
+/// A walk that reads through "back", and how far it still has to go to a number, which is stored.
+priv fn distance_to(number: u64) -> str {
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = const ${GLOBALS + 16}\n  v2:64 = const $number\n  v3:64 = const 8\n  jump b1\nb1: preds b0 b1\n  v4:64 = phi v1 v6\n  v5:64 = load v4\n  v6:64 = add v4 v3\n  v7:64 = sub v2 v6\n  store v0 v7\n  v8:1 = lessu v3 v7\n  branch v8 b1 b2\nb2: preds b1\n  return v5\n"
+}
+
+@timeout(ms: 600000)
+test "a number that is named after a walk without being compared with it is warned of" {
+    let out = simplified(distance_to(GLOBALS + 56), neighbours(true), both())
+    assert warned(out, GUESS)
+}
+
+/// A walk over 4 byte elements from where a variable of the program points, until it meets a number.
+priv fn walk_from_kept(stop: u64) -> str {
+    "func 0x10 ssa\n  signature () -> rax:64\nb0:\n  v0:64 = const ${CONSTANTS}\n  v1:64 = load v0\n  v2:64 = const $stop\n  v3:64 = const 4\n  v9:64 = const 0\n  v4:1 = eq v1 v2\n  branch v4 b2 b1\nb1: preds b0 b1\n  v5:64 = phi v1 v7\n  v6:64 = phi v9 v10\n  v8:32 = load v5\n  v11:64 = zext v8\n  v10:64 = add v6 v11\n  v7:64 = add v5 v3\n  v12:1 = eq v5 v2\n  branch v12 b2 b1\nb2: preds b0 b1\n  v13:64 = phi v9 v10\n  return v13\n"
+}
+
+@timeout(ms: 600000)
+test "where a walk over an unknown array ends is not named without a word" {
+    // In a program without names anything may end anywhere. With them, behind "front", where "back" begins.
+    for (symbols, stop) in [(false, GLOBALS + 16), (true, GLOBALS + 16)] {
+        let out = simplified(walk_from_kept(stop), neighbours(symbols), core.Places { list: [] })
+        assert warned(out, GUESS)
+    }
+    // The start of "front" ends nothing: it is that object.
+    let out = simplified(walk_from_kept(GLOBALS), neighbours(true), both())
+    assert !warned(out, GUESS)
+}

@@ -12,10 +12,22 @@ const MOST_BOUND_STEPS: u64 = 128
 /// The most comparisons on the way to a block that are kept, the nearest first.
 const MOST_LIMITS: u64 = 32
 
-/// What the comparisons on the only way into a block leave of each value they look at: at most so much.
+/// What the comparisons on the only way into a block leave of each value they look at: at most and at least so much.
 struct Limits {
     at_most: Vec<(core.OpId, u64)>
+    at_least: Vec<(core.OpId, u64)>
+    /// Only what tests, masks and remainders say counts, not that a value of some width is below two to it.
+    strict: bool
     steps: u64
+}
+
+/// The offsets from the Global that the rest of an address can come to.
+@derive(Copy)
+struct Extent {
+    low: i64
+    high: i64
+    /// Something in it is no number.
+    indexed: bool
 }
 
 /// The bounds of every access of the function for which one is shown, in the order of the accesses.
@@ -40,29 +52,52 @@ fn shown_bounds(f: core.Func) -> Vec<core.Bound> {
 /// The bytes from the Global on that the access can touch: the most that the rest of its address can come to, and
 /// what it reads or writes there. .None without an index, or if that is not shown.
 fn bound_of(f: core.Func, mut known: Limits, access: core.OpId, address: core.OpId) -> Option<u64> {
+    let extent = extent_of(f, mut known, address)?
+    // What can lie in front of the Global is beyond what a count says.
+    if !extent.indexed || extent.low < 0 { return .None }
+    let bytes = bytes_touched(f, mut known, access)?
+    let total = extent.high.to_u64()
+    if bytes > MOST_BOUND - total || total + bytes == 0 { return .None }
+    .Some(total + bytes)
+}
+
+/// What the address adds to its Global: numbers as they stand, read with a sign, and everything else from the least
+/// to the most it can be. .None if that is not shown, or the Global is not added.
+fn extent_of(f: core.Func, mut known: Limits, address: core.OpId) -> Option<Extent> {
     known.steps = MOST_BOUND_STEPS
     let todo: Vec<core.OpId> = [address]
-    let total: u64 = 0
-    let indexed = false
+    let out = Extent { low: 0, high: 0, indexed: false }
+    let most_part = MOST_BOUND.to_i64()
     while todo.try_pop() is .Some(at) {
         if known.steps == 0 { return .None }
         known.steps -= 1
         let o = f.ops[at.index()]
         if o.kind is .Global { .. } { continue }
-        if binary(f, at) is .Some((op, a, b)) && op == .Add {
+        let (low, high) = if binary(f, at) is .Some((op, a, b)) && op == .Add {
             todo.push(a)
             todo.push(b)
             continue
+        } else if binary(f, at) is .Some((op, a, b)) && op == .Subtract && const_of(f, b) is .Some(_) {
+            todo.push(a)
+            let c = signed_of(f, b)?
+            if c > most_part || c < -most_part { return .None }
+            (-c, -c)
+        } else if o.kind is .Const { .. } {
+            let c = signed_of(f, at)?
+            (c, c)
+        } else {
+            out.indexed = true
+            let high = most(f, mut known, at)?
+            if high > MOST_BOUND { return .None }
+            (least(f, mut known, at).to_i64(), high.to_i64())
         }
-        if !(o.kind is .Const { .. }) { indexed = true }
-        let part = most(f, mut known, at)?
-        if part > MOST_BOUND - total { return .None }
-        total += part
+        // Tests that cannot both hold leave the least above the most: then nothing is claimed.
+        if low > high || low > most_part || low < -most_part || high > most_part || high < -most_part { return .None }
+        out.low += low
+        out.high += high
+        if out.high > most_part || out.low < -most_part { return .None }
     }
-    if !indexed { return .None }
-    let bytes = bytes_touched(f, mut known, access)?
-    if bytes > MOST_BOUND - total || total + bytes == 0 { return .None }
-    .Some(total + bytes)
+    .Some(out)
 }
 
 /// How many bytes the access can touch from its address on.
@@ -91,12 +126,64 @@ fn most(f: core.Func, mut known: Limits, v: core.OpId) -> Option<u64> {
     known.steps -= 1
     let top = core.low_mask(w)
     let found = from_making(f, mut known, v, top)
-    let least = smaller(found, if w < 64 { .Some(top) } else { .None })
-    let out = least
+    let out = smaller(found, if w < 64 && !known.strict { .Some(top) } else { .None })
     for one in known.at_most {
         if one.0 == v { out = smaller(out, .Some(one.1)) }
     }
+    // x - c at most m, without a sign, says that x lies from c to c + m where that does not go round.
+    for one in known.at_most {
+        if taken_from(f, one.0, v) is .Some(c) && c <= top && one.1 <= top - c { out = smaller(out, .Some(c + one.1)) }
+    }
     out
+}
+
+/// The smallest value v can have there.
+fn least(f: core.Func, mut known: Limits, v: core.OpId) -> u64 {
+    let w = width(f, v)
+    if w > 64 || known.steps == 0 { return 0 }
+    known.steps -= 1
+    let top = core.low_mask(w)
+    let o = f.ops[v.index()]
+    let out: u64 = match o.kind {
+        .Const { value } => value
+        .ZeroExtend => least(f, mut known, o.args[0])
+        .Select => std.num.min(least(f, mut known, o.args[1]), least(f, mut known, o.args[2]))
+        .Binary { op } => least_made(f, mut known, op, o.args[0], o.args[1], top)
+        _ => 0
+    }
+    for one in known.at_least {
+        if one.0 == v { out = std.num.max(out, one.1) }
+    }
+    for one in known.at_most {
+        if taken_from(f, one.0, v) is .Some(c) && c <= top && one.1 <= top - c { out = std.num.max(out, c) }
+    }
+    out
+}
+
+/// The least of a sum or a product that cannot go round.
+fn least_made(f: core.Func, mut known: Limits, op: core.Binary, a: core.OpId, b: core.OpId, top: u64) -> u64 {
+    match op {
+        .Add | .Multiply | .ShiftLeft => {}
+        _ => return 0
+    }
+    if from_binary(f, mut known, op, a, b, top) is .None { return 0 }
+    let x = least(f, mut known, a)
+    let number = const_of(f, b)
+    match op {
+        .Add => x + least(f, mut known, b)
+        .Multiply => if number is .Some(c) { x * c } else { 0 }
+        _ => if number is .Some(c) && c < 64 { x << c } else { 0 }
+    }
+}
+
+/// .Some(c) if t is v - c, written as that or as v + (-c).
+fn taken_from(f: core.Func, t: core.OpId, v: core.OpId) -> Option<u64> {
+    let .Some((op, a, b)) = binary(f, t) else { return .None }
+    if a != v { return .None }
+    let number = const_of(f, b)?
+    if op == .Subtract { return .Some(number) }
+    if op != .Add { return .None }
+    .Some(0u64.wrapping_sub(number) & core.low_mask(width(f, v)))
 }
 
 fn smaller(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -177,24 +264,24 @@ fn from_binary(f: core.Func, mut known: Limits, op: core.Binary, a: core.OpId, b
 /// The comparisons that every way to the block passes last: those in the blocks that are the one way into it. What
 /// they say of a value holds wherever the value is used in the block.
 fn limits_on_way(f: core.Func, block: core.BlockId) -> Limits {
-    let out = Limits { at_most: [], steps: 0 }
+    let out = Limits { at_most: [], at_least: [], strict: false, steps: 0 }
     let b = block.index()
     for _ in 0..MOST_BACK {
         // The function is also entered at its first block, past every test.
-        if b == 0 || f.blocks[b].preds.len() != 1 || out.at_most.len() >= MOST_LIMITS { break }
+        if b == 0 || f.blocks[b].preds.len() != 1 || out.at_most.len() + out.at_least.len() >= MOST_LIMITS { break }
         let p = f.blocks[b].preds[0].index()
-        if limit_between(f, p, b) is .Some(found) { out.at_most.push(found) }
+        limit_between(f, p, b, mut out)
         b = p
     }
     out
 }
 
-/// What going from block p on to block b says of a value: that it is at most the number.
-fn limit_between(f: core.Func, p: u64, b: u64) -> Option<(core.OpId, u64)> {
+/// What going from block p on to block b says of a value: that it is at most or at least a number.
+fn limit_between(f: core.Func, p: u64, b: u64, mut out: Limits) {
     let n = f.blocks[p].ops.len()
-    if n == 0 || f.blocks[p].succs.len() != 2 || f.blocks[p].succs[0] == f.blocks[p].succs[1] { return .None }
+    if n == 0 || f.blocks[p].succs.len() != 2 || f.blocks[p].succs[0] == f.blocks[p].succs[1] { return }
     let last = f.ops[f.blocks[p].ops[n - 1].index()]
-    if !(last.kind is .Branch) { return .None }
+    if !(last.kind is .Branch) { return }
     let condition = last.args[0]
     let held = f.blocks[p].succs[0].index() == b
     if f.ops[condition.index()].kind is .Unary { op } && op == .Not {
@@ -202,25 +289,59 @@ fn limit_between(f: core.Func, p: u64, b: u64) -> Option<(core.OpId, u64)> {
         held = !held
     }
     let o = f.ops[condition.index()]
-    let .Compare { op } = o.kind else { return .None }
+    let .Compare { op } = o.kind else { return }
     let (x, y) = (o.args[0], o.args[1])
+    // Some of the bits of a mask are set: then the value is at least the lowest of them.
+    if (op == .NotEqual && held) || (op == .Equal && !held) {
+        let cut = if const_of(f, y) is .Some(0) { x } else if const_of(f, x) is .Some(0) { y } else { condition }
+        if cut != condition && lowest_of_mask(f, cut) is .Some(found) { out.at_least.push((found.0, found.1.to_u64())) }
+    }
     if const_of(f, y) is .Some(c) {
         // x against a number.
-        return match op {
-            .Equal => if held { .Some((x, c)) } else { .None }
-            .NotEqual => if held { .None } else { .Some((x, c)) }
-            .LessUnsigned => if held && c > 0 { .Some((x, c - 1)) } else { .None }
-            .LessEqualUnsigned => if held { .Some((x, c)) } else { .None }
-            _ => .None
+        match op {
+            .Equal => if held {
+                out.at_most.push((x, c))
+                out.at_least.push((x, c))
+            } else if c == 0 { out.at_least.push((x, 1)) }
+            .NotEqual => if !held {
+                out.at_most.push((x, c))
+                out.at_least.push((x, c))
+            } else if c == 0 { out.at_least.push((x, 1)) }
+            .LessUnsigned => if held {
+                if c > 0 { out.at_most.push((x, c - 1)) }
+            } else {
+                out.at_least.push((x, c))
+            }
+            .LessEqualUnsigned => if held {
+                out.at_most.push((x, c))
+            } else if c < 0xffff_ffff_ffff_ffff {
+                out.at_least.push((x, c + 1))
+            }
+            _ => {}
         }
+        return
     }
-    let c = const_of(f, x)?
+    let Some(c) = const_of(f, x) else { return }
     // A number against y.
     match op {
-        .Equal => if held { .Some((y, c)) } else { .None }
-        .NotEqual => if held { .None } else { .Some((y, c)) }
-        .LessUnsigned => if held { .None } else { .Some((y, c)) }
-        .LessEqualUnsigned => if !held && c > 0 { .Some((y, c - 1)) } else { .None }
-        _ => .None
+        .Equal => if held {
+            out.at_most.push((y, c))
+            out.at_least.push((y, c))
+        } else if c == 0 { out.at_least.push((y, 1)) }
+        .NotEqual => if !held {
+            out.at_most.push((y, c))
+            out.at_least.push((y, c))
+        } else if c == 0 { out.at_least.push((y, 1)) }
+        .LessUnsigned => if held {
+            if c < 0xffff_ffff_ffff_ffff { out.at_least.push((y, c + 1)) }
+        } else {
+            out.at_most.push((y, c))
+        }
+        .LessEqualUnsigned => if held {
+            out.at_least.push((y, c))
+        } else if c > 0 {
+            out.at_most.push((y, c - 1))
+        }
+        _ => {}
     }
 }
