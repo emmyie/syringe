@@ -134,6 +134,31 @@ test "addresses loaded with 32-bit moves" {
     assert named(out.f) == 1
 }
 
+/// A walk down whose pointer stays in the frame, as compiled without optimization: the bound is read through by
+/// no access, the variable it is compared with is.
+priv fn walk_in_frame(bound: u64) -> str {
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\n  slot -16 8\n  slot -8 8\nb0:\n  v0:64 = param 0\n  v1:64 = frame -8\n  store v0 v1\n  v2:64 = frame -16\n  store v0 v2\n  v3:64 = const ${GLOBALS + 40}\n  store v2 v3\n  jump b1\nb1: preds b0 b2\n  v4:64 = load v2\n  v5:64 = const $bound\n  v6:1 = lessu v5 v4\n  branch v6 b2 b3\nb2: preds b1\n  v13:64 = const 1\n  store v0 v13\n  v7:64 = load v2\n  v8:64 = const 4\n  v9:64 = sub v7 v8\n  store v2 v9\n  store v0 v13\n  v10:64 = load v2\n  v11:32 = load v10\n  store v0 v11\n  jump b1\nb3: preds b1\n  v12:64 = const 0\n  return v12\n"
+}
+
+@timeout(ms: 600000)
+test "a number compared with a variable that is read through is taken for a pointer" {
+    let out = checked_with(walk_in_frame(GLOBALS + 56), Rules.all(), placed_image(false), 100)
+    assert warned(out.f, AS_IT_STANDS)
+}
+
+/// A number beside the data with more made of it than is followed.
+priv fn long_chain() -> str {
+    let lines = "  v1:64 = const ${GLOBALS + 56}\n  v2:64 = add v1 v0\n"
+    for i in 3..80u64 { lines.push("  v$i:64 = add v${i - 1} v0\n") }
+    address_function(lines.clone(), "v79")
+}
+
+@timeout(ms: 600000)
+test "a number with more made of it than is followed is not passed over without a word" {
+    let out = checked_with(long_chain(), Rules.all(), placed_image(false), 100)
+    assert warned(out.f, "too much here to follow")
+}
+
 /// Just beside the data a number may be a pointer to one past an array or one in front of it, which a name in
 /// another place would have to move with: it stays, and that is said.
 @timeout(ms: 600000)
@@ -410,12 +435,12 @@ test "a loop that counts up to zero walks the array in front of its number, wher
             }
         }
     }
-    // The start is not a constant: only the loop's own test says that it is below zero. With symbols that is enough,
-    // without them it is said.
+    // The start is not a constant: only the loop's own test says that it is below zero. The name is taken from that,
+    // and since no round shows what is touched, it is said.
     let some = "  v12:64 = const 1\n  v13:64 = and v0 v12\n  v14:64 = add v13 v12\n  v15:64 = const 0xfffffffffffffff8\n  v1:64 = mul v14 v15\n"
     let objects: [(u64, u64); 2] = [(GLOBALS, 16), (GLOBALS + 16, 32)]
     let (said, f) = alike_elsewhere(up_to_zero(some, loads_at(GLOBALS + 16, false)), true, objects)
-    assert said == "" && f.warnings.len() == 0
+    assert said == "" && warned(f, "may stand for")
     let out = checked_with(up_to_zero(some, loads_at(GLOBALS + 16, false)), Rules.all(), two_objects(false, objects), 100)
     assert warned(out.f, "may stand for")
 }
@@ -461,7 +486,7 @@ priv fn from_the_frame(index: view str) -> str {
 
 test "an index from the frame is what this function stores there" {
     let im = two_objects(true, [(GLOBALS, 16), (GLOBALS + 16, 32)])
-    let masked = checked_with(from_the_frame("  v10:64 = const 1\n  v2:64 = and v0 v10\n"), Rules.all(), im, 50)
+    let masked = checked_in(from_the_frame("  v10:64 = const 1\n  v2:64 = and v0 v10\n"), Rules.all(), im, used(im), 50)
     assert masked.f.warnings.len() == 0
     let unknown = checked_with(from_the_frame("  v10:64 = const 1\n  v2:64 = sub v0 v10\n"), Rules.all(), im, 50)
     assert warned(unknown.f, "may stand for")
@@ -471,8 +496,10 @@ test "another use of the number settles a border, unless one reaches back" {
     let im = two_objects(true, [(GLOBALS, 16), (GLOBALS + 16, 32)])
     let first = "  v1:64 = const 8\n  v2:64 = mul v0 v1\n  v3:64 = global ${GLOBALS + 16}\n  v4:64 = add v3 v2\n  v5:64 = load v4\n"
     let forward = "  v6:64 = const 1\n  v7:64 = and v0 v6\n  v8:64 = mul v7 v1\n  v9:64 = add v3 v8\n  v10:64 = load v9\n  v11:64 = add v5 v10\n"
-    let settled = checked_with(address_function("$first$forward", "v11"), Rules.all(), im, 50)
-    assert settled.f.warnings.len() == 0
+    // The other use goes through the object, which says where the number belongs; that the first one does too is
+    // not shown.
+    let settled = checked_in(address_function("$first$forward", "v11"), Rules.all(), im, used(im), 50)
+    assert warned(settled.f, "may stand for") && naming(settled.f, GLOBALS + 16) == 1
     let back = "  v12:64 = const 0xfffffffffffffff0\n  v13:64 = add v8 v12\n  v14:64 = add v3 v13\n  v15:64 = load v14\n  v16:64 = add v11 v15\n"
     let both = checked_with(address_function("$first$forward$back", "v16"), Rules.all(), im, 50)
     assert warned(both.f, "may stand for")
@@ -480,7 +507,8 @@ test "another use of the number settles a border, unless one reaches back" {
 
 test "an array of wider elements cannot end inside one" {
     let text = address_function("  v1:64 = const 8\n  v2:64 = mul v0 v1\n  v3:64 = global ${GLOBALS + 16}\n  v4:64 = add v3 v2\n  v5:64 = load v4\n", "v5")
-    let out = checked_with(text, Rules.all(), two_objects(true, [(GLOBALS + 4, 12), (GLOBALS + 16, 32)]), 50)
+    let im = two_objects(true, [(GLOBALS + 4, 12), (GLOBALS + 16, 32)])
+    let out = checked_in(text, Rules.all(), im, used(im), 50)
     assert out.f.warnings.len() == 0
 }
 
@@ -499,11 +527,11 @@ test "a number handed to the library where it takes a pointer is an address, and
 
 test "an index that starts above zero leaves a number that nothing speaks against where it is" {
     let im = test_image(false)
-    // Two bytes on from a number that is as round as the place reached: a table whose first entries are skipped.
+    // The masks say that the first byte reached lies two on from the number, so it is named from there: a table
+    // whose first entries are skipped, or a number that lies in front of its table. No name says which.
     let skipped = "  v1:64 = const 2\n  v2:64 = and v0 v1\n  v3:64 = add v2 v1\n  v4:64 = global ${GLOBALS + 33}\n  v5:64 = add v4 v3\n  v6:8 = load v5\n  v7:64 = zext v6\n"
     let kept = checked_with(address_function(skipped, "v7"), Rules.all(), im, 20)
-    assert naming(kept.f, GLOBALS + 33) == 1 && kept.f.warnings.len() == 0
-    // The place reached is rounder than the number: an array may begin there, and that is said.
+    assert naming(kept.f, GLOBALS + 35) == 1 && warned(kept.f, "may stand for")
     let rounder = checked_with(address_function(std.text.replace(skipped.clone(), "global ${GLOBALS + 33}", "global ${GLOBALS + 38}"), "v7"), Rules.all(), im, 20)
     assert warned(rounder.f, "may stand for")
 }
@@ -535,7 +563,8 @@ test "an object of one element is not what an index goes through" {
     assert naming(f, ELSEWHERE) == 0 && warned(f, "may stand for")
     // Where the one behind is out of reach of the index, the number keeps its name.
     let bounded = "  v1:64 = const 1\n  v2:64 = and v0 v1\n  v3:64 = const 8\n  v4:64 = mul v2 v3\n  v5:64 = global $GLOBALS\n  v6:64 = add v5 v4\n  v7:64 = load v6\n"
-    let out = checked_with(address_function(bounded, "v7"), Rules.all(), two_objects(true, objects), 20)
+    let im = two_objects(true, objects)
+    let out = checked_in(address_function(bounded, "v7"), Rules.all(), im, used(im), 20)
     assert naming(out.f, GLOBALS) == 1 && out.f.warnings.len() == 0
 }
 
@@ -547,7 +576,9 @@ test "a small object in front of another is doubted where the index can leave it
     let end = checked_with(two_back_at(GLOBALS + 16), Rules.all(), two_objects(true, [(GLOBALS, 32), (GLOBALS + 32, 64)]), 20)
     assert naming(end.f, GLOBALS + 16) == 1 && warned(end.f, "may stand for")
     // A large array with an index that nothing bounds is what it looks like.
-    let large = checked_with(two_back_at(GLOBALS), Rules.all(), two_objects(true, [(GLOBALS, 40), (GLOBALS + 48, 16)]), 20)
+    // Something uses the other object too, so this access need not be what does.
+    let im = two_objects(true, [(GLOBALS, 40), (GLOBALS + 48, 16)])
+    let large = checked_in(two_back_at(GLOBALS), Rules.all(), im, used(im), 20)
     assert naming(large.f, GLOBALS) == 1 && large.f.warnings.len() == 0
 }
 
@@ -736,7 +767,8 @@ test "a pointer walking down that is kept in a variable of the program does not 
     // p is taken down, written through and read through: the write keeps it from being forwarded.
     let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v3:64 = global $kept\n  v4:64 = global $end\n  store v3 v4\n  v5:64 = const 0\n  v9:64 = const 8\n  v13:64 = global $GLOBALS\n  jump b2\nb1: preds b2\n  v10:64 = load v3\n  v12:64 = sub v10 v9\n  store v3 v12\n  v14:64 = load v3\n  store v14 v5\n  v15:64 = load v3\n  v19:64 = load v15\n  v20:64 = add v30 v19\n  jump b2\nb2: preds b0 b1\n  v30:64 = phi v5 v20\n  v31:64 = load v3\n  v33:1 = ne v31 v13\n  branch v33 b1 b3\nb3: preds b2\n  return v30\n"
     let out = checked_with(text, Rules.all(), neighbours(true), 100)
-    let said = if naming(out.f, end) == 0 && out.f.warnings.len() == 0 { "" } else { shown(out.f) }
+    // What is in the variable is not followed from one write to the next: the name is taken, and said.
+    let said = if naming(out.f, end) == 0 && warned(out.f, "may stand for") { "" } else { shown(out.f) }
     assert said == ""
 }
 
@@ -751,7 +783,8 @@ test "an access belongs to the object of the lowest byte that a counter down to 
     let text = counted_through_back(GLOBALS + 12, GLOBALS + 8)
     let out = checked_with(text, Rules.all(), neighbours(true), 100)
     assert naming(out.f, GLOBALS + 12) == 0 && naming(out.f, GLOBALS + 8) == 0
-    assert out.f.warnings.len() == 0
+    // No round that is known from the code shows what is touched: the name is taken, and said.
+    assert warned(out.f, "may stand for")
 }
 
 @timeout(ms: 600000)
@@ -896,8 +929,9 @@ test "a test of x plus a number without sign gives a range for x" {
     for value in [below.clone(), other_side.clone(), taken.clone()] {
         for compared in ["lessu v2 v11", "lessequ v2 v3"] {
             let done = checked_with(switch_table(value, compared), Rules.all(), one_object(), 100)
-            assert done.f.warnings.len() == 0
+            // Named from the lowest byte of the range. No name says that a table begins there, so it is warned.
             assert naming(done.f, GLOBALS + 16) > 0
+            assert warned(done.f, "may stand for")
         }
     }
     // With the sign, x - 1 at most 8 says nothing of how low x is: then the number is in doubt, and that is said.

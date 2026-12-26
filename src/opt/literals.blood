@@ -28,6 +28,8 @@ struct Followed {
     part: Part
     at: core.OpId
     partner: Option<u64>
+    /// Not all that is made of the number was looked at.
+    cut: bool
 }
 
 /// Whether the number lies in data, or a few bytes before or behind it.
@@ -54,7 +56,7 @@ priv fn single_place(f: core.Func, g: Graph, starts: Vec<u64>, user: core.OpId, 
 /// Follows the number through what an address is made with.
 priv fn follow(f: core.Func, uses: Vec<Vec<Use>>, based: Vec<bool>, g: Graph, starts: Vec<u64>, number: core.OpId)
     -> Followed {
-    let out = Followed { part: .None, at: number, partner: .None }
+    let out = Followed { part: .None, at: number, partner: .None, cut: false }
     let todo: Vec<core.OpId> = [number]
     let seen: Vec<core.OpId> = [number]
     let next: u64 = 0
@@ -85,13 +87,41 @@ priv fn follow(f: core.Func, uses: Vec<Vec<Use>>, based: Vec<bool>, g: Graph, st
                 out.part = .Compared
                 out.at = u.user
             }
-            if onward && !seen.contains(u.user) && seen.len() < MOST_FOLLOWED {
-                seen.push(u.user)
-                todo.push(u.user)
+            if onward && !seen.contains(u.user) {
+                if seen.len() < MOST_FOLLOWED {
+                    seen.push(u.user)
+                    todo.push(u.user)
+                } else {
+                    out.cut = true
+                }
             }
         }
     }
     out
+}
+
+/// The values that are pointers as far as their use tells: those that addresses are made of, and, of a variable of
+/// the frame that is read and then used as an address, whatever else is read from it. Unoptimized code reads the
+/// variable anew for a comparison.
+priv fn pointers_among(f: core.Func) -> Vec<bool> {
+    let based = based_values(f)
+    let loads: Vec<(core.OpId, u64)> = []
+    let used: Vec<u64> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let o = f.ops[id.index()]
+            if !(o.kind is .Load { .. }) || o.bits != 64 { continue }
+            if kind(f, o.args[0]) is .Frame { offset } {
+                loads.push((id, offset.to_u64()))
+                if based[id.index()] { used.push(offset.to_u64()) }
+            }
+        }
+    }
+    used.sort_unstable()
+    for (id, offset) in loads {
+        if holds_number(used, offset) { based[id.index()] = true }
+    }
+    based
 }
 
 /// Whether the operand is compared with a pointer, or handed on where a pointer may be.
@@ -141,13 +171,16 @@ priv fn close_to(im: core.Image, order: Vec<u32>, place: u64, v: u64) -> bool {
 
 /// The place whose pointer is cut down to its low bits somewhere in a sum, if there is one such and it is not taken
 /// away: then the sum is the low bits of an address and more.
-priv fn low_pointer(f: core.Func, g: Graph, starts: Vec<u64>, v: core.OpId) -> Option<u64> {
+priv fn low_pointer(f: core.Func, g: Graph, starts: Vec<u64>, v: core.OpId, mut cut: bool) -> Option<u64> {
     let todo: Vec<(core.OpId, bool)> = [(v, false)]
     let found: Option<u64> = .None
     let looked: u64 = 0
     while todo.try_pop() is .Some((x, taken)) {
         looked += 1
-        if looked > MOST_FOLLOWED { return .None }
+        if looked > MOST_FOLLOWED {
+            cut = true
+            return .None
+        }
         let o = f.ops[x.index()]
         if o.kind is .Extract { from } && from == 0 {
             if single_place(f, g, starts, x, 0) is .Some(place) {
@@ -167,14 +200,17 @@ priv fn low_pointer(f: core.Func, g: Graph, starts: Vec<u64>, v: core.OpId) -> O
 /// Names, and warns of, the low 16 bits of an address as a number: added to or taken from the low bits of a pointer
 /// into that place, or compared with them.
 priv fn low_bits_pass(im: core.Image, order: Vec<u32>, mut f: core.Func, mut s: State, g: Graph, starts: Vec<u64>,
-    mut said: Vec<core.Warning>) {
+    mut said: Vec<core.Warning>, mut cut: bool) {
     let found: Vec<(core.OpId, u64)> = []
     for b in 0..f.blocks.len() {
         for id in f.blocks[b].ops {
             let kind = f.ops[id.index()].kind
             let sum = kind is .Binary { op } && op == .Add
             if !(sum || (kind is .Binary { op } && op == .Subtract) || kind is .Compare { .. }) { continue }
-            if found.len() < MOST_LITERALS { found.push((id, if sum { 1 } else { 0 })) }
+            let small = false
+            for a in f.ops[id.index()].args { small = small || (width(f, a) == 16 && const_of(f, a) is .Some(_)) }
+            if !small { continue }
+            if found.len() < MOST_LITERALS { found.push((id, if sum { 1 } else { 0 })) } else { cut = true }
         }
     }
     for (id, sum) in found {
@@ -183,7 +219,7 @@ priv fn low_bits_pass(im: core.Image, order: Vec<u32>, mut f: core.Func, mut s: 
             let other = f.ops[id.index()].args[1 - k]
             if width(f, number) != 16 { continue }
             let Some(raw) = const_of(f, number) else { continue }
-            let Some(place) = low_pointer(f, g, starts, other) else { continue }
+            let Some(place) = low_pointer(f, g, starts, other, mut cut) else { continue }
             let value = if sum == 1 { 0u64.wrapping_sub(raw) & 0xffff } else { raw }
             // The number as a whole address: the one near the place with these low bits.
             let whole = (place & ~0xffffu64) | value
@@ -199,23 +235,27 @@ priv fn low_bits_pass(im: core.Image, order: Vec<u32>, mut f: core.Func, mut s: 
 pub fn literals_pass(im: core.Image, order: Vec<u32>, mut f: core.Func, mut s: State, g: Graph, starts: Vec<u64>,
     mut said: Vec<core.Warning>) {
     if im.movable { return }
-    low_bits_pass(im, order, mut f, mut s, g, starts, mut said)
+    // Past a limit nothing is known of what was left out, and that is said once.
+    let cut = false
+    low_bits_pass(im, order, mut f, mut s, g, starts, mut said, mut cut)
     s.materialize(mut f)
     let found: Vec<core.OpId> = []
     for b in 0..f.blocks.len() {
         for id in f.blocks[b].ops {
-            if found.len() >= MOST_LITERALS { break }
             let o = f.ops[id.index()]
             let .Const { value } = o.kind else { continue }
-            if address_of(im, value, o.bits) is .Some(_) { found.push(id) }
+            if address_of(im, value, o.bits) is .None { continue }
+            if found.len() < MOST_LITERALS { found.push(id) } else { cut = true }
         }
     }
-    if found.len() == 0 { return }
-    let uses = uses_in(f)
-    let based = based_values(f)
+    let uses: Vec<Vec<Use>> = if found.len() > 0 { uses_in(f) } else { [] }
+    let based: Vec<bool> = if found.len() > 0 { pointers_among(f) } else { [] }
     for id in found {
         let followed = follow(f, uses, based, g, starts, id)
-        if followed.part == .None { continue }
+        if followed.part == .None {
+            cut = cut || followed.cut
+            continue
+        }
         let Some((value, negated)) = address_of(im, const_of(f, id) ?? 0, width(f, id)) else { continue }
         // A number that is only near the data by its negation says little unless a pointer comes with it.
         if negated && followed.part != .Accessed && followed.partner is .None { continue }
@@ -228,6 +268,12 @@ pub fn literals_pass(im: core.Image, order: Vec<u32>, mut f: core.Func, mut s: S
         let number = core.Bits.from_u64(value, 64).hex()
         let text = "the number $number lies in or beside the data and is used with a pointer: it is kept as it stands"
         if said.len() < MOST_ADDRESS_WARNINGS { said.push(core.Warning { at: place_in_code(f, followed.at), text }) }
+    }
+    if cut {
+        said.push(core.Warning {
+            at: f.entry,
+            text: "too much here to follow every number that lies beside the data: some may be left as they stand",
+        })
     }
     s.materialize(mut f)
 }

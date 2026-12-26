@@ -269,11 +269,15 @@ struct Handed {
     exact: bool
 }
 
+/// The most parts of numbers put side by side that are looked into for one operation.
+const MOST_PARTS: u64 = 16
+
 /// What an operation hands on as it stands: stored, returned, or an argument of a function that is not the
-/// library's.
+/// library's. Two pointers stored at once are put side by side first.
 priv fn handed_on(im: core.Image, f: core.Func, g: Graph, id: core.OpId) -> Vec<Handed> {
     let o = f.ops[id.index()]
     let out: Vec<Handed> = []
+    let todo: Vec<(core.OpId, u64)> = []
     for k in 0..o.args.len() {
         let taken = match o.kind {
             .Store { .. } => k == 1
@@ -281,14 +285,24 @@ priv fn handed_on(im: core.Image, f: core.Func, g: Graph, id: core.OpId) -> Vec<
             .Call { .. } => !pointer_argument(im, f, id, k)
             _ => false
         }
-        if !taken { continue }
-        let p = contribution(f, g, id, k)
+        if taken { todo.push((id, k)) }
+    }
+    let parts: u64 = 0
+    while todo.try_pop() is .Some(at) {
+        let (user, k) = at
+        let value = f.ops[user.index()].args[k]
+        if f.ops[value.index()].kind is .Concat && parts < MOST_PARTS {
+            parts += 1
+            for n in 0..f.ops[value.index()].args.len() { todo.push((value, n)) }
+            continue
+        }
+        let p = contribution(f, g, user, k)
         if p.looped { continue }
         // A walk down that starts at an index stops at a number in front of its array with the index added.
         let exact = stands_still(p)
         for one in p.into {
             if one.offset.lo is .Some(lo) && lo >= 0 {
-                out.push(Handed { source: one.source.to_u64(), value: o.args[k], exact })
+                out.push(Handed { source: one.source.to_u64(), value, exact })
             }
         }
     }

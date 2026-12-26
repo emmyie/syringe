@@ -1,0 +1,398 @@
+namespace opt
+
+// What the code itself shows of where an access starts from: the bytes it touches the first time it runs, and the
+// lowest and the highest its index can lead to. A name that rests on this is no guess. core.Anchor states it for
+// those who have no names to go by.
+
+/// The most values and blocks looked at to find what one value is the first time, and how deep.
+const MOST_FIRST_STEPS: u64 = 512
+const MOST_FIRST_DEPTH: u32 = 12
+
+/// What looking for first values needs of a function.
+struct Firsts {
+    order: Order
+    reached: Reached
+    /// The block of the access that is asked about.
+    at: u64
+    steps: u64
+}
+
+fn firsts_of(f: core.Func) -> Firsts {
+    Firsts { order: Order.of(f), reached: reached_by_others(f), at: 0, steps: 0 }
+}
+
+/// The numbers from low on, up to low + span: what a value can be. Arithmetic on them is that of 64 bits.
+@derive(Copy)
+struct Among {
+    low: u64
+    span: u64
+}
+
+fn single_among(v: u64) -> Option<Among> { .Some(Among { low: v, span: 0 }) }
+
+/// Both together, if they lie near one another.
+@overflow(wrap)
+priv fn either(a: Among, b: Among) -> Option<Among> {
+    let ahead = b.low - a.low
+    let (low, top) = if ahead <= MOST_BOUND {
+        (a.low, std.num.max(a.span, ahead + b.span))
+    } else if 0 - ahead <= MOST_BOUND {
+        (b.low, std.num.max(b.span, a.low - b.low + a.span))
+    } else {
+        return .None
+    }
+    if top > MOST_BOUND { .None } else { .Some(Among { low, span: top }) }
+}
+
+/// What v can be when the block w.at runs for the first time, if that is known within bounds. Round a loop whose
+/// every round passes the block, nothing can have gone before that.
+@overflow(wrap)
+fn first_value(f: core.Func, mut w: Firsts, v: core.OpId, depth: u32) -> Option<Among> {
+    if depth == 0 || w.steps == 0 { return .None }
+    w.steps -= 1
+    let o = f.ops[v.index()]
+    let bits = width(f, v)
+    if bits > 64 { return .None }
+    let top = core.low_mask(bits)
+    let found: Among = match o.kind {
+        .Const { value } => Among { low: value, span: 0 }
+        .Global { at } => {
+            if at.space != core.MEMORY { return .None }
+            Among { low: at.offset, span: 0 }
+        }
+        .ZeroExtend => first_value(f, mut w, o.args[0], depth - 1)?
+        .SignExtend => {
+            let x = first_value(f, mut w, o.args[0], depth - 1)?
+            let from = core.low_mask(width(f, o.args[0]))
+            let sign = from ^ (from >> 1)
+            // All of them with the same sign.
+            if (x.low & sign) != ((x.low + x.span) & sign) || x.span >= sign { return .None }
+            Among { low: if x.low & sign != 0 { (x.low | ~from) & top } else { x.low }, span: x.span }
+        }
+        .Extract { from } => {
+            let x = first_value(f, mut w, o.args[0], depth - 1)?
+            if x.span != 0 && from != 0 { return .None }
+            Among { low: (x.low >> from.to_u64()) & top, span: x.span }
+        }
+        .Binary { op } => first_made(f, mut w, op, o.args[0], o.args[1], depth)?
+        .Phi => first_of_phi(f, mut w, v, depth)?
+        .Load { space } => {
+            if space != core.MEMORY { return .None }
+            first_stored(f, mut w, v, depth)?
+        }
+        _ => return .None
+    }
+    // Several numbers that go round the end of the width are not between two.
+    if found.span != 0 && (found.span > MOST_BOUND || (bits < 64 && (found.low > top || found.span > top - found.low))) {
+        return .None
+    }
+    .Some(found)
+}
+
+@overflow(wrap)
+priv fn first_made(f: core.Func, mut w: Firsts, op: core.Binary, a: core.OpId, b: core.OpId, depth: u32)
+    -> Option<Among> {
+    let top = core.low_mask(width(f, a))
+    // Cut by a mask or a divisor, whatever it was before.
+    if const_of(f, b) is .Some(c) && c > 0 && c <= MOST_BOUND && (op == .And || op == .RemainderUnsigned) {
+        if first_value(f, mut w, a, depth - 1) is .Some(x) && x.span == 0 {
+            return single_among(if op == .And { x.low & c } else { x.low % c })
+        }
+        return .Some(Among { low: 0, span: if op == .And { c } else { c - 1 } })
+    }
+    let x = first_value(f, mut w, a, depth - 1)?
+    let y = first_value(f, mut w, b, depth - 1)?
+    let out: Among = match op {
+        .Add => Among { low: (x.low + y.low) & top, span: x.span + y.span }
+        .Subtract => Among { low: (x.low - y.low - y.span) & top, span: x.span + y.span }
+        .Multiply => {
+            if y.span != 0 || (x.span != 0 && y.low > MOST_BOUND) { return .None }
+            Among { low: (x.low * y.low) & top, span: x.span * y.low }
+        }
+        .ShiftLeft => {
+            if y.span != 0 || y.low >= 64 || (x.span != 0 && y.low >= 32) { return .None }
+            Among { low: (x.low << y.low) & top, span: x.span << y.low }
+        }
+        _ => return .None
+    }
+    if x.span > MOST_BOUND || y.span > MOST_BOUND { .None } else { .Some(out) }
+}
+
+/// Whether the edge from p into b goes round a loop that the block asked about is passed by every time: whoever
+/// comes by it has run that block already.
+priv fn been_there(w: Firsts, p: u64, b: u64) -> bool {
+    w.order.dominates(b, p) && w.order.dominates(w.at, p)
+}
+
+priv fn first_of_phi(f: core.Func, mut w: Firsts, v: core.OpId, depth: u32) -> Option<Among> {
+    let o = f.ops[v.index()]
+    let b = o.block.index()
+    let found: Option<Among> = .None
+    for k in 0..o.args.len() {
+        if been_there(w, f.blocks[b].preds[k].index(), b) { continue }
+        let x = first_value(f, mut w, o.args[k], depth - 1)?
+        found = .Some(if found is .Some(y) { either(x, y)? } else { x })
+    }
+    found
+}
+
+/// The same for a load of a variable of the frame: what every store that can have been the last one put there.
+priv fn first_stored(f: core.Func, mut w: Firsts, load: core.OpId, depth: u32) -> Option<Among> {
+    let .Frame { offset } = kind(f, f.ops[load.index()].args[0]) else { return .None }
+    let bytes = (f.ops[load.index()].bits.to_i64() + 7) / 8
+    let b = f.ops[load.index()].block.index()
+    let n: u64 = 0
+    while n < f.blocks[b].ops.len() && f.blocks[b].ops[n] != load { n += 1 }
+    let todo: Vec<(u64, u64)> = [(b, n)]
+    let seen = Vec.filled(f.blocks.len(), false)
+    let found: Option<Among> = .None
+    while todo.try_pop() is .Some(at) {
+        let (b, n) = at
+        let hit = false
+        while n > 0 && !hit {
+            n -= 1
+            if w.steps == 0 { return .None }
+            w.steps -= 1
+            let o = f.ops[f.blocks[b].ops[n].index()]
+            if o.kind is .Call { .. } && others_write(w.reached, offset, bytes) { return .None }
+            if !(o.kind is .Store { .. } | .FillMemory | .CopyMemory { .. } | .Atomic { .. } | .CompareExchange { .. }) {
+                continue
+            }
+            let .Frame { offset: to } = kind(f, o.args[0]) else { continue }
+            // Only a plain store says what is there afterwards.
+            if !(o.kind is .Store { .. }) { return .None }
+            let wide = (width(f, o.args[1]).to_i64() + 7) / 8
+            if to + wide <= offset || to >= offset + bytes { continue }
+            if to != offset || wide != bytes { return .None }
+            let x = first_value(f, mut w, o.args[1], depth - 1)?
+            found = .Some(if found is .Some(y) { either(x, y)? } else { x })
+            hit = true
+        }
+        if hit { continue }
+        // Reached without a store: then nothing is known.
+        if b == 0 || f.blocks[b].preds.len() == 0 { return .None }
+        for p in f.blocks[b].preds {
+            let p = p.index()
+            if been_there(w, p, b) || seen[p] { continue }
+            seen[p] = true
+            todo.push((p, f.blocks[p].ops.len()))
+        }
+    }
+    found
+}
+
+/// The bytes an access can touch as the code shows them: from, up to, and how far the start of it is open.
+@derive(Copy)
+struct Touch {
+    from: u64
+    to: u64
+    open: u64
+}
+
+/// Whether the byte at v is touched wherever in its range the access starts.
+priv fn touched(t: Touch, v: u64) -> bool {
+    v >= t.from && v - t.from >= t.open && v < t.to && t.to - v > t.open
+}
+
+/// What operand k of the access, an address, is shown to lead to. The first: where it is the first time. The
+/// second: all it can ever touch, with what tests, masks and widths say of the index.
+fn touches(f: core.Func, mut w: Firsts, mut known: Limits, access: core.OpId, k: u64)
+    -> (Option<Touch>, Option<Touch>) {
+    let address = f.ops[access.index()].args[k]
+    known.steps = MOST_BOUND_STEPS
+    let size = match bytes_touched(f, mut known, access) {
+        .Some(n) => n
+        .None => return (.None, .None)
+    }
+    if size == 0 { return (.None, .None) }
+    w.at = f.ops[access.index()].block.index()
+    w.steps = MOST_FIRST_STEPS
+    let first: Option<Touch> = .None
+    if first_value(f, mut w, address, MOST_FIRST_DEPTH) is .Some(at) && at.low <= 0xffff_ffff_0000_0000
+        && size <= MOST_BOUND {
+        first = .Some(Touch { from: at.low, to: at.low + at.span + size, open: at.span })
+    }
+    let whole: Option<Touch> = .None
+    if f.global_in(address) is .Some(global) && f.ops[global.index()].kind is .Global { at }
+        && extent_of(f, mut known, address) is .Some(extent) {
+        let from = at.offset.wrapping_add(extent.low.to_u64())
+        let to = at.offset.wrapping_add(extent.high.to_u64()).wrapping_add(size)
+        if from < to { whole = .Some(Touch { from, to, open: (extent.high - extent.low).to_u64() }) }
+    }
+    (first, whole)
+}
+
+/// The anchors of every access with a Global in its address for which one is shown, in the order of the accesses.
+fn shown_anchors(f: core.Func) -> Vec<core.Anchor> {
+    if has_handlers(f) { return [] }
+    let out: Vec<core.Anchor> = []
+    let w = firsts_of(f)
+    for b in 0..f.blocks.len() {
+        if !f.blocks[b].ops.any({ id => f.bounded_address(id) is .Some(_) }) { continue }
+        let known = limits_on_way(f, core.BlockId.of(b))
+        for id in f.blocks[b].ops {
+            let .Some(found) = f.bounded_address(id) else { continue }
+            let address = f.ops[id.index()].args[found.0]
+            let global = found.1
+            let .Global { at } = f.ops[global.index()].kind else { continue }
+            known.strict = false
+            // Going backwards, or with a count that nothing is known of, nothing is claimed.
+            known.steps = MOST_BOUND_STEPS
+            if bytes_touched(f, mut known, id) is .None { continue }
+            let first = touches(f, mut w, mut known, id, found.0).0
+            if first is .Some(t) && touched(t, at.offset) {
+                out.push(core.Anchor { access: id, reached: true })
+                continue
+            }
+            // Only where tests and masks say that the index begins at 0, not the width of what it is made of.
+            known.strict = true
+            known.steps = MOST_BOUND_STEPS
+            if extent_of(f, mut known, address) is .Some(extent)
+                && (extent.low == 0 || (!extent.indexed && extent.low > 0)) {
+                out.push(core.Anchor { access: id, reached: false })
+            }
+        }
+    }
+    out.sort_unstable_by { a, b => a.access.index().cmp(b.access.index()) }
+    out
+}
+
+/// What is shown of where one source starts.
+@derive(Copy)
+struct Proof {
+    /// The object with a symbol and a size that an access through the source is shown to lie in.
+    object: Option<u64>
+    /// Where no object is known: the lowest byte that the accesses through it lead to, where that lies above the
+    /// number and in no object.
+    lowest: Option<u64>
+    /// An access through it is shown to touch the byte at the number itself.
+    at_number: bool
+    /// Two objects are shown: the source stands for both, and no one name is right.
+    clash: bool
+    /// The lowest byte of some access through it is not known.
+    open: bool
+}
+
+priv fn claim(mut p: Proof, start: u64) {
+    if p.object is .Some(other) && other != start { p.clash = true }
+    p.object = .Some(start)
+}
+
+/// The object that holds all the bytes of the touch.
+priv fn holding(im: core.Image, order: Vec<u32>, t: Touch) -> Option<u64> {
+    let object = object_at(im, order, t.from)?
+    if object.size == 0 || t.to - object.start > object.size { return .None }
+    .Some(object.start)
+}
+
+/// What one access shows of the one source that its address comes from. The bytes of the first time hold even
+/// where the address can also come from elsewhere: they are those of this way to it.
+priv fn learn(im: core.Image, order: Vec<u32>, at: u64, mut p: Proof, first: Option<Touch>, whole: Option<Touch>) {
+    if first is .Some(t) {
+        if touched(t, at) { p.at_number = true }
+        if holding(im, order, t) is .Some(start) { claim(mut p, start) }
+    }
+    let Some(t) = whole else {
+        p.open = true
+        return
+    }
+    if holding(im, order, t) is .Some(start) { claim(mut p, start) }
+    p.lowest = .Some(if p.lowest is .Some(low) { std.num.min(low, t.from) } else { t.from })
+}
+
+priv fn in_data(im: core.Image, v: u64) -> bool {
+    im.segments.any({ s => v >= s.start.offset && v - s.start.offset < s.size })
+}
+
+/// For each source, what the accesses through it show.
+fn proofs_of(im: core.Image, order: Vec<u32>, f: core.Func, g: Graph) -> Vec<Proof> {
+    let none = Proof { object: .None, lowest: .None, at_number: false, clash: false, open: false }
+    let out = [none for _ in 0..g.sources.len()]
+    if has_handlers(f) { return out }
+    let w = firsts_of(f)
+    for b in 0..f.blocks.len() {
+        if !f.blocks[b].ops.any({ id => address_operands(f, id) > 0 }) { continue }
+        let known = limits_on_way(f, core.BlockId.of(b))
+        for id in f.blocks[b].ops {
+            for k in 0..address_operands(f, id) {
+                let p = contribution(f, g, id, k)
+                if p.into.len() != 1 || p.many {
+                    known.strict = false
+                    known.steps = MOST_BOUND_STEPS
+                    let size = bytes_touched(f, mut known, id)
+                    for one in p.into {
+                        let i = one.source.to_u64()
+                        out[i].open = true
+                        // One of several pointers, taken as it is: on its way here the byte at it is touched.
+                        if !p.many && one.offset.lo == .Some(0) && one.offset.hi == .Some(0) && size is .Some(n)
+                            && n > 0 && n <= MOST_BOUND && g.sources[i].at <= 0xffff_ffff_0000_0000 {
+                            let at = g.sources[i].at
+                            learn(im, order, at, mut out[i], .Some(Touch { from: at, to: at + n, open: 0 }), .None)
+                        }
+                    }
+                    continue
+                }
+                let i = p.into[0].source.to_u64()
+                known.strict = false
+                let (first, whole) = touches(f, mut w, mut known, id, k)
+                learn(im, order, g.sources[i].at, mut out[i], first, if p.other { .None } else { whole })
+            }
+        }
+    }
+    for i in 0..out.len() {
+        if out[i].lowest is .Some(low) && (out[i].open || low <= g.sources[i].at
+            || object_at(im, order, low) is .Some(_) || !in_data(im, low)) {
+            out[i].lowest = .None
+        }
+    }
+    out
+}
+
+/// Whether an index is made with a number that a loop counts: a phi at the head of a loop, or a variable of the
+/// frame that is stored with what was read from it and more.
+fn counted_index(f: core.Func, order: Order, v: core.OpId) -> bool {
+    let todo: Vec<core.OpId> = [v]
+    let seen: Vec<core.OpId> = []
+    while todo.try_pop() is .Some(x) {
+        if seen.contains(x) { continue }
+        // Too much to look through counts as counted: then nothing is assumed.
+        if seen.len() >= MOST_INDEX_PARTS { return true }
+        seen.push(x)
+        let o = f.ops[x.index()]
+        match o.kind {
+            .Phi => {
+                let b = o.block.index()
+                for p in f.blocks[b].preds { if order.dominates(b, p.index()) { return true } }
+                for a in o.args { todo.push(a) }
+            }
+            .Load { .. } => if stepped(f, x) { return true }
+            .Binary { .. } | .ZeroExtend | .SignExtend | .Extract { .. } | .Select => for a in o.args { todo.push(a) }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the variable of the frame that the load reads is somewhere stored as itself and something.
+priv fn stepped(f: core.Func, load: core.OpId) -> bool {
+    let .Frame { offset } = kind(f, f.ops[load.index()].args[0]) else { return false }
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let o = f.ops[id.index()]
+            if !(o.kind is .Store { .. }) || !(kind(f, o.args[0]) is .Frame { offset: to } && to == offset) { continue }
+            let value = o.args[1]
+            // Through the changes of width that stand around a sum.
+            for _ in 0..3u32 {
+                if f.ops[value.index()].kind is .ZeroExtend | .SignExtend | .Extract { from: 0 } {
+                    value = f.ops[value.index()].args[0]
+                }
+            }
+            if binary(f, value) is .Some((op, a, _)) && (op == .Add || op == .Subtract)
+                && kind(f, a) is .Load { .. } && kind(f, f.ops[a.index()].args[0]) is .Frame { offset: from }
+                && from == offset {
+                return true
+            }
+        }
+    }
+    false
+}

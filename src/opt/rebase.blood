@@ -784,9 +784,11 @@ priv fn read_as_it_is(found: Vec<Reach>, at: u64) -> bool {
     false
 }
 
-/// The place in the array that each source belongs to, from what is loaded and stored through it.
+/// The place in the array that each source belongs to, from what is loaded and stored through it. Nothing is said
+/// here of a source that is proven. Returns what was chosen for each of the reaches.
 priv fn chosen(im: core.Image, order: Vec<u32>, places: core.Places, f: core.Func, found: Vec<Reach>,
-    meets: Vec<Meeting>, g: Graph, mut starts: Vec<u64>, mut said: Vec<core.Warning>) {
+    meets: Vec<Meeting>, g: Graph, proofs: Vec<Proof>, mut starts: Vec<u64>, mut said: Vec<core.Warning>)
+    -> Vec<Choice> {
     // The lowest number that a pointer from each source is compared with: where a loop that walks down stops.
     let bounds: Vec<Option<u64>> = [.None for _ in 0..g.sources.len()]
     for m in meets {
@@ -809,6 +811,7 @@ priv fn chosen(im: core.Image, order: Vec<u32>, places: core.Places, f: core.Fun
         let choice = choices[n]
         let same = same_array(found, choices, n)
         starts[r.source] = same ?? choice.start
+        if proofs[r.source].object is .Some(_) && !proofs[r.source].clash { continue }
         // A move to another object that rests on a range nobody can be sure of is said.
         if r.shaky && starts[r.source] != r.at {
             if said.len() < MOST_ADDRESS_WARNINGS {
@@ -826,6 +829,367 @@ priv fn chosen(im: core.Image, order: Vec<u32>, places: core.Places, f: core.Fun
         let doubt = choice.guessed && (choice.start != r.at || (choice.other != r.at && !settled))
         if doubt && said.len() < MOST_ADDRESS_WARNINGS { said.push(warning_about(f, r.via, r.at, choice)) }
     }
+    choices
+}
+
+/// What is proven decides the name. Where the number is already named from within that object, that name stays.
+priv fn apply_proofs(im: core.Image, order: Vec<u32>, found: Vec<Reach>, proofs: Vec<Proof>, mut starts: Vec<u64>) {
+    for r in found {
+        let proof = proofs[r.source]
+        let Some(start) = proof.object else { continue }
+        if proof.clash { continue }
+        if !(object_at(im, order, starts[r.source]) is .Some(o) && o.start == start) { starts[r.source] = start }
+    }
+}
+
+/// Whether something with a name and a size holds the number or lies within reach of it: then there is a choice of
+/// what the number means.
+priv fn near_objects(im: core.Image, order: Vec<u32>, v: u64) -> bool {
+    if object_at(im, order, v) is .Some(o) && o.size > 0 { return true }
+    if symbol_after(im, order, v) is .Some(i) && im.symbols[i].size > 0 && im.symbols[i].at.offset - v <= BEHIND {
+        return true
+    }
+    let n = symbols_up_to(im, order, core.Addr.at(v))
+    for k in 0..std.num.min(n, 8) {
+        let symbol = im.symbols[nth(order, n - 1 - k)]
+        let end = symbol.at.offset + symbol.size
+        if symbol.kind is .Object && symbol.size > 0 && end <= v && v - end <= BEHIND { return true }
+    }
+    false
+}
+
+/// How far apart two objects can lie with nothing but padding between them.
+const MOST_PADDING: u64 = 31
+
+/// The most values looked at to find what the sides of the comparisons of a function are made of.
+const MOST_COMPARED_STEPS: u64 = 100_000
+
+/// Whether a compiler made the object out of a switch: it takes the lowest case into the number that the table is
+/// read with, so that a number at the start of such a table says nothing.
+priv fn made_from_switch(name: str) -> bool {
+    std.text.starts_with(name.clone(), "CSWTCH.") || std.text.starts_with(name.clone(), "switch.table.")
+}
+
+/// Whether the program refers to anything from start up to end.
+priv fn referred_in(places: core.Places, start: u64, end: u64) -> bool {
+    let low: u64 = 0
+    let high = places.list.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if places.list[mid].at.offset < start { low = mid + 1 } else { high = mid }
+    }
+    low < places.list.len() && places.list[low].at.offset < end
+}
+
+/// Whether an object lies directly in front of or behind this one that nothing in the program refers to. Somebody
+/// uses it, and it may well be the access at hand, with a number that lies in this one: b[i + 8] with a behind b.
+priv fn unused_beside(im: core.Image, order: Vec<u32>, places: core.Places, object: Object) -> bool {
+    let end = object.start + object.size
+    if symbol_after(im, order, end - 1) is .Some(i) {
+        let next = im.symbols[i]
+        if next.size > 0 && next.at.offset - end <= MOST_PADDING
+            && !referred_in(places, next.at.offset, next.at.offset + next.size) {
+            return true
+        }
+    }
+    let n = symbols_up_to(im, order, core.Addr.at(object.start - 1))
+    for k in 0..std.num.min(n, 8) {
+        let before = im.symbols[nth(order, n - 1 - k)]
+        if before.kind != .Object || before.size == 0 { continue }
+        let its_end = before.at.offset + before.size
+        return its_end <= object.start && object.start - its_end <= MOST_PADDING
+            && !referred_in(places, before.at.offset, its_end)
+    }
+    false
+}
+
+/// The one thing that is taken for granted, silently: the number is exactly where an object with a name and a size
+/// begins, the index is scaled by the width of its elements, and nothing that is known speaks against it. That is
+/// not proven: A[i] and B[i - k] with B - k elements == A are the same machine code.
+priv fn rests_on_assumption(im: core.Image, order: Vec<u32>, places: core.Places, f: core.Func, loops: Order, found: Vec<Reach>,
+    proofs: Vec<Proof>, indexes: Vec<Vec<core.OpId>>, choices: Vec<Choice>, n: u64) -> bool {
+    let r = found[n]
+    let choice = choices[n]
+    if r.looped || choice.guessed || choice.border || choice.start != r.at { return false }
+    let Some(object) = object_at(im, order, r.at) else { return false }
+    if object.start != r.at || object.size == 0 { return false }
+    if symbol_around(im, order, r.at, false) is .Some(i) && made_from_switch(im.symbols[i].name.clone()) { return false }
+    if unused_beside(im, order, places, object) { return false }
+    let (s, w) = (r.stride, r.bytes)
+    if !(s == w || (s == 0 && w <= 1) || (s > 0 && object.size % s == 0 && (w == 0 || s % w == 0))) { return false }
+    // A range that is known has to hold 0: a number that the index always adds to is no start.
+    if (r.offset.lo is .Some(lo) && lo > 0) || (r.offset.hi is .Some(hi) && hi < 0) { return false }
+    // A loop's counter is judged by what it touches first, not by this.
+    for a in f.ops[r.via.index()].args {
+        if a != r.base && counted_index(f, loops, a) { return false }
+    }
+    for m in 0..choices.len() {
+        if m != n && shares(indexes[n], indexes[m]) && proofs[found[m].source].object is .Some(x) && x != r.at {
+            return false
+        }
+    }
+    true
+}
+
+priv fn say_guess(f: core.Func, op: core.OpId, at: u64, start: u64, mut said: Vec<core.Warning>) {
+    if said.len() >= MOST_ADDRESS_WARNINGS { return }
+    let number = core.Bits.from_u64(at, 64).hex()
+    for w in said { if std.text.contains(w.text.clone(), number.clone()) { return } }
+    if start != at {
+        said.push(warning_about(f, op, at, Choice { start, guessed: true, other: at, border: false }))
+        return
+    }
+    let text = "the number $number may stand for itself or for what lies near it: nothing shows where what is read with it begins"
+    said.push(core.Warning { at: place_in_code(f, op), text })
+}
+
+/// Whether something else than the number itself may be meant by it: something with a name holds it, begins a
+/// little behind it, or ends right at it.
+priv fn may_be_another(im: core.Image, order: Vec<u32>, v: u64) -> bool {
+    if object_at(im, order, v) is .Some(o) && o.size > 0 { return true }
+    if symbol_after(im, order, v) is .Some(i) && im.symbols[i].size > 0 && im.symbols[i].at.offset - v <= BEHIND {
+        return true
+    }
+    v > 0 && object_at(im, order, v - 1) is .Some(before) && before.size > 0 && before.start + before.size == v
+}
+
+/// The object that every known way of the pointer on the other side of a comparison is proven to walk through.
+priv fn walked_object(im: core.Image, order: Vec<u32>, walking: Points, proofs: Vec<Proof>) -> Option<Object> {
+    if walking.many || walking.into.len() == 0 { return .None }
+    let found: Option<u64> = .None
+    for one in walking.into {
+        let proof = proofs[one.source.to_u64()]
+        let start = proof.object?
+        if proof.clash || (found is .Some(other) && other != start) { return .None }
+        found = .Some(start)
+    }
+    object_at(im, order, found?)
+}
+
+/// A number that a pointer is compared with, and that stays as it is. Where the pointer is proven to walk through an
+/// object, the number that lies right behind it is its end. Any other number beside data means what it says only if
+/// it lies in that object.
+priv fn say_ends(im: core.Image, order: Vec<u32>, f: core.Func, g: Graph, proofs: Vec<Proof>, mut reached: Vec<bool>,
+    mut starts: Vec<u64>, mut said: Vec<core.Warning>) {
+    for j in 0..g.sources.len() {
+        let source = g.sources[j]
+        if reached[j] || starts[j] != source.at || !(f.ops[source.user.index()].kind is .Compare { .. }) { continue }
+        let walking = contribution(f, g, source.user, 1 - source.k)
+        if walking.into.len() == 0 || !near_objects(im, order, source.at) { continue }
+        // Compared with one of the places it may come from, the number is one of them.
+        if walking.into.any({ one => g.sources[one.source.to_u64()].at == source.at }) { continue }
+        let Some(object) = walked_object(im, order, walking, proofs) else {
+            say_guess(f, source.user, source.at, starts[j], mut said)
+            continue
+        }
+        if source.at == object.start + object.size && !walking.other {
+            starts[j] = object.start
+            reached[j] = true
+        } else if source.at < object.start || source.at >= object.start + object.size {
+            say_guess(f, source.user, source.at, starts[j], mut said)
+        }
+    }
+}
+
+/// The pointers that a loop steps: what a phi is given as itself and a number, what that phi takes besides, and what
+/// is made of any of them by adding, taking away and merging.
+fn stepped_values(f: core.Func) -> Vec<bool> {
+    let stepped = Vec.filled(f.ops.len(), false)
+    let todo: Vec<core.OpId> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            if !(f.ops[id.index()].kind is .Phi) { continue }
+            let args = f.ops[id.index()].args
+            let steps = false
+            for a in args {
+                if binary(f, a) is .Some((op, x, y)) && (op == .Add || op == .Subtract) && x == id
+                    && const_of(f, y) is .Some(_) { steps = true }
+            }
+            if !steps { continue }
+            todo.push(id)
+            for a in args { todo.push(a) }
+        }
+    }
+    let uses: Vec<Vec<Use>> = if todo.len() > 0 { uses_in(f) } else { [] }
+    while todo.try_pop() is .Some(v) {
+        if stepped[v.index()] || f.ops[v.index()].kind is .Const { .. } | .Global { .. } { continue }
+        stepped[v.index()] = true
+        for u in uses[v.index()] {
+            let onward = match f.ops[u.user.index()].kind {
+                .Binary { op } => op == .Add || (op == .Subtract && u.k == 0)
+                .Phi => true
+                _ => false
+            }
+            if onward { todo.push(u.user) }
+        }
+    }
+    stepped
+}
+
+/// A number that a walking pointer of unknown origin is compared with, or its distance from, may be where the walk
+/// ends, one past an object that no symbol tells of.
+priv fn say_stops(im: core.Image, order: Vec<u32>, f: core.Func, g: Graph, mut said: Vec<core.Warning>) {
+    let stepped = stepped_values(f)
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let takes = f.ops[id.index()].kind is .Compare { .. }
+                || (binary(f, id) is .Some((op, _, _)) && op == .Subtract)
+            if !takes { continue }
+            for k in 0..2u64 {
+                let args = f.ops[id.index()].args
+                let .Global { at } = kind(f, args[k]) else { continue }
+                if at.space != core.MEMORY || !stepped[args[1 - k].index()] { continue }
+                if contribution(f, g, id, 1 - k).into.len() > 0 { continue }
+                // A number inside an object says which it means. Where one object ends and the next begins, the
+                // literals pass has said so already.
+                if object_at(im, order, at.offset) is .None { say_guess(f, id, at.offset, at.offset, mut said) }
+            }
+        }
+    }
+}
+
+/// A Global that a comparison's operand is made of, the comparison, and its other operand.
+struct Compared {
+    global: core.OpId
+    op: core.OpId
+    other: u64
+}
+
+/// The values that the frame's variables are given, in the order of where those are.
+fn frame_values(f: core.Func) -> Vec<(i64, core.OpId)> {
+    let out: Vec<(i64, core.OpId)> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            if f.ops[id.index()].kind is .Store { .. } && kind(f, f.ops[id.index()].args[0]) is .Frame { offset } {
+                out.push((offset, f.ops[id.index()].args[1]))
+            }
+        }
+    }
+    out.sort_unstable_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+/// Where in the list the values of the variable at this offset begin.
+fn values_from(stored: Vec<(i64, core.OpId)>, offset: i64) -> u64 {
+    let low: u64 = 0
+    let high = stored.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if stored[mid].0 < offset { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// For every comparison, the Globals that each side is made of by adding, taking away and staying in the frame.
+fn compared_globals(f: core.Func) -> Vec<Compared> {
+    let stored = frame_values(f)
+    let out: Vec<Compared> = []
+    let steps: u64 = 0
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            if !(f.ops[id.index()].kind is .Compare { .. }) { continue }
+            for k in 0..2u64 {
+                let todo: Vec<core.OpId> = [f.ops[id.index()].args[k]]
+                let seen: Vec<core.OpId> = []
+                while todo.try_pop() is .Some(v) {
+                    if seen.len() >= MOST_INDEX_PARTS || steps >= MOST_COMPARED_STEPS { break }
+                    if seen.contains(v) { continue }
+                    seen.push(v)
+                    steps += 1
+                    match kind(f, v) {
+                        .Global { .. } => out.push(Compared { global: v, op: id, other: 1 - k })
+                        .Binary { op } => if op == .Add || op == .Subtract {
+                            for a in f.ops[v.index()].args { todo.push(a) }
+                        }
+                        .Load { space } => if space == core.MEMORY
+                            && kind(f, f.ops[v.index()].args[0]) is .Frame { offset } {
+                            let n = values_from(stored, offset)
+                            while n < stored.len() && stored[n].0 == offset && todo.len() < MOST_INDEX_PARTS {
+                                todo.push(stored[n].1)
+                                n += 1
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether the number is compared with pointers, and all of them are proven to walk the object the number is named
+/// after: what such a pointer can meet is made from that object, wherever the number lies.
+priv fn end_of_walk(im: core.Image, order: Vec<u32>, f: core.Func, g: Graph, j: u64, proofs: Vec<Proof>,
+    compared: Vec<Compared>, start: u64) -> bool {
+    let source = g.sources[j]
+    let Some(named) = object_at(im, order, start) else { return false }
+    let global = f.ops[source.user.index()].args[source.k]
+    let found = false
+    for one in compared {
+        if one.global != global { continue }
+        let walking = contribution(f, g, one.op, one.other)
+        // Its own side of the comparison, and not a pointer's.
+        if walking.into.len() == 0 && !walking.other { continue }
+        if walking.other || !(walked_object(im, order, walking, proofs) is .Some(walked) && walked.start == named.start) {
+            return false
+        }
+        found = true
+    }
+    found
+}
+
+/// A warning for every name that is neither proven nor the one thing taken for granted. Returns how many names
+/// rest on that.
+priv fn say_unproven(im: core.Image, order: Vec<u32>, places: core.Places, f: core.Func, g: Graph, found: Vec<Reach>,
+    proofs: Vec<Proof>, choices: Vec<Choice>, mut starts: Vec<u64>, mut said: Vec<core.Warning>) -> u32 {
+    let loops = Order.of(f)
+    let indexes = [index_variables(f, found[n]) for n in 0..choices.len()]
+    let assumed: u32 = 0
+    let reached = Vec.filled(g.sources.len(), false)
+    for n in 0..choices.len() {
+        let r = found[n]
+        reached[r.source] = true
+        let proof = proofs[r.source]
+        if proof.object is .Some(_) && !proof.clash { continue }
+        // A range that holds 0 does not say that 0 is used: the lowest byte it leads to is a guess.
+        if proof.object is .None && proof.lowest == .Some(starts[r.source]) {
+            say_guess(f, r.via, r.at, starts[r.source], mut said)
+            continue
+        }
+        if proof.object is .None && starts[r.source] == r.at {
+            if rests_on_assumption(im, order, places, f, loops, found, proofs, indexes, choices, n) {
+                assumed += 1
+                continue
+            }
+            // Not where a choice has already been made and told.
+            if proof.lowest is .Some(low) && !choices[n].guessed {
+                starts[r.source] = low
+                say_guess(f, r.via, r.at, low, mut said)
+                continue
+            }
+            // What is read there is what the number stands for.
+            if proof.at_number && object_at(im, order, r.at) is .None { continue }
+            if may_be_another(im, order, r.at) { say_guess(f, r.via, r.at, r.at, mut said) }
+            continue
+        }
+        if near_objects(im, order, r.at) || near_objects(im, order, starts[r.source]) {
+            say_guess(f, r.via, r.at, starts[r.source], mut said)
+        }
+    }
+    say_ends(im, order, f, g, proofs, mut reached, mut starts, mut said)
+    say_stops(im, order, f, g, mut said)
+    // Named by a comparison or a merge, with nothing loaded or stored through it here.
+    let compared = compared_globals(f)
+    for j in 0..g.sources.len() {
+        let source = g.sources[j]
+        if !reached[j] && starts[j] != source.at && proofs[j].object is .None
+            && (near_objects(im, order, source.at) || near_objects(im, order, starts[j]))
+            && !end_of_walk(im, order, f, g, j, proofs, compared, starts[j]) {
+            say_guess(f, source.user, source.at, starts[j], mut said)
+        }
+    }
+    assumed
 }
 
 /// Names every address that is used for an array after that array. Returns the numbers that what is done with them
@@ -845,10 +1209,13 @@ pub fn rebase_pass(im: core.Image, order: Vec<u32>, places: core.Places, mut f: 
     let meets = meetings(f, g, of_source)
     let starts = [source.at for source in g.sources]
     let said: Vec<core.Warning> = []
-    chosen(im, order, places, f, found, meets, g, mut starts, mut said)
+    let proofs = proofs_of(im, order, f, g)
+    let choices = chosen(im, order, places, f, found, meets, g, proofs, mut starts, mut said)
+    apply_proofs(im, order, found, proofs, mut starts)
     for m in meets { settle_meeting(im, order, f, g, m, of_source, mut starts, mut said, mut settled) }
     overlap_ends(im, order, f, g, found, mut starts, mut settled)
     warn_unanswered(im, order, f, g, known, of_source, starts, mut said)
+    f.assumed = say_unproven(im, order, places, f, g, found, proofs, choices, mut starts, mut said)
     // A pointer that starts at the number and is read or written through makes it an address.
     for r in found {
         if r.at_start || (r.looped && r.offset.lo is .Some(0)) { settled.push(r.at) }
