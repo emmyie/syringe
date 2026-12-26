@@ -65,6 +65,25 @@ struct Leaves {
     starts: Vec<(core.OpId, i64)>
 }
 
+/// Whether v is made from the phi: then both belong to the same loop.
+priv fn fed_by(f: core.Func, v: core.OpId, phi: core.OpId) -> bool {
+    let todo: Vec<core.OpId> = [v]
+    let seen: Vec<core.OpId> = []
+    while todo.try_pop() is .Some(at) {
+        for a in f.ops[at.index()].args {
+            if a == phi { return true }
+            let kind = f.ops[a.index()].kind
+            if !(kind is .Phi | .Select | .Binary { .. } | .Extract { .. } | .ZeroExtend | .SignExtend) { continue }
+            if seen.contains(a) { continue }
+            // More than is looked at: it may.
+            if seen.len() >= MOST_LEAVES { return true }
+            seen.push(a)
+            todo.push(a)
+        }
+    }
+    false
+}
+
 /// .None if there is more than is looked at.
 fn leaves_of(f: core.Func, v: core.OpId) -> Option<Leaves> {
     let out = Leaves { steps: [], starts: [] }
@@ -94,6 +113,11 @@ fn leaves_of(f: core.Func, v: core.OpId) -> Option<Leaves> {
             // The low part of a counter, and the same counter wider again.
             .Extract { from: 0 } | .ZeroExtend | .SignExtend => todo.push((o.args[0], total))
             .Phi | .Select => {
+                // The phi of a loop that went before is where this one starts, not one of its steps.
+                if o.kind is .Phi && !fed_by(f, at, v) {
+                    out.starts.push(one)
+                    continue
+                }
                 if already(seen, one) { continue }
                 seen.push(one)
                 let first: u64 = if o.kind is .Select { 1 } else { 0 }
@@ -110,10 +134,11 @@ priv fn already(seen: Vec<(core.OpId, i64)>, one: (core.OpId, i64)) -> bool {
     false
 }
 
-/// For each phi of a loop that counts up to zero, its step; 0 for every other operation. Compilers walk an array
-/// from its end with a number that is below zero until the loop's own test says that it is done. All that such a
-/// counter holds is below zero. That is only so where it starts below zero, steps onto zero exactly and every way
-/// round passes the test: a comparison that merely mentions the number one step short of zero shows nothing.
+/// For each phi of a loop that counts to zero, its step; 0 for every other operation. Compilers walk an array
+/// from its end with a number that is below zero until the loop's own test says that it is done, or count down to
+/// zero from above. All that such a counter holds is on one side of zero, a whole step off it. That is only so where
+/// it starts on that side, steps onto zero exactly and every way round passes the test: a comparison that merely
+/// mentions the number one step short of zero shows nothing.
 fn counters_of(f: core.Func) -> Vec<i64> {
     let out: Vec<i64> = Vec.filled(f.ops.len(), 0i64)
     for b in 0..f.blocks.len() {
@@ -135,22 +160,21 @@ fn counters_of(f: core.Func) -> Vec<i64> {
         if !(f.ops[v.index()].kind == core.Kind.Phi) { continue }
         let step = added - end
         let done = f.blocks[b].succs[if op == .Equal { 0 } else { 1 }]
-        if step > 0 && done != f.ops[v.index()].block && counts_to_zero(f, v, step) && always_tested(f, v, b) {
+        if step != 0 && done != f.ops[v.index()].block && counts_to_zero(f, v, step) && always_tested(f, v, b) {
             out[v.index()] = step
         }
     }
     out
 }
 
-/// Whether the phi has this step only, and each start that is a number is one below zero that it leads from onto
-/// zero. A start that is computed is taken on the word of the loop's test.
+/// Whether the phi has this step only, and each start that is a number is one that it leads from onto zero. A start that is computed is taken on the word of the loop's test.
 priv fn counts_to_zero(f: core.Func, v: core.OpId, step: i64) -> bool {
     let Some(leaves) = leaves_of(f, v) else { return false }
     for one in leaves.steps { if one != step { return false } }
     for start in leaves.starts {
         let Some(c) = signed_of(f, start.0) else { continue }
         let Some(first) = bounded(c + start.1) else { return false }
-        if first >= 0 || (0 - first) % step != 0 { return false }
+        if (step > 0 && first >= 0) || (step < 0 && first <= 0) || first % step != 0 { return false }
     }
     leaves.steps.len() > 0
 }
@@ -382,11 +406,28 @@ priv fn test_between(f: core.Func, p: u64, b: u64) -> Option<(core.OpId, Test)> 
     let o = f.ops[condition.index()]
     let .Compare { op } = o.kind else { return .None }
     for k in 0..2u64 {
-        if signed_of(f, o.args[1 - k]) is .Some(number) {
-            return .Some((o.args[k], Test { op, number, left: k == 0, held }))
+        let Some(number) = signed_of(f, o.args[1 - k]) else { continue }
+        // Some of the bits of a mask are set: then the value is at least the lowest of them.
+        let not_zero = number == 0 && ((op == .NotEqual && held) || (op == .Equal && !held))
+        if not_zero && lowest_of_mask(f, o.args[k]) is .Some(found) {
+            return .Some((found.0, Test { op: .LessEqualUnsigned, number: found.1, left: false, held: true }))
         }
+        return .Some((o.args[k], Test { op, number, left: k == 0, held }))
     }
     .None
+}
+
+/// For a value cut down by a mask: what was cut, the whole of it where only its low part was taken, and the lowest
+/// bit of the mask.
+@overflow(wrap)
+priv fn lowest_of_mask(f: core.Func, v: core.OpId) -> Option<(core.OpId, i64)> {
+    let Some((op, a, b)) = binary(f, v) else { return .None }
+    if op != .And { return .None }
+    let mask = signed_of(f, b)?
+    let lowest = mask & (0 - mask)
+    if lowest <= 0 { return .None }
+    let whole = if f.ops[a.index()].kind is .Extract { from: 0 } { f.ops[a.index()].args[0] } else { a }
+    .Some((whole, lowest))
 }
 
 /// The tests that every way to the block passes last: those in the blocks that are the one way into it. What they say
@@ -430,8 +471,12 @@ priv fn tested(a: Span, t: Test) -> Span {
         if less == t.held { c + 1 } else { c }
     }
     if t.op == .LessUnsigned || t.op == .LessEqualUnsigned {
-        // Unsigned, only staying below a number that is not negative says something.
-        if !below || c < 0 { return a }
+        // Unsigned, staying below a number that is not negative says something, and being above one says something
+        // of a value that is known not to be negative.
+        if c < 0 { return a }
+        if !below {
+            return if a.lo is .Some(x) && x >= 0 && x < limit { Span { lo: .Some(limit), hi: a.hi } } else { a }
+        }
         let lo: Option<i64> = if a.lo is .Some(x) && x > 0 { a.lo } else { .Some(0) }
         return Span { lo, hi: .Some(lower(a.hi, limit)) }
     }
@@ -522,14 +567,10 @@ fn span_anywhere(f: core.Func, mut known: Indexes, v: core.OpId, depth: u32) -> 
                 joined = .Some(match joined { .Some(j) => spans_joined(j, one), .None => one })
             }
             let Some(j) = joined else { return unknown_span() }
-            let top: Option<i64> = if v.index() < known.counters.len() && known.counters[v.index()] > 0 {
-                .Some(0 - known.counters[v.index()])
-            } else if up {
-                .None
-            } else {
-                j.hi
-            }
-            Span { lo: if down { .None } else { j.lo }, hi: top }
+            let step = if v.index() < known.counters.len() { known.counters[v.index()] } else { 0 }
+            let top: Option<i64> = if step > 0 { .Some(0 - step) } else if up { .None } else { j.hi }
+            let bottom: Option<i64> = if step < 0 { .Some(0 - step) } else if down { .None } else { j.lo }
+            Span { lo: bottom, hi: top }
         }
         .Load { .. } => slot_span(f, mut known, v, d)
         .Select => spans_joined(span_of(f, mut known, o.args[1], d), span_of(f, mut known, o.args[2], d))

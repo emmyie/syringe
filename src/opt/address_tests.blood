@@ -703,3 +703,90 @@ test "a pointer walking down that is kept in a variable of the program does not 
     let said = if naming(out.f, end) == 0 && out.f.warnings.len() == 0 { "" } else { shown(out.f) }
     assert said == ""
 }
+
+/// Two loops over back, from an element down that nothing bounds from above, two elements a round in the second: the
+/// numbers in the code lie 4 and 8 bytes in front of back, inside front.
+priv fn counted_through_back(above: u64, below: u64) -> str {
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = const 2\n  v2:64 = and v0 v1\n  v3:64 = const 1\n  v4:64 = or v2 v3\n  v45:64 = const 62\n  v46:64 = shr v0 v45\n  v47:64 = const 3\n  v48:64 = shl v46 v47\n  v49:64 = const 32\n  v5:64 = add v48 v49\n  v20:64 = global $above\n  v30:64 = global $below\n  v40:64 = const 0xfffffffffffffff8\n  v41:64 = const 0xffffffffffffffff\n  v42:64 = const 0\n  jump b1\nb1: preds b0 b1\n  v6:64 = phi v5 v9\n  v7:64 = phi v4 v10\n  v9:64 = add v6 v40\n  v10:64 = add v7 v41\n  v11:1 = ne v10 v42\n  branch v11 b1 b2\nb2: preds b1 b2\n  v12:64 = phi v9 v14\n  v31:64 = add v12 v20\n  v32:32 = load v31\n  v33:32 = add v32 v32\n  store v31 v33\n  v34:64 = add v12 v30\n  v35:32 = load v34\n  v36:32 = add v35 v35\n  store v34 v36\n  v14:64 = add v12 v40\n  v15:1 = ne v14 v42\n  branch v15 b2 b3\nb3: preds b2\n  return v4\n"
+}
+
+@timeout(ms: 600000)
+test "an access belongs to the object of the lowest byte that a counter down to zero makes it touch" {
+    let text = counted_through_back(GLOBALS + 12, GLOBALS + 8)
+    let out = checked_with(text, Rules.all(), neighbours(true), 100)
+    assert naming(out.f, GLOBALS + 12) == 0 && naming(out.f, GLOBALS + 8) == 0
+    assert out.f.warnings.len() == 0
+}
+
+@timeout(ms: 600000)
+test "an index from in front of a number is added to the start of the object" {
+    let out = checked_with(from_in_front(GLOBALS + 24), Rules.all(), neighbours(true), 100)
+    assert naming(out.f, GLOBALS + 24) == 0 && naming(out.f, GLOBALS + 16) > 0
+    assert out.f.warnings.len() == 0
+}
+
+/// Stores at the number plus an index that runs from -8 up to 0.
+priv fn from_in_front(inside: u64) -> str {
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = const 0xfffffffffffffff8\n  v2:64 = global $inside\n  v3:64 = const 8\n  v4:64 = const 0\n  jump b1\nb1: preds b0 b1\n  v6:64 = phi v1 v9\n  v7:64 = add v6 v2\n  store v7 v0\n  v9:64 = add v6 v3\n  v10:1 = ne v9 v4\n  branch v10 b1 b2\nb2: preds b1\n  return v0\n"
+}
+
+/// Stores eight bytes at the number plus a parameter.
+priv fn stored_at_index(number: u64) -> str {
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = global $number\n  v2:64 = add v0 v1\n  store v2 v0\n  return v0\n"
+}
+
+@timeout(ms: 600000)
+test "a number close in front of the next object, with an index from anywhere, is not taken without a word" {
+    let out = checked_with(stored_at_index(GLOBALS + 11), Rules.all(), neighbours(true), 100)
+    assert out.f.warnings.len() > 0 && naming(out.f, GLOBALS + 16) > 0
+    // Far enough from the next one, the number is what it is.
+    let far = checked_with(stored_at_index(GLOBALS + 40), Rules.all(), neighbours(true), 100)
+    assert far.f.warnings.len() == 0
+}
+
+/// A choice of start, as a guess or not.
+priv fn chose(start: u64, guessed: bool) -> Choice { Choice { start, guessed, other: start, border: false } }
+
+@timeout(ms: 600000)
+test "of two numbers with one index, what the code shows outweighs a guess, and a guess stays one" {
+    let im = neighbours(true)
+    let order = symbol_order(im)
+    let (front, back) = (GLOBALS, GLOBALS + 16)
+    // Shown for the one: the other goes along, however far in front it was taken to be.
+    let sure = one_place(im, order, chose(back, false), chose(front + 4, true), 8)
+    assert sure.start == back && !sure.guessed
+    let turned = one_place(im, order, chose(front + 4, true), chose(back, false), 8)
+    assert turned.start == back && !turned.guessed
+    // Both guessed: the lower one, and it stays a guess where the other lies in another object.
+    let both = one_place(im, order, chose(front + 4, true), chose(back + 4, true), 8)
+    assert both.start == front + 4 && both.guessed
+    let within = one_place(im, order, chose(front + 8, true), chose(front + 12, true), 8)
+    assert within.start == front + 8 && !within.guessed
+    let shown = one_place(im, order, chose(front + 4, false), chose(back + 4, true), 8)
+    assert shown.start == front + 4 && !shown.guessed
+}
+
+/// Stores at the number plus a remainder, on the way of a test of it.
+priv fn stored_past_test(test_text: str, number: u64) -> str {
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v3:64 = const 14\n  v4:64 = remu v0 v3\n  v5:64 = const 8\n  v7:64 = const 4\n  v8:64 = and v4 v7\n  v9:64 = const 0\n$test_text  branch v6 b1 b2\nb1: preds b0\n  v1:64 = global $number\n  v2:64 = add v4 v1\n  store v2 v0\n  jump b2\nb2: preds b0 b1\n  return v0\n"
+}
+
+@timeout(ms: 600000)
+test "a test that the index passed says how low it is: at least a number, or a bit of a mask" {
+    let cases = [("  v6:1 = lessequ v5 v4\n", GLOBALS + 8), ("  v6:1 = ne v8 v9\n", GLOBALS + 12)]
+    for (test_text, number) in cases {
+        let out = checked_with(stored_past_test(test_text.clone(), number), Rules.all(), neighbours(true), 100)
+        assert out.f.warnings.len() == 0 && naming(out.f, number) == 0 && naming(out.f, GLOBALS + 16) > 0
+    }
+}
+
+/// Stores at the number plus an index that a test says is above 0, two less: it can be 0, and is at least -1.
+priv fn stored_two_less(number: u64) -> str {
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v3:64 = const 3\n  v4:64 = remu v0 v3\n  v5:64 = const 0\n  v6:1 = lesss v5 v4\n  branch v6 b1 b2\nb1: preds b0\n  v7:64 = const 2\n  v8:64 = sub v4 v7\n  v1:64 = global $number\n  v2:64 = add v8 v1\n  store v2 v0\n  jump b2\nb2: preds b0 b1\n  return v0\n"
+}
+
+@timeout(ms: 600000)
+test "a bound below zero moves a number from the first byte of an object only with a warning" {
+    let out = checked_with(stored_two_less(GLOBALS + 16), Rules.all(), neighbours(true), 100)
+    assert out.f.warnings.len() > 0 && naming(out.f, GLOBALS) == 0
+}
