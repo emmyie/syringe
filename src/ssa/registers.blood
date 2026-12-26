@@ -103,10 +103,10 @@ priv fn touches(bytes: Vec<bool>, l: core.Loc) -> bool {
 priv fn whole_bytes(bits: u16) -> u16 { (bits + 7) / 8 * 8 }
 
 /// What a return has to look at: results that this function might give, and what it must not have changed.
-priv fn ends_of(im: core.Image, f: core.Func, own: Option<core.Signature>) -> Ends {
+priv fn ends_of(im: core.Image, f: core.Func, plans: Vec<Plan>, own: Option<core.Signature>) -> Ends {
     if own is .Some(s) && s.origin is .Inferred {
         // It was read from this code. What speaks against it has to be said here as well, so look at all places again.
-        let all = ends_of(im, f, .None)
+        let all = ends_of(im, f, plans, .None)
         if result_place(all, s).is_some() || s.result.is_none() { return all }
     }
     let written = written_bytes(im, f)
@@ -115,6 +115,12 @@ priv fn ends_of(im: core.Image, f: core.Func, own: Option<core.Signature>) -> En
         if s.result is .Some(carrier) {
             if carrier.place is .Register { loc } {
                 ends.integer = .Some(0)
+                ends.reads.push(core.Loc { offset: loc.offset, bits: whole_bytes(carrier.bits) })
+            }
+        }
+        if s.second is .Some(carrier) {
+            if carrier.place is .Register { loc } {
+                ends.second = .Some(ends.reads.len())
                 ends.reads.push(core.Loc { offset: loc.offset, bits: whole_bytes(carrier.bits) })
             }
         }
@@ -127,7 +133,8 @@ priv fn ends_of(im: core.Image, f: core.Func, own: Option<core.Signature>) -> En
             ends.float = .Some(ends.reads.len())
             ends.reads.push(im.abi.float_results[0])
         }
-        if im.abi.integer_results.len() > 1 && touches(written, im.abi.integer_results[1]) {
+        // Written here, or by a call whose result has two parts.
+        if im.abi.integer_results.len() > 1 && (touches(written, im.abi.integer_results[1]) || plans.any({ p => if p.signature is .Some(s) { s.second.is_some() } else { false } })) {
             ends.second = .Some(ends.reads.len())
             ends.reads.push(im.abi.integer_results[1])
         }
@@ -138,8 +145,10 @@ priv fn ends_of(im: core.Image, f: core.Func, own: Option<core.Signature>) -> En
 }
 
 /// Which of the places that a return reads has the result of a signature.
-priv fn result_place(ends: Ends, s: core.Signature) -> Option<u64> {
-    let .Register { loc } = s.result?.place else { return .None }
+priv fn result_place(ends: Ends, s: core.Signature) -> Option<u64> { place_of(ends, s.result) }
+
+priv fn place_of(ends: Ends, c: Option<core.Carrier>) -> Option<u64> {
+    let .Register { loc } = c?.place else { return .None }
     ends.reads.find_index { l => l.offset == loc.offset }
 }
 

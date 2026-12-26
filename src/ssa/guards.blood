@@ -572,6 +572,10 @@ priv fn doubt_params(im: core.Image, mut f: core.Func, need: Vec<u16>, signature
         for n in users.first[id.index()]..users.first[id.index() + 1] {
             if f.ops[users.list[n.to_u64()].to_u64()].kind != core.Kind.Phi { direct = true }
         }
+        if signature.second is .Some(c) { if same_place(c.place, .Register { loc }) && only_stands_beside(f, users, id) {
+            doubted.push((k, loc))
+            continue
+        } }
         if direct {
             certain = std.num.max(certain, k + 1)
             continue
@@ -581,6 +585,34 @@ priv fn doubt_params(im: core.Image, mut f: core.Func, need: Vec<u16>, signature
     }
     let first = f.blocks[0].ops[f.blocks[0].ops.len() - 1]
     for (k, loc) in doubted { if k >= certain { warn(mut f, first, "whether the function takes ${im.arch.register_name(loc) ?? "a register"} is a guess") } }
+}
+
+/// Whether a value only gives some of its bits to the second part of the result, where others take the place of the rest. The
+/// second register for results is one for arguments too. So this can be an argument of which a part is replaced, but also
+/// a part of a structure that nobody sets: simple compilers write the other part into the register as it is.
+priv fn only_stands_beside(f: core.Func, users: Users, e: core.OpId) -> bool {
+    let cut = false
+    let seen = Set.new<u32>()
+    let work: Vec<core.OpId> = [e]
+    while work.try_pop() is .Some(v) {
+        for n in users.first[v.index()]..users.first[v.index() + 1] {
+            let u = core.OpId { raw: users.list[n.to_u64()] }
+            match f.ops[u.index()].kind {
+                .Return => if f.ops[u.index()].args[0] == v { return false }
+                .Binary { op: .And } if f.constant_value(f.ops[u.index()].args[0]).is_some() || f.constant_value(f.ops[u.index()].args[1]).is_some() => {
+                    cut = true
+                    if seen.insert(u.raw) { work.push(u) }
+                }
+                .Extract { from } if from > 0 => {
+                    cut = true
+                    if seen.insert(u.raw) { work.push(u) }
+                }
+                .Phi | .Concat | .Binary { op: .Or } | .ZeroExtend => if seen.insert(u.raw) { work.push(u) }
+                _ => return false
+            }
+        }
+    }
+    cut
 }
 
 /// Whether something that is made from a value comes together with it again: a variable that is carried on from round to

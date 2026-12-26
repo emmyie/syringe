@@ -31,10 +31,26 @@ priv fn just(value: u64, bits: u16) -> Given { Given { zero: core.low_mask(bits)
 
 pub fn Given.is_clean(g: Given) -> bool { g.rubbish == 0 && !g.high_rubbish }
 
-/// The position above the highest bit that says something, for a value of this width.
+/// The position above the last bit that the program set, for a value of this width. Zeros in front of a number are set as
+/// well: 249 in a 16-bit register says that the upper byte is 0, and whoever reads 16 bits counts on that. So with rubbish
+/// above, everything up to the rubbish counts, as far as that fills one of the usual widths. Zeros above rubbish say
+/// nothing: every operation on half a register makes them. Without any rubbish the whole register is set, and then this
+/// is only where the number itself ends.
 pub fn Given.extent(g: Given, bits: u16) -> u16 {
     if bits > 64 && (g.high_either || (!g.high_zero && !g.high_rubbish)) { return bits }
-    bit_length(core.low_mask(bits) & ((~g.zero & ~g.rubbish) | g.either_way))
+    let says = bit_length(core.low_mask(bits) & ((~g.zero & ~g.rubbish) | g.either_way))
+    if g.is_clean() { return says }
+    let above = down(g.rubbish & ~g.either_way, says)
+    let set = if above != 0 { says + zeros_below(above) } else if g.high_rubbish { 64 } else { bits }
+    std.num.max(says, rounded_down(set))
+}
+
+/// The widest of the usual widths that is not wider than this, 0 if there is none.
+priv fn rounded_down(bits: u16) -> u16 {
+    if bits < 8 { return 0 }
+    let w: u16 = 8
+    while w <= bits / 2 { w = w * 2 }
+    w
 }
 
 /// Whether there is rubbish below something that was given.

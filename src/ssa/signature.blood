@@ -5,7 +5,7 @@ namespace ssa
 /// Which registers a call's callee gives its result in, with the width that means something.
 priv fn result_bits(im: core.Image, plan: Plan, loc: core.Loc) -> u16 {
     if plan.signature is .Some(s) {
-        if s.result is .Some(c) { if c.place is .Register { loc: at } { if at.offset == loc.offset { return c.bits } } }
+        for c in [s.result, s.second] { if c is .Some(x) { if x.place is .Register { loc: at } { if at.offset == loc.offset { return x.bits } } } }
         return 0
     }
     let first = im.abi.integer_results.len() > 0 && im.abi.integer_results[0].offset == loc.offset
@@ -36,8 +36,8 @@ priv struct Evidence {
 }
 
 /// How wide the result is. Without rubbish it is all of the register: if the program fills it, nobody can tell whether
-/// that is meant. With rubbish it ends where the last bit is that says something. Never less, for whatever is cut off
-/// here is lost to the callers. What is given and not used costs nothing.
+/// that is meant. With rubbish it ends where the rubbish starts, and not where the number in it happens to end: zeros that
+/// the program wrote are part of the result. Never less, for whatever is cut off here is lost to the callers. What is given and not used costs nothing.
 priv fn Evidence.width(e: Evidence) -> u16 { if e.rubbish { std.num.min(rounded(std.num.max(e.extent, 8)), e.bits) } else { e.bits } }
 
 /// Whether a value was only made to check that the stack is unharmed: compilers keep a number in the thread's memory,
@@ -136,9 +136,13 @@ priv fn evidence(f: core.Func, offered: Offered, given: Vec<Given>, unset: Set<u
 /// value and gets none is wrong. For the same reason something computed from what nobody has set counts.
 priv fn gives(e: Evidence) -> bool { (e.bits > 0 && (e.meant || (e.perhaps && !e.nothing))) || (e.murky && !e.nothing) }
 
+/// Positions in Ends.reads, and the widths.
+@derive(Copy)
+priv struct Chosen { place: u64, bits: u16, second: Option<(u64, u16)> }
+
 /// The function's result, decided, with a warning if the code speaks for two answers. ends has the places that were
-/// looked at. The answer is a position in ends.reads and a width.
-priv fn decide_result(im: core.Image, mut f: core.Func, plans: Vec<Plan>, offered: Offered, ends: Ends, frame: Frame) -> Option<(u64, u16)> {
+/// looked at.
+priv fn decide_result(im: core.Image, mut f: core.Func, plans: Vec<Plan>, offered: Offered, ends: Ends, frame: Frame) -> Option<Chosen> {
     let unset = Set.new<u32>()
     for id in frame.unwritten { let _ = unset.insert(id.raw) }
     let returns = f.blocks.filter { b => f.ops[b.ops[b.ops.len() - 1].index()].kind == core.Kind.Return }
@@ -147,6 +151,7 @@ priv fn decide_result(im: core.Image, mut f: core.Func, plans: Vec<Plan>, offere
     let given = all_given(im, f, plans)
     let integer = if ends.integer is .Some(k) { evidence(f, offered, given, unset, k) } else { Evidence {} }
     let float = if ends.float is .Some(k) { evidence(f, offered, given, unset, k) } else { Evidence {} }
+    let second: Option<(u64, u16)> = .None
     // No number is as wide as this register. Vector code works in it and leaves there what it stored: that is no result.
     if !float.meant && float.extent > 64 { float = Evidence { nothing: true } }
     if ends.second is .Some(k) {
@@ -154,8 +159,11 @@ priv fn decide_result(im: core.Image, mut f: core.Func, plans: Vec<Plan>, offere
         // Written after its last use and still there at the return: only a caller can want that. No caller can if a call
         // has destroyed the register on another way. But one that leaves it alone does not speak against it: an argument
         // can be handed back where it came in.
-        let popped = returns.any { b => frame.popped.contains(b.ops[b.ops.len() - 1].raw) }
-        if e.meant && !e.gone && !popped && gives(integer) { warn(mut f, e.value ?? last, "the function may return more than one register") }
+        if (e.meant || offered.second.whole) && !e.gone && gives(integer) {
+            if offered.second.clear || offered.second.whole {
+                second = .Some((k, e.width()))
+            } else if offered.second.unclear { warn(mut f, e.value ?? last, "the function may return more than one register") }
+        }
     }
     if float.meant && !float.nothing && integer.meant && !integer.nothing { warn(mut f, last, "the function may return more than one register") }
     if gives(float) && gives(integer) && !float.meant && !integer.meant { warn(mut f, last, "the function may return a floating-point number instead") }
@@ -171,7 +179,8 @@ priv fn decide_result(im: core.Image, mut f: core.Func, plans: Vec<Plan>, offere
     let e = if chosen == ends.float { float } else { integer }
     if e.nothing { warn(mut f, last, "on some paths the function returns nothing that it has set") }
     if e.murky { warn(mut f, last, "what the function returns is made from something that nothing has set") }
-    .Some((k, if e.bits > 0 { e.width() } else { std.num.min(ends.reads[k].bits, im.arch.pointer_bits) }))
+    if chosen != ends.integer { second = .None }
+    .Some(Chosen { place: k, bits: if e.bits > 0 { e.width() } else { std.num.min(ends.reads[k].bits, im.arch.pointer_bits) }, second })
 }
 
 /// Whether a function is the one that C's library calls: int main(int argc, char **argv, char **envp). The library hands

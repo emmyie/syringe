@@ -62,14 +62,14 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
     trim(mut f, plans)
     let written = written_bytes(im, f)
     let kept = kept_registers(im, f, written)
-    let ends = ends_of(im, f, own)
+    let ends = ends_of(im, f, plans, own)
     let r = registers_to_values(im, mut f, plans, ends)?
     let tree = Tree.of(f)
     let cut = cut_halves(im, mut f, plans, r.halves)
     settle(mut f, tree)
     if drop_probes(im, mut f, r) { settle(mut f, tree) }
     if brief { judge_rest(im, mut f) }
-    let offered = offered_of(im, f, r, plans)
+    let offered = offered_of(im, f, r, plans, ends)
     let is_main = !(given is .Some(s) && !(s.origin is .Inferred)) && starts_program(known, f.entry)
     if is_main { forget_beyond_main(im, mut f) }
     let frame = frame_of(im, mut f, r, plans, offered, ends, own)?
@@ -93,24 +93,16 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
     memory_to_values(im, mut f, mut frame, ends, fetches, quiet)?
 
     check_preserved(im, mut f, ends)
-    let result: Option<core.Carrier> = .None
-    let place: Option<u64> = .None
+    let given_back = Answer {}
     if own is .Some(s) {
-        result = s.result
-        place = result_place(ends, s)
+        given_back = answer_of(ends, s)
         // Only for what it has to say.
         if s.origin is .Inferred && !is_main { let _ = decide_result(im, mut f, plans, offered, ends, frame) }
-    } else if decide_result(im, mut f, plans, offered, ends, frame) is .Some((k, bits)) {
-        place = .Some(k)
-        result = .Some(core.Carrier { place: .Register { loc: ends.reads[k] }, bits })
-    }
-    if is_main && ends.integer.is_some() && returns(f) {
-        place = ends.integer
-        result = .Some(core.Carrier { place: .Register { loc: im.abi.integer_results[0] }, bits: 32 })
-    }
-    if frame.doubtful && result.is_none() { warn_return(mut f, "the function may return the argument that it pushes") }
-    keep_result(im, mut f, place, result)
-    if place is .Some(k) { forget_untouched(im, mut f, ends.reads[k]) }
+    } else if decide_result(im, mut f, plans, offered, ends, frame) is .Some(c) { given_back = chosen_answer(ends, c) }
+    if is_main && returns(f) && ends.integer is .Some(k) { given_back = chosen_answer(ends, Chosen { place: k, bits: 32, second: .None }) }
+    if frame.doubtful && given_back.result.is_none() { warn_return(mut f, "the function may return the argument that it pushes") }
+    keep_result(im, mut f, given_back)
+    if given_back.place is .Some(k) { forget_untouched(im, mut f, ends.reads[k]) }
     settle_halves(mut f, cut)
     drop_unread(im, mut f, tree, true)
 
@@ -126,7 +118,7 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
     let signature = match own {
         .Some(s) => with_passed(im, s, params, certain)
         .None => core.Signature {
-            params, result, variadic: counts_vectors(im, f, need),
+            params, result: given_back.result, second: given_back.second, variadic: counts_vectors(im, f, need),
             stops: !returns(f), origin: .Inferred, kept: move kept,
             // Whoever gets the address may use more than what is known to be there.
             more: frame.leaves || uncertain,
@@ -182,6 +174,23 @@ priv fn certain_params(im: core.Image, f: core.Func, plans: Vec<Plan>, frame: Fr
     (move sure, more)
 }
 
+/// What the function gives back, and at which positions of Ends.reads that is.
+@derive(Copy)
+priv struct Answer { result: Option<core.Carrier> = .None, second: Option<core.Carrier> = .None, place: Option<u64> = .None, second_place: Option<u64> = .None }
+
+priv fn answer_of(ends: Ends, s: core.Signature) -> Answer {
+    Answer { result: s.result, second: s.second, place: place_of(ends, s.result), second_place: place_of(ends, s.second) }
+}
+
+priv fn chosen_answer(ends: Ends, c: Chosen) -> Answer {
+    let out = Answer { result: .Some(core.Carrier { place: .Register { loc: ends.reads[c.place] }, bits: c.bits }), place: .Some(c.place) }
+    if c.second is .Some((k, bits)) {
+        out.second = .Some(core.Carrier { place: .Register { loc: ends.reads[k] }, bits })
+        out.second_place = .Some(k)
+    }
+    out
+}
+
 /// A signature that callers go by lists only what is certain. The function itself also needs what it hands on by a guess,
 /// even if the signature was made when less was known: a guess is no reason to refuse it.
 priv fn with_passed(im: core.Image, s: core.Signature, all: Vec<core.Carrier>, certain: Vec<core.Carrier>) -> core.Signature {
@@ -204,16 +213,13 @@ priv fn variadic_signature(im: core.Image, mut f: core.Func, plans: Vec<Plan>, o
         if counted { fail core.Refused { reason: "the function takes a variable number of arguments, and which are fixed is not clear" } }
         return false
     }
-    let result: Option<core.Carrier> = .None
-    if decide_result(im, mut f, plans, offered, ends, frame) is .Some((k, bits)) {
-        result = .Some(core.Carrier { place: .Register { loc: ends.reads[k] }, bits })
-    }
+    let given_back = if decide_result(im, mut f, plans, offered, ends, frame) is .Some(c) { chosen_answer(ends, c) } else { Answer {} }
     let params = only_fixed(im, decide_params(im, f, need, frame), fixed)
     // If the lists cannot be read, the function is refused when it is its turn. Its callers can still use what is known.
     let starts = try { starts_of(im, f, fixed)? } catch { core.Refused { .. } => [] }
     if starts.len() > 0 { params = all_fixed(im, f, params, fixed, starts)? }
     f.signature = .Some(core.Signature {
-        params, result, variadic: true,
+        params, result: given_back.result, second: given_back.second, variadic: true,
         stops: !returns(f),
         origin: .Inferred, kept: kept.clone(),
     })
@@ -291,18 +297,20 @@ priv fn warn_return(mut f: core.Func, text: str) {
 }
 
 /// Leave each return only the result.
-priv fn keep_result(im: core.Image, mut f: core.Func, place: Option<u64>, result: Option<core.Carrier>) {
+priv fn keep_result(im: core.Image, mut f: core.Func, a: Answer) {
     for b in 0..f.blocks.len() {
         let id = f.blocks[b].ops[f.blocks[b].ops.len() - 1]
         if f.ops[id.index()].kind != core.Kind.Return { continue }
         let had = std.mem.take(mut f.ops[id.index()].args)
-        let (Some(k), Some(c)) = (place, result) else { continue }
         let _ = f.blocks[b].ops.try_pop()
         let at = Spot { block: core.BlockId.of(b), source: f.ops[id.index()].source, out: std.mem.take(mut f.blocks[b].ops) }
-        let v = part(mut f, mut at, had[1 + k], 0, c.bits)
+        for (place, carrier) in [(a.place, a.result), (a.second_place, a.second)] {
+            let (Some(k), Some(c)) = (place, carrier) else { break }
+            let v = part(mut f, mut at, had[1 + k], 0, c.bits)
+            f.ops[id.index()].args.push(v)
+        }
         at.out.push(id)
         f.blocks[b].ops = std.mem.take(mut at.out)
-        f.ops[id.index()].args.push(v)
     }
 }
 
@@ -492,9 +500,9 @@ priv fn finish_results(im: core.Image, mut f: core.Func, plans: Vec<Plan>, signa
 /// call gives back is what is looked at.
 priv fn callee_gives(im: core.Image, mut f: core.Func, plan: Plan, n: u64, loc: core.Loc, wanted: u16) -> u16 {
     let Some(s) = f.calls[n].signature.clone() else { return 0 }
-    if s.result is .Some(c) {
-        let .Register { loc: at } = c.place else { return 0 }
-        return if at.offset == loc.offset { c.bits } else { 0 }
+    if s.result.is_some() {
+        for c in [s.result, s.second] { if c is .Some(x) { if x.place is .Register { loc: at } { if at.offset == loc.offset { return x.bits } } } }
+        return 0
     }
     if plan.own || plan.signature.is_some() || result_bits(im, plan, loc) == 0 { return 0 }
     f.calls[n].signature = .Some(core.Signature { result: .Some(core.Carrier { place: .Register { loc }, bits: wanted }), ..s })
