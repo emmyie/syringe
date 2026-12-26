@@ -9,7 +9,7 @@ A frame is a 32-bit little-endian length and that many bytes.
 import struct
 
 LONGEST = 64 * 1024 * 1024
-VERSION = 3
+VERSION = 4
 
 
 class Bad(Exception):
@@ -166,9 +166,9 @@ def enum(*variants):
 Addr = record(("space", u16), ("offset", u64))
 Loc = record(("offset", u32), ("bits", u16))
 Place = enum(("Register", ("loc", Loc)), ("Stack", ("offset", u32)))
-Carrier = record(("place", Place), ("bits", u16))
+Carrier = record(("place", Place), ("bits", u16), ("unread", boolean))
 Origin = enum("Inferred", "Library", "Debug", "User")
-Signature = record(("params", vec(Carrier)), ("result", opt(Carrier)), ("variadic", boolean), ("more", boolean),
+Signature = record(("params", vec(Carrier)), ("result", opt(Carrier)), ("second", opt(Carrier)), ("variadic", boolean), ("more", boolean),
                    ("stops", boolean), ("kept", vec(Loc)), ("origin", Origin))
 Entity = enum("None", ("Function", ("at", Addr)), ("Global", ("at", Addr)), ("Local", ("of", Addr), ("key", u64)),
               ("Place", ("at", Addr)))
@@ -180,7 +180,7 @@ Warning = record(("at", Addr), ("text", text))
 Code = record(("name", text), ("signature", Signature), ("tokens", vec(Token)), ("refs", vec(Ref)),
               ("warnings", vec(Warning)), ("sources", vec(vec(Addr))))
 Outcome = enum(("Code", ("code", Code)), ("Refused", ("reason", text)))
-KnownFunction = record(("at", Addr), ("name", text), ("signature", opt(Signature)))
+KnownFunction = record(("at", Addr), ("name", text), ("signature", opt(Signature)), ("through", opt(vec(Place))))
 Known = record(("functions", vec(KnownFunction)))
 
 # proto

@@ -59,6 +59,45 @@ b0:
     assert made
 }
 
+test "a way that never touches the register of the result needs nothing from the caller" {
+    // The register also holds the number of vector registers for functions with a variable number of arguments, but
+    // handing it back is not looking at that number.
+    let g = must_convert(test_image(), read_func(r#"func 0x1000 machine
+b0:
+  v0:64 = get rdi
+  v1:64 = const 0
+  v2:1 = eq v0 v1
+  branch v2 b2 b1
+b1:
+  v4:64 = load v0
+  v5:64 = const 3
+  v6:64 = mul v4 v5
+  put rax v6
+  jump b2
+b2:
+  return
+"#), core.Known.none())
+    let Some(s) = g.signature else { return }
+    assert !s.variadic
+    assert s.params.len() == 1
+    assert s.result == .Some(core.Carrier { place: .Register { loc: reg("rax") }, bits: 64 })
+    assert g.warnings.any { w => w.text == "on some paths the function returns nothing that it has set" }
+    let entries = [id for id in g.blocks[0].ops if g.ops[id.index()].kind is .Entry { .. }]
+    assert entries.len() == 0
+}
+
+test "a register that nobody sets and that gets into memory stays one" {
+    let g = must_convert(test_image(), read_func(r#"func 0x1000 machine
+b0:
+  v0:64 = get rax
+  v1:64 = get rdi
+  store v1 v0
+  return
+"#), core.Known.none())
+    let entries = [id for id in g.blocks[0].ops if g.ops[id.index()].kind is .Entry { .. }]
+    assert entries.len() == 1
+}
+
 test "vector registers and the borrow of a subtraction are cleared too" {
     let g = check_text(r#"func 0x1000 machine
 b0:

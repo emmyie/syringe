@@ -21,6 +21,7 @@ namespace core
 pub struct Observer {
     params: Vec<Carrier>
     result: Option<Carrier>
+    second: Option<Carrier> = .None
     /// What each callee takes, for calls that do not say. For a variadic function list the extra arguments too.
     calls: Vec<(Callee, Signature)>
     slots: Vec<Slot>
@@ -33,6 +34,7 @@ pub fn Observer.of(f: Func) -> Observer {
     if f.signature is .Some(s) {
         out.params = s.params.clone()
         out.result = s.result
+        out.second = s.second
     }
     for c in f.calls {
         if c.signature is .Some(s) { out.calls.push((c.to, s.clone())) }
@@ -51,7 +53,7 @@ pub enum Event {
     /// that is among the arguments; None where nothing has been written.
     Call { to: Callee, target: u64, args: Vec<Bits>, reached: Vec<Option<u8>>, memory: Vec<(Addr, u8)> }
     Intrinsic { name: str, args: Vec<Bits>, memory: Vec<(Addr, u8)> }
-    Returned { value: Option<Bits>, memory: Vec<(Addr, u8)> }
+    Returned { value: Option<Bits>, second: Option<Bits>, memory: Vec<(Addr, u8)> }
     Stopped { memory: Vec<(Addr, u8)> }
     Jumped { to: u64, memory: Vec<(Addr, u8)> }
     Fault { fault: Fault, memory: Vec<(Addr, u8)> }
@@ -158,6 +160,13 @@ fn write_somewhere(mut m: Machine, input: u64, n: u64) {
     let _ = m.write(Addr.at(at), Bits.from_u64(noise(input, n, 5), 32))
 }
 
+/// The whole of the register that holds a result, so that reading more of it is no accident.
+fn give_back(mut m: Machine, c: Carrier, value: u64) {
+    let .Register { loc } = c.place else { return }
+    let whole = Loc { offset: loc.offset, bits: std.num.max(loc.bits, 64) }
+    m.set_register(whole, Bits.from_u64(value, 64))
+}
+
 fn take_call(mut r: Run, mut m: Machine, f: Func, arch: Arch, who: Observer, stop: Stop) {
     let .Call { index, target, args, .. } = stop else { return }
     let k = index.to_u64()
@@ -174,6 +183,10 @@ fn take_call(mut r: Run, mut m: Machine, f: Func, arch: Arch, who: Observer, sto
     }
     if who.fixed_only {
         if signature is .Some(s) { given.truncate(s.params.len()) }
+    }
+    if signature is .Some(s) {
+        // Nobody sees what is handed over where nothing is read.
+        for i in 0..std.num.min(given.len(), s.params.len()) { if s.params[i].unread { given[i] = Bits.zero(given[i].width) } }
     }
     let reached: Vec<Option<u8>> = []
     let slots: Vec<(u64, u64)> = []
@@ -198,13 +211,8 @@ fn take_call(mut r: Run, mut m: Machine, f: Func, arch: Arch, who: Observer, sto
     m.clobber(f.calls[k].preserved)
     clear_direction(mut m, arch)
     if signature is .Some(s) {
-        if s.result is .Some(c) {
-            if c.place is .Register { loc } {
-                // The whole of the register that holds the result, so that reading more of it is no accident.
-                let whole = Loc { offset: loc.offset, bits: std.num.max(loc.bits, 64) }
-                m.set_register(whole, Bits.from_u64(noise(r.input, r.calls, 6), 64))
-            }
-        }
+        if s.result is .Some(c) { give_back(mut m, c, noise(r.input, r.calls, 6)) }
+        if s.second is .Some(c) { give_back(mut m, c, noise(r.input, r.calls, 300)) }
     }
     for i in 0..slots.len() {
         let count = std.num.min(slots[i].1, 8)
@@ -242,7 +250,6 @@ pub fn trace(mut m: Machine, f: Func, arch: Arch, who: Observer, input: u64, und
     m.set_input(input)
     m.reset(undefined)
     set_inputs(mut m, arch, who, input)
-    let result = who.result
     let r = Run { pointer_bits: arch.pointer_bits, input, events: [] }
     let start = m.steps()
     while true {
@@ -260,23 +267,26 @@ pub fn trace(mut m: Machine, f: Func, arch: Arch, who: Observer, input: u64, und
             take_intrinsic(mut r, mut m, f, stop)
             continue
         }
-        r.events.push(last_event(m, f, result, stop))
+        r.events.push(last_event(m, f, who, stop))
         break
     }
     let Run { events, .. } = move r
     Trace { events }
 }
 
-fn last_event(m: Machine, f: Func, result: Option<Carrier>, stop: Stop) -> Event {
+fn read_result(m: Machine, c: Option<Carrier>) -> Option<Bits> {
+    match c { .Some(x) => .Some(read_argument(m, x)), .None => .None }
+}
+
+fn last_event(m: Machine, f: Func, who: Observer, stop: Stop) -> Event {
     let memory = outside_memory(m)
     match stop {
-        .Returned { value } => {
-            let given: Option<Bits> = if f.stage is .Machine {
-                match result { .Some(c) => .Some(read_argument(m, c)), .None => .None }
+        .Returned { value, second } => {
+            if f.stage is .Machine {
+                .Returned { value: read_result(m, who.result), second: read_result(m, who.second), memory }
             } else {
-                value
+                .Returned { value, second, memory }
             }
-            .Returned { value: given, memory }
         },
         .Stopped { .. } => .Stopped { memory },
         .Jumped { to, .. } => .Jumped { to, memory },

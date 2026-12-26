@@ -57,6 +57,16 @@ fn Program.told(p: Program, known: core.Known) -> core.Known {
     core.Known { functions: out }
 }
 
+/// Whether a function starts there. found is in address order.
+fn Program.is_found(p: Program, at: core.Addr) -> bool {
+    let (lo, hi) = (0u64, p.found.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if p.found[mid].at < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo < p.found.len() && p.found[lo].at == at
+}
+
 /// Refuse if a stage left something that breaks the rules of the intermediate form.
 fn sound(f: core.Func, arch: core.Arch, stage: view str) fails { core.Refused } {
     let wrong = core.verify(f, arch)
@@ -73,10 +83,10 @@ fn Program.machine(p: Program, at: core.Addr, known: core.Known) -> core.Func ne
 }
 
 /// What the function takes and gives back, given what is known of those it calls. None if it cannot be told.
-pub fn Program.summarise(p: Program, at: core.Addr, known: core.Known) -> Option<core.Signature> needs { core.Cpu } {
+pub fn Program.summarise(p: Program, at: core.Addr, known: core.Known) -> Option<core.Summary> needs { core.Cpu } {
     try {
         let f = p.machine(at, known)?
-        .Some(ssa.summarise(p.im, f, p.told_about(f, known))?)
+        .Some(core.Summary { signature: ssa.summarise(p.im, f, p.told_about(f, known))? })
     } catch { core.Refused { .. } => .None }
 }
 
@@ -93,7 +103,7 @@ fn Program.told_about(p: Program, f: core.Func, known: core.Known) -> core.Known
     for n in lo..p.uses.calls.len() {
         let c = p.uses.calls[n]
         if c.from != f.entry { break }
-        if c.to != f.entry && known.find(c.to).is_none() && p.found.any({ x => x.at == c.to }) { later.push(c.to) }
+        if c.to != f.entry && known.find(c.to).is_none() && p.is_found(c.to) { later.push(c.to) }
     }
     let out = p.told(known)
     out.functions.retain { k => !later.contains(k.at) }
@@ -119,7 +129,7 @@ pub fn Program.at_stage(p: Program, at: core.Addr, known: core.Known, stage: Sta
     ssa.convert(p.im, mut f, told, own)?
     sound(f, p.im.arch, "finding its variables")?
     if stage == .Ssa { return f }
-    opt.simplify(p.im, p.places, mut f, opt.Rules {})
+    opt.simplify(p.im, p.places, told, mut f, opt.Rules {})
     sound(f, p.im.arch, "simplifying")?
     f
 }
@@ -184,7 +194,7 @@ pub fn Program.loaded(p: Program) -> proto.Result {
 pub fn Program.answer(p: Program, job: proto.Job) -> proto.Result needs { core.Cpu } {
     match job {
         .Load { .. } => .Failed { why: "loaded already" },
-        .Summarise { at, known } => .Summary { at, signature: p.summarise(at, known) },
+        .Summarise { at, known } => .Summary { at, summary: p.summarise(at, known) },
         .Decompile { at, known } => .Decompiled { at, outcome: p.decompile(at, known) },
         .Lines { from, count } => .Lines { from, lines: p.lines(from, count) },
     }

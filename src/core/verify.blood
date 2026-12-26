@@ -51,7 +51,18 @@ fn check_signature(mut c: Checker, s: Signature, where_: view str) {
     }
     if s.result is .Some(r) {
         check_carrier(mut c, r, where_)
+        if r.unread { c.report("$where_: a result that is not read is none") }
         if s.stops { c.report("$where_: a function that never returns has no result") }
+    }
+    if s.second is .Some(r) {
+        check_carrier(mut c, r, where_)
+        if r.unread { c.report("$where_: a result that is not read is none") }
+        let .Some(first) = s.result else {
+            c.report("$where_: a second part of a result without the first")
+            return
+        }
+        let apart = if first.place is .Register { loc: a } && r.place is .Register { loc: b } { !a.overlaps(b) } else { false }
+        if !apart { c.report("$where_: the two parts of a result are not in two registers") }
     }
 }
 
@@ -397,7 +408,10 @@ fn check_param(mut c: Checker, f: Func, b: u64, i: u64, k: u64) {
     operands_are(mut c, f, b, i, [])
     let found: Option<u16> = .None
     if f.signature is .Some(s) {
-        if k < s.params.len() { found = .Some(s.params[k].bits) }
+        if k < s.params.len() {
+            found = .Some(s.params[k].bits)
+            if s.params[k].unread { c.report("b$b: v$i: parameter $k is said to be unread") }
+        }
     }
     match found {
         .Some(w) => makes(mut c, f, b, i, w),
@@ -596,18 +610,12 @@ fn check_switch(mut c: Checker, f: Func, b: u64, i: u64, k: u64) {
 
 fn check_return(mut c: Checker, f: Func, b: u64, i: u64) {
     makes(mut c, f, b, i, 0)
-    let result: Option<u16> = match f.signature {
-        .Some(s) => match s.result { .Some(r) => .Some(r.bits), .None => .None },
-        .None => .None,
+    let widths: Vec<u16> = []
+    if f.stage is .Ssa && f.signature is .Some(s) {
+        if s.result is .Some(r) { widths.push(r.bits) }
+        if s.second is .Some(r) { widths.push(r.bits) }
     }
-    if f.stage is .Ssa {
-        match result {
-            .Some(w) => operands_are(mut c, f, b, i, [w]),
-            .None => operands_are(mut c, f, b, i, []),
-        }
-    } else {
-        operands_are(mut c, f, b, i, [])
-    }
+    operands_are(mut c, f, b, i, widths)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
