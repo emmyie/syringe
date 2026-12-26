@@ -1,0 +1,228 @@
+namespace ssa
+
+// What is left of values that nobody set for this function: registers that no caller has to set.
+
+/// A byte variable can live in a register of which the function sets only the low part, and that is then stored whole: the
+/// upper bytes are whatever was there, the caller's on some way. If it can be shown that nobody reads those bytes, only the
+/// part that was set is stored. If it cannot be shown, nothing changes.
+priv fn store_only_set(im: core.Image, mut f: core.Func, known: core.Known) {
+    let nothing = never_set(f)
+    if nothing.len() == 0 { return }
+    let from = made_from(f, nothing)
+    let found: Vec<(core.OpId, core.OpId)> = []
+    for b in f.blocks {
+        for id in b.ops {
+            if !(f.ops[id.index()].kind is .Store { space: 0 }) || direct(f, id).is_none() { continue }
+            let v = f.ops[id.index()].args[1]
+            if f.ops[v.index()].kind != core.Kind.Concat { continue }
+            let (high, low) = (f.ops[v.index()].args[0], f.ops[v.index()].args[1])
+            if from.contains(high.raw) && f.ops[low.index()].bits % 8 == 0 { found.push((id, low)) }
+        }
+    }
+    if found.len() == 0 { return }
+    // An unknown function may take what lies at the end of the stack for arguments.
+    if f.calls.any({ c => if c.signature is .Some(s) { s.more || s.variadic } else { true } }) { return }
+    let all = reaches(im, f)
+    for (id, low) in found {
+        let Some((at, size)) = direct(f, id) else { continue }
+        let first = at + (f.ops[low.index()].bits / 8).to_i64()
+        if all.any({ r => may_read(f, known, r, first, at + size) }) { continue }
+        f.ops[id.index()].args[1] = low
+    }
+    remove_dead(mut f)
+}
+
+/// Those of these values, and whatever is chosen from them on some way or cut out of that.
+priv fn made_from(f: core.Func, some: Set<u32>) -> Set<u32> {
+    let out = Set.new<u32>()
+    let users = Users.of(f)
+    let work = [core.OpId { raw: v } for v in some.items_view()]
+    while work.try_pop() is .Some(v) {
+        if !out.insert(v.raw) { continue }
+        for n in users.first[v.index()]..users.first[v.index() + 1] {
+            let u = core.OpId { raw: users.list[n.to_u64()] }
+            if f.ops[u.index()].kind is .Phi | .Extract { .. } | .ZeroExtend | .SignExtend { work.push(u) }
+        }
+    }
+    out
+}
+
+/// Whether this use of the frame's memory may read one of the bytes low .. high.
+priv fn may_read(f: core.Func, known: core.Known, r: Reach, low: i64, high: i64) -> bool {
+    let kind = f.ops[r.op.index()].kind
+    if r.way != Way.Open {
+        // A store reads nothing, and comparing two addresses reads nothing either.
+        if kind is .Store { .. } | .Compare { .. } | .Binary { .. } { return false }
+        return r.low < high && low < r.high
+    }
+    // A store to somewhere in the frame, unless it is the address that is put away.
+    if kind is .Store { .. } && r.first == 0 { return false }
+    let .Call { index } = kind else { return true }
+    let call = f.calls[index.to_u64()]
+    let .Function { at } = call.to else { return true }
+    let Some(s) = call.signature else { return true }
+    let Some(k) = known.find(at) else { return true }
+    for n in r.first..r.last {
+        if n >= s.params.len() { return true }
+        // An address that something was added to can be anywhere.
+        let .Frame { offset } = f.ops[f.ops[r.op.index()].args[n].index()].kind else { return true }
+        let read = core.reach_at(k.reach, s.params[n].place).read
+        if read.before { return true }
+        match read.extent {
+            .Nothing => {}
+            .Bytes { count } => if count >= 0x1000_0000 || (offset < high && low < offset + count.to_i64()) { return true }
+            _ => return true
+        }
+    }
+    false
+}
+
+/// A register that nobody has to set for this function, which something else is put into on some of the ways to where it is
+/// used. Mostly the way on which nothing is put there cannot be taken, and the compiler did not look or did not say: a
+/// branch behind an unrolled loop, say, for a number of rounds that was dealt with before. In C this is a variable that is
+/// not set on some way. It gets 0 there, and it is said. If there is no way that sets it, it stays what it is: then the
+/// function really takes it from its caller, and what the convention says is not true of it. So it does if only the upper
+/// part is used, beside a lower part that was set: that way can well be taken, and somebody may read those bytes.
+priv fn zero_where_unset(im: core.Image, mut f: core.Func) {
+    let nothing = never_set(f)
+    if nothing.len() == 0 { return }
+    let set = set_somewhere(f, nothing)
+    let beside = only_beside(f)
+    let zeros: Map<u16, core.OpId> = Map.new<u16, core.OpId>()
+    let made: Vec<core.OpId> = []
+    for b in 0..f.blocks.len() {
+        for n in 0..f.blocks[b].ops.len() {
+            let id = f.blocks[b].ops[n]
+            if f.ops[id.index()].kind != core.Kind.Phi || !set[id.index()] || beside.contains(id.raw) { continue }
+            for k in 0..f.ops[id.index()].args.len() {
+                let a = f.ops[id.index()].args[k]
+                if !nothing.contains(a.raw) { continue }
+                let bits = f.ops[a.index()].bits
+                let zero = zeros.lookup(bits) ?? loose(mut f, core.BlockId { raw: 0 }, core.NO_SOURCE, f.constant_kind(core.Bits.zero(bits)), bits, [])
+                if zeros.lookup(bits).is_none() {
+                    zeros.insert(bits, zero)
+                    made.push(zero)
+                }
+                f.ops[id.index()].args[k] = zero
+                // The end of the way on which it is missing.
+                let way = f.blocks[f.blocks[b].preds[k].index()].ops
+                warn(mut f, way[way.len() - 1], "on this way ${origin_name(im, f, a)} still holds what was in it when the function was called; it is 0 here. Most likely the compiler knew that this way is never taken")
+            }
+        }
+    }
+    if made.len() == 0 { return }
+    for id in f.blocks[0].ops { made.push(id) }
+    f.blocks[0].ops = move made
+    remove_dead(mut f)
+}
+
+/// The values that are nothing but what registers held at the start without being arguments, or parts of that.
+priv fn never_set(f: core.Func) -> Set<u32> {
+    let out = Set.new<u32>()
+    let any = false
+    for b in f.blocks {
+        for id in b.ops {
+            match f.ops[id.index()].kind {
+                .Entry { .. } => {
+                    any = true
+                    let _ = out.insert(id.raw)
+                }
+                .Phi | .Extract { .. } | .ZeroExtend | .SignExtend => { let _ = out.insert(id.raw) }
+                _ => {}
+            }
+        }
+    }
+    if !any { return Set.new<u32>() }
+    // All of them are taken for that at first. Whoever has an operand that is something else is not, nor who uses it.
+    let users = Users.of(f)
+    let work: Vec<core.OpId> = []
+    for b in f.blocks {
+        for id in b.ops { if out.contains(id.raw) && f.ops[id.index()].args.any({ a => !out.contains(a.raw) }) { work.push(id) } }
+    }
+    while work.try_pop() is .Some(v) {
+        if !out.remove(v.raw) { continue }
+        for n in users.first[v.index()]..users.first[v.index() + 1] {
+            let u = core.OpId { raw: users.list[n.to_u64()] }
+            if out.contains(u.raw) { work.push(u) }
+        }
+    }
+    out
+}
+
+/// Which values are, on at least one way, made from something that was set.
+priv fn set_somewhere(f: core.Func, nothing: Set<u32>) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(f.ops.len(), false)
+    // How many operands are still missing for that. A phi needs one.
+    let missing: Vec<u64> = Vec.filled(f.ops.len(), 0)
+    let users = Users.of(f)
+    let work: Vec<core.OpId> = []
+    for b in f.blocks {
+        for id in b.ops {
+            if nothing.contains(id.raw) { continue }
+            missing[id.index()] = match f.ops[id.index()].kind {
+                .Phi => 1
+                // What memory holds and what others give back is set by somebody.
+                .Load { .. } | .After { .. } | .Call { .. } | .Intrinsic { .. } => 0
+                _ => f.ops[id.index()].args.len()
+            }
+            if missing[id.index()] == 0 { work.push(id) }
+        }
+    }
+    while work.try_pop() is .Some(v) {
+        if out[v.index()] { continue }
+        out[v.index()] = true
+        for n in users.first[v.index()]..users.first[v.index() + 1] {
+            let u = users.list[n.to_u64()].to_u64()
+            if out[u] || missing[u] == 0 { continue }
+            missing[u] -= 1
+            if missing[u] == 0 { work.push(core.OpId.of(u)) }
+        }
+    }
+    out
+}
+
+/// The name of the register that a value from never_set comes from.
+priv fn origin_name(im: core.Image, f: core.Func, v: core.OpId) -> str {
+    let work: Vec<core.OpId> = [v]
+    let seen = Set.new<u32>()
+    while work.try_pop() is .Some(x) {
+        if !seen.insert(x.raw) { continue }
+        if f.ops[x.index()].kind is .Entry { loc } { return im.arch.register_name(loc) ?? "a register" }
+        for a in f.ops[x.index()].args { work.push(a) }
+    }
+    "a register"
+}
+
+/// The phis of which only the upper part is used, to stand beside something else.
+priv fn only_beside(f: core.Func) -> Set<u32> {
+    let out = Set.new<u32>()
+    for b in f.blocks { for id in b.ops { if f.ops[id.index()].kind == core.Kind.Phi { let _ = out.insert(id.raw) } } }
+    let users = Users.of(f)
+    let work: Vec<core.OpId> = [core.OpId { raw: v } for v in out.items_view()]
+    while work.try_pop() is .Some(v) {
+        if !out.contains(v.raw) { continue }
+        let fine = true
+        for n in users.first[v.index()]..users.first[v.index() + 1] {
+            let u = users.list[n.to_u64()].to_u64()
+            fine = fine && match f.ops[u].kind {
+                .Extract { from } => from > 0 && put_high(f, users, core.OpId.of(u))
+                .Phi => out.contains(core.OpId.of(u).raw)
+                _ => false
+            }
+        }
+        if fine { continue }
+        let _ = out.remove(v.raw)
+        // Those that go into it are used by more now.
+        for a in f.ops[v.index()].args { if out.contains(a.raw) { work.push(a) } }
+    }
+    out
+}
+
+/// Whether a value is nowhere but above another one.
+priv fn put_high(f: core.Func, users: Users, v: core.OpId) -> bool {
+    for n in users.first[v.index()]..users.first[v.index() + 1] {
+        let u = users.list[n.to_u64()].to_u64()
+        if f.ops[u].kind != core.Kind.Concat || f.ops[u].args[0] != v || f.ops[u].args[1] == v { return false }
+    }
+    true
+}

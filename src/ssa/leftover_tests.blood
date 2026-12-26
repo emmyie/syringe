@@ -1,0 +1,72 @@
+namespace ssa
+
+// Registers that no caller has to set.
+
+/// What is left of them in the converted function, and what is said.
+fn left_of(lines: str, known: core.Known) -> str needs { std.test.Asserts } {
+    let g = must_convert(test_image(), read_func("func 0x1000 machine\n  source 1 = 0x1005\nb0:\n$lines"), known)
+    let out = ""
+    for b in g.blocks { for id in b.ops { if g.ops[id.index()].kind is .Entry { loc } { out = "$out ${test_image().arch.register_name(loc) ?? "?"}" } } }
+    for w in g.warnings { if w.text.contains("which nothing has set") { out = "$out: ${w.text}" } else if w.text.contains("still holds what was in it") { out = "$out: 0 for r11 at ${w.at.offset}" } }
+    out
+}
+
+const TWO_WAYS: str = "  v1:64 = get rdi\n  v2:64 = const 0\n  v3:1 = eq v1 v2\n  branch v3 b1 b2 @1\nb1: preds b0\n  put r11 v1\n  jump b2\nb2: preds b0 b1\n"
+const KEEP_R11: str = "  v5:64 = global 0x600000\n  v6:64 = get r11\n  store v5 v6\n  return\n"
+
+test "a register that nobody sets on one way is 0 there, and it is said" {
+    let none = core.Known.none()
+    std.test.assert_eq("one way", left_of("$TWO_WAYS$KEEP_R11", none), ": 0 for r11 at 4101")
+    // The same if only the way on which it is set leads through another choice.
+    let again = "  v7:1 = lessu v1 v2\n  branch v7 b3 b4\nb3: preds b2\n  jump b4\nb4: preds b2 b3\n"
+    std.test.assert_eq("two choices", left_of("$TWO_WAYS$again$KEEP_R11", none), ": 0 for r11 at 4101")
+    // A part of it, made wider again.
+    let cut = TWO_WAYS.replace("  branch v3", "  v30:32 = get r11d\n  v31:64 = zext v30\n  put r11 v31\n  branch v3")
+    std.test.assert_eq("a part", left_of("$cut$KEEP_R11", none), ": 0 for r11 at 4101")
+}
+
+test "a register that nobody sets on any way stays one" {
+    let none = core.Known.none()
+    std.test.assert_eq("straight", left_of(KEEP_R11, none), " r11: reads r11, which nothing has set")
+    // Counting on from it does not set it.
+    let round = "  jump b1\nb1: preds b0 b1\n  v1:64 = get r11\n  v2:64 = const 1\n  v3:64 = add v1 v2\n  put r11 v3\n  v4:64 = get rdi\n  v7:1 = eq v3 v4\n  branch v7 b2 b1\nb2: preds b1\n"
+    assert left_of("$round$KEEP_R11", none).starts_with(" r11")
+    // Added to it on one way, it is still needed there.
+    let sum = TWO_WAYS.replace("put r11 v1", "v9:64 = get r11\n  v10:64 = add v9 v1\n  put r11 v10")
+    assert left_of("$sum$KEEP_R11", none).starts_with(" r11")
+}
+
+/// 0x9000 gets an address in rdi, and reads that many bytes from there on.
+fn reads_there(extent: core.Extent, before: bool = false, more: bool = false) -> core.Known {
+    let place = core.Place.Register { loc: test_image().abi.integer_args[0] }
+    let s = core.Signature { params: [core.Carrier { place, bits: 64 }], result: .None, variadic: false, stops: false, kept: [], origin: .Inferred, more }
+    let reach = core.Reach { place, read: core.Touch { extent, before }, write: core.Touch.unknown() }
+    core.Known { functions: [core.KnownFunction { at: core.Addr.at(0x9000), name: "f", signature: .Some(s), reach: [reach] }] }
+}
+
+/// The low byte of r15 is set, all of it is put into the frame at 8, and a function gets the address of the place at ADDRESS.
+const ONE_BYTE: str = "  v20:64 = get rsp\n  v21:64 = const -48\n  v22:64 = add v20 v21\n  put rsp v22\n  v1:64 = get rdi\n  v2:64 = const 0\n  v3:1 = eq v1 v2\n  branch v3 b1 b2\nb1: preds b0\n  put r15 v1\n  jump b2\nb2: preds b0 b1\n  v4:8 = const 96\n  put r15b v4\n  v5:64 = get r15\n  v6:64 = get rsp\n  v7:64 = const 8\n  v8:64 = add v6 v7\n  store v8 v5\n  v9:64 = const ADDRESS\n  v10:64 = add v6 v9\n  put rdi v10\n  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  v11:LOADED = load v8\n  v12:64 = global 0x600000\n  store v12 v11\n  v13:64 = const 48\n  v14:64 = get rsp\n  v15:64 = add v14 v13\n  put rsp v15\n  return\n"
+
+test "bytes beside the part that was set are not stored if it is shown that nobody reads them" {
+    let byte = ONE_BYTE.replace("LOADED", "8")
+    let near = byte.replace("ADDRESS", "1")
+    // Up to the byte that is set, and one further.
+    std.test.assert_eq("8 bytes", left_of(near, reads_there(.Bytes { count: 8 })), "")
+    assert left_of(near, reads_there(.Bytes { count: 9 })).starts_with(" r15")
+    std.test.assert_eq("nothing", left_of(near, reads_there(.Nothing)), "")
+    assert left_of(near, reads_there(.Nothing, true)).starts_with(" r15")
+    assert left_of(near, reads_there(.Text)).starts_with(" r15")
+    assert left_of(near, core.Known.none()).starts_with(" r15")
+    // From behind it.
+    std.test.assert_eq("behind", left_of(byte.replace("ADDRESS", "16"), reads_there(.Bytes { count: 8 })), "")
+    // It may take arguments that lie at the end of the stack.
+    assert left_of(near, reads_there(.Bytes { count: 1 }, false, true)).starts_with(" r15")
+    // Nobody knows how far from there it starts.
+    let far = near.replace("  put rdi v10\n", "  v30:64 = get rsi\n  v31:64 = add v10 v30\n  put rdi v31\n")
+    assert left_of(far, reads_there(.Bytes { count: 1 })).starts_with(" r15")
+    // The address is put where everybody finds it.
+    let shown = near.replace("  put rdi v10\n", "  v30:64 = global 0x600010\n  store v30 v8\n  put rdi v10\n")
+    assert left_of(shown, reads_there(.Bytes { count: 1 })).starts_with(" r15")
+    // The function itself reads more.
+    assert left_of(ONE_BYTE.replace("LOADED", "16").replace("ADDRESS", "1"), reads_there(.Bytes { count: 1 })).starts_with(" r15")
+}
