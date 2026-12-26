@@ -36,7 +36,7 @@ def configs(seed, count):
     return [swap.ALL_CONFIGS[(seed * count + k) * 11 % len(swap.ALL_CONFIGS)] for k in range(count)]
 
 
-def one_build(folder, program, config, seed, engine, expected, called, arm):
+def one_build(folder, program, config, seed, engine, expected, called, arm, ways=None):
     """(results of the functions, the build), or a result that says why the build was not used."""
     build = swap.Build(folder, program, config, seed)
     if build.expected.status != 0:
@@ -44,14 +44,14 @@ def one_build(folder, program, config, seed, engine, expected, called, arm):
     if not build.expected.same(expected):
         return [{"kind": "bad-original", "detail": "differs from gcc -O0", "function": ""}], build
     answers = build.decompile(engine)
-    results = swap.judge(build, answers, called, arm=arm)
+    results = swap.judge(build, answers, called, arm=arm, only=ways)
     for result in results:
         if result["kind"] not in ("right", "unreached", "refused"):
             result["answer"] = answers[result["function"]]
     return results, build
 
 
-def one_program(seed, builds, engine, out, only=None, source=None):
+def one_program(seed, builds, engine, out, only=None, source=None, ways=None):
     """All results of one seed, as rows."""
     out = pathlib.Path(out)
     with tempfile.TemporaryDirectory(prefix=f"p{seed}-", dir=out / "tmp") as folder:
@@ -70,7 +70,7 @@ def one_program(seed, builds, engine, out, only=None, source=None):
         for k, config in enumerate(only or configs(seed, builds)):
             try:
                 results, build = one_build(folder / str(config), program, config, seed, engine, first.expected, called,
-                                           arm=k == 0)
+                                           arm=k == 0, ways=ways)
             except Exception as e:
                 rows.append({"seed": seed, "build": str(config), "kind": "harness", "function": "",
                              "detail": f"{type(e).__name__}: {e}\n{traceback.format_exc()}"[:1500]})
@@ -141,7 +141,8 @@ def the_run(options, out):
         while True:
             while len(running) < options.jobs and (end is None or time.monotonic() < end) and (
                     options.programs is None or started < options.programs):
-                running.add(pool.submit(one_program, seed, options.builds, str(engine), str(out), source=options.source))
+                running.add(pool.submit(one_program, seed, options.builds, str(engine), str(out), source=options.source,
+                                        ways=options.ways.split(",") if options.ways else None))
                 seed, started = seed + 1, started + 1
             if not running:
                 break
@@ -189,6 +190,14 @@ def report(options, out):
     print(f"{'build':14}" + "".join(f"{k:>13}" for k in kinds) + f"{'all':>8}")
     for key in sorted(table):
         print(f"{key:14}" + "".join(f"{table[key][k]:13}" for k in kinds) + f"{sum(table[key].values()):8}")
+    answered = [r for r in rows if r["kind"] not in ("refused", "engine", "bad-program", "harness") and r.get("function")]
+    stopping = [r for r in answered if r.get("undefined")]
+    print(f"\n{len(stopping)} of {len(answered)} answers stop at undefined behaviour")
+    for kind, n in collections.Counter(swap.undefined_kind(r["undefined"]) for r in stopping).most_common():
+        of = [r for r in stopping if swap.undefined_kind(r["undefined"]) == kind]
+        first = of[0]
+        print(f"{n:7}  {kind}: first {first['seed']} {first['build']} {first['function']}: "
+              f"{swap.refusal(first['undefined'])[:120]}")
     for title, counter in (("wrong in", ways), ("refused", reasons), ("skipped or failed", other)):
         print(f"\n{title}:")
         for text, n in counter.most_common(20):
@@ -204,6 +213,7 @@ def main():
     p.add_argument("--programs", type=int)
     p.add_argument("--jobs", type=int, default=3)
     p.add_argument("--builds", type=int, default=4)
+    p.add_argument("--ways", help="only these ways of building the C, such as traps (see swap.py)")
     p.add_argument("--engine", default=str(ROOT / "build" / "bin" / "syringe"))
     p.add_argument("--name", default="run")
     p.add_argument("--list")

@@ -363,8 +363,149 @@ class Common(gaps.Gaps):
                 use = lambda f=f, x=x, length=length: f"{f}({x}, {x} + {length()})"
             self.calls.append(use)
 
+        self.both_ends()
+        self.handed()
+
     def loops(self):
-        return ["fz_start(p);", *self.some()]
+        return ["fz_start(p);", f"sum = sum * 31 + {self.hand}(p);", *self.some()]
+
+    # ---- walks from both ends over an array that comes in as a parameter, its length with it
+
+    def both_ends(self):
+        r = self.r
+        for size in r.sample([1, 2, 4, 8, 12, 24], 2):
+            n = r.choice([7, 16, 32, 64])
+            if size <= 8:
+                t = f"{r.choice(['uint', 'int'])}{size * 8}_t"
+                fields, row = [""], lambda t=t: self.constant(t)
+            else:
+                tag = self.name("fz_e")
+                types = ["uint32_t"] * 3 if size == 12 else ["uint64_t", "uint64_t", "uint32_t", "uint32_t"]
+                fields = [f".f{i}" for i in range(len(types))]
+                self.head.append(f"struct {tag} {{ {' '.join(f'{x} {f[1:]};' for x, f in zip(types, fields))} }};")
+                t, row = f"struct {tag}", lambda types=types: "{" + ", ".join(self.constant(x) for x in types) + "}"
+            a, b, total = self.name("g_m"), self.name("g_w"), self.name("fz_total")
+            self.out.append(f"{t} {a}[{n}] = {{{', '.join(row() for _ in range(n))}}};")
+            self.out.append(f"{t} {b}[{n}];")
+            summed = " + ".join(f"(uint64_t){a}[i]{f} * {k + 1} + (uint64_t){b}[i]{f} * {k + 7}" for k, f in enumerate(fields))
+            self.helper(f"uint64_t {total}(void)\n{{\n    uint64_t h = 0;\n    for (int i = 0; i < {n}; i++)\n"
+                        f"        h = h * 31 + {summed};\n    return h;\n}}")
+            for kind in ["reverse", *r.sample(["meet", "copy", "fold", "halves", "down", "add"], 2)]:
+                if kind == "add" and size > 8:
+                    kind = "fold"
+                c = r.choice(["unsigned long", "unsigned long", "uint32_t", "int"])
+                f, g = r.choice(fields), r.choice(fields)
+                swap = f"{t} x = a[i];\n        a[i] = a[{{j}}];\n        a[{{j}}] = x;"
+                text = {
+                    "reverse": f"void F({t} *a, {c} n)\n{{\n    for ({c} i = 0; i < n / 2; i++) {{\n        "
+                               f"{swap.format(j='n - 1 - i')}\n    }}\n}}",
+                    "meet": f"void F({t} *a, {c} n)\n{{\n    {c} i = 0, j = n;\n    while (i + 1 < j) {{\n        j--;\n"
+                            f"        {swap.format(j='j')}\n        i++;\n    }}\n}}",
+                    "copy": f"void F({t} *to, const {t} *a, {c} n)\n{{\n    for ({c} i = 0; i < n; i++)\n"
+                            f"        to[i] = a[n - 1 - i];\n}}",
+                    "fold": f"uint64_t F(const {t} *a, {c} n)\n{{\n    uint64_t s = 0;\n    for ({c} i = 0; i < n; i++)\n"
+                            f"        s = s * 31 + (uint64_t)a[i]{f} + (uint64_t)a[n - 1 - i]{g} * 7;\n    return s;\n}}",
+                    "halves": f"uint64_t F(const {t} *a, {c} n)\n{{\n    uint64_t s = 0;\n    for ({c} i = 0; i < n / 2; i++)\n"
+                              f"        s += (uint64_t)a[i]{f} ^ (uint64_t)a[n - 1 - i]{f};\n    return s;\n}}",
+                    "down": f"uint64_t F(const {t} *a, {c} n)\n{{\n    uint64_t s = 0;\n    for ({c} i = n; i > 0; i--)\n"
+                            f"        s = s * 3 + (uint64_t)a[i - 1]{f} + (uint64_t)a[n - i]{g};\n    return s;\n}}",
+                    "add": f"void F({t} *a, {c} n)\n{{\n    for ({c} i = 0; i < n / 2; i++)\n"
+                           f"        a[i] = ({t})((uint64_t)a[i] + (uint64_t)a[n - 1 - i]);\n}}",
+                }[kind]
+                walk = "fzx_" + self.name(kind)
+                self.helper(text.replace("F(", walk + "(", 1))
+                length = lambda n=n: self.r.choice([f"p % {n + 1}", str(n), f"(uint32_t)sum % {n + 1}",
+                                                    str(self.r.randint(2, n))])
+                if kind in ("fold", "halves", "down"):
+                    use = lambda walk=walk, a=a, length=length: f"{walk}({a}, {length()})"
+                elif kind == "copy":
+                    use = lambda walk=walk, a=a, b=b, length=length, total=total: f"({walk}({b}, {a}, {length()}), {total}())"
+                else:
+                    use = lambda walk=walk, a=a, length=length, total=total: f"({walk}({a}, {length()}), {total}())"
+                self.calls.append(use)
+
+    # ---- indexes that one function hands to another: counted from both ends, below zero from a pointer into the middle,
+    # through a structure or an array of indexes, and some that come out right only in the width they are computed in
+
+    def handed(self):
+        r = self.r
+        t, n = r.choice(WHOLE), r.choice([8, 16, 32, 64])
+        u = r.choice(["uint32_t", "uint32_t", "unsigned long", "int", "long", "uint16_t", "uint8_t"])
+        s = r.choice(["int", "int", "long", "short", "signed char"])
+        w = r.choice(["uint32_t", "uint32_t", "uint16_t", "uint8_t"])
+        a, order, offsets, box = (self.name(x) for x in ("g_h", "g_ix", "g_off", "g_box"))
+        tag, pair = self.name("fz_x"), self.name("fz_two")
+        self.out.append(f"{t} {a}[{n}] = {{{', '.join(self.constant(t) for _ in range(n))}}};")
+        self.out.append(f"uint32_t {order}[{n}];")
+        self.out.append(f"int32_t {offsets}[{n}];")
+        self.head.append(f"struct {tag} {{ uint32_t from; int32_t back; uint16_t near; uint8_t round; int8_t down; "
+                         f"uint64_t far; }};")
+        self.head.append(f"struct {pair} {{ uint32_t from; uint32_t to; }};")
+        self.out.append(f"struct {tag} {box};")
+        f = {x: "fzx_" + self.name(x) for x in (
+            "get", "put", "mirror", "turn", "mid_get", "mid_put", "below", "spread", "back", "less", "next", "wrapped",
+            "fill", "use", "ends", "between", "order", "gather", "scatter", "shifts", "pick")}
+        k = r.randint(1, 7)
+        for text in [
+            f"{t} {f['get']}(const {t} *a, {u} i)\n{{\n    return a[i];\n}}",
+            f"void {f['put']}({t} *a, {u} i, {t} v)\n{{\n    a[i] = v;\n}}",
+            f"{u} {f['mirror']}({u} i, {u} n)\n{{\n    return ({u})(n - 1 - i);\n}}",
+            f"void {f['turn']}({t} *a, {u} n)\n{{\n    for ({u} i = 0; i < n / 2; i++) {{\n"
+            f"        {t} x = {f['get']}(a, {f['mirror']}(i, n));\n"
+            f"        {f['put']}(a, {f['mirror']}(i, n), {f['get']}(a, i));\n        {f['put']}(a, i, x);\n    }}\n}}",
+            f"{t} {f['mid_get']}(const {t} *mid, {s} i)\n{{\n    return mid[i];\n}}",
+            f"void {f['mid_put']}({t} *mid, {s} i, {t} v)\n{{\n    mid[i] = v;\n}}",
+            f"{s} {f['below']}({s} i)\n{{\n    return ({s})(-1 - i);\n}}",
+            f"uint64_t {f['spread']}({t} *a, {s} n)\n{{\n    {t} *mid = a + n / 2;\n    uint64_t h = 0;\n"
+            f"    for ({s} i = ({s})-(n / 2); i < n / 2; i++) {{\n"
+            f"        h = h * 31 + (uint64_t){f['mid_get']}(mid, i);\n"
+            f"        {f['mid_put']}(mid, {f['below']}(i), ({t})(h + mid[i]));\n    }}\n    return h;\n}}",
+            f"uint32_t {f['back']}(uint32_t i, uint32_t k)\n{{\n    return i - k;\n}}",
+            f"uint32_t {f['less']}(uint32_t i)\n{{\n    return i + (uint32_t)-{k};\n}}",
+            f"{w} {f['next']}({w} i)\n{{\n    return ({w})(i - {k});\n}}",
+            f"uint64_t {f['wrapped']}(const {t} *a, uint32_t i, uint32_t j)\n{{\n"
+            f"    uint32_t back = {f['back']}(i, j), less = {f['less']}(i);\n    {w} next = {f['next']}(({w})i);\n"
+            f"    return (uint64_t)a[(uint32_t)(back + j)] + (uint64_t)a[(uint32_t)(less + {k}u)] * 3\n"
+            f"           + (uint64_t)a[({w})(next + {k})] * 5 + (uint64_t)a[back & {n - 1}u] * 7\n"
+            f"           + (uint64_t)a[less % {n}u] * 11 + (uint64_t)a[({w})(next + {k + 2}) % {n}] * 13;\n}}",
+            f"void {f['fill']}(struct {tag} *x, uint32_t n, uint32_t k)\n{{\n    x->from = n - 1;\n"
+            f"    x->back = -(int32_t)k;\n    x->near = (uint16_t)(k - 1);\n    x->round = (uint8_t)(250u + k);\n"
+            f"    x->down = (int8_t)(0u - k);\n    x->far = (uint64_t)0 - k;\n}}",
+            f"uint64_t {f['use']}(const {t} *a, const struct {tag} *x, uint32_t n)\n{{\n    const {t} *end = a + n;\n"
+            f"    return (uint64_t)a[x->from] + (uint64_t)end[x->back] * 3 + (uint64_t)a[x->near] * 5\n"
+            f"           + (uint64_t)a[(uint8_t)(x->round + 6)] * 7 + (uint64_t)end[x->down] * 11\n"
+            f"           + (uint64_t)a[(uint64_t)(x->far + n)] * 13;\n}}",
+            f"struct {pair} {f['ends']}(uint32_t n, uint32_t k)\n{{\n    struct {pair} two = {{k, n - 1 - k}};\n"
+            f"    return two;\n}}",
+            f"uint64_t {f['between']}(const {t} *a, uint32_t n, uint32_t k)\n{{\n"
+            f"    struct {pair} two = {f['ends']}(n, k);\n    return (uint64_t)a[two.from] * 31 + (uint64_t)a[two.to];\n}}",
+            f"void {f['order']}(uint32_t *ix, int32_t *off, uint32_t n)\n{{\n    for (uint32_t i = 0; i < n; i++) {{\n"
+            f"        ix[i] = n - 1 - i;\n        off[i] = (int32_t)(i - n / 2);\n    }}\n}}",
+            f"uint64_t {f['gather']}(const {t} *a, const uint32_t *ix, {u} n)\n{{\n    uint64_t h = 0;\n"
+            f"    for ({u} i = 0; i < n; i++)\n        h = h * 31 + (uint64_t)a[ix[i]];\n    return h;\n}}",
+            f"void {f['scatter']}({t} *a, const uint32_t *ix, {u} n)\n{{\n    for ({u} i = 0; i < n; i++)\n"
+            f"        a[ix[i]] = ({t})((uint64_t)a[ix[i]] + (uint64_t)i);\n}}",
+            f"void {f['shifts']}({t} *a, const int32_t *off, int n)\n{{\n    {t} *mid = a + n / 2;\n"
+            f"    for (int i = 0; i + 1 < n; i++)\n        mid[off[i]] = mid[off[i + 1]];\n}}",
+            f"uint64_t {f['pick']}(const {t} *mid, const int32_t *off, {s} n)\n{{\n    uint64_t h = 0;\n"
+            f"    for ({s} i = 0; i < n; i++)\n        h = h * 31 + (uint64_t)mid[off[i]];\n    return h;\n}}",
+        ]:
+            self.helper(text)
+        self.hand = self.name("fz_hand")
+        self.helper(
+            f"uint64_t {self.hand}(uint32_t p)\n{{\n    uint64_t h = 0;\n"
+            f"    {f['turn']}({a}, ({u})(p % {n + 1}));\n"
+            f"    h = h * 31 + {f['spread']}({a}, ({s})((p / 3 % {n // 2}) * 2 + 2));\n"
+            f"    h = h * 31 + {f['wrapped']}({a}, p % {n}, p / 7 % {n});\n"
+            f"    {f['fill']}(&{box}, {n}, 1 + p % {n - 1});\n"
+            f"    h = h * 31 + {f['use']}({a}, &{box}, {n});\n"
+            f"    h = h * 31 + {f['between']}({a}, {n}, p / 5 % {n});\n"
+            f"    {f['order']}({order}, {offsets}, {n});\n"
+            f"    h = h * 31 + {f['gather']}({a}, {order}, ({u})(p / 11 % {n + 1}));\n"
+            f"    {f['scatter']}({a}, {order}, ({u})(p / 13 % {n + 1}));\n"
+            f"    {f['shifts']}({a}, {offsets}, {n});\n"
+            f"    h = h * 31 + {f['pick']}({a} + {n // 2}, {offsets}, ({s})(p / 17 % {n + 1}));\n"
+            f"    for (int i = 0; i < {n}; i++)\n        h = h * 31 + (uint64_t){a}[i];\n    return h;\n}}")
 
     # ---- pointers that may be null, and pointers to pointers
 
@@ -423,9 +564,11 @@ class Common(gaps.Gaps):
             lambda: f"({names['bump']}(&g_p[{self.index(4)}]), {total}())",
             lambda: f"((g_at = &g_p[{self.index(4)}]), {names['follow']}(g_at))",
         ]
+        self.both_ends()
+        self.handed()
 
     def pointers(self):
-        return self.some()
+        return [f"sum = sum * 31 + {self.hand}(p);", *self.some()]
 
     # ---- constant tables and static data, several small ones side by side
 

@@ -111,7 +111,7 @@ def one(seed, engine, folder):
             if sections[part]:
                 run(["objcopy", *[f"--add-symbol={label}={s}:0,global" for s, label, _ in sections[part]], f"{part}.o"])
         link = ["-pie" if pie else "-no-pie"]
-        lld = [str(swap.CLANG), f"--ld-path={swap.LLVM_BIN}/ld.lld", *link]
+        lld = [str(swap.CLANG), f"--ld-path={swap.LLVM_BIN}/ld.lld", *link, "-Wl,-O0"]    # as swap.py does
         run([*lld, "front.o", "code.o", "back.o", "main.o", "-o", "original"])
         table = swap.symbols("original", d)
         address = {n: a for a, _, _, n in table}
@@ -124,7 +124,7 @@ def one(seed, engine, folder):
                                                     "functions": [f"{address[f'f_{n}']:#x}" for n in range(FUNCTIONS)]}))
         answers = json.loads(run([engine, "answer", "request.json"]).stdout)["results"]
         run(["objcopy", *[f"--weaken-symbol=f_{n}" for n in range(FUNCTIONS)], "code.o", "weak.o"])
-        results, objects, links, good = [], [], set(), []
+        results, objects, trapped, links, good = [], [], [], set(), []
         for n, answer in enumerate(answers):
             row = {"seed": seed, "build": f"{compiler}{level}{'-pie' if pie else ''}{'-stripped' if strip else ''}",
                    "function": f"f_{n}", "kind": "right", "warnings": answer.get("warnings", []), **about[n]}
@@ -142,20 +142,26 @@ def one(seed, engine, folder):
                 here.append(f"-Wl,--defsym={name}={label}{at - start:+}")
             (d / f"c{n}.c").write_text(PRELUDE + answer["code"])
             rename = [] if answer["name"] == f"f_{n}" else [f"-D{answer['name']}=f_{n}"]
-            built = run([str(swap.GCC), "-O2", "-w", "-std=gnu17", "-fpie" if pie else "-fno-pie", *rename, "-c",
-                         f"c{n}.c", "-o", f"c{n}.o"], check=False)
+            for words, out_file in (([str(swap.GCC), "-O2"], f"c{n}.o"), (swap.TRAPS, f"t{n}.o")):
+                built = run([*words, "-w", "-std=gnu17", "-fpie" if pie else "-fno-pie", *rename, "-c", f"c{n}.c",
+                             "-o", out_file], check=False)
+                if built.returncode:
+                    break
             if built.returncode:
                 row.update(kind="nobuild", detail=built.stderr.decode()[:200])
                 continue
             objects.append(f"c{n}.o")
+            trapped.append(f"t{n}.o")
             links.update(here)
             good.append(n)
         for part in ("front", "back", "weak"):
             own = sections["code" if part == "weak" else part]
             run(["objcopy", *[f"--set-section-alignment={s}=65536" for s, _, _ in own], f"{part}.o", f"{part}-apart.o"])
-        layouts = {"linked": ["front.o", "weak.o", "back.o"], "apart": ["front-apart.o", "weak-apart.o", "back-apart.o"]}
-        for layout, parts in layouts.items():
-            done = run([*lld, *parts, "main.o", *objects, *sorted(links), "-o", layout], check=False)
+        linked = ["front.o", "weak.o", "back.o"]
+        layouts = {"linked": (linked, objects), "apart": (["front-apart.o", "weak-apart.o", "back-apart.o"], objects),
+                   "traps": (linked, trapped)}       # our C stops where its behaviour is undefined
+        for layout, (parts, ours) in layouts.items():
+            done = run([*lld, *parts, "main.o", *ours, *sorted(links), "-o", layout], check=False)
             if done.returncode:
                 for n in good:
                     results[n].update(kind="unlinked", detail=done.stderr.decode(errors="replace")[:300])

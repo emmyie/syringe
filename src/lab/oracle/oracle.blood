@@ -12,6 +12,8 @@
 namespace lab.oracle
 
 const FUEL: u64 = 20_000
+/// A run with more calls than this is one that does not come back; recursion answered by numbers can go on for long.
+const CALLS: u64 = 40
 const MOVED: u64 = 0x3000_0000
 const APART: u64 = 0x10_0000
 
@@ -227,12 +229,17 @@ fn run(mut m: core.Machine, f: core.Func, input: u64, all: Vec<Piece>, moved: bo
             .Call { index, args, .. } => {
                 serve(mut m, f, index, args, calls, all, moved, onward, mut t.log)
                 calls += 1
-                if calls > 200 {
+                if calls > CALLS {
                     t.end = 2
                     break
                 }
             }
-            .Intrinsic { .. } => {}
+            // Such as __builtin_va_start: what it does is not modelled, and the machine waits for it.
+            .Intrinsic { .. } => {
+                t.end = 3
+                t.why = "it has an intrinsic"
+                break
+            }
             .Stopped { .. } => break
             .Jumped { .. } => break
             .Fault { op, fault } => {
@@ -452,8 +459,8 @@ fn judge(f: core.Func, mut moved: core.Func, im: core.Image, apart: core.Image, 
         if one is .NotRun(why) { return "skip not run: $why" }
         let .Differs(said) = one else { continue }
         // The oracle does not know what a callee returns: an address or a number. An address named wrongly fails
-        // whatever the calls return, so every mix for the first six calls is tried before it is believed.
-        let mixes = 1u64 << std.num.min(f.calls.len(), 6)
+        // whatever the calls return, so every mix for the first four calls is tried before it is believed.
+        let mixes = 1u64 << std.num.min(f.calls.len(), 4)
         let explained = false
         for mix in 1..mixes {
             if compare(f, moved, mut a, mut b, all, named, input, mix, bits) is .Returned {

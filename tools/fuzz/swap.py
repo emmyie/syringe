@@ -20,8 +20,10 @@ from setup_tools import CLANG, HERE, LLVM_BIN, emulator
 GCC = "gcc"
 OPTS = ("0", "1", "2", "3", "s")
 PRELUDE = "".join(f"#include <{n}.h>\n" for n in ("stdint", "stddef", "stdbool", "limits", "inttypes", "string"))
-# How the C of the engine is compiled. It has to mean the same under each of these.
-JUDGES = {"gcc-O2": [GCC, "-O2"], "clang-O2": [str(CLANG), "-O2"]}
+# How the C of the engine is compiled. It has to mean the same under each of these. The last one stops where the
+# behaviour is undefined: what a compiler makes of that today can be right by luck.
+TRAPS = [str(CLANG), "-O1", "-fsanitize=undefined", "-fsanitize-trap=all"]
+JUDGES = {"gcc-O2": [GCC, "-O2"], "clang-O2": [str(CLANG), "-O2"], "traps": TRAPS}
 ARM = [str(CLANG), "--target=aarch64-linux-gnu", "-ffreestanding", "-fno-builtin", "-fsigned-char", "-nostdlibinc",
        "-I", str(HERE / "include")]
 OBJCOPY_ARM = LLVM_BIN / "llvm-objcopy"
@@ -262,6 +264,8 @@ class Build:
         self.run([OBJCOPY_ARM if arm else "objcopy", *[f"--weaken-symbol={f}" for f in ([only] if only else members)],
                   *(self.apart(linkable) if way == "apart" else []), linkable, f"swap-{way}.o"])
         linker = ARM_LINK if arm else self.lld(shuffled=way == "reordered")
+        if way == "why":        # the sanitizer's library, which says what it found
+            linker += ["-fsanitize=undefined"]
         tail = "-arm.o" if arm else ".o"
         kind = "gcc-O2" if way in ("reordered", "apart") else way
         defined = sorted({x for f in members for x in links[f]})
@@ -419,6 +423,18 @@ def bits(kind):
     return None if found is None else int(found[1] or 1)
 
 
+def needed(build, members, way, links):
+    """Of functions that fail only together, those without which it would not. They fail together; the others only
+    stood by."""
+    kept = list(members)
+    for f in members:
+        rest = [x for x in kept if x != f]
+        if rest and (build.link(rest, way, links, "swapped-needed") is not None
+                     or not execute(build.folder / "swapped-needed", build.folder, timeout=4).same(build.expected)):
+            kept = rest
+    return kept
+
+
 def as_called(code, name, wanted):
     """C whose `name` can be called by the original code. The engine may declare a type narrower than the original's:
     for a parameter, because only its low part is used; for the result, because it always fits. A C caller of the answer
@@ -451,6 +467,39 @@ def narrow_prototype(code):
         if found and re.search(r"(^|, )(const )?(u?int(8|16)_t|u?char|u?short|bool|_Bool)\b(?! ?\*)", found[1]):
             return True
     return False
+
+
+def why_it_stops(build, members, answers, links):
+    """What the sanitizer says about the C of these functions in place: the first thing it finds undefined, "" if
+    nothing."""
+    for function in members:
+        if build.compile_answer(function, answers[function], [str(CLANG), "-O1", "-fsanitize=undefined"],
+                                f"answer-why-{function}.o"):
+            return "does not compile with the sanitizer"
+    if build.link(members, "why", links, "swapped-why") is not None:
+        return "does not link with the sanitizer"
+    try:
+        said = subprocess.run([str(build.folder / "swapped-why")], cwd=build.folder, capture_output=True, timeout=20,
+                              preexec_fn=limits).stderr.decode(errors="replace")
+    except subprocess.TimeoutExpired as e:
+        said = (e.stderr or b"").decode(errors="replace")
+    found = re.search(r"runtime error: (.*)", said)
+    return found[1][:200] if found else ""
+
+
+def undefined_kind(said):
+    """The sorts of undefined behaviour that are counted."""
+    if re.search(r"signed integer overflow|negation of .* cannot be represented|division of .* cannot be represented",
+                 said):
+        return "signed overflow"
+    if "through pointer to incorrect function type" in said:
+        return "call with another type"
+    if re.search(r"shift", said):
+        return "shift"
+    if re.search(r"pointer (index|overflow)|offset .*pointer|pointer expression|to null pointer|applying (non-)?zero offset|"
+                 r"(addition|subtraction) of unsigned offset", said):
+        return "pointer arithmetic"
+    return "other"
 
 
 def judge(build, answers, called, arm=True, only=None):
@@ -488,7 +537,7 @@ def judge(build, answers, called, arm=True, only=None):
         for f in list(candidates):
             said = build.compile_answer(f, answers[f], [*ARM, "-O2"], f"answer-arm64-{f}.o", extra=["-fno-pie"])
             results[f]["arm"] = not said
-    wrong = collections.defaultdict(dict)
+    wrong, stopped = collections.defaultdict(dict), {}
     for group in groups(build.program, candidates):
         for way in tried:
             members = [f for f in group if way != "arm64" or results[f].get("arm")]
@@ -496,12 +545,29 @@ def judge(build, answers, called, arm=True, only=None):
             if way not in JUDGES:
                 members = [f for f in members if f not in wrong]
             if members and build.prepare(way):
-                for f, found in run_way(build, members, way, links).items():
+                failed = run_way(build, members, way, links)
+                together = [f for f, found in failed.items() if found.startswith("only together")]
+                culprits = needed(build, together, way, links) if together and way != "arm64" else together
+                # What fails only together is warned about if one of them is.
+                beside = [f"with {g}: {w}" for g in culprits for w in answers[g].get("warnings", [])]
+                for f in culprits:
+                    if not results[f]["warnings"]:
+                        results[f]["warnings"] = beside[:3]
+                for f, found in failed.items():
+                    if f in together and f not in culprits:
+                        continue
                     wrong[f][way] = found
+                    if way == "traps":      # what was in place when it stopped
+                        stopped[f] = culprits if f in together else [f]
     for f, found in wrong.items():
         other = "clang-O2" if build.config.compiler == "gcc" else "gcc-O2"
+        others = {"clang-O2", "traps"} if other == "clang-O2" else {other}
         kind = "unlinked" if all(d.startswith("does not link") for d in found.values()) else "wrong"
-        if set(found) == {other} and narrow_prototype(answers[f]["code"]):
+        if "traps" in found and not found["traps"].startswith("does not link"):
+            said = why_it_stops(build, stopped[f], answers, links)
+            if said:
+                results[f]["undefined"] = said
+        if set(found) <= others and other in found and narrow_prototype(answers[f]["code"]):
             kind = "convention"
         results[f].update(kind=kind, detail="; ".join(f"{k}: {v}" for k, v in found.items()), ways=sorted(found))
     return [results[f] for f in build.names]
