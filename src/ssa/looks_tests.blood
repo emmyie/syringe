@@ -1,0 +1,44 @@
+namespace ssa
+
+// How much a function looks at of what those that it calls give back.
+
+/// What it looks at of the result of 0x9100: with none, 8, 16, 32 or all bits of its own result looked at.
+fn looks_at(lines: str, handler: bool = false) -> str needs { std.test.Asserts } {
+    let f = read_func("func 0x1000 machine\nb0:\n$lines")
+    if handler { f.blocks[0].handler = .Some(core.BlockId.of(0)) }
+    match (try study(test_image(), f, gives_one())) {
+        .Ok(s) => {
+            for l in s.looks { if l.at == core.Addr.at(0x9100) { return "${l.none} ${l.eight} ${l.sixteen} ${l.half} ${l.all}${if l.left { " left" } else { "" }}" } }
+            "nothing said"
+        }
+        .Err(e) => e.reason.clone()
+    }
+}
+
+const EVERY: str = "65535 65535 65535 65535 65535"
+
+test "what goes on to the callers is looked at as far as they do" {
+    std.test.assert_eq("handed on", looks_at("$ONE  return\n"), "0 8 16 32 64")
+    std.test.assert_eq("not at all", looks_at("$ONE  v1:64 = const 0\n  put rax v1\n  return\n"), "0 0 0 0 0")
+    // 32 bits are stored too.
+    let kept = "  v1:32 = get eax\n  v2:64 = global 0x600000\n  store v2 v1\n"
+    std.test.assert_eq("stored and handed on", looks_at("$ONE$kept  return\n"), "32 32 32 32 64")
+    // Its upper half becomes the result, so whoever looks at 8 bits of that looks at 40.
+    let upper = "  v1:64 = get rax\n  v2:64 = const 32\n  v3:64 = shr v1 v2\n  put rax v3\n"
+    std.test.assert_eq("moved down", looks_at("$ONE$upper  return\n"), "0 64 64 64 64")
+    // Its lower half, made wider.
+    let lower = "  v1:32 = get eax\n  v2:64 = zext v1\n  put rax v2\n"
+    std.test.assert_eq("a half", looks_at("$ONE$lower  return\n"), "0 8 16 32 32")
+    // Of two calls the one that needs more counts.
+    std.test.assert_eq("twice", looks_at("$ONE$kept$ONE  return\n"), "32 32 32 32 64")
+    // A test of the lowest byte, whose answer takes its place: above that is still what was there.
+    let test8 = "  v1:8 = get al\n  v2:8 = const 0\n  v3:1 = eq v1 v2\n  v4:8 = zext v3\n  put al v4\n"
+    std.test.assert_eq("compared", looks_at("$ONE$test8  return\n"), "0 8 16 64 64")
+}
+
+test "what a handler may see is looked at, and what is left in the second register is said" {
+    std.test.assert_eq("a handler", looks_at("$ONE  v1:64 = const 0\n  put rax v1\n  return\n", true), EVERY)
+    // Whoever asks for the second number later gets it.
+    let second = "  v1:64 = get rax\n  v3:64 = const 5\n  v4:64 = add v1 v3\n  put rdx v4\n  v5:64 = global 0x600000\n  v6:32 = get edx\n  store v5 v6\n  v2:64 = get rdi\n  put rax v2\n  return\n"
+    std.test.assert_eq("left there", looks_at("$ONE$second"), "32 32 32 32 32 left")
+}

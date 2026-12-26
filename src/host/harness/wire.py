@@ -9,7 +9,7 @@ A frame is a 32-bit little-endian length and that many bytes.
 import struct
 
 LONGEST = 64 * 1024 * 1024
-VERSION = 8
+VERSION = 10
 
 
 class Bad(Exception):
@@ -185,7 +185,9 @@ Extent = enum("Nothing", ("Bytes", ("count", u64)), "Text",
               "Unknown")
 Touch = record(("extent", Extent), ("before", boolean))
 Counts = enum("No", "Yes", "Unknown")
-Reach = record(("place", Place), ("read", Touch), ("write", Touch), ("counts", Counts))
+Apart = record(("read", Touch), ("write", Touch), ("counts", Counts))
+Reach = record(("place", Place), ("read", Touch), ("write", Touch), ("counts", Counts),
+               ("apart_from_result", opt(Apart)))
 KnownFunction = record(("at", Addr), ("name", text), ("signature", opt(Signature)), ("reach", vec(Reach)))
 Known = record(("functions", vec(KnownFunction)), ("asked", boolean), ("unseen", boolean))
 
@@ -200,7 +202,7 @@ Ask = enum(("Open", ("path", text)), "Status", ("Functions", ("filter", text), (
 Request = record(("id", u64), ("ask", Ask))
 Status = record(("path", text), ("arch", text), ("version", u64), ("functions", u64), ("lines", u64),
                 ("entry", opt(Addr)), ("notes", vec(text)), ("given_up", vec(Addr)))
-Reached = enum("Calls", "Pointers", "Outside")
+Reached = enum("Calls", "Pointers", "Outside", "Unclear")
 FunctionRow = record(("at", Addr), ("name", text), ("size", u64), ("from", Origin), ("import", boolean), ("reached", Reached))
 Line = record(("at", Addr), ("tokens", vec(Token)))
 UseKind = enum("Call", "Jump", "Read", "Write", "Address")

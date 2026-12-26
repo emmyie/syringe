@@ -1,0 +1,174 @@
+/// How many low bits of a function's result anybody looks at. A result is as wide as what the function sets, but if every call
+/// is seen and none looks at the upper bits, it is only as wide as that; if none looks at it at all, there is none.
+///
+/// Who hands the result on to its own callers looks at as much of it as they do. So all start with nothing and get wider
+/// until it fits, never narrower: this ends, and it ends the same whatever is looked at first.
+namespace host
+
+/// What a look says that sees everything, and what cannot be told.
+const EVERYTHING: u16 = 0xffff
+
+/// One of the functions whose results are asked about, and those that these hang on.
+struct Returned {
+    f: u64
+    /// How wide the function makes it.
+    bits: u16
+    /// What is looked at whatever the callers give back themselves.
+    base: u16
+    /// Those of these results that this one goes on to, by position, and how much is looked at then.
+    through: Vec<(u64, core.Look)>
+    /// Callers of which nothing is known yet.
+    waiting: Vec<u64>
+    /// Somebody asks for a second number, and what comes of that is open.
+    asked: bool = false
+}
+
+/// What is known by now of the results of some functions: at least so much is looked at, and at most. open: callers that have
+/// to be looked at to know more. asked: all have to.
+pub struct Widths { least: Map<u64, u16>, most: Map<u64, u16>, open: Vec<u64>, asked: bool }
+
+fn whole_bytes(bits: u16) -> u16 {
+    if bits == 0 { 0 } else if bits <= 8 { 8 } else if bits <= 16 { 16 } else if bits <= 32 { 32 } else if bits <= 64 { 64 } else { EVERYTHING }
+}
+
+/// How wide the result of f is, if it is one that can turn out narrower: one number, of a function whose calls are all seen,
+/// and which is not only called by those that it calls itself.
+fn Analysis.can_narrow(a: Analysis, f: u64, x: Index) -> Option<u16> {
+    let row = x.functions[f]
+    if row.import || row.reached != proto.Reached.Calls || a.is_uncalled(f) { return .None }
+    let .Value(s) = a.states[f] else { return .None }
+    if s.signature.second.is_some() || s.signature.variadic || !(s.signature.origin is .Inferred) { return .None }
+    let c = s.signature.result?
+    if c.bits > 64 || !(c.place is .Register { .. }) { return .None }
+    .Some(c.bits)
+}
+
+/// Who could still ask c, or one whose second number it hands on, for that number: then c gives back two, and what it looks
+/// at can change. asked: somebody does, and what comes of it is only known when all are done.
+struct Askers { asked: bool, callers: Vec<u64> }
+
+fn Analysis.askers_of(a: Analysis, c: u64, x: Index) -> Askers {
+    let m = Missing {}
+    let seen: Set<u64> = Set.new()
+    let work: Vec<u64> = if a.complete() { [] } else { [c] }
+    while work.try_pop() is .Some(g) {
+        if !seen.insert(g) { continue }
+        let .Value(s) = a.states[g] else { continue }
+        for at in s.passes_on { if x.find(at) is .Some(h) { work.push(h) } }
+        if s.has_more { let _ = a.may_be_asked(g, x, mut m) }
+    }
+    Askers { asked: m.asked, callers: m.callers.clone() }
+}
+
+/// The results of these functions that can turn out narrower, with all that they hang on.
+fn Analysis.results_of(a: Analysis, roots: [u64], x: Index) -> Vec<Returned> {
+    let out: Vec<Returned> = []
+    let at: Map<u64, u64> = Map.new()
+    for f in roots {
+        if at.contains(f) { continue }
+        if a.can_narrow(f, x) is .Some(bits) {
+            at.insert(f, out.len())
+            out.push(Returned { f, bits, base: 0, through: [], waiting: [] })
+        }
+    }
+    let next: u64 = 0
+    while next < out.len() {
+        let (f, bits) = (out[next].f, out[next].bits)
+        let own = a.askers_of(f, x)
+        out[next].asked = own.asked
+        out[next].waiting = own.callers.clone()
+        for c in x.callers[f] {
+            if !a.settled(c) {
+                out[next].waiting.push(c)
+                continue
+            }
+            let look = a.look_at(c, x.functions[f].at)
+            let base = look.none
+            if look.left && a.asked[c] { base = EVERYTHING }
+            // One that is followed itself hands this on, and any other looks at everything already or never gives more.
+            if look.left {
+                let others = a.askers_of(c, x)
+                out[next].asked = out[next].asked || others.asked
+                for d in others.callers { out[next].waiting.push(d) }
+            }
+            if look.all != look.none {
+                if a.can_narrow(c, x) is .Some(wide) {
+                    let k = at.lookup(c) ?? out.len()
+                    if k == out.len() {
+                        at.insert(c, k)
+                        out.push(Returned { f: c, bits: wide, base: 0, through: [], waiting: [] })
+                    }
+                    out[next].through.push((k, look))
+                } else { base = look.all }
+            }
+            out[next].base = std.num.max(out[next].base, whole_bytes(base))
+            // The rest cannot add to that.
+            if out[next].base >= bits { break }
+        }
+        next += 1
+    }
+    out
+}
+
+/// What c looks at of the function at an address. Everything if it says nothing of it.
+fn Analysis.look_at(a: Analysis, c: u64, at: core.Addr) -> core.Look {
+    if a.states[c] is .Value(s) { for l in s.looks { if l.at == at { return l } } }
+    core.Look { at, none: EVERYTHING, eight: EVERYTHING, sixteen: EVERYTHING, half: EVERYTHING, all: EVERYTHING }
+}
+
+/// How wide each has to be. open: what is waited for looks at everything, and else at nothing.
+fn settle_widths(results: Vec<Returned>, open: bool) -> Vec<u16> {
+    let width = Vec.filled(results.len(), 0u16)
+    let given_to: Vec<Vec<(u64, core.Look)>> = Vec.from_fn(results.len()) { _ => [] }
+    let work: Vec<u64> = []
+    for n in 0..results.len() {
+        for t in results[n].through { given_to[t.0].push((n, t.1)) }
+        width[n] = std.num.min(if open && (results[n].asked || results[n].waiting.len() > 0) { EVERYTHING } else { results[n].base }, results[n].bits)
+        work.push(n)
+    }
+    // Each gets wider five times at most.
+    while work.try_pop() is .Some(k) {
+        for g in given_to[k] {
+            let wanted = std.num.min(whole_bytes(g.1.if_own(width[k])), results[g.0].bits)
+            if wanted <= width[g.0] { continue }
+            width[g.0] = wanted
+            work.push(g.0)
+        }
+    }
+    width
+}
+
+/// How much is looked at of the results of these functions, as far as it is known, and the callers that could still say more.
+fn Analysis.widths_of(a: Analysis, roots: [u64], x: Index) -> Widths {
+    let results = a.results_of(roots, x)
+    let (least, most) = (settle_widths(results, false), settle_widths(results, true))
+    let out = Widths { least: Map.new(), most: Map.new(), open: [], asked: false }
+    for n in 0..results.len() {
+        out.least.insert(results[n].f, least[n])
+        out.most.insert(results[n].f, most[n])
+        // One caller each: often the first says that it is everything.
+        if least[n] == most[n] { continue }
+        out.asked = out.asked || results[n].asked
+        let first: Option<u64> = .None
+        for c in results[n].waiting {
+            if first is .Some(b) && x.functions[b].size <= x.functions[c].size { continue }
+            first = .Some(c)
+        }
+        if first is .Some(c) { if !out.open.contains(c) { out.open.push(c) } }
+    }
+    out
+}
+
+/// The signature with a result as wide as what is looked at.
+fn narrowed(s: core.Signature, bits: u16) -> core.Signature {
+    let Some(c) = s.result else { return s.clone() }
+    if bits >= c.bits { return s.clone() }
+    let result: Option<core.Carrier> = if bits == 0 { .None } else { .Some(core.Carrier { bits, ..c }) }
+    core.Signature { result, ..s.clone() }
+}
+
+fn Analysis.kept_widths(a: Analysis, list: [u64]) -> Map<u64, u16> {
+    let out: Map<u64, u16> = Map.new()
+    for g in list { out.insert(g, a.widths[g]) }
+    out
+}

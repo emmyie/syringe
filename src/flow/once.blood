@@ -6,8 +6,15 @@ namespace flow
 // and what cannot be ruled out counts as one.
 //
 // An address that is put together in several steps, none of which shows it, is not seen. Programs of 32 bits that
-// may lie anywhere do that, and nothing is said of them. Nothing is said at all where code that was followed leads
-// to bytes that cannot be decoded: they may name anything.
+// may lie anywhere do that, and so do some processors, and nothing is said of them. Nothing is said at all where
+// code that was followed leads to bytes that cannot be decoded, or where there are such bytes in code that nothing
+// was seen to lead to: they may name anything.
+
+/// Whether the instructions of this program show the addresses that they make.
+priv fn shows_addresses(im: core.Image) -> bool {
+    // A program of 32 bits that may lie anywhere reaches its data by distances from a register.
+    im.arch.whole_addresses && !(im.movable && im.arch.pointer_bits < 64)
+}
 
 /// A place that names an address: what is named, and where that stands.
 priv fn names_in(im: core.Image, insn: core.Insn, mut out: Vec<(u64, u64)>) {
@@ -76,12 +83,37 @@ priv fn names_unseen(im: core.Image, move walked: Vec<(u64, u64)>, mut out: Vec<
                 a = spans[i].1
                 continue
             }
-            let bound = if i < spans.len() { std.num.min(spans[i].0, end) } else { end }
-            // None runs into one that was read.
-            if fetch(im, a) is .Some(insn) && insn.length.to_u64() <= bound - a { names_in(im, insn, mut out) }
+            // One that runs into what was read counts too: that may have been followed wrongly.
+            if fetch(im, a) is .Some(insn) { names_in(im, insn, mut out) }
             a += 1
         }
     }
+}
+
+/// Whether going straight through the code that was not followed meets bytes that are no instruction known here. What
+/// fills the gaps between functions decodes, or is 0. data is what the code that was followed reads: numbers can stand
+/// between the code.
+priv fn has_unknown_code(im: core.Image, move read: Vec<(u64, u64)>, data: Vec<core.Referred>) -> bool needs { core.Cpu } {
+    for d in data { if d.read > 0 && im.executable(d.at) { read.push((d.at.offset, d.at.offset.wrapping_add(d.read.to_u64()))) } }
+    let spans = merged(move read)
+    let i: u64 = 0
+    for (start, size) in code_of(im) {
+        let a = start
+        while a < start + size {
+            while i < spans.len() && spans[i].1 <= a { i += 1 }
+            if i < spans.len() && spans[i].0 <= a {
+                a = spans[i].1
+                continue
+            }
+            if im.byte(core.Addr.at(a)) == .Some(0u8) {
+                a += 1
+                continue
+            }
+            let Some(insn) = fetch(im, a) else { return true }
+            a += insn.length.to_u64()
+        }
+    }
+    false
 }
 
 /// Whether what a segment holds stays as it is once the program runs.
@@ -130,8 +162,8 @@ priv fn names_from_tables(im: core.Image, list: Vec<core.Referred>, mut out: Vec
     for i in 0..list.len() {
         let base = list[i].at.offset
         if !(list[i].taken || list[i].maybe) || base % 4 != 0 { continue }
+        // Also between the code, and where the data can change: what stands there at first counts.
         let Some(g) = im.segment_of(list[i].at) else { continue }
-        if im.segments[g].access.execute || !stays(im, g) { continue }
         if next <= i { next = i + 1 }
         while next < list.len() && !list[next].taken { next += 1 }
         let end = if next < list.len() { list[next].at.offset } else { 0xFFFF_FFFF_FFFF_FFFF }
@@ -198,8 +230,7 @@ priv fn runs_on(im: core.Image, g: u64, from: u64, a: u64) -> bool {
 /// Set `once` for the texts of list, which holds every address referred to. names are those that instructions name.
 /// A text runs from its address up to the first 0, and what may change is not one that stays.
 priv fn mark_once(im: core.Image, move names: Vec<(u64, u64)>, mut list: Vec<core.Referred>) {
-    // Such a program reaches its data by distances from a register, which no instruction shows as an address.
-    if im.movable && im.arch.pointer_bits < 64 { return }
+    if !shows_addresses(im) { return }
     let names = names
     for r in im.relocations {
         if r.value is .Inside { to } && to.space == core.MEMORY { names.push((to.offset, r.at.offset)) }

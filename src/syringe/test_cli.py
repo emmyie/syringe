@@ -69,6 +69,49 @@ int main(int n, char **v) { return direct(v[0]) + (n > 5 ? through(v[0]) : 0); }
 """
 
 
+# Nobody looks at what quiet gives, 32 bits of half are, also through on, and all of what a pointer leads to.
+LOOKED = r"""
+#define N __attribute__((noinline))
+long kept[4];
+N long quiet(long v) { kept[v & 3] = v; return v * 3; }
+N long half(long a, long b) { return a * b + (a >> 3); }
+N long on(long a) { return half(a, 9); }
+N long down(long n) { return n < 2 ? quiet(n) : down(n - 1); }
+// They write too, or a call whose result is not wanted would be left out.
+N long pointed(long a) { kept[1] = a; return a << 33; }
+long (*volatile table[1])(long) = { pointed };
+N long unseen(long a) { kept[2] = a; return a * 5; }
+// Code that no function covers, and that names one.
+__asm__(".text\n ud2\n lea unseen(%rip), %rax\n jmp *%rax\n");
+N int user(int n) { quiet(n); down(n); pointed(n); unseen(n); return (int)half(n, 5) + (int)on(n); }
+int main(int n, char **v) { return user(n) + (table[0](n) != 0); }
+"""
+
+
+# Nobody looks at the results of these, as far as main tells. HIDDEN is code that nothing leads to.
+HIDING = r"""
+#define N __attribute__((noinline))
+long kept[8];
+N long by_call(long a) { kept[0] = a; return a * 3; }
+N long by_jump(long a) { kept[1] = a; return a * 5; }
+N long by_address(long a) { kept[2] = a; return a * 6; }
+N long by_number(long a) { kept[3] = a; return a * 7; }
+N long by_distance(long a) { kept[4] = a; return a * 9; }
+N long control(long a) { kept[5] = a; return a * 11; }
+__asm__(".text\n ud2\n" HIDDEN "\n ud2\n");
+N void user(int n) { by_call(n); by_jump(n); by_address(n); by_number(n); by_distance(n); control(n); }
+int main(int n, char **v) { user(n); return 0; }
+"""
+HIDDEN = {
+    "by_call": "call by_call; mov %rax, kept(%rip); ret",
+    "by_jump": "jmp by_jump",
+    "by_address": "lea by_address(%rip), %rax; mov %rax, kept(%rip); ret",
+    "by_number": "mov $by_number, %eax; mov %rax, kept(%rip); ret",
+    "by_distance": "lea 2f(%rip), %rax; movslq (%rax,%rdi,4), %rcx; add %rax, %rcx; jmp *%rcx; "
+                   ".section .rodata; .balign 4; 2: .long by_distance - 2b, by_distance - 2b; .text",
+}
+
+
 class Cli(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -247,6 +290,38 @@ class Cli(unittest.TestCase):
             said = " ".join(together["tally"][1])
             self.assertEqual("leaves a number in rdx at every return" in said, bool(wants), said)
             self.same_alone(program, named, together, self.run_it("decompile", program))
+
+    def test_results_nobody_looks_at(self):
+        """A result is as wide as the callers look at it, whether one function is asked for or all."""
+        program = os.path.join(self.folder, "looked")
+        pathlib.Path(self.folder, "looked.c").write_text(LOOKED)
+        subprocess.run(["gcc", "-O1", "-no-pie", "-o", program, "looked.c"], cwd=self.folder, check=True)
+        expected = {"quiet": "void", "down": "void", "half": "uint32_t", "on": "uint32_t", "pointed": "uint64_t",
+                    "unseen": "uint64_t"}
+        rows = [line.split("\t") for line in self.run_it("functions", program).stdout.splitlines()]
+        named = {row[3]: row[0] for row in rows if row[3] in expected or row[3] == "user"}
+        together = dict(zip(named, self.answers(program, list(named.values()))))
+        for name, result in expected.items():
+            self.assertRegex(together[name][0], f"(?m)^{result} {name}\\(.*{{$")
+        self.assertIn("extern void quiet(", together["user"][0])
+        self.same_alone(program, named, together, self.run_it("decompile", program))
+
+    def test_callers_that_are_not_found(self):
+        """In a stripped file, a function that code names which nothing leads to keeps the result that it sets."""
+        program = os.path.join(self.folder, "hiding")
+        pathlib.Path(self.folder, "hiding.c").write_text(HIDING)
+        # Each alone, none, all, and one that is no instruction: that may name anything.
+        pieces = {name: ({name}, code) for name, code in HIDDEN.items()}
+        pieces["none"] = (set(), "nop")
+        pieces["unknown"] = (set(HIDDEN) | {"control"}, ".byte 0x06; ret")
+        for name, (wide, code) in pieces.items():
+            subprocess.run(["gcc", "-O1", "-fno-pie", "-no-pie", f'-DHIDDEN="{code}"', "-o", program, "hiding.c"], cwd=self.folder, check=True)
+            symbols = subprocess.run(["nm", program], capture_output=True, text=True, check=True).stdout.split("\n")
+            at = {line.split()[2]: "0x" + line.split()[0] for line in symbols if len(line.split()) == 3}
+            subprocess.run(["strip", program], check=True)
+            names = [*HIDDEN, "control"]
+            found = self.answers(program, [at[n] for n in names])
+            self.assertEqual({n for n, a in zip(names, found) if not re.search(r"(?m)^void \w+\(.*\{$", a[0])}, wide, name)
 
     def test_stage(self):
         for stage in ("machine", "ssa", "simple"):

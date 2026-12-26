@@ -685,3 +685,62 @@ test "a bound is written and read back, and one for no access is refused" {
     f.bounds.push(Bound { access: f.blocks[0].ops[1], count: 8 })
     assert verify(f, x86_64()).len() == 1
 }
+
+/// The same load with an anchor in place of the bound; `taken` is added to the index in front of the multiplying.
+fn anchored_load(taken: u64, how: view str) -> Func {
+    made("func 0x10 ssa\n  signature (rdi:64) -> rax:64\n  anchor v4 $how\nb0:\n  v0:64 = param 0\n  v1:64 = const 7\n  v2:64 = and v0 v1\n  v8:64 = const $taken\n  v9:64 = sub v2 v8\n  v3:64 = const 8\n  v5:64 = mul v9 v3\n  v6:64 = global 0x600040\n  v7:64 = add v5 v6\n  v4:64 = load v7\n  return v4\n")
+}
+
+/// Whether a run of the load with this index ends in a return, or else in the refusal that the anchor brings.
+fn anchor_holds(f: Func, index: u64) -> bool {
+    let m = Machine.new(f, x86_64())
+    assert m.map(MEMORY, 0x600000, 0x100, true, .Zero)
+    set(mut m, "rdi", index)
+    match m.step_until(f, 100) {
+        .Returned { .. } => true
+        .NotSupported { why } => {
+            assert why.contains("against its anchor")
+            false
+        }
+        _ => {
+            assert false
+            false
+        }
+    }
+}
+
+test "a run that goes against an anchor is not taken for a run" {
+    // x - 2 from 0x600040: below it for x under 2; touches it for x = 2 only.
+    let lowest = anchored_load(2, "lowest")
+    assert !anchor_holds(lowest, 1) && anchor_holds(lowest, 2) && anchor_holds(lowest, 5)
+    let reached = anchored_load(2, "reached")
+    assert !anchor_holds(reached, 1) && anchor_holds(reached, 2) && !anchor_holds(reached, 3)
+}
+
+test "an anchor is written and read back, and one for no access is refused" {
+    let f = anchored_load(2, "reached")
+    f.assumed = 3
+    let text = show(f, x86_64())
+    assert text.contains("anchor v4 reached") && text.contains("assumed 3")
+    assert made(text).anchors == f.anchors && made(text).assumed == 3
+    f.anchors.push(Anchor { access: f.blocks[0].ops[1], reached: false })
+    assert verify(f, x86_64()).len() == 1
+}
+
+test "accesses are written down when asked for, and memory goes from one machine to another" {
+    let f = made("func 0x10 machine\nb0:\n  v0:64 = get rdi\n  v1:32 = load v0\n  v2:64 = const 8\n  v3:64 = add v0 v2\n  store v3 v1\n  return\n")
+    let m = Machine.new(f, x86_64())
+    assert m.map(MEMORY, 0x600000, 0x100, true, .Zero)
+    m.record()
+    set(mut m, "rdi", 0x600000)
+    assert m.step_until(f, 100) is .Returned { .. }
+    let seen = m.take_accesses()
+    assert seen.len() == 2
+    assert seen[0] == MemoryAccess { at: Addr.at(0x600000u64), size: 4, write: false }
+    assert seen[1] == MemoryAccess { at: Addr.at(0x600008u64), size: 4, write: true }
+    assert m.take_accesses().is_empty()
+    let other = Machine.new(f, x86_64())
+    assert other.read(Addr.at(0x600000u64), 4) == .None
+    other.trade_memory(mut m)
+    assert other.read(Addr.at(0x600000u64), 4) != .None && m.read(Addr.at(0x600000u64), 4) == .None
+}

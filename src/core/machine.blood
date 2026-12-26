@@ -66,6 +66,10 @@ pub enum Stop {
     NotSupported { why: str }
 }
 
+/// One access of memory that the program made, or tried to make: a test can hold it against what is claimed.
+@derive(Copy, Eq, Show)
+pub struct MemoryAccess { at: Addr, size: u64, write: bool }
+
 struct Region {
     space: u16
     start: u64
@@ -198,6 +202,13 @@ pub struct Machine {
     priv moving: Vec<u64>
     /// For each operation, the count of its Bound, 0 without one; empty if the function has none.
     priv limits: Vec<u64>
+    /// For each operation, what its Anchor says: 0 nothing, 1 reached, 2 lowest; empty if the function has none.
+    priv held: Vec<u8>
+    /// The accesses with a reached Anchor that have run.
+    priv run_once: Vec<bool>
+    /// Accesses are written down from record() on.
+    priv recording: bool
+    priv accesses: Vec<MemoryAccess>
 }
 
 /// A machine for this function, with the frame mapped, reset with seed 0.
@@ -214,6 +225,8 @@ pub fn Machine.new(f: Func, arch: Arch) -> Machine {
     let flags = [r.loc.offset for r in arch.registers if r.loc.bits == 1]
     let frame = entry_stack_pointer(arch)
     let limits = limits_of(f, problem.len() == 0)
+    let held = anchors_of(f, problem.len() == 0)
+    let run_once = Vec.filled(held.len(), false)
     let m = Machine {
         big_endian: arch.big_endian, stack: arch.stack, call_pushes: arch.call_pushes.to_u64(), frame, flags,
         calls: 0,
@@ -221,7 +234,7 @@ pub fn Machine.new(f: Func, arch: Arch) -> Machine {
         memory: Memory { regions: [], index: Map.new(), pages: [], keys: [] },
         seed: 0, steps: 0, place, values: Vec.filled(words, 0u64), block: 0, index: 0, running: .AtStart,
         pointer_bits: arch.pointer_bits, done: 0,
-        slots, problem, moving: [], limits,
+        slots, problem, moving: [], limits, held, run_once, recording: false, accesses: [],
     }
     let _ = m.map(MEMORY, frame - FRAME_BELOW, FRAME_BELOW + FRAME_ABOVE, true, .Seeded)
     m.reset(0)
@@ -235,9 +248,36 @@ fn limits_of(f: Func, fit: bool) -> Vec<u64> {
     out
 }
 
+fn anchors_of(f: Func, fit: bool) -> Vec<u8> {
+    if !fit || f.anchors.is_empty() { return [] }
+    let out = Vec.filled(f.ops.len(), 0u8)
+    for anchor in f.anchors { out[anchor.access.index()] = if anchor.reached { 1u8 } else { 2u8 } }
+    out
+}
+
+/// .Some if operand k of the access is the one its Anchor speaks of, and size bytes at the address are not as it
+/// says. As with a Bound that is a fault of the function.
+fn Machine.astray(mut m: Machine, f: Func, id: OpId, k: u64, at: u64, size: u64) -> Option<Stop> {
+    let i = id.index()
+    if i >= m.held.len() || m.held[i] == 0 || size == 0 { return .None }
+    let .Some((which, global)) = f.bounded_address(id) else { return .None }
+    if which != k { return .None }
+    let start = m.word(global)
+    let top = low_mask(m.pointer_bits)
+    if m.held[i] == 2 {
+        if (at.wrapping_sub(start) & top) <= top >> 1 { return .None }
+        return .Some(.NotSupported { why: "v$i touches memory below its Global, against its anchor" })
+    }
+    if m.run_once[i] { return .None }
+    m.run_once[i] = true
+    if (start.wrapping_sub(at) & top) < size { return .None }
+    .Some(.NotSupported { why: "v$i does not touch the byte at its Global the first time, against its anchor" })
+}
+
 /// .Some if operand k of the access is the one its Bound speaks of, and size bytes at the address are not all
 /// within it. That is no fault of the run but of the function, which claims what is not so.
-fn Machine.beyond(m: Machine, f: Func, id: OpId, k: u64, at: u64, size: u64) -> Option<Stop> {
+fn Machine.beyond(mut m: Machine, f: Func, id: OpId, k: u64, at: u64, size: u64) -> Option<Stop> {
+    if m.astray(f, id, k, at, size) is .Some(stop) { return .Some(stop) }
     let i = id.index()
     if i >= m.limits.len() || m.limits[i] == 0 { return .None }
     let count = m.limits[i]
@@ -295,6 +335,7 @@ pub fn Machine.reset(mut m: Machine, seed: u64) {
     m.index = 0
     m.running = .AtStart
     m.done = 0
+    for i in 0..m.run_once.len() { m.run_once[i] = false }
 }
 
 /// What a call may do to the registers: everything that is not in kept, except the stack pointer, now holds
@@ -333,6 +374,24 @@ pub fn Machine.entry_stack(m: Machine) -> u64 { m.frame }
 
 /// Choose what memory of the Input fill holds. Stays until set again.
 pub fn Machine.set_input(mut m: Machine, input: u64) { m.memory.input = input }
+
+/// Write down every access of memory that the program makes from now on.
+pub fn Machine.record(mut m: Machine) { m.recording = true }
+
+/// The accesses that were written down since the last call of this.
+pub fn Machine.take_accesses(mut m: Machine) -> Vec<MemoryAccess> { std.mem.replace(mut m.accesses, []) }
+
+fn Machine.note(mut m: Machine, space: u16, offset: u64, size: u64, write: bool) {
+    if m.recording { m.accesses.push(MemoryAccess { at: Addr { space, offset }, size, write }) }
+}
+
+/// Hand the memory, with all that is mapped and written, to the other machine and take that one's: a function and
+/// the ones that it calls run on the same memory, each on a machine of its own.
+pub fn Machine.trade_memory(mut m: Machine, mut other: Machine) {
+    let none = Memory { regions: [], index: Map.new(), pages: [], keys: [] }
+    let mine = std.mem.replace(mut m.memory, none)
+    m.memory = std.mem.replace(mut other.memory, mine)
+}
 
 /// How many operations have run since the last reset.
 pub fn Machine.steps(m: Machine) -> u64 { m.steps }
@@ -565,6 +624,7 @@ fn Machine.step(mut m: Machine, f: Func, id: OpId) -> Option<Stop> {
         .Load { space } => {
             let at = Addr { space, offset: m.word(f.ops[i].args[0]) }
             if m.beyond(f, id, 0, at.offset, bits.to_u64() / 8) is .Some(stop) { return .Some(stop) }
+            m.note(space, at.offset, bits.to_u64() / 8, false)
             match m.read(at, bits.to_u64() / 8) {
                 .Some(v) => m.keep(f, i, v),
                 .None => return .Some(.Fault { op: id, fault: .Load { at } }),
@@ -575,6 +635,7 @@ fn Machine.step(mut m: Machine, f: Func, id: OpId) -> Option<Stop> {
             let value = m.operand(f, f.ops[i].args[1])
             let size = (f.ops[f.ops[i].args[1].index()].bits.to_u64() + 7) / 8
             if m.beyond(f, id, 0, at.offset, size) is .Some(stop) { return .Some(stop) }
+            m.note(space, at.offset, size, true)
             if !m.put_bytes(at, value, true) { return .Some(.Fault { op: id, fault: .Store { at } }) }
         },
         .FillMemory | .CopyMemory { .. } => return m.move_block(f, id),
@@ -583,6 +644,8 @@ fn Machine.step(mut m: Machine, f: Func, id: OpId) -> Option<Stop> {
             let at = Addr { space, offset: m.word(f.ops[i].args[0]) }
             let count = bits.to_u64() / 8
             if m.beyond(f, id, 0, at.offset, count) is .Some(stop) { return .Some(stop) }
+            m.note(space, at.offset, count, false)
+            m.note(space, at.offset, count, true)
             let .Some(old) = m.read(at, count) else { return .Some(.Fault { op: id, fault: .Load { at } }) }
             let new = eval_atomic(op, old.low(), m.word(f.ops[i].args[1]), bits)
             if !m.put_bytes(at, Bits.from_u64(new, bits), true) {
@@ -594,6 +657,8 @@ fn Machine.step(mut m: Machine, f: Func, id: OpId) -> Option<Stop> {
             let at = Addr { space, offset: m.word(f.ops[i].args[0]) }
             let count = bits.to_u64() / 8
             if m.beyond(f, id, 0, at.offset, count) is .Some(stop) { return .Some(stop) }
+            m.note(space, at.offset, count, false)
+            m.note(space, at.offset, count, true)
             let .Some(old) = m.read(at, count) else { return .Some(.Fault { op: id, fault: .Load { at } }) }
             // Written in either case, as processors do.
             let new = if old.low() == m.word(f.ops[i].args[1]) { m.word(f.ops[i].args[2]) } else { old.low() }
@@ -660,6 +725,7 @@ fn Machine.move_block(mut m: Machine, f: Func, id: OpId) -> Option<Stop> {
     let value = if f.ops[i].kind is .CopyMemory { .. } {
         let from = m.word(f.ops[i].args[1]).wrapping_add(moved) & mask
         if m.beyond(f, id, 1, from, size) is .Some(stop) { return .Some(stop) }
+        m.note(MEMORY, from, size, false)
         match m.read_around(from, size, mask) {
             .Some(v) => v,
             .None => return .Some(.Fault { op: id, fault: .Load { at: Addr.at(from) } }),
@@ -669,6 +735,7 @@ fn Machine.move_block(mut m: Machine, f: Func, id: OpId) -> Option<Stop> {
     }
     let to = m.word(f.ops[i].args[0]).wrapping_add(moved) & mask
     if m.beyond(f, id, 0, to, size) is .Some(stop) { return .Some(stop) }
+    m.note(MEMORY, to, size, true)
     if !m.write_around(to, value, size, mask) {
         return .Some(.Fault { op: id, fault: .Store { at: Addr.at(to) } })
     }
@@ -687,6 +754,7 @@ fn Machine.compare_block(mut m: Machine, f: Func, id: OpId, each: u16) -> Option
         let mask = low_mask(m.pointer_bits)
         for k in 0..2u64 {
             let at = m.word(f.ops[i].args[k]).wrapping_add(step.wrapping_mul(m.done)) & mask
+            m.note(MEMORY, at, size, false)
             let .Some(v) = m.read_around(at, size, mask) else {
                 return .Some(.Fault { op: id, fault: .Load { at: Addr.at(at) } })
             }

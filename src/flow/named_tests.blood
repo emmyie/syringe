@@ -1,0 +1,143 @@
+namespace flow
+
+// What names an address besides the instructions of functions. That it is the start of a function does not matter here.
+
+priv fn otherwise(im: core.Image) -> Option<Vec<u64>> needs { core.Cpu } {
+    let u = uses(im, functions(im))
+    otherwise_named(im, u, places(im, u))
+}
+
+test "every other way to an address is told" {
+    provide { Toy } {
+        let a = Asm.new()
+        // The table stands behind the texts and the one word of the data.
+        let table = DATA + 8 * 6
+        naming_code(mut a, [text_at(0), table])
+        // Nothing leads here.
+        naming_code(mut a, [text_at(1)])
+        let near: u64 = (text_at(2).wrapping_sub(table) & 0xFFFF_FFFF)
+        let far: u64 = (text_at(2).wrapping_sub(table) & 0xFFFF_FFFF)
+        let im = toy_image(a.finish(), data_of(["ab", "cd", "ef", "gh", "ij"], [text_at(3), near | (far << 32)]))
+        im.run_by_loader = [core.Addr.at(text_at(4))]
+        let list = otherwise(im) ?? []
+        std.test.assert_eq("a function", list.contains(text_at(0)), false)
+        std.test.assert_eq("code that no function covers", list.contains(text_at(1)), true)
+        std.test.assert_eq("a table of distances", list.contains(text_at(2)), true)
+        std.test.assert_eq("a word of the data", list.contains(text_at(3)), true)
+        std.test.assert_eq("the loader", list.contains(text_at(4)), true)
+        for k in 1..list.len() { assert list[k - 1] < list[k] }
+    }
+}
+
+/// Three functions that nothing else names, and a table of distances to them.
+priv fn table_named_by(hidden: bool) -> Vec<u64> needs { core.Cpu } {
+    let a = Asm.new()
+    let to = [CODE + 1, CODE + 2]
+    let table = DATA + 8
+    a.byte(RET)
+    a.byte(RET)
+    a.byte(RET)
+    a.byte(RET)
+    let words: Vec<u64> = [t.wrapping_sub(table) & 0xFFFF_FFFF for t in to]
+    // Something with the table's address, in code that nothing leads to.
+    if hidden { naming_code(mut a, [table]) }
+    let im = toy_image(a.finish(), data_of(["ab"], [words[0] | (words[1] << 32)]))
+    otherwise(im) ?? [0u64]
+}
+
+test "a table of distances counts too if only code that no function covers names it" {
+    provide { Toy } {
+        let list = table_named_by(true)
+        assert list.contains(CODE + 1) && list.contains(CODE + 2) && !list.contains(CODE + 3)
+        let without = table_named_by(false)
+        assert !without.contains(CODE + 1) && !without.contains(CODE + 2) && !without.contains(0)
+    }
+}
+
+test "a table counts between the code too, and where the data can change" {
+    provide { Toy } {
+        // Read as code, these distances are instructions and zeros.
+        let a = Asm.new()
+        let table = CODE + 8
+        naming_code(mut a, [table])
+        for d in [6u64, 1] { a.number(d) }
+        let list = otherwise(toy_image(a.finish(), data_of(["ab"], []))) ?? []
+        assert list.contains(table + 6) && list.contains(table + 1)
+        let b = Asm.new()
+        naming_code(mut b, [DATA])
+        let im = toy_image(b.finish(), words([6 | (1 << 32)]))
+        im.segments[1].access = core.Access { read: true, write: true }
+        let more = otherwise(im) ?? []
+        assert more.contains(DATA + 6) && more.contains(DATA + 1)
+    }
+}
+
+test "code that nothing leads to counts even if what was followed begins in the middle of it" {
+    provide { Toy } {
+        let a = Asm.new()
+        a.jump(JMP, [], .None, 1)
+        a.with_number(LDX, [0u8, 1], text_at(1))
+        // The last two bytes of that and one more are an instruction as well.
+        let inside = a.here() - 2
+        a.byte(NOP)
+        a.byte(RET)
+        a.labels.insert(1, inside)
+        let im = toy_image(a.finish(), data_of(["ab", "cd"], []))
+        let list = otherwise(im) ?? []
+        assert list.contains(text_at(1))
+        // It really was followed from there.
+        assert fetch(im, inside) is .Some(insn) && insn.length == 3
+    }
+}
+
+test "nothing is said of a processor whose instructions do not show whole addresses" {
+    provide { Toy } {
+        let a = Asm.new()
+        naming_code(mut a, [text_at(0)])
+        let im = toy_image(a.finish(), data_of(["ab"], []))
+        assert otherwise(im).is_some() && once_of(places_of_toy(im), text_at(0)) == "once"
+        im.arch.whole_addresses = false
+        assert otherwise(im).is_none() && once_of(places_of_toy(im), text_at(0)) == "not once"
+    }
+}
+
+test "where some of the code cannot be read, anything may be named" {
+    provide { Toy } {
+        for last in [RET, 0u8] {
+            let a = Asm.new()
+            a.with_number(LDX, [0u8, 1], text_at(0))
+            a.byte(last)
+            let im = toy_image(a.finish(), data_of(["ab"], []))
+            assert otherwise(im).is_some() == (last == RET)
+            im.movable = true
+            im.arch.pointer_bits = 32
+            assert otherwise(im).is_none()
+        }
+    }
+}
+
+test "the same if the code that nothing leads to cannot be read" {
+    provide { Toy } {
+        // Where numbers stand between the code, what reads them says so. 200 is no instruction.
+        for (piece, reads, sure) in [(RET, false, true), (200u8, false, false), (200u8, true, true), (0u8, false, true)] {
+            let a = Asm.new()
+            a.with_number(CALLM, [], if reads { CODE + 6 } else { text_at(0) })
+            a.byte(RET)
+            std.test.assert_eq("where it lies", a.here(), CODE + 6)
+            a.byte(piece)
+            a.byte(RET)
+            let im = toy_image(a.finish(), data_of(["ab"], []))
+            std.test.assert_eq("$piece $reads", otherwise(im).is_some(), sure)
+        }
+    }
+}
+
+test "the same if there are too many tables to read" {
+    provide { Toy } {
+        let a = Asm.new()
+        let data = data_of(["ab"], [])
+        for _ in 0..1000u64 { for b in [4u8, 0, 0, 0] { data.push(b) } }
+        naming_code(mut a, [text_at(1) + 4 * i for i in 0..200u64])
+        assert otherwise(toy_image(a.finish(), data)).is_none()
+    }
+}

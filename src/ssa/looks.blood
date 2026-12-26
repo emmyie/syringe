@@ -1,0 +1,89 @@
+namespace ssa
+
+// How many low bits of a call's result matter to the function that calls. Where the result goes on to its own callers, that
+// depends on how many of those they look at.
+
+/// Every bit, and more than any register has: also for what cannot be told.
+priv const EVERY_BIT: u16 = 0xffff
+
+/// For each of the calls of a converted function, how many low bits of the result are looked at, here or by its callers.
+pub fn bits_looked_at(im: core.Image, f: core.Func) -> Vec<u16> { looked(im, f, heights(f, Tree.of(f)), EVERY_BIT) }
+
+/// The same if of its own result only that many are looked at.
+priv fn looked(im: core.Image, f: core.Func, height: Vec<u16>, own: u16) -> Vec<u16> {
+    let out: Vec<u16> = Vec.filled(f.calls.len(), 0)
+    let need = needs_given(f, [], height, Set.new<(u32, u64)>(), own)
+    for b in f.blocks {
+        for id in b.ops {
+            let .After { loc } = f.ops[id.index()].kind else { continue }
+            if need[id.index()] == 0 || im.abi.integer_results.len() == 0 { continue }
+            let .Call { index } = f.ops[f.ops[id.index()].args[0].index()].kind else { continue }
+            let first = im.abi.integer_results[0]
+            if !first.overlaps(loc) { continue }
+            let n = ((loc.offset - std.num.min(first.offset, loc.offset)) * 8).to_u16() + need[id.index()]
+            out[index.to_u64()] = std.num.max(out[index.to_u64()], n)
+        }
+    }
+    for n in 0..f.calls.len() {
+        // A result somewhere else is not followed here. One that nobody has told of cannot be followed.
+        let told = if f.calls[n].signature is .Some(s) {
+            if s.result is .Some(c) { c.place is .Register { loc } && im.abi.integer_results.any({ l => l.offset == loc.offset }) } else { out[n] == 0 }
+        } else { false }
+        if !told { out[n] = EVERY_BIT }
+    }
+    out
+}
+
+/// What the function looks at of each function it calls, sorted, each once. fed are the calls whose result is also in what the
+/// function leaves in the second register for results. hidden: some of the code is not
+/// seen, so everything may matter.
+priv fn looks_of(im: core.Image, f: core.Func, fed: Set<u32>, hidden: bool) -> Vec<core.Look> {
+    if f.calls.len() == 0 { return [] }
+    let height = heights(f, Tree.of(f))
+    let all = looked(im, f, height, EVERY_BIT)
+    let none = looked(im, f, height, 0)
+    let steps: Vec<Vec<u16>> = if all == none { [none.clone(), none.clone(), none.clone(), none.clone(), none.clone()] } else {
+        [none.clone(), looked(im, f, height, 8), looked(im, f, height, 16), looked(im, f, height, 32), all.clone()]
+    }
+    let left = Vec.filled(f.calls.len(), false)
+    for b in f.blocks { for id in b.ops { if f.ops[id.index()].kind is .Call { index } { if fed.contains(id.raw) { left[index.to_u64()] = true } } } }
+    let out: Vec<core.Look> = []
+    let at: Map<core.Addr, u64> = Map.new()
+    for n in 0..f.calls.len() {
+        let .Function { at: to } = f.calls[n].to else { continue }
+        let k = at.lookup(to) ?? out.len()
+        if k == out.len() {
+            at.insert(to, k)
+            out.push(core.Look { at: to, none: 0, eight: 0, sixteen: 0, half: 0, all: 0 })
+        }
+        let v = [if hidden { EVERY_BIT } else { s[n] } for s in steps]
+        let o = out[k]
+        out[k] = core.Look {
+            at: to, none: std.num.max(o.none, v[0]), eight: std.num.max(o.eight, v[1]), sixteen: std.num.max(o.sixteen, v[2]),
+            half: std.num.max(o.half, v[3]), all: std.num.max(o.all, v[4]), left: o.left || left[n],
+        }
+    }
+    out.sort_by_key { l => l.at }
+    out
+}
+
+/// The calls whose result is in what the second register for results holds at a return, or was used to compute it.
+priv fn fed_by_results(im: core.Image, f: core.Func, ends: Ends) -> Set<u32> {
+    let out = Set.new<u32>()
+    let Some(place) = ends.second else { return out }
+    let work: Vec<core.OpId> = []
+    let seen = Set.new<u32>()
+    for b in f.blocks {
+        let last = b.ops[b.ops.len() - 1].index()
+        if f.ops[last].kind == core.Kind.Return && 1 + place < f.ops[last].args.len() { work.push(f.ops[last].args[1 + place]) }
+    }
+    while work.try_pop() is .Some(v) {
+        if !seen.insert(v.raw) { continue }
+        if f.ops[v.index()].kind is .After { .. } {
+            let _ = out.insert(f.ops[v.index()].args[0].raw)
+            continue
+        }
+        for a in f.ops[v.index()].args { work.push(a) }
+    }
+    out
+}

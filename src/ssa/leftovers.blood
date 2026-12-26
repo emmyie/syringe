@@ -57,22 +57,13 @@ priv fn may_read(f: core.Func, known: core.Known, r: Reach, low: i64, high: i64)
     }
     // A store to somewhere in the frame, unless it is the address that is put away.
     if kind is .Store { .. } && r.first == 0 { return false }
-    let .Call { index } = kind else { return true }
-    let call = f.calls[index.to_u64()]
-    let .Function { at } = call.to else { return true }
-    let Some(s) = call.signature else { return true }
-    let Some(k) = known.find(at) else { return true }
+    if !(kind is .Call { .. }) { return true }
     for n in r.first..r.last {
-        if n >= s.params.len() { return true }
         // An address that something was added to can be anywhere.
         let .Frame { offset } = f.ops[f.ops[r.op.index()].args[n].index()].kind else { return true }
-        let read = core.reach_at(k.reach, s.params[n].place).read
-        if read.before { return true }
-        match read.extent {
-            .Nothing => {}
-            .Bytes { count } => if count >= 0x1000_0000 || (offset < high && low < offset + count.to_i64()) { return true }
-            _ => return true
-        }
+        let Some(k) = told_of(f, known, r.op, n) else { return true }
+        let Some(count) = bytes_from(f, r.op, k.0, k.1.read) else { return true }
+        if offset < high && low < offset + count { return true }
     }
     false
 }

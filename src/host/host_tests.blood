@@ -422,6 +422,27 @@ test "joined reaches only grow, in two steps at most, whichever answer came firs
     assert core.reach_at(both, on_stack(0).place).read == core.Touch { extent: .Bytes { count: 4 }, before: true }
 }
 
+test "an address that may come back stays so through joining, until an answer can say anything" {
+    let place = on_stack(0).place
+    let back = core.Reach.given_back(place, core.Apart { read: bytes(4), write: core.Touch.nothing(), counts: .No })
+    let same = summed(1, [back])
+    assert joined_reach(same, same) == [back]
+    // One that says what it does, and not that it gives it back, adds to what is done.
+    let wider = core.Reach.given_back(place, core.Apart { read: bytes(4), write: bytes(1), counts: .No })
+    let writes = summed(1, [core.Reach { write: bytes(1), ..reads(0, bytes(4)) }])
+    assert joined_reach(same, writes) == [wider]
+    assert joined_reach(writes, same) == [wider]
+    // One that lost the address may have given it back as well: nothing is told then, and nothing is listed.
+    let silent = summed(1, [])
+    assert joined_reach(same, silent) == []
+    assert joined_reach(silent, same) == []
+    // Its number being used is still told.
+    let lost = summed(1, [core.Reach { counts: .Yes, ..core.Reach.unknown(place) }])
+    let used = [core.Reach { counts: .Yes, ..core.Reach.unknown(place) }]
+    assert joined_reach(same, lost) == used
+    assert joined_reach(lost, same) == used
+}
+
 /// Every function has one parameter and hands it on to all it calls. The last one reads four bytes of it. One that calls
 /// itself hands itself the address eight bytes further on.
 priv fn reaching(a: Analysis, x: Index, f: u64) -> core.Summary {
@@ -778,6 +799,8 @@ test "questions that lead to new ones for ever come to an end, and whoever was a
 test "what is missing for one function is said, and only as long as it is" {
     // 0 and 1 call 2, which has more to give; 3 calls 2 as well and asks it. 4 has nothing to do with them, nor has 5.
     let x = called(6, [(at(0), at(2)), (at(1), at(2)), (at(3), at(2)), (at(5), at(4))])
+    // How wide its result is hangs on nobody.
+    x.functions[4].reached = .Unclear
     let e = Asking { asks: [(3, 2)], passes_on: [], more: [2], restless: false }
     let a = Analysis.new(x)
     a.hurry(0, x)
