@@ -3,12 +3,9 @@ namespace flow
 // What registers hold at the start of each block, where it is the same on every way there: the stack pointer and
 // copies of it as a distance from its place at the function's first instruction, registers set to a fixed number,
 // which is how an address computed before a loop is still known inside it, the most that a register can be, which is
-// how an index masked before a loop is still bounded inside it, and which registers hold one and the same number,
-// which is how a check of one copy of an index says something about another. A stack slot whose address the
-// function gives to nobody is as good as a register for the last two (slots.blood).
-
-/// In a pair: not a register, but what the register at so much less held when the function was entered.
-priv const AT_ENTRY: u32 = 0x4000_0000
+// how an index masked before a loop is still bounded inside it, and which places hold one and the same number
+// (same.blood), which is how a check of one copy of an index says something about another. A stack slot whose
+// address the function gives to nobody is as good as a register for the last two (slots.blood).
 
 /// Larger bounds are of no use to a jump table.
 priv const MOST_BOUND: u64 = 65_535
@@ -21,9 +18,8 @@ struct Level {
     fixed: Vec<(u32, u64)>
     /// The register, taken as a number without sign, is at most this.
     bounds: Vec<(u32, u64)>
-    /// Pairs of registers with the same content, the smaller offset first; whoever is equal to one of a pair is
-    /// paired with both.
-    same: Vec<(u32, u32)>
+    /// The places that share their number with another, each with the first of its class.
+    same: Vec<Member>
     slots: Vec<Slot>
     /// (r, s): the register r holds the lower half of s, with 0 above it.
     halves: Vec<(u32, u32)>
@@ -45,29 +41,10 @@ fn Level.forget(mut k: Level, loc: core.Loc, bytes: u32) {
     k.regs.retain { e => !(e.0 < loc.offset + loc.bytes() && loc.offset < e.0 + bytes) }
     k.fixed.retain { e => !(e.0 < loc.offset + loc.bytes() && loc.offset < e.0 + bytes) }
     k.bounds.retain { e => !(e.0 < loc.offset + loc.bytes() && loc.offset < e.0 + bytes) }
-    k.same.retain { e =>
-        !(e.0 < loc.offset + loc.bytes() && loc.offset < e.0 + bytes)
-            && (e.1 >= AT_ENTRY || !(e.1 < loc.offset + loc.bytes() && loc.offset < e.1 + bytes))
-    }
     k.halves.retain { e =>
         !(e.0 < loc.offset + loc.bytes() && loc.offset < e.0 + bytes)
             && !(e.1 < loc.offset + loc.bytes() && loc.offset < e.1 + bytes)
     }
-}
-
-/// The registers that hold what the register at offset holds, itself included.
-fn Level.equals_of(k: Level, offset: u32) -> Vec<u32> {
-    let out: Vec<u32> = [offset]
-    for e in k.same {
-        if e.0 == offset { out.push(e.1) }
-        if e.1 == offset { out.push(e.0) }
-    }
-    out
-}
-
-/// Note that the register at to, which is in no pair, now holds what the one at from holds.
-fn Level.copied(mut k: Level, to: u32, from: u32) {
-    for r in k.equals_of(from) { if r != to { k.same.push(if r < to { (r, to) } else { (to, r) }) } }
 }
 
 fn Level.most(k: Level, offset: u32) -> Option<u64> {
@@ -168,35 +145,18 @@ priv fn low_part(im: core.Image, k: Level, loc: core.Loc, bits: u16, part: Optio
     if before > all { .Some(before | all) } else { .Some(part ?? all) }
 }
 
-/// Which values of a block are the content of a register: all of it, or its lower half where the upper one is 0.
-/// Each with the number of writes that the register had seen.
+/// Which values of a block are the lower half of a register with 0 above it, whatever the register has above; each
+/// with the number of writes that the register had seen.
 struct Copies {
-    whole: Map<u32, (u32, u32)>
-    low: Map<u32, (u32, u32)>
     written: Map<u32, u32>
-    /// Which values are the lower half of a register with 0 above it, whatever the register has above.
     halves: Map<u32, (u32, u32)>
-    /// The first register that was given the lower half of another, and how often it had been written then; by
-    /// that other register and its writes.
-    first: Map<u64, (u32, u32)>
 }
 
-/// The register, which was just written, holds the value. Where that is a lower half, note of which register, and
-/// that another that was given the same lower half holds the same.
-fn Copies.twin(mut c: Copies, mut k: Level, value: core.OpId, register: u32) {
+/// The register, which was just written, holds the value. Where that is a lower half, note of which register.
+fn Copies.twin(c: Copies, mut k: Level, value: core.OpId, register: u32) {
     let Some(source) = c.halves.get_view(value.raw) else { return }
     let source = source.to_owned()
     if source.0 != register && c.now(source.0).1 == source.1 { k.halves.push((register, source.0)) }
-    let key = (source.0.to_u64() << 32) | source.1.to_u64()
-    if c.first.get_view(key) is .Some(found) {
-        let other = found.to_owned()
-        if other.0 != register && c.now(other.0).1 == other.1 {
-            k.copied(register, other.0)
-            return
-        }
-    }
-    let now = c.now(register)
-    c.first.insert(key, now)
 }
 
 fn Copies.now(c: Copies, offset: u32) -> (u32, u32) {
@@ -209,23 +169,19 @@ fn Copies.wrote(mut c: Copies, offset: u32) {
     c.written.insert(offset, next)
 }
 
-/// The register whose whole content the value still is.
-fn Copies.still(c: Copies, value: core.OpId) -> Option<u32> {
-    let Some(v) = c.whole.get_view(value.raw) else { return .None }
-    let v = v.to_owned()
-    if c.now(v.0).1 == v.1 { .Some(v.0) } else { .None }
-}
-
 fn Copies.forget_all(mut c: Copies) {
-    c.whole = Map.new()
-    c.low = Map.new()
     c.halves = Map.new()
-    c.first = Map.new()
 }
 
 /// At the entry every register that can carry an argument holds what it held there.
-priv fn arguments_at_entry(im: core.Image) -> Vec<(u32, u32)> {
-    [(r.offset, r.offset + AT_ENTRY) for r in im.abi.integer_args]
+priv fn arguments_at_entry(im: core.Image) -> Vec<Member> {
+    let out: Vec<Member> = []
+    for r in im.abi.integer_args {
+        let register = register_place(r.offset)
+        out.push(Member { place: register, first: register })
+        out.push(Member { place: entry_place(r.offset), first: register })
+    }
+    sorted_members(move out)
 }
 
 /// What is noted about the values of a block while its operations are gone over.
@@ -240,8 +196,7 @@ priv struct Walk {
     copies: Copies
     /// Which values are 32 bits read from a register, and the register as it was then.
     lows: Map<u32, (u32, u32)>
-    /// Which values were read from a slot of the function's own: the slot's distance.
-    loaded: Map<u32, i64>
+    numbering: Numbers
     /// Something was written into the return address.
     overwrites: bool
 }
@@ -252,19 +207,20 @@ priv fn through(im: core.Image, f: core.Func, block: u64, own: bool, mut k: Leve
     -> bool {
     let w = Walk {
         block, own, width: (im.arch.pointer_bits / 8).to_u32(), numbers: Map.new(), most: Map.new(),
-        copies: Copies { whole: Map.new(), low: Map.new(), written: Map.new(), halves: Map.new(), first: Map.new() },
-        lows: Map.new(), loaded: Map.new(), overwrites: false
+        copies: Copies { written: Map.new(), halves: Map.new() }, lows: Map.new(), numbering: Numbers.new(k.same),
+        overwrites: false
     }
     for id in f.blocks[block].ops {
         let o = f.ops[id.index()]
         if bound_of(f, o, w.most) is .Some(x) { w.most.insert(id.raw, x) }
         if cancels(f, o) { w.most.insert(id.raw, 0) }
+        w.name(im, f, o, id)
         match o.kind {
             .Get { loc } => { w.get(im, id, loc, k, mut values) }
             .Put { loc } => { w.put(im, f, o.args[0], loc, mut k, values) }
             .Const { value } => { w.numbers.insert(id.raw, value) }
             .ZeroExtend => { w.zero_extend(id, o.args[0], o.bits == im.arch.pointer_bits) }
-            .Load { space } => { if space == core.MEMORY { w.load(im, id, o, k, values) } }
+            .Load { space } => { if space == core.MEMORY { w.load(id, o, k, values) } }
             .Global { at } => { w.numbers.insert(id.raw, at.offset) }
             .Frame { offset } => { values.insert(id.raw, offset) }
             .Binary { op } => { moved(f, id, o, op, mut values) }
@@ -284,12 +240,16 @@ priv fn through(im: core.Image, f: core.Func, block: u64, own: bool, mut k: Leve
                 w.call(im, mut preserved, mut k)
             }
             .Intrinsic { index } => {
-                for loc in f.intrinsics[index.to_u64()].writes { wrote(mut k, loc, w.width) }
+                for loc in f.intrinsics[index.to_u64()].writes {
+                    wrote(mut k, loc, w.width)
+                    w.numbering.wrote(loc.offset, loc.bytes(), w.width)
+                }
                 w.copies.forget_all()
             }
             _ => {}
         }
     }
+    k.same = w.numbering.members(k.slots)
     w.overwrites
 }
 
@@ -297,16 +257,41 @@ priv fn through(im: core.Image, f: core.Func, block: u64, own: bool, mut k: Leve
 priv fn wrote(mut k: Level, loc: core.Loc, width: u32) {
     k.forget(loc, width)
     k.defs.retain { e => !(e.0 >= loc.offset && e.0 < loc.offset + loc.bytes()) }
-    registers_written(mut k.slots, loc.offset, loc.bytes())
+}
+
+/// Name the number that the operation gives, where it follows from others. Reading memory, registers and writes are
+/// seen to where they are gone over.
+fn Walk.name(mut w: Walk, im: core.Image, f: core.Func, o: core.Op, id: core.OpId) {
+    match o.kind {
+        .Const { value } => { w.numbering.constant(id, value) }
+        .ZeroExtend => {
+            let name = w.numbering.value(o.args[0])
+            w.numbering.is(id, name)
+        }
+        .Extract { from } => {
+            // Where all of the number fits in what is kept, it is the same number.
+            if from == 0 && o.bits < 64 && known(w.most, o.args[0]) is .Some(x) && x < (1u64 << o.bits.to_u64()) {
+                let name = w.numbering.value(o.args[0])
+                w.numbering.is(id, name)
+            } else {
+                w.numbering.computed(f, o, id)
+            }
+        }
+        .Unary { .. } | .Binary { .. } | .Compare { .. } | .SignExtend | .Concat => { w.numbering.computed(f, o, id) }
+        _ => {}
+    }
 }
 
 fn Walk.get(mut w: Walk, im: core.Image, id: core.OpId, loc: core.Loc, k: Level, mut values: Map<u32, i64>) {
     let whole = loc.bits == im.arch.pointer_bits
-    if whole {
-        w.copies.whole.insert(id.raw, w.copies.now(loc.offset))
-    } else if loc.bits == 32 {
-        w.lows.insert(id.raw, w.copies.now(loc.offset))
-        if k.most(loc.offset) is .Some(_) { w.copies.low.insert(id.raw, w.copies.now(loc.offset)) }
+    if loc.bits == 32 { w.lows.insert(id.raw, w.copies.now(loc.offset)) }
+    // A low part that all of the number fits in is that number.
+    let name = w.numbering.register(loc.offset)
+    let all = whole || (loc.bits < 64 && k.most(loc.offset) is .Some(x) && x < (1u64 << loc.bits.to_u64()))
+    if all {
+        w.numbering.is(id, name)
+    } else {
+        w.numbering.low_part(id, name, loc.bits)
     }
     // What bounds the whole register bounds a low part of it that the bound fits in.
     if k.most(loc.offset) is .Some(x) && (loc.bits >= 64 || x < (1u64 << loc.bits.to_u64())) {
@@ -321,39 +306,36 @@ fn Walk.get(mut w: Walk, im: core.Image, id: core.OpId, loc: core.Loc, k: Level,
 fn Walk.put(mut w: Walk, im: core.Image, f: core.Func, value: core.OpId, loc: core.Loc, mut k: Level,
     values: Map<u32, i64>) {
     let whole = loc.bits == im.arch.pointer_bits
-    let from: Option<u32> = if whole { w.copies.still(value) } else { .None }
+    let name = w.numbering.value(value)
+    w.numbering.wrote(loc.offset, loc.bytes(), w.width)
+    if whole { w.numbering.registers.insert(loc.offset, name) }
     w.copies.wrote(loc.offset)
     let low = low_part(im, k, loc, f.ops[value.index()].bits, known(w.most, value))
     wrote(mut k, loc, w.width)
     if low is .Some(x) { k.bounds.push((loc.offset, x)) }
     if !whole { return }
     k.defs.push((loc.offset, w.block.to_u32()))
-    if w.loaded.get_view(value.raw) is .Some(at) { now_held(mut k.slots, at.to_owned(), loc.offset) }
-    if from is .Some(r) && r != loc.offset { k.copied(loc.offset, r) }
-    else { w.copies.twin(mut k, value, loc.offset) }
+    w.copies.twin(mut k, value, loc.offset)
     if values.get_view(value.raw) is .Some(v) { k.regs.push((loc.offset, v.to_owned())) }
     if w.numbers.get_view(value.raw) is .Some(v) { k.fixed.push((loc.offset, v.to_owned())) }
     if known(w.most, value) is .Some(x) { k.bounds.push((loc.offset, x)) }
 }
 
 fn Walk.zero_extend(mut w: Walk, id: core.OpId, from: core.OpId, whole: bool) {
-    if whole && w.copies.low.get_view(from.raw) is .Some(v) { w.copies.whole.insert(id.raw, v.to_owned()) }
     if whole && w.lows.get_view(from.raw) is .Some(v) { w.copies.halves.insert(id.raw, v.to_owned()) }
     if w.numbers.get_view(from.raw) is .Some(v) { w.numbers.insert(id.raw, v.to_owned()) }
-    if w.loaded.get_view(from.raw) is .Some(v) { w.loaded.insert(id.raw, v.to_owned()) }
 }
 
 /// What is read from a slot is what was put there.
-fn Walk.load(mut w: Walk, im: core.Image, id: core.OpId, o: core.Op, k: Level, values: Map<u32, i64>) {
+fn Walk.load(mut w: Walk, id: core.OpId, o: core.Op, k: Level, values: Map<u32, i64>) {
     let bytes = (o.bits.to_u32() + 7) / 8
     let Some(v) = values.get_view(o.args[0].raw) else { return }
     let Some(slot) = slot_at(k.slots, v.to_owned(), bytes) else { return }
-    w.loaded.insert(id.raw, slot.at)
-    if slot.most is .Some(x) { w.most.insert(id.raw, std.num.min(x, known(w.most, id) ?? x)) }
-    if slot.same is .Some(r) {
-        if o.bits == im.arch.pointer_bits { w.copies.whole.insert(id.raw, w.copies.now(r)) }
-        else if o.bits == 32 && slot.most is .Some(_) { w.copies.low.insert(id.raw, w.copies.now(r)) }
+    if o.bits.to_u32() == bytes * 8 {
+        let name = w.numbering.slot(slot.at, bytes)
+        w.numbering.is(id, name)
     }
+    if slot.most is .Some(x) { w.most.insert(id.raw, std.num.min(x, known(w.most, id) ?? x)) }
 }
 
 /// A distance with a number added or taken away is a distance.
@@ -378,10 +360,13 @@ fn Walk.store(mut w: Walk, im: core.Image, f: core.Func, id: core.OpId, at: i64,
     let value = f.ops[id.index()].args[1]
     let bytes = (f.ops[value.index()].bits.to_u32() + 7) / 8
     if !(memory && w.own) { return }
-    let same: Option<u32> = if w.copies.still(value) is .Some(r) { .Some(r) }
-        else if w.copies.low.get_view(value.raw) is .Some(low) && bytes == 4 { .Some(low.0) }
-        else { .None }
-    stored(mut k.slots, Slot { at, bytes, most: known(w.most, value), same })
+    stored(mut k.slots, Slot { at, bytes, most: known(w.most, value) })
+    let name = if f.ops[value.index()].bits.to_u32() == bytes * 8 {
+        w.numbering.value(value)
+    } else {
+        w.numbering.fresh()
+    }
+    w.numbering.slots.insert((at, bytes), name)
 }
 
 /// After a call only what the callee keeps is still known.
@@ -391,16 +376,13 @@ fn Walk.call(mut w: Walk, im: core.Image, mut preserved: Vec<core.Loc>, mut k: L
         preserved.any { l => l.offset == e.0 && l.bytes() >= width }
             && preserved.any { l => l.offset == e.1 && l.bytes() >= width }
     }
-    slots_after_call(mut k.slots, k.find(im.arch.stack.offset), preserved)
+    slots_after_call(mut k.slots, k.find(im.arch.stack.offset))
     preserved.push(im.arch.stack)
+    w.numbering.keep([l.offset for l in preserved if l.bytes() >= width])
     k.defs.retain { e => preserved.any { l => l.offset == e.0 && l.bytes() >= width } }
     k.regs.retain { e => preserved.any { l => l.offset == e.0 && l.bytes() >= width } }
     k.fixed.retain { e => preserved.any { l => l.offset == e.0 && l.bytes() >= width } }
     k.bounds.retain { e => preserved.any { l => l.offset == e.0 && l.bytes() >= width } }
-    k.same.retain { e =>
-        preserved.any { l => l.offset == e.0 && l.bytes() >= width }
-            && (e.1 >= AT_ENTRY || preserved.any { l => l.offset == e.1 && l.bytes() >= width })
-    }
     w.copies.forget_all()
 }
 
@@ -473,7 +455,7 @@ priv fn levels(im: core.Image, f: core.Func, own: bool) -> Heights {
                 .Some(old) => {
                     let both: Vec<(u32, i64)> = [e for e in old.regs if out.find(e.0) == .Some(e.1)]
                     let same: Vec<(u32, u64)> = [e for e in old.fixed if out.number(e.0) == .Some(e.1)]
-                    let pairs: Vec<(u32, u32)> = [e for e in old.same if out.same.contains(e)]
+                    let classed = common_classes(old.same, out.same)
                     let (slots, fewer) = joined(old.slots, out.slots)
                     let halves: Vec<(u32, u32)> = [e for e in old.halves if out.halves.contains(e)]
                     let defs: Vec<(u32, u32)> = [e for e in old.defs if out.defs.contains(e)]
@@ -489,11 +471,12 @@ priv fn levels(im: core.Image, f: core.Func, own: bool) -> Heights {
                         }
                     }
                     if both.len() == old.regs.len() && same.len() == old.fixed.len()
-                        && bounds.len() == old.bounds.len() && pairs.len() == old.same.len() && !raised && !fewer && defs.len() == old.defs.len()
+                        && bounds.len() == old.bounds.len() && classed == old.same && !raised && !fewer
+                        && defs.len() == old.defs.len()
                         && halves.len() == old.halves.len() {
                         false
                     } else {
-                        at[i] = .Some(Level { regs: both, fixed: same, bounds, same: pairs, slots, halves, defs })
+                        at[i] = .Some(Level { regs: both, fixed: same, bounds, same: classed, slots, halves, defs })
                         true
                     }
                 }

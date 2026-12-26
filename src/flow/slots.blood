@@ -12,8 +12,6 @@ struct Slot {
     bytes: u32
     /// The number in it, taken without sign, is at most this.
     most: Option<u64>
-    /// The register whose low bytes hold the same number.
-    same: Option<u32>
 }
 
 fn Slot.overlaps(s: Slot, at: i64, bytes: u32) -> bool {
@@ -26,38 +24,22 @@ fn slot_at(slots: Vec<Slot>, at: i64, bytes: u32) -> Option<Slot> {
     .None
 }
 
-/// What a store leaves: nothing is known any more of what it touches, and of where it writes only what is given.
+/// More slots than this are not followed, so that a function with very many takes no longer than they are worth.
+priv const MOST_SLOTS: u64 = 256
+
+/// What a store leaves: nothing is known any more of what it touches, and where it writes a new slot is.
 fn stored(mut slots: Vec<Slot>, new: Slot) {
     slots.retain { s => !s.overlaps(new.at, new.bytes) }
-    if new.most is .Some(_) || new.same is .Some(_) { slots.push(new) }
+    if slots.len() < MOST_SLOTS { slots.push(new) }
 }
 
-/// The register holds the number of the slot at the distance, which no other register was known to do.
-fn now_held(mut slots: Vec<Slot>, at: i64, register: u32) {
-    for i in 0..slots.len() {
-        if slots[i].at == at && slots[i].same is .None { slots[i].same = .Some(register) }
-    }
-}
-
-/// The registers from offset on for bytes bytes were written.
-fn registers_written(mut slots: Vec<Slot>, offset: u32, bytes: u32) {
-    for i in 0..slots.len() {
-        if slots[i].same is .Some(r) && r >= offset && r < offset + bytes { slots[i].same = .None }
-    }
-    slots.retain { s => s.most is .Some(_) || s.same is .Some(_) }
-}
-
-/// What a call leaves: the slots that are not below the stack pointer, where the called one keeps its own things,
-/// and of the equal registers those that it preserves.
-fn slots_after_call(mut slots: Vec<Slot>, stack: Option<i64>, preserved: Vec<core.Loc>) {
+/// What a call leaves: the slots that are not below the stack pointer, where the called one keeps its own things.
+fn slots_after_call(mut slots: Vec<Slot>, stack: Option<i64>) {
     let Some(sp) = stack else {
         slots.clear()
         return
     }
-    for i in 0..slots.len() {
-        if slots[i].same is .Some(r) && !(preserved.any { l => l.offset == r }) { slots[i].same = .None }
-    }
-    slots.retain { s => s.at >= sp && (s.most is .Some(_) || s.same is .Some(_)) }
+    slots.retain { s => s.at >= sp }
 }
 
 /// What holds on both of two ways, and whether that is less than old. A bound that grows at least doubles, so that
@@ -74,9 +56,8 @@ fn joined(old: Vec<Slot>, new: Vec<Slot>) -> (Vec<Slot>, bool) {
             (.Some(a), .Some(b)) => .Some(if b <= a { a } else { ones_up_to(b) }),
             _ => .None
         }
-        let same: Option<u32> = if s.same == t.same { s.same } else { .None }
-        if most != s.most || same != s.same { less = true }
-        if most is .Some(_) || same is .Some(_) { out.push(Slot { at: s.at, bytes: s.bytes, most, same }) }
+        if most != s.most { less = true }
+        out.push(Slot { at: s.at, bytes: s.bytes, most })
     }
     (out, less)
 }

@@ -3,7 +3,8 @@ namespace flow
 // What the calls of a function tell about whether it comes back. A compiler leaves code behind a call only where it
 // expects the call to return. So nothing but padding behind a call says that it did not expect that, and code that
 // nothing else is seen to lead to says that it did. All code that the file lists is looked through once for this,
-// instruction by instruction, when the program is prepared.
+// instruction by instruction, when the program is prepared. The same pass notes which data the instructions name
+// (extent.blood).
 
 /// Instructions looked at in the one pass. Only an image made to be slow to go through has more.
 priv const MOST_SWEPT: u64 = 32_000_000
@@ -50,6 +51,8 @@ struct Sweep {
     called: std.Set<u64>
     jumped: std.Set<u64>
     left: u64
+    /// The addresses in data that the instructions name.
+    referred: Vec<u64>
 }
 
 /// What follows from the address from, just behind a call, as far as the file and the sets of addresses say.
@@ -80,6 +83,7 @@ fn Program.sweep_from(p: Program, im: core.Image, from: u64, to: u64, mut s: Swe
         s.left -= 1
         let Some(insn) = fetch(im, a) else { break }
         let next = a.wrapping_add(insn.length.to_u64())
+        note_referred(im, insn, mut s.referred)
         match insn.flow {
             .Call => {
                 if callee_of(p, im, insn) is .Function { at } && at.space == core.MEMORY {
@@ -102,8 +106,8 @@ fn Program.sweep_from(p: Program, im: core.Image, from: u64, to: u64, mut s: Swe
 /// The functions that their callers show something of: true where two or more have nothing behind a call and none
 /// has code there, or may have, so that it does not come back; false where two or more have code there, so that it
 /// probably does.
-fn Program.shown_by_callers(p: Program, im: core.Image) -> Map<u64, bool> needs { core.Cpu } {
-    let s = Sweep { calls: [], called: std.Set.new(), jumped: std.Set.new(), left: MOST_SWEPT }
+fn Program.shown_by_callers(p: Program, im: core.Image, mut referred: Vec<u64>) -> Map<u64, bool> needs { core.Cpu } {
+    let s = Sweep { calls: [], called: std.Set.new(), jumped: std.Set.new(), left: MOST_SWEPT, referred: [] }
     for i in 0..p.listed.len() {
         let from = p.listed[i]
         if i + 1 < p.listed.len() && p.listed[i + 1] == from { continue }
@@ -111,6 +115,7 @@ fn Program.shown_by_callers(p: Program, im: core.Image) -> Map<u64, bool> needs 
         let to = if i + 1 < p.listed.len() && p.listed[i + 1] < end { p.listed[i + 1] } else { end }
         p.sweep_from(im, from, to, mut s)
     }
+    for k in 0..s.referred.len() { referred.push(s.referred[k]) }
     // Only now is it known what is jumped to and called, wherever that is from.
     let callers: Map<u64, Callers> = Map.new()
     let called: Vec<u64> = []
