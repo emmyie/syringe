@@ -1,0 +1,232 @@
+namespace flow
+
+// Which places hold one and the same number: registers, what registers held when the function was entered, and the
+// slots of the function's own. That is how a check of one copy of a number says something about another, also after
+// whatever both came from has changed. At the start of each block the places are in classes; going over its
+// operations every value gets a name for its number, and places that end up with one name are a class again.
+
+/// A register, what a register held at entry, or a slot: at is the register's offset or the slot's distance from the
+/// stack pointer at entry.
+@derive(Copy, Eq, Ord, Hash)
+struct Place { sort: u32, bytes: u32, at: i64 }
+
+priv const REGISTER: u32 = 0
+priv const ENTRY: u32 = 1
+priv const SLOT: u32 = 2
+
+fn register_place(offset: u32) -> Place { Place { sort: REGISTER, bytes: 0, at: offset.to_i64() } }
+
+fn entry_place(offset: u32) -> Place { Place { sort: ENTRY, bytes: 0, at: offset.to_i64() } }
+
+fn slot_place(at: i64, bytes: u32) -> Place { Place { sort: SLOT, bytes, at } }
+
+/// A place with the smallest place of its class. A list of these is sorted by place and has only classes of two or
+/// more.
+@derive(Copy, Eq)
+struct Member { place: Place, first: Place }
+
+/// The list of the places that share a number, from (number, place).
+priv fn grouped<K: Copy + Eq + std.Ord>(move pairs: Vec<(K, Place)>) -> Vec<Member> {
+    pairs.sort_unstable()
+    let out: Vec<Member> = []
+    let start: u64 = 0
+    for i in 1..pairs.len() + 1 {
+        if i < pairs.len() && pairs[i].0 == pairs[start].0 { continue }
+        if i - start > 1 {
+            for k in start..i { out.push(Member { place: pairs[k].1, first: pairs[start].1 }) }
+        }
+        start = i
+    }
+    sorted_members(move out)
+}
+
+priv fn sorted_members(move members: Vec<Member>) -> Vec<Member> {
+    let order: Vec<(Place, Place)> = [(m.place, m.first) for m in members]
+    order.sort_unstable()
+    [Member { place: e.0, first: e.1 } for e in order]
+}
+
+/// The classes that hold on both of two ways: two places are in one if they are in one on each.
+fn common_classes(old: Vec<Member>, new: Vec<Member>) -> Vec<Member> {
+    let theirs: Map<Place, Place> = Map.new()
+    for m in new { theirs.insert(m.place, m.first) }
+    let pairs: Vec<((Place, Place), Place)> = []
+    for m in old {
+        if theirs.get_view(m.place) is .Some(first) { pairs.push(((m.first, first.to_owned()), m.place)) }
+    }
+    grouped(move pairs)
+}
+
+/// The classes, each with its places in order, in the order of their first ones.
+fn classes(members: Vec<Member>) -> Vec<Vec<Place>> {
+    let pairs: Vec<(Place, Place)> = [(m.first, m.place) for m in members]
+    pairs.sort_unstable()
+    let out: Vec<Vec<Place>> = []
+    for i in 0..pairs.len() {
+        if i == 0 || pairs[i].0 != pairs[i - 1].0 { out.push([]) }
+        out[out.len() - 1].push(pairs[i].1)
+    }
+    out
+}
+
+/// The names of numbers while the operations of a block are gone over. A name stands for a number and not for its
+/// width, so that a value and the same value with zeros above it have one.
+struct Numbers {
+    registers: Map<u32, u32>
+    entries: Vec<(u32, u32)>
+    slots: Map<(i64, u32), u32>
+    /// The name of the number each value is.
+    values: Map<u32, u32>
+    /// The same operation on the same numbers gives the same number: by the widths and the names of the arguments.
+    made: Map<(u64, u64), Vec<(core.Kind, u32)>>
+    /// Names of fixed numbers. These are known as what they are, and putting all places with 0 in one class would
+    /// say nothing more.
+    fixed: std.Set<u32>
+    count: u32
+}
+
+fn Numbers.new(members: Vec<Member>) -> Numbers {
+    let n = Numbers {
+        registers: Map.new(), entries: [], slots: Map.new(), values: Map.new(), made: Map.new(), fixed: std.Set.new(),
+        count: 0
+    }
+    let names: Map<Place, u32> = Map.new()
+    for m in members {
+        let name = match names.get_view(m.first) {
+            .Some(found) => found.to_owned(),
+            .None => {
+                let new = n.fresh()
+                names.insert(m.first, new)
+                new
+            }
+        }
+        if m.place.sort == REGISTER { n.registers.insert(m.place.at.to_u32(), name) }
+        else if m.place.sort == ENTRY { n.entries.push((m.place.at.to_u32(), name)) }
+        else { n.slots.insert((m.place.at, m.place.bytes), name) }
+    }
+    n
+}
+
+fn Numbers.fresh(mut n: Numbers) -> u32 {
+    n.count += 1
+    n.count
+}
+
+fn Numbers.register(mut n: Numbers, offset: u32) -> u32 {
+    if n.registers.get_view(offset) is .Some(found) { return found.to_owned() }
+    let new = n.fresh()
+    n.registers.insert(offset, new)
+    new
+}
+
+fn Numbers.slot(mut n: Numbers, at: i64, bytes: u32) -> u32 {
+    if n.slots.get_view((at, bytes)) is .Some(found) { return found.to_owned() }
+    let new = n.fresh()
+    n.slots.insert((at, bytes), new)
+    new
+}
+
+/// The name of what the value is; one of its own if nothing says more.
+fn Numbers.value(mut n: Numbers, id: core.OpId) -> u32 {
+    if n.values.get_view(id.raw) is .Some(found) { return found.to_owned() }
+    let new = n.fresh()
+    n.values.insert(id.raw, new)
+    new
+}
+
+fn Numbers.is(mut n: Numbers, id: core.OpId, name: u32) { n.values.insert(id.raw, name) }
+
+/// The registers from offset on for bytes bytes were written, width bytes being a whole one.
+fn Numbers.wrote(mut n: Numbers, offset: u32, bytes: u32, width: u32) {
+    let from = if offset >= width { offset - width + 1 } else { 0 }
+    for at in from..offset + bytes { let _ = n.registers.remove(at) }
+}
+
+/// The value is the lower so many bits of the number with this name.
+fn Numbers.low_part(mut n: Numbers, id: core.OpId, name: u32, bits: u16) {
+    let key = (std.u64.MAX - 1, (name.to_u64() << 32) | bits.to_u64())
+    if n.made.get_view(key) is .Some(found) {
+        let other = found[0].1
+        n.values.insert(id.raw, other)
+        return
+    }
+    let new = n.value(id)
+    n.made.insert(key, [(.Extract { from: 0 }, new)])
+}
+
+/// After a call only these registers hold what they held.
+fn Numbers.keep(mut n: Numbers, kept: Vec<u32>) {
+    let registers: Map<u32, u32> = Map.new()
+    for offset in kept {
+        if n.registers.get_view(offset) is .Some(found) { registers.insert(offset, found.to_owned()) }
+    }
+    n.registers = registers
+}
+
+/// The result of an operation that only computes, from those of its arguments.
+fn Numbers.computed(mut n: Numbers, f: core.Func, o: core.Op, id: core.OpId) {
+    if o.args.is_empty() || o.args.len() > 2 { return }
+    // The lower bits of a number are the same, however they are taken.
+    if o.kind == (.Extract { from: 0 }) {
+        let name = n.value(o.args[0])
+        n.low_part(id, name, o.bits)
+        return
+    }
+    let a = n.value(o.args[0])
+    let first_bits = f.ops[o.args[0].index()].bits.to_u64()
+    let (b, second_bits) = if o.args.len() == 2 {
+        (n.value(o.args[1]), f.ops[o.args[1].index()].bits.to_u64())
+    } else {
+        (0u32, 0u64)
+    }
+    let key = ((o.bits.to_u64() << 32) | (first_bits << 16) | second_bits, (a.to_u64() << 32) | b.to_u64())
+    let list: Vec<(core.Kind, u32)> = n.made.remove(key) ?? []
+    for k in 0..list.len() {
+        if list[k].0 == o.kind {
+            let name = list[k].1
+            n.values.insert(id.raw, name)
+            n.made.insert(key, move list)
+            return
+        }
+    }
+    let name = n.value(id)
+    list.push((o.kind, name))
+    n.made.insert(key, move list)
+    if n.fixed.contains(a) && (o.args.len() == 1 || n.fixed.contains(b)) { let _ = n.fixed.insert(name) }
+}
+
+/// A fixed number, the same name for the same one.
+fn Numbers.constant(mut n: Numbers, id: core.OpId, value: u64) {
+    let key = (std.u64.MAX, value)
+    let name = match n.made.get_view(key) {
+        .Some(found) => found[0].1,
+        .None => {
+            let new = n.fresh()
+            n.made.insert(key, [(.Const { value }, new)])
+            let _ = n.fixed.insert(new)
+            new
+        }
+    }
+    n.values.insert(id.raw, name)
+}
+
+/// The classes as the block leaves them. slots are those that still hold what was put there.
+fn Numbers.members(n: Numbers, slots: Vec<Slot>) -> Vec<Member> {
+    let pairs: Vec<(u32, Place)> = []
+    for offset in sorted_registers(n.registers) {
+        let Some(found) = n.registers.get_view(offset) else { continue }
+        if !n.fixed.contains(found.to_owned()) { pairs.push((found.to_owned(), register_place(offset))) }
+    }
+    for e in n.entries { pairs.push((e.1, entry_place(e.0))) }
+    for s in slots {
+        let Some(found) = n.slots.get_view((s.at, s.bytes)) else { continue }
+        if !n.fixed.contains(found.to_owned()) { pairs.push((found.to_owned(), slot_place(s.at, s.bytes))) }
+    }
+    grouped(move pairs)
+}
+
+priv fn sorted_registers(registers: Map<u32, u32>) -> Vec<u32> {
+    let out: Vec<u32> = [x for x in registers.keys()]
+    out.sort_unstable()
+    out
+}

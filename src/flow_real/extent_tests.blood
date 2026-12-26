@@ -1,0 +1,34 @@
+namespace flow_real
+
+// How far a table reaches where no check says it, or where the check was made on what is read once more.
+
+/// What became of the jump: "open", or how many ways the switch names, and "warned" where it warns.
+fn switch_of(im: core.Image, name: str) -> str needs { core.Cpu, std.test.Asserts } {
+    let Some(at) = address_of(im, name) else { return "absent" }
+    let f = match try flow.build(im, at, core.Known.none()) { .Ok(f) => f, .Err(_) => return "refused" }
+    if f.switches.is_empty() { return "open" }
+    let cases = f.switches[0].len()
+    if f.warnings.is_empty() { "$cases" } else { "$cases warned" }
+}
+
+test "a table is taken to be as long as the check or what follows it says, and not where they disagree" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, x86.Zx,
+        x86.Cpu } {
+        let dir = std.r#test.TempDir.with_prefix("flow_real-")?.keep()
+        let out = "$dir/extent"
+        std.test.assert_eq("compiles", compile("gcc", "flow_real/programs/extent.s", out, ["-no-pie"]), true)
+        let im = elf.load(std.sys.Fs.read(out)?)?
+        for name in ["matching", "padded", "narrow"] { std.test.assert_eq(name, switch_of(im, name), "3") }
+        for name in ["longer", "overwritten", "rewritten", "lone"] {
+            std.test.assert_eq(name, switch_of(im, name), "open")
+        }
+        // Three of the four are named and the fourth is the way that the others would go.
+        std.test.assert_eq("masked", switch_of(im, "masked"), "3")
+        for name in ["byte", "pointed"] { std.test.assert_eq(name, switch_of(im, name), "2 warned") }
+        let out = "$dir/moving"
+        std.test.assert_eq("compiles", compile("gcc", "flow_real/programs/extent_moving.s", out, ["-pie"]), true)
+        let im = elf.load(std.sys.Fs.read(out)?)?
+        for name in ["pointed", "named"] { std.test.assert_eq(name, switch_of(im, name), "2 warned") }
+        let _ = run("rm", ["-rf", dir.clone()])
+    }
+}

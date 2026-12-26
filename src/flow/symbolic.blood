@@ -55,7 +55,9 @@ struct Run {
     /// How often the registers that calls do not keep have been lost.
     epoch: u64 = 0,
     /// Whether the slots of the frame are the function's own (slots.blood).
-    own_frame: bool = false
+    own_frame: bool = false,
+    /// Whether what was read is taken to be read again the same after a store through another address.
+    trusting: bool = false
 }
 
 fn Run.new() -> Run {
@@ -186,13 +188,17 @@ fn Run.store(mut m: Run, address: u32, value: u32) {
     for i in 0..m.cells.len() {
         let c = m.cells[i]
         // An address that is not itself one of the frame cannot be one of the function's own slots.
-        if !m.may_overlap(c.address, c.bytes, address, bytes) || (m.own(c) && m.distance(address) is .None) {
+        if !m.may_overlap(c.address, c.bytes, address, bytes) || (m.own(c) && m.distance(address) is .None)
+            || (m.trusting && m.was_read(c) && m.split(c.address).0 != m.split(address).0) {
             kept.push(c)
         }
     }
     m.cells = kept
     m.remember(Cell { address, bytes, value })
 }
+
+/// Whether the cell holds what was found there, not what was stored.
+fn Run.was_read(m: Run, c: Cell) -> bool { m.values.term(c.value).kind is .Memory { .. } }
 
 /// After a call, only the registers it keeps hold what they held.
 fn Run.call(mut m: Run, layout: Layout, preserved: Vec<core.Loc>, stack: core.Loc) {

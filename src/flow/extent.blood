@@ -1,0 +1,92 @@
+namespace flow
+
+// Where a table in the data ends, as far as what lies around it shows: at the latest where the next thing begins that
+// the program refers to.
+
+/// The addresses in data that an instruction names.
+fn note_referred(im: core.Image, insn: core.Insn, mut out: Vec<u64>) {
+    for o in insn.operands {
+        let a: u64 = match o.value {
+            .Memory { address } => {
+                if address.space != core.MEMORY || address.base is .Some(_) { continue }
+                // In a program that may lie anywhere, a number that is not measured from here is no address.
+                if !address.fixed && im.movable { continue }
+                address.displacement
+            }
+            .Immediate { value } => {
+                if im.movable { continue }
+                value
+            }
+            .Relative { .. } | .Register { .. } | .Other { .. } => continue
+        }
+        if in_data(im, a) { out.push(a) }
+    }
+}
+
+priv fn in_data(im: core.Image, a: u64) -> bool {
+    !im.executable(core.Addr.at(a)) && im.segment_of(core.Addr.at(a)) is .Some(_)
+}
+
+/// The addresses in data that the data itself or the symbol table names.
+fn referred_by_data(im: core.Image) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in im.relocations {
+        if r.value is .Inside { to } && to.space == core.MEMORY && in_data(im, to.offset) { out.push(to.offset) }
+    }
+    for s in im.symbols {
+        if s.kind == .Object && s.at.space == core.MEMORY && in_data(im, s.at.offset) { out.push(s.at.offset) }
+    }
+    // In a program that cannot move, a pointer in the data is just the number.
+    let width = im.arch.pointer_bits.to_u64() / 8
+    if im.movable || width < 1 || width > 8 || im.arch.big_endian { return out }
+    for g in 0..im.segments.len() {
+        if im.segments[g].access.execute || im.segments[g].start.space != core.MEMORY { continue }
+        let start = im.segments[g].start.offset
+        // The first aligned word.
+        let k = (width - start % width) % width
+        while k + width <= im.segments[g].bytes.len() {
+            let v: u64 = 0
+            for j in 0..width { v = v | (im.segments[g].bytes[k + j].to_u64() << (8 * j)) }
+            if v != 0 && in_data(im, v) { out.push(v) }
+            k += width
+        }
+    }
+    out
+}
+
+/// The distance from each of the words to the next, if they follow one another as the entries of a table do.
+priv fn stride(words: Vec<u64>) -> Option<u64> {
+    if words.len() < 2 || words[1] <= words[0] { return .None }
+    let step = words[1] - words[0]
+    for i in 2..words.len() { if words[i] <= words[i - 1] || words[i] - words[i - 1] != step { return .None } }
+    .Some(step)
+}
+
+/// How many of the entries read at these words lie in front of the next thing that the program refers to, where
+/// that is not all of them.
+fn Program.entries_before_the_next(p: Program, words: Vec<u64>) -> Option<u64> {
+    if stride(words) is .None { return .None }
+    for i in 1..words.len() { if holds(p.referred, words[i]) { return .Some(i) } }
+    .None
+}
+
+/// No data is aligned to more than this, so that less than this lies between two things as padding.
+priv const MOST_ALIGNMENT: u64 = 32
+
+/// Whether the table that these entries make ends with them: something else begins just behind them, after no more
+/// than the zeros that align it, or their section ends there.
+fn Program.ends_there(p: Program, im: core.Image, words: Vec<u64>) -> bool {
+    let Some(step) = stride(words) else { return false }
+    let last = words[words.len() - 1]
+    let end = last.wrapping_add(step)
+    for d in 0..MOST_ALIGNMENT {
+        let at = end.wrapping_add(d)
+        if holds(p.referred, at) { return true }
+        let byte = im.read(core.Addr.at(at), 1)
+        if byte.len() != 1 || byte[0] != 0 { break }
+    }
+    im.sections.any { s =>
+        s.range.start.space == core.MEMORY && last >= s.range.start.offset
+            && end == s.range.start.offset.wrapping_add(s.range.size)
+    }
+}
