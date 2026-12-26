@@ -262,6 +262,51 @@ test "what is found at one end of a long circle reaches the other within its wor
     assert params(a, n - 2) == 99 && params(a, n - 100) == 1 && params(a, n - 101) == 0
 }
 
+/// What an engine says that hands all it was given on to its callees: that it may take more if nobody can tell what one of
+/// them takes, or if one of them says so itself. Of a callee that is not mentioned it says nothing. Every seventh is refused.
+priv fn handing(a: Analysis, x: Index, f: u64) -> Option<core.Signature> {
+    if f % 7 == 4 { return .None }
+    let more = a.known(f, x, false).functions.any { k => if k.signature is .Some(s) { s.more } else { true } }
+    .Some(core.Signature { more, ..with_params(0) })
+}
+
+priv fn handed(x: Index, width: u64, seed: u64) -> Analysis {
+    let a = Analysis.new(x)
+    let out: Vec<(u64, Option<core.Signature>)> = []
+    let steps: u64 = 0
+    while !a.complete() {
+        while out.len() < width {
+            let Some(f) = a.next() else { break }
+            out.push((f, handing(a, x, f)))
+        }
+        let pick = core.noise(seed, steps, 1) % out.len()
+        let (f, signature) = (out[pick].0, out[pick].1.clone())
+        out[pick] = (out[out.len() - 1].0, out[out.len() - 1].1.clone())
+        out.truncate(out.len() - 1)
+        a.result(f, move signature, x)
+        steps += 1
+        assert steps < 1000
+    }
+    a
+}
+
+priv fn says_more(a: Analysis, f: u64) -> bool { if a.states[f] is .Value(s) { s.more } else { false } }
+
+test "what a circle only hands around nobody takes, but if one of it is refused all callers hear of it" {
+    // 0 to 3 in a circle: nobody outside, nobody refused.
+    let around = called(4, [(at(i), at((i + 1) % 4)) for i in 0u64..4])
+    let quiet = handed(around, 1, 1)
+    for f in 0u64..4 { assert !says_more(quiet, f) }
+    // 4 is refused, and 3 calls it. Without a second look at 3 its callers would drop an argument, and nobody would say so.
+    let told = handed(called(6, [(at(i), at((i + 1) % 6)) for i in 0u64..6]), 1, 1)
+    assert told.states[4] is .Unknown
+    for f in [0u64, 1, 2, 3, 5] { assert says_more(told, f) }
+    // Whoever works on it, and in whatever order.
+    let x = graph(60)
+    let one = packed(handed(x, 1, 1).known_all(x))
+    for seed in 2u64..12 { assert packed(handed(x, 1 + seed % 7, seed).known_all(x)) == one }
+}
+
 priv fn whole(offset: u32, bits: u16) -> core.Carrier {
     core.Carrier { place: .Register { loc: core.Loc { offset, bits: 64 } }, bits }
 }
@@ -346,4 +391,28 @@ test "a search asks for the page it lacks and goes on from there" {
         }
     }
     assert found == 298 && asked.len() <= 3
+}
+
+priv fn called_as(n: u64, text: str) -> core.Token {
+    core.Token { text: text.clone(), kind: .Function, what: .Function { at: at(n) }, source: 0 }
+}
+
+test "a warning speaks of a function by the name that the user gave it" {
+    let f = Facts.new()
+    let _ = group(mut f, [rename(1, "from_window"), rename(2, "blue"), rename(3, "taken"), rename(5, "red")], .User)
+    let code = core.Code {
+        name: "fn_9", signature: with_params(0), refs: [], sources: [],
+        tokens: [
+            called_as(1, "fn_1"), called_as(2, "red"), called_as(3, "fn_3"), called_as(4, "taken"), called_as(5, "blue"),
+        ],
+        warnings: [
+            core.Warning { at: at(9), text: "what fn_1 takes is a guess" },
+            core.Warning { at: at(9), text: "red, blue, fn_3 and taken, but not fn_12" },
+        ],
+    }
+    rename_code(f, mut code, at(9))
+    assert code.warnings[0].text == "what from_window takes is a guess"
+    // Two that swap their names, and one whose name is taken, which the warning tells apart as the text does.
+    assert code.warnings[1].text == "blue, red, taken_3 and taken, but not fn_12"
+    assert code.warnings[2].text == "the name taken is used here already: it is shown with a number"
 }

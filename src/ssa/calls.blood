@@ -13,16 +13,19 @@ priv fn plan_calls(im: core.Image, mut f: core.Func, known: core.Known, own: Opt
     let asked = Vec.filled(im.imports.len(), false)
     let out: Vec<Plan> = []
     while out.len() < f.calls.len() {
-        let plan = Plan { signature: .None, own: false, name: "", reads: [], certain: 0, takes: [], extra: 0, guessed: false, format: .None }
+        let plan = Plan { signature: .None, own: false, name: "", reads: [], certain: 0, takes: [], extra: 0, unproven: [], unset: [], pending: false, guessed: false, format: .None }
         match f.calls[out.len()].to {
             .Function { at } => {
                 if known.find(at) is .Some(k) {
                     plan.name = k.name.clone()
                     plan.signature = k.signature.clone()
                 }
+                plan.pending = known.find(at).is_none()
                 if at == f.entry {
                     plan.signature = own.clone()
-                    plan.own = own.is_none()
+                    // What was worked out before may say less than what the function turns out to take now, and it has
+                    // to call itself the way it is.
+                    plan.own = if own is .Some(s) { s.origin is .Inferred && !s.variadic } else { true }
                 }
             }
             .Import { index } => {
@@ -39,7 +42,7 @@ priv fn plan_calls(im: core.Image, mut f: core.Func, known: core.Known, own: Opt
             .Value => {}
         }
         let guess = true
-        if plan.signature is .Some(s) {
+        if plan.signature is .Some(s) && !plan.own {
             for c in s.params {
                 if c.place is .Register { loc } { plan.reads.push(core.Loc { offset: loc.offset, bits: whole_bytes(c.bits) }) }
             }
@@ -207,11 +210,17 @@ priv fn lost_traits(im: core.Image, f: core.Func, r: Renamer, plans: Vec<Plan>, 
 }
 
 /// The traits of what was offered to each operation, in the order of its places.
-pub struct Offered { first: Map<u32, u64>, traits: Vec<Traits> }
+pub struct Offered {
+    first: Map<u32, u64>
+    traits: Vec<Traits>
+    /// The registers for whole numbers from this one on hold the variable arguments of this function, if it has some. C can
+    /// hand those on only as a list.
+    variable_from: u64
+}
 
 priv fn offered_of(im: core.Image, f: core.Func, r: Renamer, plans: Vec<Plan>) -> Offered {
     let all = traits_of(im, f, r, plans)
-    let out = Offered { first: Map.new<u32, u64>(), traits: [] }
+    let out = Offered { first: Map.new<u32, u64>(), traits: [], variable_from: im.abi.integer_args.len() }
     for o in r.offers {
         if !out.first.contains(o.op.raw) { out.first.insert(o.op.raw, out.traits.len()) }
         out.traits.push(all[o.definition.to_u64()])
@@ -228,9 +237,10 @@ priv fn offer(o: Offered, op: core.OpId, n: u64) -> Traits {
 /// The register arguments an unknown callee seems to get, as a count of the convention's places.
 ///
 /// A compiler sets the arguments of a call right before it, so a value that was written and that nobody else looks at is
-/// one, and so is everything in front of it. What a call before this one destroyed is none, and neither is anything
-/// behind that. In between, values that something else looks at too are counted: handing over too much changes nothing
-/// for the callee, too little does.
+/// one, and so is everything in front of it. In front of it there can even be what an earlier call left: a compiler that
+/// knows that the callee does not look at an argument does not set it. Values that something else looks at too are
+/// counted as long as nothing in front of them was destroyed: handing over too much changes nothing for the callee, too
+/// little does.
 ///
 /// The address of a function that is called through a register was put there for the call, not for the callee.
 ///
@@ -241,26 +251,81 @@ priv fn guess_count(f: core.Func, o: Offered, op: core.OpId, from: u64, places: 
     let args: [core.OpId] = f.ops[op.index()].args
     let .Call { index } = f.ops[op.index()].kind else { return 0 }
     let front: u64 = if f.calls[index.to_u64()].to is .Value { 1 } else { 0 }
+    let destroyed = false
     for n in 0..places {
         let t = offer(o, op, from + n)
-        if t.lost || t.result { break }
+        destroyed = destroyed || t.lost || t.result
+        if destroyed && t != (Traits { only_here: true }) { continue }
         if front == 1 && same(f, args[0], args[front + from + n]) { continue }
         if t.only_here || ((t.beside || t.used) && !copies) { count = n + 1 }
     }
     count
 }
 
+/// Of what a call takes by a guess, the registers that nobody can want: they hold what an earlier call left, or a variable
+/// argument of this function.
+priv fn left_over(im: core.Image, plan: Plan, o: Offered, op: core.OpId, taken: [core.Carrier]) -> Vec<core.Loc> {
+    let (places, floats) = free_registers(im, plan)
+    places.append_move(move floats)
+    let out: Vec<core.Loc> = []
+    for k in 0..places.len() {
+        let t = offer(o, op, 1 + k)
+        let idle = t == (Traits { lost: true }) || (t == (Traits { start: true }) && is_variable(im, o, places[k]))
+        if idle && hands_over(taken, places[k]) { out.push(places[k]) }
+    }
+    out
+}
+
+/// The registers behind the first used ones that still hold what this function was given. A function that hands its own
+/// arguments on does not touch them, and nothing in it shows that. A callee does not mind an argument too many, but one too
+/// few is a wrong program.
+priv fn passed_on(im: core.Image, f: core.Func, plan: Plan, o: Offered, op: core.OpId, used: u64, places: [core.Loc]) -> Vec<core.Loc> {
+    let out: Vec<core.Loc> = []
+    for k in used..places.len() {
+        if offer(o, op, 1 + k) != (Traits { start: true }) { break }
+        let there = if in_place(f, plan, op, places[k]) is .Some(.Entry { loc }) { loc.offset == places[k].offset } else { false }
+        if !there || is_variable(im, o, places[k]) { break }
+        out.push(places[k])
+    }
+    out
+}
+
+priv fn is_variable(im: core.Image, o: Offered, l: core.Loc) -> bool {
+    if im.abi.integer_args.find_index({ x => x.offset == l.offset }) is .Some(k) { k >= o.variable_from } else { false }
+}
+
+/// Of the first used places for a guessed call those that can still hold what this function was given. They stand in front
+/// of one that is set, or somebody may want them: that is no proof that this function has such an argument.
+priv fn unproven(o: Offered, op: core.OpId, used: u64, places: [core.Loc]) -> Vec<core.Loc> {
+    [places[k] for k in 0..used if offer(o, op, 1 + k).start]
+}
+
+/// What makes the value that a call finds in a register, if it looks at that one.
+priv fn in_place(f: core.Func, plan: Plan, op: core.OpId, l: core.Loc) -> Option<core.Kind> {
+    let .Call { index } = f.ops[op.index()].kind else { return .None }
+    let front: u64 = if f.calls[index.to_u64()].to is .Value { 2 } else { 1 }
+    let n = plan.reads.find_index({ x => x.offset == l.offset })?
+    .Some(f.ops[f.ops[op.index()].args[front + n].index()].kind)
+}
+
 priv fn in_register(loc: core.Loc) -> core.Carrier { core.Carrier { place: .Register { loc }, bits: loc.bits } }
 
 /// Decide what every call takes. sp[index] is the stack pointer at the call.
-priv fn decide_arguments(im: core.Image, mut f: core.Func, mut plans: Vec<Plan>, offered: Offered, sp: Vec<i64>) {
+priv fn decide_arguments(im: core.Image, mut f: core.Func, mut plans: Vec<Plan>, mut offered: Offered, sp: Vec<i64>) {
+    if fixed_arguments(im, f, calculates_count(im, f)) is .Some(fixed) { offered.variable_from = fixed.integers }
     let calls: Vec<core.OpId> = []
     for b in f.blocks { for id in b.ops { if f.ops[id.index()].kind is .Call { .. } { calls.push(id) } } }
     let stored = Stored { stored: stored_offsets(im, f), room: room_only(im, f), handed: handed_out(f) }
     for id in calls {
         let .Call { index } = f.ops[id.index()].kind else { continue }
         let n = index.to_u64()
-        if plans[n].signature is .Some(s) {
+        if plans[n].own {
+            let takes = [in_register(l) for l in plans[n].reads]
+            for k in 0..incoming_count(im, f) {
+                takes.push(core.Carrier { place: .Stack { offset: im.abi.stack_args_at + k * im.abi.stack_arg_step }, bits: (im.abi.stack_arg_step * 8).to_u16() })
+            }
+            plans[n].takes = move takes
+        } else if plans[n].signature is .Some(s) {
             let takes = s.params.clone()
             if s.variadic {
                 let extra: Vec<core.Carrier> = []
@@ -271,34 +336,41 @@ priv fn decide_arguments(im: core.Image, mut f: core.Func, mut plans: Vec<Plan>,
                 if wanted is .Some(list) { extra = by_format(im, s, plans[n], list) } else {
                     extra = guess_extras(im, f, plans[n], offered, id, sp[n], stored, said)
                     plans[n].guessed = true
+                    plans[n].unset = left_over(im, plans[n], offered, id, extra)
                     warn(mut f, id, "how many arguments ${plans[n].name} gets here is a guess")
                 }
                 plans[n].extra = extra.len()
                 takes.append_move(move extra)
             } else if s.more {
                 let beyond = guess_extras(im, f, plans[n], offered, id, sp[n], stored, .None)
-                if beyond.len() > 0 || !nothing_more(im, f, plans[n], offered, id, sp[n], stored) {
-                    plans[n].guessed = true
-                    warn_guess(mut f, id, plans[n].name)
+                let (integers, floats) = free_registers(im, plans[n])
+                let used = beyond.filter({ c => if c.place is .Register { loc } { starts_at(integers, loc) } else { false } }).len()
+                for l in passed_on(im, f, plans[n], offered, id, used, integers) {
+                    beyond.push(in_register(l))
+                    used += 1
                 }
+                plans[n].unproven = unproven(offered, id, used, integers)
+                plans[n].unset = left_over(im, plans[n], offered, id, beyond)
+                if beyond.len() > 0 { plans[n].guessed = true }
+                if !nothing_left(im, f, plans[n], offered, id, beyond, sp[n], stored) { warn_guess(mut f, id, plans[n].name) }
                 for c in beyond { takes.push(c) }
                 takes = in_order(im, takes)
                 plans[n].signature = .Some(core.Signature { params: takes.clone(), ..s.clone() })
-            }
-            plans[n].takes = move takes
-        } else if plans[n].own {
-            let takes = [in_register(l) for l in plans[n].reads]
-            for k in 0..incoming_count(im, f) {
-                takes.push(core.Carrier { place: .Stack { offset: im.abi.stack_args_at + k * im.abi.stack_arg_step }, bits: (im.abi.stack_arg_step * 8).to_u16() })
             }
             plans[n].takes = move takes
         } else {
             let count = im.abi.integer_args.len()
             let used = guess_count(f, offered, id, 1, count, false)
             let takes = [in_register(im.abi.integer_args[k]) for k in 0..used]
+            for l in passed_on(im, f, plans[n], offered, id, used, im.abi.integer_args) {
+                takes.push(in_register(l))
+                used += 1
+            }
+            plans[n].unproven = unproven(offered, id, used, im.abi.integer_args)
             let vectors = guess_count(f, offered, id, 1 + count, plans[n].reads.len() - count, true)
             for k in 0..vectors { takes.push(in_register(plans[n].reads[count + k])) }
             if used == count { guess_stack(im, f, id, mut takes, im.abi.stack_args_at, sp[n], stored) }
+            plans[n].unset = left_over(im, plans[n], offered, id, takes)
             plans[n].takes = move takes
             plans[n].guessed = true
             warn_guess(mut f, id, plans[n].name)
@@ -311,16 +383,30 @@ priv fn warn_guess(mut f: core.Func, id: core.OpId, name: str) {
     warn(mut f, id, "what $what takes is a guess")
 }
 
-/// Whether a call hands over nothing beyond the certain arguments, for sure: the next place for each sort of them holds
-/// what an earlier call left behind, on every path. Places are filled in order.
-priv fn nothing_more(im: core.Image, f: core.Func, plan: Plan, offered: Offered, id: core.OpId, sp: i64, stored: Stored) -> bool {
+/// Whether a call hands over everything that the callee could want, for sure. An argument too many does no harm. beyond is
+/// what it hands over behind the certain arguments. What an earlier call destroyed on every way is nothing that
+/// anybody wants.
+priv fn nothing_left(im: core.Image, f: core.Func, plan: Plan, offered: Offered, id: core.OpId, beyond: [core.Carrier], sp: i64, stored: Stored) -> bool {
     let (integers, floats) = free_registers(im, plan)
+    let full = true
+    for k in 0..integers.len() {
+        if hands_over(beyond, integers[k]) { continue }
+        full = false
+        let was = offer(offered, id, 1 + k)
+        // Nobody hands anything over there where a whole program starts.
+        let empty = was == (Traits { start: true }) && in_place(f, plan, id, integers[k]) == .Some(core.Kind.Undefined)
+        if was != (Traits { lost: true }) && !empty { return false }
+    }
+    // Hardly any function takes floating-point numbers. The callee says itself that it hands on what it does not know, so
+    // here only a number that was made for nothing else is worth a word.
+    for k in 0..floats.len() { if !hands_over(beyond, floats[k]) && offer(offered, id, 1 + integers.len() + k).only_here { return false } }
     // Without a free register the next ones would be on the stack. There is none if nothing was stored in the next place,
     // which was looked at before this, and nothing else can have written there.
-    if integers.len() == 0 { return !stored.handed.any({ x => x >= sp && x <= sp - im.arch.call_pushes.to_i64() + next_on_stack(im, plan).to_i64() }) }
-    let lost = Traits { lost: true }
-    offer(offered, id, 1) == lost && (floats.len() == 0 || offer(offered, id, 1 + integers.len()) == lost)
+    if beyond.any({ c => c.place is .Stack { .. } }) { return false }
+    !full || !stored.handed.any({ x => x >= sp && x <= sp - im.arch.call_pushes.to_i64() + next_on_stack(im, plan).to_i64() })
 }
+
+priv fn hands_over(list: [core.Carrier], l: core.Loc) -> bool { list.any { c => if c.place is .Register { loc } { loc.offset == l.offset } else { false } } }
 
 /// The first place on the stack behind the certain arguments.
 priv fn next_on_stack(im: core.Image, plan: Plan) -> u32 {
@@ -552,6 +638,10 @@ priv fn hand_over(im: core.Image, mut f: core.Func, plans: Vec<Plan>, sp: Vec<i6
                         let Some(from) = plans[n].reads.find_index({ l => l.offset == loc.offset }) else {
                             args.push(make(mut f, mut at, .Undefined, c.bits, []))
                             missing.push(id)
+                            continue
+                        }
+                        if plans[n].unset.contains(loc) {
+                            args.push(make(mut f, mut at, .Const { value: 0 }, c.bits, []))
                             continue
                         }
                         let bits = std.num.min(c.bits, plans[n].reads[from].bits)

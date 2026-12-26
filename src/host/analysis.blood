@@ -1,6 +1,8 @@
 /// What every function takes and gives back, worked out from the bottom of the call graph up: a function after those
 /// it calls. Functions that call each other in a circle are done in rounds: every member of a round is judged by what
-/// was known when the round began, so the order in which workers finish cannot change the result. In the first rounds
+/// was known when the round began, so the order in which workers finish cannot change the result. In the first round the
+/// others are not mentioned at all: that is different from a function of which nobody can tell what it takes, and keeps
+/// them from telling each other about arguments that they only hand around. In the first rounds
 /// an answer replaces the one before, since one given while a callee was unknown is only a first one. After those it is
 /// joined with it, so that nothing goes back and forth. Rounds go on until nothing changes, or until the circle has had
 /// the work it may have: then nothing is assumed about the members that still change.
@@ -247,8 +249,10 @@ fn Analysis.end_round(mut a: Analysis, c: u64, x: Index) {
     a.circles[c].spent += results.len()
     let join = a.circles[c].round >= JOIN_FROM
     let changed: Set<u64> = Set.new()
+    let first = a.circles[c].round == 1
     for r in results {
-        if a.take(r.0, r.1.clone(), join) { let _ = changed.insert(r.0) }
+        // After the first round even a None is news: until then its callers had not heard of the function.
+        if a.take(r.0, r.1.clone(), join) || (first && r.1.is_none()) { let _ = changed.insert(r.0) }
     }
     if a.circles[c].recursive {
         let next = a.affected(c, changed, x)
@@ -288,5 +292,11 @@ pub fn Analysis.known(a: Analysis, f: u64, x: Index, with_self: bool) -> core.Kn
         list.push(f)
         list.sort_unstable()
     }
-    core.Known { functions: [a.known_one(g, x) for g in list] }
+    core.Known { functions: [a.known_one(g, x) for g in list if !a.is_unheard(f, g)] }
+}
+
+/// Whether g is in the circle of f and nobody has looked at any of its members yet.
+fn Analysis.is_unheard(a: Analysis, f: u64, g: u64) -> bool {
+    let c = a.circle_of[f]
+    a.circle_of[g] == c && !a.circles[c].done && a.circles[c].round <= 1
 }

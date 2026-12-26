@@ -13,8 +13,9 @@ pub fn convert(im: core.Image, mut f: core.Func, known: core.Known, own: Option<
 pub fn summarise(im: core.Image, f: core.Func, known: core.Known) -> core.Signature fails { core.Refused } {
     let work = f.clone()
     let open = f.stage is .Machine && close_jumps(im, mut work)
-    analyse(im, mut work, known, .None, true)?
+    let certain = analyse(im, mut work, known, .None, true)?
     let Some(s) = std.mem.take(mut work.signature) else { fail core.Refused { reason: "the function has no signature" } }
+    if certain is .Some(list) && !s.variadic { s.params = list }
     if open { leave_open(im, work, mut s) }
     s
 }
@@ -39,8 +40,21 @@ pub fn bits_looked_at(f: core.Func) -> Vec<u16> {
     out
 }
 
+/// Make the values as few and as narrow as they can be, and forget reads that only seem to be some.
+priv fn drop_unread(im: core.Image, mut f: core.Func, tree: Tree) {
+    tidy(im, mut f, tree)
+    narrow(im, mut f, tree)
+    let unwanted = forget_unwanted(mut f)
+    if forget_guarded(im, mut f, tree) || unwanted {
+        tidy(im, mut f, tree)
+        narrow(im, mut f, tree)
+    }
+}
+
+/// Gives back the arguments that are certain: others may only be taken because they are handed on.
+///
 /// brief: only the signature is wanted. Then a function with a variable number of arguments gets it and stays as it is.
-priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Option<core.Signature>, brief: bool) -> () fails { core.Refused } {
+priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Option<core.Signature>, brief: bool) -> Option<Vec<core.Carrier>> fails { core.Refused } {
     check_shape(f)?
     let own = given.clone()
     let plans = plan_calls(im, mut f, known, own)
@@ -50,29 +64,24 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
     let ends = ends_of(im, f, own)
     let r = registers_to_values(im, mut f, plans, ends)?
     let tree = Tree.of(f)
+    let cut = cut_halves(im, mut f, plans, r.halves)
     settle(mut f, tree)
     if drop_probes(im, mut f, r) { settle(mut f, tree) }
     if brief { judge_rest(im, mut f) }
     let offered = offered_of(im, f, r, plans)
-    let is_main = given.is_none() && starts_program(known, f.entry)
+    let is_main = !(given is .Some(s) && !(s.origin is .Inferred)) && starts_program(known, f.entry)
     if is_main { forget_beyond_main(im, mut f) }
     let frame = frame_of(im, mut f, r, plans, offered, ends, own)?
-    decide_arguments(im, mut f, mut plans, offered, frame.at_call)
+    decide_arguments(im, mut f, mut plans, mut offered, frame.at_call)
     let fetches = hand_over(im, mut f, plans, frame.at_call)
-    tidy(im, mut f, tree)
-    narrow(im, mut f, tree)
     // Before anything is concluded from what the function reads.
-    let unwanted = forget_unwanted(mut f)
-    if forget_guarded(im, mut f, tree) || unwanted {
-        tidy(im, mut f, tree)
-        narrow(im, mut f, tree)
-    }
+    drop_unread(im, mut f, tree)
     fetches.retain { id => f.ops[id.index()].kind != core.Kind.Dead }
     let variadic = false
     // There if it does not hand a list of its arguments on.
     let quiet: Option<Quiet> = .None
     if given.is_none() { variadic = variadic_signature(im, mut f, plans, offered, ends, frame, kept)? } else if given is .Some(s) { variadic = s.variadic }
-    if variadic && brief { return }
+    if variadic && brief { return .None }
     if variadic {
         if given.is_none() { own = f.signature.clone() }
         if own is .Some(s) { quiet = take_lists(im, mut f, s)? }
@@ -89,7 +98,7 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
         result = s.result
         place = result_place(ends, s)
         // Only for what it has to say.
-        if s.origin is .Inferred && !starts_program(known, f.entry) { let _ = decide_result(im, mut f, plans, offered, ends, frame) }
+        if s.origin is .Inferred && !is_main { let _ = decide_result(im, mut f, plans, offered, ends, frame) }
     } else if decide_result(im, mut f, plans, offered, ends, frame) is .Some((k, bits)) {
         place = .Some(k)
         result = .Some(core.Carrier { place: .Register { loc: ends.reads[k] }, bits })
@@ -100,27 +109,25 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
     }
     if frame.doubtful && result.is_none() { warn_return(mut f, "the function may return the argument that it pushes") }
     keep_result(im, mut f, place, result)
-    tidy(im, mut f, tree)
-    narrow(im, mut f, tree)
-    unwanted = forget_unwanted(mut f)
-    if forget_guarded(im, mut f, tree) || unwanted {
-        tidy(im, mut f, tree)
-        narrow(im, mut f, tree)
-    }
+    settle_halves(mut f, cut)
+    drop_unread(im, mut f, tree)
 
     let need = needs(f, echoes_of(f, plans), heights(f, tree))
+    let params = decide_params(im, f, need, frame)
+    let (certain, uncertain) = certain_params(im, f, plans, frame, tree, brief, params)
     let signature = match own {
-        .Some(s) => s.clone()
+        .Some(s) => with_passed(im, s, params, certain)
         .None => core.Signature {
-            params: decide_params(im, f, need, frame), result, variadic: counts_vectors(im, f, need),
+            params, result, variadic: counts_vectors(im, f, need),
             stops: !returns(f), origin: .Inferred, kept: move kept,
             // Whoever gets the address may use more than what is known to be there.
-            more: frame.leaves,
+            more: frame.leaves || uncertain,
         }
     }
     doubt_params(im, mut f, need, signature)
-    finish_calls(im, mut f, mut plans, mut signature)
+    // This can make an argument wider, and what the function hands to itself follows.
     finish_params(im, mut f, need, mut signature)
+    finish_calls(im, mut f, mut plans, mut signature)
     if quiet.is_some() {
         remove_dead(mut f)
         forget_empty_branches(mut f)
@@ -135,6 +142,47 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
     f.slots = std.mem.take(mut frame.slots)
     f.signature = .Some(move signature)
     f.stage = .Ssa
+    .Some(certain)
+}
+
+/// The arguments that the function takes for more than to hand them on to somebody who may not want them, and whether
+/// there may be more than these.
+///
+/// Functions that call each other in a circle are looked at again and again, at first without knowing anything of each
+/// other. If all that they do with an argument is to hand it around, none of them takes it. So as long as nobody has said
+/// anything about a callee, brief leaves it out: what it takes is seen the next time.
+priv fn certain_params(im: core.Image, f: core.Func, plans: Vec<Plan>, frame: Frame, tree: Tree, brief: bool, all: Vec<core.Carrier>) -> (Vec<core.Carrier>, bool) {
+    let (doubtful, pending) = (Set.new<(u32, u64)>(), Set.new<(u32, u64)>())
+    for b in f.blocks {
+        for id in b.ops {
+            let .Call { index } = f.ops[id.index()].kind else { continue }
+            let plan = plans[index.to_u64()]
+            let front: u64 = if f.calls[index.to_u64()].to is .Value { 1 } else { 0 }
+            for k in 0..plan.takes.len() {
+                let .Register { loc } = plan.takes[k].place else { continue }
+                if !starts_at(plan.unproven, loc) { continue }
+                let _ = doubtful.insert((id.raw, front + k))
+                if plan.pending && brief { let _ = pending.insert((id.raw, front + k)) }
+            }
+        }
+    }
+    if doubtful.len() == 0 { return (all.clone(), false) }
+    let (echoes, height) = (echoes_of(f, plans), heights(f, tree))
+    let sure = decide_params(im, f, needs_without(f, echoes, height, doubtful), frame)
+    let more = sure != decide_params(im, f, needs_without(f, echoes, height, pending), frame)
+    (move sure, more)
+}
+
+/// A signature that callers go by lists only what is certain. The function itself also needs what it hands on by a guess,
+/// even if the signature was made when less was known: a guess is no reason to refuse it.
+priv fn with_passed(im: core.Image, s: core.Signature, all: Vec<core.Carrier>, certain: Vec<core.Carrier>) -> core.Signature {
+    let out = s.clone()
+    if !(s.origin is .Inferred) || s.variadic { return out }
+    for c in all {
+        if !s.params.any({ x => same_place(x.place, c.place) }) && !certain.any({ x => same_place(x.place, c.place) }) { out.params.push(c) }
+    }
+    out.params = in_order(im, out.params)
+    out
 }
 
 /// If this function takes a variable number of arguments, give it its signature and leave the rest. What it does with
