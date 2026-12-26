@@ -230,10 +230,11 @@ class Together(unittest.TestCase):
         return sorted(p.name for p in self.folder.iterdir())
 
     def choose(self, session):
-        """Two functions that have C, each with a small caller of its own whose C names it."""
+        """Two functions that have C, each with a small caller of its own whose C names it. The first has a line to
+        comment on, which a void function with nothing in it has not."""
         rows = session.functions()
         index = {row["at"]: i for i, row in enumerate(rows)}
-        chosen, taken = [], set()
+        pairs, taken = [], set()
         for i, row in enumerate(rows):
             if row["import"] or row["at"] in taken or not 16 <= row["size"] <= 160 or "refused" in session.code(row["at"]):
                 continue
@@ -243,11 +244,13 @@ class Together(unittest.TestCase):
                 if found == row["at"] or found in taken or caller["import"] or caller["size"] > 160:
                     continue
                 if word(row["name"], session.code(found)):
-                    chosen += [Function(rows, i), Function(rows, index[found])]
+                    pairs.append((Function(rows, i), Function(rows, index[found])))
                     taken |= {row["at"], found}
                     break
-            if len(chosen) == 4:
-                return chosen
+            with_a_line = [p for p in pairs if re.search(r"^\| 0x", session.code(p[0].at), re.M)]
+            if len(pairs) > 1 and with_a_line:
+                other = next(p for p in pairs if p is not with_a_line[0])
+                return [*with_a_line[0], *other]
         self.fail("the program has no two small functions with small callers of their own")
 
     def show(self, session, function):
