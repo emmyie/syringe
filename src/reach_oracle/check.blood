@@ -1,0 +1,161 @@
+/// The runs of one function, and what is looked at when one is over.
+namespace reach_oracle
+
+/// What two runs must agree on when a piece that is claimed not to be used as a number lies elsewhere. Addresses in
+/// pieces are given as places in them.
+@derive(Eq)
+struct Outcome {
+    end: str
+    result: Option<u64>
+    steps: u64
+    trace: Vec<(u64, u64, bool)>
+    /// The bytes outside the frame that were written to, with what they hold at the end.
+    bytes: Vec<(u64, u8)>
+}
+
+struct Done {
+    r: Run
+    returned: bool
+    outcome: Outcome
+    /// Parameters whose address was found in memory outside the frame, or came back.
+    out: Vec<(u64, str)>
+}
+
+
+fn in_frame(w: World, at: u64) -> bool {
+    let entry = core.entry_stack_pointer(w.im.arch)
+    at >= entry - core.FRAME_BELOW && at < entry + core.FRAME_ABOVE
+}
+
+/// Run the unit once. slots holds where the piece of each parameter starts, 0 for one that gets numbers[j].
+fn World.once(w: World, unit: u64, seed: u64, slots: Vec<u64>, numbers: [u64]) -> Done {
+    let abi = w.im.abi
+    let arch = w.im.arch
+    let m = core.Machine.new(w.made[unit].f, arch)
+    m.reset(seed)
+    m.record()
+    m.load_image(w.im)
+    let _ = m.map(core.FS, 0, 0x1000, true, .Zero)
+    let _ = m.map(core.MEMORY, SCRATCH, PIECE, true, .Zero)
+    let scratch = content(seed, 99)
+    for i in 0..scratch.len() { let _ = put(mut m, SCRATCH + i, scratch[i].to_u64(), 1) }
+    let r = Run {
+        seed, slots: slots.clone(), entry: [], frames: [], calls: 0, steps: 0, end: "", trace: [], used: Set.new(), broken: [],
+    }
+    for j in 0..r.slots.len() {
+        let bytes = content(seed, j)
+        if r.slots[j] != 0 {
+            let _ = m.map(core.MEMORY, r.slots[j], PIECE, true, .Zero)
+            for i in 0..bytes.len() { let _ = put(mut m, r.slots[j] + i, bytes[i].to_u64(), 1) }
+        }
+        r.entry.push(bytes)
+    }
+    if arch.register("df") is .Some(df) { set(mut m, df, 0) }
+    let top = m.register(arch.stack).low()
+    for j in 0..w.made[unit].params.len() {
+        let c = w.made[unit].params[j]
+        let value = if r.slots[j] != 0 { r.slots[j] + INSIDE } else { numbers[j] }
+        match c.place {
+            .Register { loc } => if c.bits <= 64 { set(mut m, loc, value & mask(c.bits)) },
+            .Stack { offset } => {
+                let _ = put(mut m, top + offset.to_u64(), value & mask(c.bits), std.num.min((c.bits.to_u64() + 7) / 8, 8u64))
+            },
+        }
+    }
+    let frame = frame_of(w, r, m, unit)
+    r.frames.push(frame)
+    let returned = r.go(w, mut m, unit)
+    let result: Option<u64> = .None
+    let out: Vec<(u64, str)> = []
+    if returned && w.made[unit].result is .Some(c) && c.place is .Register { loc } {
+        let v = m.register(loc).low() & mask(c.bits)
+        if c.bits == 64 && r.piece_of(v) is .Some(j) { out.push((j, "comes back")) }
+        result = .Some(r.named(v))
+    }
+    let bytes: Vec<(u64, u8)> = []
+    let seen: Set<u64> = Set.new()
+    for access in r.trace {
+        let (at, size, write) = access
+        if !write || in_frame(w, at) { continue }
+        for i in 0..size {
+            let byte = at.wrapping_add(i)
+            if seen.insert(byte) { bytes.push((r.named(byte), (get(m, byte, 1) ?? 0u64).to_u8())) }
+        }
+        // An address that was stored may begin up to seven bytes in front of what was written.
+        for i in 0..std.num.min(size, LONGEST) + 7 {
+            let from = at.wrapping_add(i).wrapping_sub(7)
+            if get(m, from, 8) is .Some(v) && r.piece_of(v) is .Some(j) { out.push((j, "is stored")) }
+        }
+    }
+    bytes.sort_by { a, b => a.0.cmp(b.0) }
+    let trace = [(r.named(a.0), a.1, a.2) for a in r.trace]
+    let outcome = Outcome { end: r.end.clone(), result, steps: r.steps, trace, bytes }
+    Done { r, returned, outcome, out }
+}
+
+/// How the outcomes of two runs differ, if they do.
+fn differ(a: Outcome, b: Outcome) -> Option<str> {
+    if a.end != b.end { return .Some("one ends with [${a.end}], the other with [${b.end}]") }
+    if a.result != b.result { return .Some("another result") }
+    if a.trace != b.trace { return .Some("other accesses") }
+    if a.bytes != b.bytes { return .Some("other bytes written") }
+    if a.steps != b.steps { return .Some("another way") }
+    .None
+}
+
+pub fn World.check(w: World, name: str, address: u64, mut t: Tally) {
+    let Some(unit) = w.at.lookup(address) else { return }
+    let count = w.made[unit].params.len()
+    t.functions += 1
+    for case in 0..CASES {
+        let seed = draw(address, case, 0x5eed)
+        let slots: Vec<u64> = []
+        let numbers: Vec<u64> = []
+        for j in 0..count {
+            let d = draw(seed, j, 0x617267)
+            let pointer = w.made[unit].params[j].bits == 64 && (case == 0 || d % 4 != 0)
+            slots.push(if pointer { PIECES + j * APART } else { 0 })
+            // Now and then a function of the program, for a parameter that is called.
+            numbers.push(if (d >> 32) % 8 == 0 { (d >> 8) % 70 }
+                else if (d >> 32) % 8 == 1 && w.made[unit].params[j].bits == 64 { w.made[(d >> 40) % w.made.len()].address }
+                else { (d >> 8) % 9 })
+        }
+        let done = w.once(unit, seed, slots.clone(), numbers)
+        t.runs += 1
+        let why = if done.r.end.is_empty() { "returned" } else { done.r.end.clone() }
+        t.ends.insert(why.clone(), (t.ends.lookup(why) ?? 0) + 1)
+        for line in done.r.broken { t.report("BROKEN $line") }
+        for found in done.out {
+            let (j, how) = found
+            let c = w.made[unit].params[j].place
+            let claim = core.reach_at(w.made[unit].claims, c)
+            // What is claimed to come back may do so, and nothing else.
+            if how == "comes back" && claim.apart_from_result is .Some(_) { continue }
+            if claim.read != core.Touch.unknown() || claim.write != core.Touch.unknown() || claim.counts == .No
+                || claim.apart_from_result is .Some(_) {
+                t.report("BROKEN $name: ${core.show_reach([claim], w.im.arch)}: the address $how")
+            }
+        }
+        if !done.returned { continue }
+        t.returned += 1
+        for j in 0..count {
+            if slots[j] == 0 { continue }
+            let claim = core.reach_at(w.made[unit].claims, w.made[unit].params[j].place)
+            if claim.is_unknown() { continue }
+            t.claims.insert("$name $j")
+            if done.r.used.contains(j) { t.accessed.insert("$name $j") }
+            let counts = match claim.apart_from_result { .Some(a) => a.counts, .None => claim.counts }
+            if counts != .No { continue }
+            t.unmoved.insert("$name $j")
+            // Above all the others, then below them.
+            for there in [PIECES + (100 + j) * APART, PIECES - (j + 1) * APART] {
+                let moved = slots.clone()
+                moved[j] = there
+                let again = w.once(unit, seed, moved, numbers)
+                if differ(done.outcome, again.outcome) is .Some(how) {
+                    t.report("BROKEN $name: ${core.show_reach([claim], w.im.arch)}: with the piece elsewhere: $how")
+                }
+            }
+        }
+    }
+}

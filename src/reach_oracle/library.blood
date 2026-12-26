@@ -1,0 +1,352 @@
+/// The C library, as far as the programs use it: each function does what the standard says and accesses what a
+/// straightforward one accesses. One that is not here ends the run.
+namespace reach_oracle
+
+/// The bytes of a text without its zero; .None if it has no end within LONGEST or is not mapped.
+fn text_at(m: core.Machine, at: u64, most: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    while out.len() < most {
+        let Some(b) = get(m, at.wrapping_add(out.len()), 1) else { return .None }
+        if b == 0 { return .Some(out) }
+        out.push(b.to_u8())
+    }
+    if most >= LONGEST { .None } else { .Some(out) }
+}
+
+/// The text at an address, its bytes counted as read, the zero too if it is reached before most bytes.
+fn Run.read_text(mut r: Run, w: World, m: core.Machine, at: u64, most: u64) -> Option<Vec<u8>> {
+    let cap = std.num.min(most, LONGEST)
+    let Some(t) = text_at(m, at, cap) else { r.end = "fault"; return .None }
+    r.touch(w, m, at, std.num.min(t.len() + 1, cap), false)
+    .Some(t)
+}
+
+/// count bytes at an address, counted as read.
+fn Run.read_block(mut r: Run, w: World, m: core.Machine, at: u64, count: u64) -> Option<Vec<u8>> {
+    if count > LONGEST { r.end = "fault"; return .None }
+    r.touch(w, m, at, count, false)
+    let out: Vec<u8> = []
+    for i in 0..count {
+        let Some(b) = get(m, at.wrapping_add(i), 1) else { r.end = "fault"; return .None }
+        out.push(b.to_u8())
+    }
+    .Some(out)
+}
+
+fn Run.write_block(mut r: Run, w: World, mut m: core.Machine, at: u64, bytes: [u8]) -> bool {
+    r.touch(w, m, at, bytes.len(), true)
+    for i in 0..bytes.len() {
+        if !put(mut m, at.wrapping_add(i), bytes[i].to_u64(), 1) { r.end = "fault"; return false }
+    }
+    true
+}
+
+/// The arguments of a variadic function beyond the named ones, one after another.
+struct Further {
+    /// The next register; the ones behind the last are on the stack.
+    next: u64
+    stack: u64
+    /// The address of a va_list, or 0.
+    list: u64
+}
+
+fn Run.further(mut r: Run, w: World, mut m: core.Machine, mut from: Further) -> Option<u64> {
+    if from.list != 0 {
+        r.touch(w, m, from.list, 4, false)
+        let Some(used) = get(m, from.list, 4) else { r.end = "fault"; return .None }
+        if used < 48 {
+            r.touch(w, m, from.list.wrapping_add(16), 8, false)
+            let Some(saved) = get(m, from.list.wrapping_add(16), 8) else { r.end = "fault"; return .None }
+            r.touch(w, m, from.list, 4, true)
+            let _ = put(mut m, from.list, used + 8, 4)
+            let v = get(m, saved.wrapping_add(used), 8)
+            if v is .None { r.end = "fault" }
+            return v
+        }
+        r.touch(w, m, from.list.wrapping_add(8), 8, false)
+        let Some(at) = get(m, from.list.wrapping_add(8), 8) else { r.end = "fault"; return .None }
+        r.touch(w, m, from.list.wrapping_add(8), 8, true)
+        let _ = put(mut m, from.list.wrapping_add(8), at.wrapping_add(8), 8)
+        let v = get(m, at, 8)
+        if v is .None { r.end = "fault" }
+        return v
+    }
+    let n = from.next
+    from.next += 1
+    if n < w.im.abi.integer_args.len() { return .Some(m.register(w.im.abi.integer_args[n]).low()) }
+    let v = get(m, from.stack.wrapping_add(8 * (n - w.im.abi.integer_args.len())), 8)
+    if v is .None { r.end = "fault" }
+    v
+}
+
+fn digits(value: u64, base: u64, upper: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let v = value
+    loop {
+        let d = (v % base).to_u8()
+        out.push(if d < 10 { 48 + d } else if upper { 55 + d } else { 87 + d })
+        v /= base
+        if v == 0 { break }
+    }
+    let turned: Vec<u8> = []
+    for i in 0..out.len() { turned.push(out[out.len() - 1 - i]) }
+    turned
+}
+
+/// What a printf format makes of the arguments, as far as it is used here.
+fn Run.format(mut r: Run, w: World, mut m: core.Machine, format: [u8], mut from: Further) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < format.len() && out.len() < LONGEST {
+        if format[i] != 37 { out.push(format[i]); i += 1; continue }
+        i += 1
+        let left = false
+        let zero = false
+        while i < format.len() && (format[i] == 45 || format[i] == 48 || format[i] == 43 || format[i] == 32 || format[i] == 35) {
+            if format[i] == 45 { left = true }
+            if format[i] == 48 { zero = true }
+            i += 1
+        }
+        let width: u64 = 0
+        let precision: Option<u64> = .None
+        if i < format.len() && format[i] == 42 {
+            let Some(v) = r.further(w, mut m, mut from) else { return .None }
+            width = std.num.min(v & 0xffff, 64u64)
+            i += 1
+        }
+        while i < format.len() && format[i] >= 48 && format[i] <= 57 {
+            width = std.num.min(width * 10 + (format[i] - 48).to_u64(), 512u64)
+            i += 1
+        }
+        if i < format.len() && format[i] == 46 {
+            i += 1
+            let p: u64 = 0
+            if i < format.len() && format[i] == 42 {
+                let Some(v) = r.further(w, mut m, mut from) else { return .None }
+                p = v & 0xffff_ffff
+                i += 1
+            }
+            while i < format.len() && format[i] >= 48 && format[i] <= 57 {
+                p = std.num.min(p * 10 + (format[i] - 48).to_u64(), 512u64)
+                i += 1
+            }
+            precision = .Some(p)
+        }
+        let long = false
+        while i < format.len() && (format[i] == 108 || format[i] == 104 || format[i] == 122 || format[i] == 106) {
+            if format[i] != 104 { long = true }
+            i += 1
+        }
+        if i >= format.len() { break }
+        let c = format[i]
+        i += 1
+        if c == 37 { out.push(37u8); continue }
+        let Some(raw) = r.further(w, mut m, mut from) else { return .None }
+        let value = if long || c == 112 || c == 115 { raw } else { raw & 0xffff_ffff }
+        let piece: Vec<u8> = []
+        if c == 115 {
+            let Some(t) = r.read_text(w, m, value, precision ?? LONGEST) else { return .None }
+            piece = t
+        } else if c == 99 {
+            piece.push((value & 0xff).to_u8())
+        } else if c == 100 || c == 105 {
+            let bits: u64 = if long { 64 } else { 32 }
+            let negative = (value >> (bits - 1)) & 1 == 1
+            if negative { piece.push(45u8) }
+            let size = if negative { 0u64.wrapping_sub(if long { value } else { value | 0xffff_ffff_0000_0000 }) } else { value }
+            for d in digits(size, 10, false) { piece.push(d) }
+        } else if c == 117 {
+            piece = digits(value, 10, false)
+        } else if c == 120 || c == 88 {
+            piece = digits(value, 16, c == 88)
+        } else if c == 111 {
+            piece = digits(value, 8, false)
+        } else if c == 112 {
+            piece = digits(value, 16, false)
+        } else {
+            r.end = "format"
+            return .None
+        }
+        let pad = if piece.len() < width { width - piece.len() } else { 0 }
+        if !left { for _ in 0..pad { out.push(if zero { 48u8 } else { 32u8 }) } }
+        for b in piece { out.push(b) }
+        if left { for _ in 0..pad { out.push(32u8) } }
+    }
+    .Some(out)
+}
+
+/// printf into a buffer of size bytes.
+fn Run.print_into(mut r: Run, w: World, mut m: core.Machine, buffer: u64, size: u64, format: u64, mut from: Further)
+    -> Option<u64> {
+    let Some(f) = r.read_text(w, m, format, LONGEST) else { return .None }
+    let Some(out) = r.format(w, mut m, f, mut from) else { return .None }
+    if size > 0 {
+        let kept = std.num.min(out.len(), size - 1)
+        let bytes: Vec<u8> = []
+        for i in 0..kept { bytes.push(out[i]) }
+        bytes.push(0u8)
+        if !r.write_block(w, mut m, buffer, bytes) { return .None }
+    }
+    .Some(out.len())
+}
+
+fn sign(a: u8, b: u8) -> u64 { if a < b { u64.MAX } else if a > b { 1 } else { 0 } }
+
+/// Do what the library function does. .None: the run is over, r.end says why.
+fn Run.library(mut r: Run, w: World, mut m: core.Machine, name: str) -> Option<u64> {
+    let abi = w.im.abi
+    let a = [m.register(abi.integer_args[k]).low() for k in 0..6u64]
+    let top = m.register(w.im.arch.stack).low()
+    // The checked forms that compilers call have the size of the object as one more argument.
+    let plain = if name.starts_with("__") && name.ends_with("_chk") { name[2..name.len() - 4].clone() } else { name.clone() }
+    let checked = plain != name
+    if plain == "strlen" {
+        let Some(t) = r.read_text(w, m, a[0], LONGEST) else { return .None }
+        return .Some(t.len())
+    }
+    if plain == "strnlen" {
+        let Some(t) = r.read_text(w, m, a[0], a[1]) else { return .None }
+        return .Some(t.len())
+    }
+    if plain == "strcmp" || plain == "strncmp" {
+        let most = if plain == "strcmp" { LONGEST } else { a[2] }
+        let i: u64 = 0
+        let result: u64 = 0
+        let looked: u64 = 0
+        while i < most {
+            let Some(x) = get(m, a[0].wrapping_add(i), 1) else { r.end = "fault"; return .None }
+            let Some(y) = get(m, a[1].wrapping_add(i), 1) else { r.end = "fault"; return .None }
+            looked = i + 1
+            if x != y || x == 0 { result = sign(x.to_u8(), y.to_u8()); break }
+            i += 1
+            if i >= LONGEST { r.end = "fault"; return .None }
+        }
+        r.touch(w, m, a[0], looked, false)
+        r.touch(w, m, a[1], looked, false)
+        return .Some(result)
+    }
+    if plain == "memcmp" || plain == "bcmp" {
+        let Some(x) = r.read_block(w, m, a[0], a[2]) else { return .None }
+        let Some(y) = r.read_block(w, m, a[1], a[2]) else { return .None }
+        for i in 0..a[2] { if x[i] != y[i] { return .Some(sign(x[i], y[i])) } }
+        return .Some(0)
+    }
+    if plain == "memcpy" || plain == "memmove" || plain == "mempcpy" {
+        let Some(bytes) = r.read_block(w, m, a[1], a[2]) else { return .None }
+        if !r.write_block(w, mut m, a[0], bytes) { return .None }
+        return .Some(if plain == "mempcpy" { a[0].wrapping_add(a[2]) } else { a[0] })
+    }
+    if plain == "memset" {
+        if a[2] > LONGEST { r.end = "fault"; return .None }
+        if !r.write_block(w, mut m, a[0], Vec.filled(a[2], (a[1] & 0xff).to_u8())) { return .None }
+        return .Some(a[0])
+    }
+    if plain == "memchr" || plain == "strchr" {
+        let most = if plain == "memchr" { a[2] } else { LONGEST }
+        let i: u64 = 0
+        while i < most {
+            if i >= LONGEST { r.end = "fault"; return .None }
+            let Some(x) = get(m, a[0].wrapping_add(i), 1) else { r.end = "fault"; return .None }
+            if x == a[1] & 0xff { r.touch(w, m, a[0], i + 1, false); return .Some(a[0].wrapping_add(i)) }
+            if plain == "strchr" && x == 0 { r.touch(w, m, a[0], i + 1, false); return .Some(0) }
+            i += 1
+        }
+        r.touch(w, m, a[0], i, false)
+        return .Some(0)
+    }
+    if plain == "strcpy" || plain == "stpcpy" {
+        let Some(t) = r.read_text(w, m, a[1], LONGEST) else { return .None }
+        let length = t.len()
+        t.push(0u8)
+        if !r.write_block(w, mut m, a[0], t) { return .None }
+        return .Some(if plain == "stpcpy" { a[0].wrapping_add(length) } else { a[0] })
+    }
+    if plain == "strncpy" || plain == "stpncpy" {
+        if a[2] > LONGEST { r.end = "fault"; return .None }
+        let Some(t) = r.read_text(w, m, a[1], a[2]) else { return .None }
+        let length = t.len()
+        while t.len() < a[2] { t.push(0u8) }
+        if !r.write_block(w, mut m, a[0], t) { return .None }
+        return .Some(if plain == "stpncpy" { a[0].wrapping_add(length) } else { a[0] })
+    }
+    if plain == "strcat" || plain == "strncat" {
+        let Some(old) = r.read_text(w, m, a[0], LONGEST) else { return .None }
+        let Some(t) = r.read_text(w, m, a[1], if plain == "strncat" { a[2] } else { LONGEST }) else { return .None }
+        t.push(0u8)
+        if !r.write_block(w, mut m, a[0].wrapping_add(old.len()), t) { return .None }
+        return .Some(a[0])
+    }
+    if plain == "snprintf" {
+        // __snprintf_chk(buffer, size, flag, object size, format, ...)
+        let named: u64 = if checked { 5 } else { 3 }
+        let from = Further { next: named, stack: top, list: 0 }
+        return r.print_into(w, mut m, a[0], a[1], a[named - 1], mut from)
+    }
+    if plain == "sprintf" {
+        let named: u64 = if checked { 4 } else { 2 }
+        let from = Further { next: named, stack: top, list: 0 }
+        return r.print_into(w, mut m, a[0], LONGEST, a[named - 1], mut from)
+    }
+    if plain == "vsnprintf" {
+        let format = if checked { a[4] } else { a[2] }
+        let list = if checked { a[5] } else { a[3] }
+        let from = Further { next: 0, stack: 0, list }
+        return r.print_into(w, mut m, a[0], a[1], format, mut from)
+    }
+    if plain == "abs" { return .Some(if a[0] & 0x8000_0000 != 0 { 0u64.wrapping_sub(a[0]) & 0xffff_ffff } else { a[0] & 0xffff_ffff }) }
+    if plain == "labs" { return .Some(if a[0] >> 63 != 0 { 0u64.wrapping_sub(a[0]) } else { a[0] }) }
+    r.end = "library $name"
+    .None
+}
+
+/// bsearch and qsort call a function of the program.
+fn Run.compare(mut r: Run, w: World, mut m: core.Machine, compare: u64, x: u64, y: u64, kept: [core.Loc])
+    -> Option<i64> {
+    let Some(v) = w.at.lookup(compare) else { r.end = "unknown callee"; return .None }
+    set(mut m, w.im.abi.integer_args[0], x)
+    set(mut m, w.im.abi.integer_args[1], y)
+    if !r.enter(w, mut m, v, kept) { return .None }
+    let out = m.register(w.im.abi.integer_results[0]).low() & 0xffff_ffff
+    .Some(if out >= 0x8000_0000 { -(0x1_0000_0000 - out).to_i64() } else { out.to_i64() })
+}
+
+fn Run.serve(mut r: Run, w: World, mut m: core.Machine, kept: [core.Loc], name: str) -> bool {
+    r.calls += 1
+    if r.calls > CALLS { r.end = "calls"; return false }
+    let abi = w.im.abi
+    // Read before a comparison puts its own arguments there.
+    let a = [m.register(abi.integer_args[k]).low() for k in 0..5u64]
+    let result: u64 = 0
+    if name == "bsearch" {
+        let (low, high) = (0u64, std.num.min(a[2], 64u64))
+        while low < high {
+            let mid = (low + high) / 2
+            let at = a[1].wrapping_add(mid * (a[3] & 0xffff))
+            let Some(order) = r.compare(w, mut m, a[4], a[0], at, kept) else { return false }
+            if order < 0 { high = mid } else if order > 0 { low = mid + 1 } else { result = at; break }
+        }
+    } else if name == "qsort" {
+        let count = std.num.min(a[1], 32u64)
+        let size = a[2]
+        if size > 64 { r.end = "library qsort"; return false }
+        for i in 1..count {
+            let j = i
+            while j > 0 {
+                let left = a[0].wrapping_add((j - 1) * size)
+                let right = a[0].wrapping_add(j * size)
+                let Some(order) = r.compare(w, mut m, a[3], left, right, kept) else { return false }
+                if order <= 0 { break }
+                let Some(x) = r.read_block(w, m, left, size) else { return false }
+                let Some(y) = r.read_block(w, m, right, size) else { return false }
+                if !r.write_block(w, mut m, left, y) || !r.write_block(w, mut m, right, x) { return false }
+                j -= 1
+            }
+        }
+    } else {
+        let Some(v) = r.library(w, mut m, name) else { return false }
+        result = v
+    }
+    m.clobber(kept)
+    set(mut m, abi.integer_results[0], result)
+    true
+}

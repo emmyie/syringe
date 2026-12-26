@@ -30,6 +30,13 @@ fn made_up(seed: u64, place: core.Place) -> Option<core.Reach> {
     .Some(core.Reach { place, read: made_up_touch(seed, 1), write: made_up_touch(seed, 2), counts: if seed % 2 == 0 { core.Counts.No } else { core.Counts.Unknown } })
 }
 
+/// What may be done through an address by the function itself: of one that may come back, what is claimed apart from
+/// that.
+fn effective(r: core.Reach) -> core.Reach {
+    let Some(a) = r.apart_from_result else { return r }
+    core.Reach { place: r.place, read: a.read, write: a.write, counts: a.counts }
+}
+
 /// What is known of the functions that f calls.
 fn made_up_callees(f: core.Func, seed: u64) -> core.Known {
     let out = core.Known.none()
@@ -40,7 +47,14 @@ fn made_up_callees(f: core.Func, seed: u64) -> core.Known {
         let reach: Vec<core.Reach> = []
         for i in 0..s.params.len() {
             if s.params[i].bits != 64 { continue }
-            if made_up(core.noise(seed, at.offset, i), s.params[i].place) is .Some(r) { reach.push(r) }
+            if made_up(core.noise(seed, at.offset, i), s.params[i].place) is .Some(r) {
+                // Some give the address back.
+                let back = s.result is .Some(c) && c.bits == 64 && core.noise(seed, at.offset, i + 90) % 3 == 0
+                if back && !(r.read.extent == .Unknown && r.write.extent == .Unknown) {
+                    let apart = core.Apart { read: r.read, write: r.write, counts: r.counts }
+                    reach.push(core.Reach.given_back(r.place, apart))
+                } else { reach.push(r) }
+            }
         }
         reach.sort_by_key { r => r.place.rank() }
         out.functions.push(core.KnownFunction { at, name: "", signature: .Some(s.clone()), reach })
@@ -85,7 +99,11 @@ fn region_of(value: u64, bases: [u64]) -> Option<u64> {
 /// What one run is held against: where the region of each parameter is, what may be accessed there, and the claim.
 struct Bounded { bases: Vec<u64>, reads: Vec<Window>, writes: Vec<Window>, claims: Vec<core.Reach> }
 
-fn Bounded.open(h: Bounded, k: u64) -> bool { h.claims[k].read.extent == .Unknown && h.claims[k].write.extent == .Unknown }
+/// Anything may be done through it: by the function itself, or also with where the address goes.
+fn Bounded.open(h: Bounded, k: u64) -> bool {
+    let r = effective(h.claims[k])
+    r.read.extent == .Unknown && r.write.extent == .Unknown
+}
 
 /// A callee accesses count bytes from address on, and in front of it if before. Whether the claim of the caller allows.
 fn allows(w: Window, base: u64, address: u64, count: u64, before: bool) -> bool {
@@ -116,7 +134,7 @@ fn take_call(h: Bounded, mut m: core.Machine, f: core.Func, known: core.Known, i
             if !h.open(k) { return "hands parameter $k on beyond the signature" }
             continue
         }
-        let r = core.reach_at(reach, s.params[i].place)
+        let r = effective(core.reach_at(reach, s.params[i].place))
         for (t, mine, what) in [(r.read, h.reads[k], "read"), (r.write, h.writes[k], "written")] {
             let fine = match t.extent {
                 .Nothing => allows(mine, h.bases[k], value, 0, t.before),
@@ -127,6 +145,20 @@ fn take_call(h: Bounded, mut m: core.Machine, f: core.Func, known: core.Known, i
         }
     }
     ""
+}
+
+/// What a made-up callee gives back: a number, or often one of the addresses that it is said to give back.
+fn given(known: core.Known, call: core.Call, args: [core.Bits], seed: u64, calls: u64) -> u64 {
+    let noise = core.noise(seed, calls, 9)
+    let Some(s) = call.signature else { return noise }
+    let .Function { at } = call.to else { return noise }
+    let Some(k) = known.find(at) else { return noise }
+    let back: Vec<u64> = []
+    for i in 0..std.num.min(args.len(), s.params.len()) {
+        if core.reach_at(k.reach, s.params[i].place).apart_from_result is .Some(_) { back.push(args[i].low()) }
+    }
+    if back.is_empty() || noise % 4 == 0 { return noise }
+    back[(noise >> 8) % back.len()]
 }
 
 /// Run f once with the parameters as values, and say what the run does that the claims do not allow.
@@ -166,7 +198,8 @@ fn run_once(mut m: core.Machine, f: core.Func, signature: core.Signature, known:
                 if f.calls[index.to_u64()].signature is .Some(s) {
                     if s.result is .Some(c) {
                         if c.place is .Register { loc } {
-                            m.set_register(loc, core.Bits.from_u64(core.noise(seed, calls, 9), loc.bits))
+                            let result = given(known, f.calls[index.to_u64()], args, seed, calls)
+                            m.set_register(loc, core.Bits.from_u64(result, loc.bits))
                         }
                     }
                 }
@@ -175,7 +208,9 @@ fn run_once(mut m: core.Machine, f: core.Func, signature: core.Signature, known:
             .Returned { value, second } => {
                 for v in [value, second] {
                     if v is .Some(v) && v.width == 64 {
-                        if region_of(v.low(), h.bases) is .Some(k) { if !h.open(k) { return "returns parameter $k" } }
+                        if region_of(v.low(), h.bases) is .Some(k) {
+                            if !h.open(k) && h.claims[k].apart_from_result is .None { return "returns parameter $k" }
+                        }
                     }
                 }
                 break
@@ -199,17 +234,36 @@ fn run_once(mut m: core.Machine, f: core.Func, signature: core.Signature, known:
         }
         let word = m.read(changes[i].0, 8)
         if word is .Some(word) {
-            if region_of(word.low(), h.bases) is .Some(k) { if !h.open(k) { return "stores parameter $k" } }
+            if region_of(word.low(), h.bases) is .Some(k) {
+                if !h.open(k) || h.claims[k].apart_from_result is .Some(_) { return "stores parameter $k" }
+            }
         }
     }
     ""
 }
 
 /// How many parameters that are given regions have claims that say something, how many in all.
-struct Count { told: u64 = 0, all: u64 = 0, wrong: Vec<str> = [] }
+struct Count { told: u64 = 0, all: u64 = 0, back: u64 = 0, wrong: Vec<str> = [] }
+
+/// A random function hands a parameter on as its result next to never. Here every third one does.
+fn gives_back(mut f: core.Func, seed: u64) {
+    if seed % 3 != 0 { return }
+    let params: Vec<core.OpId> = []
+    for id in f.blocks[0].ops {
+        if f.ops[id.index()].kind is .Param { .. } && f.ops[id.index()].bits == 64 { params.push(id) }
+    }
+    if params.is_empty() { return }
+    for i in 0..f.ops.len() {
+        if f.ops[i].kind == core.Kind.Return && f.ops[i].args.len() == 1 && f.ops[f.ops[i].args[0].index()].bits == 64 {
+            f.ops[i].args[0] = params[(seed / 3) % params.len()]
+        }
+    }
+}
 
 fn check_function(seed: u64, options: core.RandomOptions, mut count: Count) {
     let f = core.random_func(seed, options)
+    gives_back(mut f, seed)
+    assert core.verify(f, core.x86_64()).is_empty()
     let Some(signature) = f.signature else { return }
     let im = plain_image()
     let known = made_up_callees(f, seed)
@@ -233,12 +287,13 @@ fn check_function(seed: u64, options: core.RandomOptions, mut count: Count) {
             let claim = core.reach_at(claims, c.place)
             let pointed = c.bits == 64 && values[i] == FIRST_REGION + i * APART
             h.bases.push(if pointed { values[i] } else { 0 })
-            h.reads.push(window(claim.read, values, signature.params))
-            h.writes.push(window(claim.write, values, signature.params))
+            h.reads.push(window(effective(claim).read, values, signature.params))
+            h.writes.push(window(effective(claim).write, values, signature.params))
             h.claims.push(claim)
             if pointed && input == 0 {
                 count.all += 1
                 if !h.open(i) { count.told += 1 }
+                if claim.apart_from_result is .Some(_) { count.back += 1 }
             }
         }
         let wrong = run_once(mut m, f, signature, known, h, values, core.noise(seed, input, 2))
@@ -257,6 +312,7 @@ fn check_random(first: u64, functions: u64, options: core.RandomOptions) needs {
     for i in 0..std.num.min(count.wrong.len(), 10) { text.push("${count.wrong[i]}\n") }
     if text.len() > 0 { std.test.fail_msg(text) }
     std.test.assert_eq("some claims say something", count.told * 20 >= count.all, true)
+    std.test.assert_eq("some addresses come back", count.back > 0, true)
 }
 
 @timeout(ms: 600000)
@@ -283,4 +339,29 @@ test "what is made of a place in the frame moves with it" {
     assert(g.place_again())
     assert(g.frame_base(below) == Option.Some(i64.MIN))
     assert(g.frame_base(next) == Option.Some(i64.MIN))
+}
+
+// rdx can carry a result, and compilers keep an address in it across a call to a function that leaves it alone.
+test "a result register that the callee keeps still holds the address afterwards" {
+    let arch = core.x86_64()
+    let Some(rdx) = arch.register("rdx") else { return }
+    let text = "func 0x1000 machine\nb0:\n  v0:64 = get rdi\n  put rdx v0\n  call 0x2000 keeps(rbx, rsp, rbp, rdx)\n  v4:64 = get rdx\n  v5:8 = load v4\n  return\n"
+    try {
+        let f = core.parse(text, arch)?
+        let signature = core.Signature {
+            params: [core.Carrier { place: .Register { loc: plain_image().abi.integer_args[0] }, bits: 64 }],
+            result: .None, variadic: false, stops: false, origin: .Inferred, kept: [],
+        }
+        let known = core.Known.none()
+        known.functions.push(core.KnownFunction {
+            at: core.Addr.at(0x2000u64), name: "", reach: [],
+            signature: .Some(core.Signature {
+                params: [], result: .None, variadic: false, stops: false, origin: .Inferred, kept: [rdx],
+            }),
+        })
+        let claims = analyse(plain_image(), f, signature, known, [])
+        assert(core.show_reach(claims, arch) == "rdi read 1 write none counts no")
+    } catch {
+        e => { let message = "line ${e.line}: ${e.message}"; assert(message == "") }
+    }
 }

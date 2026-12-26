@@ -1,5 +1,5 @@
-/// oracle BINARY SYMBOLS IRFILE[:INPUT,INPUT...[:BITS]]...: each IRFILE holds `syringe stage simple` of one function of
-/// BINARY. SYMBOLS is the same program with its names. The function runs on the program's data as laid out, and again
+/// oracle BINARY SYMBOLS IRFILE[:INPUT,INPUT...[:BITS[:MACHINEFILE]]]...: each IRFILE holds `syringe stage simple` of one
+/// function of BINARY, and MACHINEFILE its `syringe stage machine`. SYMBOLS is the same program with its names. The function runs on the program's data as laid out, and again
 /// with every variable on a place of its own, its Globals pointing there. Calls are answered the same way both times.
 /// Another result shows that a Global was named after something else than what the machine code means. The first
 /// parameter takes each INPUT in turn. Of the result the low BITS are compared (64 without it): what a function
@@ -8,7 +8,8 @@
 /// Where the moved run faults at an access whose address is one Global, which is exactly the start of a variable, one
 /// index scaled by the width of the access or more, and constants, the line ends in " A1 NAME": nothing short of
 /// knowing the index could have told that the access is not in that variable. An index that is itself worked out from
-/// an address does not count.
+/// an address does not count. The number in the machine code has to be that start itself: a stage after lifting may
+/// have written it as a Global and something added, and without MACHINEFILE there is no such claim.
 namespace lab.oracle
 
 const FUEL: u64 = 20_000
@@ -306,6 +307,8 @@ struct Parts {
     base: u64
     /// The address of the Global, the last one if there are several.
     named: u64
+    /// The operation that is that Global.
+    global: u64
     globals: u64
     /// For every other term, what it is multiplied by, and the operation that gives it.
     scales: Vec<u64>
@@ -324,6 +327,7 @@ fn take_apart(f: core.Func, i: u64, depth: u64, mut p: Parts) {
             .Global { at } => {
                 p.base += at.offset
                 p.named = at.offset
+                p.global = i
                 p.globals += 1
                 return
             }
@@ -377,15 +381,63 @@ fn holds_address(f: core.Func, i: u64, depth: u64, low: u64, high: u64) -> bool 
     false
 }
 
+/// Whether operation i of f comes from one of the instructions of the set `set` of another stage, `from`.
+fn comes_from(f: core.Func, i: u64, from: core.Func, set: u64) -> bool {
+    f.sources[f.ops[i].source.index()].any({ a => from.sources[set].any({ b => a == b }) })
+}
+
+/// The number of the data that operation i is, if it is one.
+fn data_number(f: core.Func, i: u64, low: u64, high: u64) -> Option<u64> {
+    match f.ops[i].kind {
+        .Const { value } => if value >= low && value < high { return .Some(value) }
+        .Global { at } => if at.space == core.MEMORY && at.offset >= low && at.offset < high { return .Some(at.offset) }
+        _ => {}
+    }
+    .None
+}
+
+/// The numbers of the data in the address that operation i works out. What it loads on the way is not part of it.
+fn numbers_of(f: core.Func, i: u64, depth: u64, low: u64, high: u64, mut out: Vec<u64>) {
+    if data_number(f, i, low, high) is .Some(n) {
+        out.push(n)
+        return
+    }
+    if depth >= 8 || f.ops[i].kind is .Load { .. } { return }
+    for a in f.ops[i].args { numbers_of(f, a.index(), depth + 1, low, high, mut out) }
+}
+
+/// The numbers of the data that the machine code holds for the access at operation i of f: those in the address of the
+/// instruction that accesses, or, where that one has its address in registers, those of the instruction that the
+/// Global is from.
+fn written(m: core.Func, f: core.Func, i: u64, global: u64, low: u64, high: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let set = f.ops[i].source.index()
+    for k in 0..m.ops.len() {
+        let access = match m.ops[k].kind {
+            .Load { .. } => true
+            .Store { .. } => true
+            _ => false
+        }
+        if access && comes_from(m, k, f, set) { numbers_of(m, m.ops[k].args[0].index(), 0, low, high, mut out) }
+    }
+    if out.len() == 0 {
+        let from = f.ops[global].source.index()
+        for k in 0..m.ops.len() {
+            if data_number(m, k, low, high) is .Some(n) && comes_from(m, k, f, from) { out.push(n) }
+        }
+    }
+    out
+}
+
 /// What can be said about the access at operation i: " at BASE (NAME+OFFSET)", and " A1 NAME" if it is that kind.
 @overflow(wrap)
-fn about(f: core.Func, i: u64, named: core.Image, all: Vec<Piece>) -> str {
+fn about(f: core.Func, machine: Vec<core.Func>, i: u64, named: core.Image, all: Vec<Piece>) -> str {
     let width = match f.ops[i].kind {
         .Load { .. } => f.ops[i].bits.to_u64() / 8
         .Store { .. } => f.ops[f.ops[i].args[1].index()].bits.to_u64() / 8
         _ => return ""
     }
-    let p = Parts { base: 0, named: 0, globals: 0, scales: [], terms: [] }
+    let p = Parts { base: 0, named: 0, global: 0, globals: 0, scales: [], terms: [] }
     take_apart(f, f.ops[i].args[0].index(), 0, mut p)
     if p.globals != 1 { return " at an address with ${p.globals} Globals" }
     let scale = if p.scales.len() == 1 { p.scales[0] } else { 0 }
@@ -397,8 +449,13 @@ fn about(f: core.Func, i: u64, named: core.Image, all: Vec<Piece>) -> str {
         let inside = p.named - s.at.offset
         let exact = inside == 0 && scale >= width && scale != 0 && s.size % scale == 0 &&
             !holds_address(f, p.terms[0], 0, low, high)
-        let kind = if exact { " A1 ${s.name}" } else { "" }
-        return " global ${s.name}+$inside$out$kind"
+        let numbers: Vec<u64> = []
+        for m in machine {
+            for n in written(m, f, i, p.global, low, high) { numbers.push(n) }
+        }
+        let kind = if exact && numbers.len() > 0 && numbers.all({ n => n == s.at.offset }) { " A1 ${s.name}" } else { "" }
+        let first = if numbers.len() > 0 { " number ${numbers[0]}" } else { "" }
+        return " global ${s.name}+$inside$out$first$kind"
     }
     " global ${p.named} in no variable$out"
 }
@@ -414,14 +471,14 @@ enum Outcome {
     Differs(str)
 }
 
-fn compare(f: core.Func, moved: core.Func, mut a: core.Machine, mut b: core.Machine, all: Vec<Piece>,
+fn compare(f: core.Func, machine: Vec<core.Func>, moved: core.Func, mut a: core.Machine, mut b: core.Machine, all: Vec<Piece>,
     named: core.Image, input: u64, onward: u64,
     bits: u64) -> Outcome {
     let first = run(mut a, f, input, all, false, onward, bits)
     if first.end == 3 { return .NotRun(first.why.clone()) }
     if first.end != 0 { return .Nothing }
     let second = run(mut b, moved, input, all, true, onward, bits)
-    if second.end == 1 { return .Differs("FAIL input $input: ${second.why}${about(f, second.at, named, all)}") }
+    if second.end == 1 { return .Differs("FAIL input $input: ${second.why}${about(f, machine, second.at, named, all)}") }
     if second.end != 0 { return .Differs("FAIL input $input: with the variables apart it ends with ${second.end} ${second.why}") }
     if !same(first.log, second.log) {
         for i in 0..std.num.min(first.log.len(), second.log.len()) {
@@ -441,7 +498,7 @@ fn compare(f: core.Func, moved: core.Func, mut a: core.Machine, mut b: core.Mach
 }
 
 /// "ok", "skip ..." or "FAIL ..."
-fn judge(f: core.Func, mut moved: core.Func, im: core.Image, apart: core.Image, named: core.Image, all: Vec<Piece>,
+fn judge(f: core.Func, machine: Vec<core.Func>, mut moved: core.Func, im: core.Image, apart: core.Image, named: core.Image, all: Vec<Piece>,
     inputs: Vec<u64>, bits: u64) -> str {
     for i in 0..moved.ops.len() {
         if moved.ops[i].kind is .Global { at } && at.space == core.MEMORY {
@@ -454,7 +511,7 @@ fn judge(f: core.Func, mut moved: core.Func, im: core.Image, apart: core.Image, 
     b.load_image(apart)
     let compared = 0u64
     for input in inputs {
-        let one = compare(f, moved, mut a, mut b, all, named, input, 0, bits)
+        let one = compare(f, machine, moved, mut a, mut b, all, named, input, 0, bits)
         if !(one is .Nothing) { compared += 1 }
         if one is .NotRun(why) { return "skip not run: $why" }
         let .Differs(said) = one else { continue }
@@ -463,7 +520,7 @@ fn judge(f: core.Func, mut moved: core.Func, im: core.Image, apart: core.Image, 
         let mixes = 1u64 << std.num.min(f.calls.len(), 4)
         let explained = false
         for mix in 1..mixes {
-            if compare(f, moved, mut a, mut b, all, named, input, mix, bits) is .Returned {
+            if compare(f, machine, moved, mut a, mut b, all, named, input, mix, bits) is .Returned {
                 explained = true
                 break
             }
@@ -516,7 +573,9 @@ fn check(words: [str]) needs { std.sys.Fs, std.sys.Stdio } {
         try {
             let f = core.parse(text.clone(), im.arch)?
             let g = core.parse(text, im.arch)?
-            let said = judge(f, mut g, as_linked, apart, named, all, inputs, bits)
+            let machine: Vec<core.Func> = []
+            if parts.len() > 3u64 { machine.push(core.parse(text_of(parts[3u64].clone()), im.arch)?) }
+            let said = judge(f, machine, mut g, as_linked, apart, named, all, inputs, bits)
             tell("$path $said\n")
         } catch {
             e => tell("$path skip not read: ${e.message}\n")

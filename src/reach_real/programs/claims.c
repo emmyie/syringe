@@ -52,8 +52,20 @@ N long only_compared(const char *p, const char *end) { return p < end ? *p : 7; 
 
 //! stored rdi unknown
 N void stored(char *p) { kept = p; }
-//! given_back rdi unknown
+//! given_back rdi given back read none write none counts no
 N char *given_back(char *p) { sink++; return p; }
+//! either_one rdi given back read none write none counts no
+//! either_one rsi given back read none write none counts no
+N char *either_one(char *p, char *q, long n) { sink++; return n & 1 ? p : q; }
+/* Whoever calls goes on from the result. */
+//! read_through rdi read 4 write none counts no
+N long read_through(char *p) { return given_back(p)[3]; }
+//! written_after rdi given back read none write 1 counts no
+N char *written_after(char *p) { char *q = given_back(p); q[0] = 1; return q; }
+//! kept_after rdi unknown
+N long kept_after(char *p) { kept = given_back(p); return ++sink; }
+//! further_after rdi unknown
+N char *further_after(char *p) { return given_back(p) + 1; }
 //! through_pointer rdi unknown
 N void through_pointer(char *p) { hook(p); sink++; }
 //! measured_from rdi unknown
@@ -138,7 +150,7 @@ N long before_end(const char *p, long n) { return p < room + n; }
 //! behind_itself rdi read none write none counts no
 N long behind_itself(const char *p, long n) { return p + n > p + 3; }
 /* What the library gives back is the address again. */
-//! copy_given rdi unknown
+//! copy_given rdi given back read none write 4 counts no
 //! copy_given rsi read 4 write none counts no
 N void *copy_given(char *to, const char *from) { sink++; return memcpy(to, from, 4); }
 //! copy_compared rdi read none write 24 counts yes
@@ -325,11 +337,39 @@ BARE long walking_down(char *p, long n) {
     return ++sink;
 }
 
+/* An address that got out may be moved down again, to what lies in front of it in the same array. */
+char **lowered;
+BARE long keeps_lowered(void) { __asm__ volatile("" : : : "memory"); return ++sink; }
+//! take_middle rdi read times rsi 32 sign 8 8 before write none counts no
+N long take_middle(const long *mid, int i) { return mid[i]; }
+//! below_kept rdi unknown
+BARE long below_kept(char *p) {
+    char *s[3] = { 0, p, 0 };
+    lowered = s + 2;
+    keeps_lowered();
+    long v = lowered[-1][0];
+    lowered = 0;
+    return v + ++sink;
+}
+//! below_loaded rdi unknown
+BARE long below_loaded(char *p, char *q, long i) {
+    char *s[4] = { 0, 0, 0, 0 };
+    char **h[2] = { s + 2, s + 2 };
+    __asm__ volatile("" : : "r"(h), "r"(s) : "memory");
+    char **w = h[i & 1];
+    __asm__ volatile("" : : "r"(w) : "memory");
+    s[1] = p;
+    __asm__ volatile("" : : "r"(s) : "memory");
+    if (w > s && !*w) w--;
+    return (*w ? (*w)[1] : 0) + ++sink;
+}
+
 int main(int argc, char **argv) {
     char buf[128]; long l[8]; int i[64] = {0};
     sink += text_length(argv[0]) + compared(argv[0]) + third(i) + in_front(argv[0] + 1) + by_byte(i, argc);
     printed("x", argc); precise("y", buf, argc); cleared(l); by_mask(buf, argc); sink += if_given(argv[0]);
     sink += never_used(buf, 1) + only_compared(buf, buf + 3); stored(buf); sink += *given_back(buf);
+    { char one[8] = "abcdefg", two[8] = "1234567"; sink += *either_one(one, two, argc) + read_through(one) + *written_after(two) + kept_after(one) + *further_after(two); }
     through_pointer(buf); sink += measured_from(buf); shifted(l); sink += added(i); itself(l, argc); grows(buf, argc);
     counted_by(buf, 8); fixed_count(buf); passed_count(buf, 8); int_count(i, argc); copied(buf, argv[0], argc);
     sink += through_local(argv[0]); written_out(buf, 3); sink += whole(l);

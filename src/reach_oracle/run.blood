@@ -1,0 +1,352 @@
+namespace reach_oracle
+
+/// Operations of one run, the functions that are called included.
+const FUEL: u64 = 100_000
+const CALLS: u64 = 200
+const DEPTH: u64 = 24
+/// Runs of one function, each with other arguments.
+const CASES: u64 = 8
+/// A piece of memory behind a parameter, where in it the parameter points, and how far the pieces lie apart. Their
+/// addresses have no byte that is zero above the low three: a word made up of small numbers must not look like one.
+const PIECES: u64 = 0x5eb1_4c73_0000
+const PIECE: u64 = 0x400
+const INSIDE: u64 = 0x100
+const APART: u64 = 0x10_0000
+/// Memory that pointers inside a piece point at: nothing is claimed of it.
+const SCRATCH: u64 = 0x2eb1_9d57_0000
+/// The longest text or block that a library function is let go through.
+const LONGEST: u64 = 0x1000
+
+/// A function that can be run.
+struct Unit {
+    name: str
+    address: u64
+    f: core.Func
+    params: Vec<core.Carrier>
+    result: Option<core.Carrier>
+    claims: Vec<core.Reach>
+}
+
+pub struct World {
+    im: core.Image
+    made: Vec<Unit>
+    /// Where each unit starts.
+    at: Map<u64, u64>
+    /// The names of the imports by the address of their stub.
+    stubs: Map<u64, str>
+}
+
+pub fn World.new(move im: core.Image, move p: engine.Program, move index: host.Index, move analysis: host.Analysis)
+    -> World needs { core.Cpu } {
+    let w = World { im: im.clone(), made: [], at: Map.new(), stubs: Map.new() }
+    for i in 0..index.functions.len() {
+        let address = index.functions[i].at
+        if index.functions[i].import {
+            w.stubs.insert(address.offset, index.functions[i].name.clone())
+            continue
+        }
+        let known = analysis.known(i, index, true)
+        let Some(k) = known.find(address) else { continue }
+        let Some(signature) = k.signature else { continue }
+        let made: Option<core.Func> = try { .Some(p.at_stage(address, known, .Machine)?) } catch {
+            core.Refused { .. } => .None
+        }
+        let Some(f) = made else { continue }
+        w.at.insert(address.offset, w.made.len())
+        w.made.push(Unit {
+            name: index.functions[i].name.clone(), address: address.offset, f, params: signature.params.clone(), result: signature.result,
+            claims: k.reach.clone(),
+        })
+    }
+    w
+}
+
+/// What is claimed of a parameter of a function that is running, and where its piece is.
+@derive(Copy)
+struct Watched {
+    place: core.Place
+    base: u64
+    piece: u64
+    claim: core.Reach
+}
+
+struct Frame {
+    unit: u64
+    /// What arrived in each parameter.
+    values: Vec<(core.Place, u64)>
+    watched: Vec<Watched>
+}
+
+/// One run.
+struct Run {
+    seed: u64
+    /// Where the piece of each parameter of the function starts; 0 for one that got a number.
+    slots: Vec<u64>
+    /// The pieces as they were when the run began.
+    entry: Vec<Vec<u8>>
+    frames: Vec<Frame>
+    calls: u64
+    steps: u64
+    /// Why it is over, empty while it is not.
+    end: str
+    /// Every access in order: address, size, whether it wrote.
+    trace: Vec<(u64, u64, bool)>
+    /// Which pieces were accessed.
+    used: Set<u64>
+    broken: Vec<str>
+}
+
+pub struct Tally {
+    functions: u64
+    runs: u64
+    returned: u64
+    /// Claims that say something, for which a run with a pointer came to its end.
+    claims: Set<str>
+    accessed: Set<str>
+    unmoved: Set<str>
+    ends: Map<str, u64>
+    seen: Set<str>
+    broken: Vec<str>
+}
+
+pub fn Tally.new() -> Tally {
+    Tally {
+        functions: 0, runs: 0, returned: 0, claims: Set.new(), accessed: Set.new(), unmoved: Set.new(),
+        ends: Map.new(), seen: Set.new(), broken: [],
+    }
+}
+
+pub fn Tally.line(t: Tally) -> str {
+    let ends = ""
+    for (why, n) in t.ends.entries() { ends.push(" [$why $n]") }
+    "functions ${t.functions} runs ${t.runs} returned ${t.returned} claims ${t.claims.len()} accessed ${t.accessed.len()} unmoved ${t.unmoved.len()} broken ${t.broken.len()} ends$ends"
+}
+
+fn Tally.report(mut t: Tally, line: str) {
+    if t.seen.insert(line.clone()) { t.broken.push(line.clone()) }
+}
+
+fn draw(seed: u64, a: u64, b: u64) -> u64 { core.noise(seed, a, b) }
+
+/// The content of the piece of parameter j: the same wherever the piece lies.
+fn content(seed: u64, j: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let style = seed % 3
+    for n in 0..PIECE / 8 {
+        let r = draw(seed, j, n)
+        let kind = if style == 2 { (r >> 60) % 4 } else { style }
+        let word: u64 = 0
+        if kind == 1 {
+            word = (r & 0xff) % 9
+        } else if kind == 3 {
+            word = SCRATCH + ((r & 0x3f) * 16)
+        } else {
+            for k in 0..8u64 {
+                let c = (r >> (7 * k)) & 0x7f
+                let letter = if c % 7 == 0 { 0 } else { 97 + c % 26 }
+                word = word | (letter << (8 * k))
+            }
+        }
+        for k in 0..8u64 { out.push((word >> (8 * k)).to_u8()) }
+    }
+    out
+}
+
+fn put(mut m: core.Machine, at: u64, value: u64, bytes: u64) -> bool {
+    m.write(core.Addr.at(at), core.Bits.from_u64(value, (bytes * 8).to_u16()))
+}
+
+fn get(m: core.Machine, at: u64, bytes: u64) -> Option<u64> {
+    match m.read(core.Addr.at(at), bytes) { .Some(v) => .Some(v.low()), .None => .None }
+}
+
+fn mask(bits: u16) -> u64 { if bits >= 64 { u64.MAX } else { (1u64 << bits.to_u64()) - 1 } }
+
+fn set(mut m: core.Machine, loc: core.Loc, value: u64) {
+    m.set_register(loc, core.Bits.from_u64(value, loc.bits))
+}
+
+/// The window of parameter j that holds the address, if one does.
+fn Run.piece_of(r: Run, at: u64) -> Option<u64> {
+    for j in 0..r.slots.len() {
+        if r.slots[j] != 0 && at >= r.slots[j] && at - r.slots[j] < PIECE { return .Some(j) }
+    }
+    .None
+}
+
+/// An address as a place in a piece, so that two runs with the pieces elsewhere can be compared.
+fn Run.named(r: Run, value: u64) -> u64 {
+    if r.piece_of(value) is .Some(j) { return ((j + 1) << 56) | (value - r.slots[j]) }
+    value
+}
+
+/// Offsets below which the claim lets a touch go; .None for any.
+fn times_bound(values: [(core.Place, u64)], argument: core.Place, bits: u16, sign_extended: bool, scale: u32,
+    extra: i64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for v in values { if v.0 == argument { found = .Some(v.1) } }
+    let Some(raw) = found else { return .None }
+    let m = raw & mask(bits)
+    if sign_extended && bits < 64 && (m >> (bits.to_u64() - 1)) & 1 == 1 { m = m | (u64.MAX ^ mask(bits)) }
+    if scale != 0 && m > u64.MAX / scale.to_u64() { return .None }
+    let product = m * scale.to_u64()
+    if extra >= 0 {
+        let more = extra.to_u64()
+        if product > u64.MAX - more { return .None }
+        .Some(product + more)
+    } else {
+        let less = (-(extra + 1)).to_u64() + 1
+        .Some(if product < less { 0 } else { product - less })
+    }
+}
+
+/// No byte below count, counted from base, is zero: as the piece was at first, or as it is now.
+fn Run.goes_on(r: Run, m: core.Machine, q: Watched, count: u64, now: bool) -> bool {
+    let start = q.base - r.slots[q.piece]
+    let first = true
+    for i in 0..count {
+        if start + i >= PIECE || r.entry[q.piece][start + i] == 0 { first = false; break }
+    }
+    if first || !now { return first }
+    for i in 0..count { if (get(m, q.base + i, 1) ?? 0u64) == 0u64 { return false } }
+    true
+}
+
+/// Whether the claim allows the bytes [at, at + size), which lie in the piece that the parameter points into.
+fn Run.covers(r: Run, m: core.Machine, values: [(core.Place, u64)], q: Watched, at: u64, size: u64, write: bool)
+    -> bool {
+    // Of an address that may come back, what is claimed apart from that is what the function itself is held to.
+    let touch = match q.claim.apart_from_result {
+        .Some(a) => if write { a.write } else { a.read },
+        .None => if write { q.claim.write } else { q.claim.read },
+    }
+    let below = at < q.base
+    if below && !touch.before { return false }
+    if at + size <= q.base { return true }
+    let end = at + size - q.base
+    match touch.extent {
+        .Nothing => false,
+        .Unknown => true,
+        .Bytes { count } => end <= count,
+        .Times { argument, bits, sign_extended, scale, extra } =>
+            match times_bound(values, argument, bits, sign_extended, scale, extra) {
+                .Some(bound) => end <= bound,
+                .None => true,
+            },
+        // A write changes only bytes that were not zero, a read goes no further than the first zero.
+        .Text => if write { r.goes_on(m, q, end, false) } else { r.goes_on(m, q, end - 1, true) },
+    }
+}
+
+fn Run.touch(mut r: Run, w: World, m: core.Machine, at: u64, size: u64, write: bool) {
+    if size == 0 { return }
+    r.trace.push((at, size, write))
+    let Some(j) = r.piece_of(at) else { return }
+    r.used.insert(j)
+    for frame in r.frames {
+        let through = false
+        let allowed = false
+        let first: Option<Watched> = .None
+        for q in frame.watched {
+            if q.piece != j { continue }
+            through = true
+            if first is .None { first = .Some(q) }
+            if r.covers(m, frame.values, q, at, size, write) { allowed = true; break }
+        }
+        if through && !allowed && first is .Some(q) {
+            let how = if write { "write" } else { "read" }
+            let claim = core.show_reach([q.claim], w.im.arch)
+            let offset = if at < q.base { "-${q.base - at}" } else { "${at - q.base}" }
+            r.broken.push("${w.made[frame.unit].name}: $claim: $how of $size at $offset")
+        }
+    }
+}
+
+fn Run.drain(mut r: Run, w: World, mut m: core.Machine) {
+    for a in m.take_accesses() {
+        if a.at.space == core.MEMORY { r.touch(w, m, a.at.offset, a.size, a.write) }
+    }
+}
+
+fn frame_of(w: World, r: Run, m: core.Machine, unit: u64) -> Frame {
+    let values: Vec<(core.Place, u64)> = []
+    let watched: Vec<Watched> = []
+    for c in w.made[unit].params {
+        let value = match c.place {
+            .Register { loc } => m.register(loc).low() & mask(c.bits),
+            .Stack { offset } => get(m, m.register(w.im.arch.stack).low() + offset.to_u64(), std.num.min((c.bits.to_u64() + 7) / 8, 8u64)) ?? 0,
+        }
+        values.push((c.place, value))
+        if c.bits == 64 && r.piece_of(value) is .Some(j) {
+            watched.push(Watched { place: c.place, base: value, piece: j, claim: core.reach_at(w.made[unit].claims, c.place) })
+        }
+    }
+    Frame { unit, values, watched }
+}
+
+/// Run the function that the machine was made for, until it returns. False if the run ends otherwise.
+fn Run.go(mut r: Run, w: World, mut m: core.Machine, unit: u64) -> bool {
+    loop {
+        let stop = m.step_until(w.made[unit].f, FUEL)
+        r.drain(w, mut m)
+        if r.steps + m.steps() > FUEL && r.end.is_empty() { r.end = "fuel" }
+        if !r.end.is_empty() { return false }
+        match stop {
+            .Returned { .. } => { r.steps += m.steps(); return true },
+            .Call { index, target, .. } => { if !r.call(w, mut m, unit, index.to_u64(), target) { return false } },
+            .OutOfFuel => r.end = "fuel",
+            .Fault { .. } => r.end = "fault",
+            .Stopped { .. } => r.end = "stopped",
+            .Jumped { .. } => r.end = "computed jump",
+            .Intrinsic { .. } => r.end = "intrinsic",
+            .NotSupported { .. } => r.end = "not run",
+        }
+        if !r.end.is_empty() { return false }
+    }
+}
+
+fn Run.call(mut r: Run, w: World, mut m: core.Machine, unit: u64, index: u64, target: Option<u64>) -> bool {
+    let kept = w.made[unit].f.calls[index].preserved.clone()
+    let address = match w.made[unit].f.calls[index].to {
+        .Function { at } => at.offset,
+        .Value => target ?? 0,
+        .Import { index } => {
+            let name = w.im.imports[index.to_u64()].name.clone()
+            return r.serve(w, mut m, kept, name)
+        },
+    }
+    if w.at.lookup(address) is .Some(v) { return r.enter(w, mut m, v, kept) }
+    if w.stubs.get_view(address) is .Some(name) { return r.serve(w, mut m, kept, name.to_owned()) }
+    r.end = "unknown callee"
+    false
+}
+
+/// Run a function of the program on the caller's memory, and give its results to the caller.
+fn Run.enter(mut r: Run, w: World, mut m: core.Machine, v: u64, kept: [core.Loc]) -> bool {
+    r.calls += 1
+    if r.calls > CALLS || r.frames.len() >= DEPTH { r.end = "calls"; return false }
+    let abi = w.im.abi
+    let called = core.Machine.new(w.made[v].f, w.im.arch)
+    called.reset(r.seed)
+    called.record()
+    let passed: Vec<core.Loc> = []
+    for l in abi.integer_args { passed.push(l) }
+    for l in abi.float_args { passed.push(l) }
+    for l in abi.integer_results { passed.push(l) }
+    for l in abi.preserved { passed.push(l) }
+    if abi.variadic_count is .Some(l) { passed.push(l) }
+    for l in passed { if l != w.im.arch.stack { called.set_register(l, m.register(l)) } }
+    set(mut called, w.im.arch.stack, m.register(w.im.arch.stack).low() - w.im.arch.call_pushes.to_u64())
+    if w.im.arch.register("df") is .Some(df) { set(mut called, df, 0) }
+    called.trade_memory(mut m)
+    let frame = frame_of(w, r, called, v)
+    r.frames.push(frame)
+    let returned = r.go(w, mut called, v)
+    try { let _ = r.frames.pop()? } catch { std.NotFound { .. } => {} }
+    called.trade_memory(mut m)
+    if !returned { return false }
+    m.clobber(kept)
+    for l in abi.integer_results { m.set_register(l, called.register(l)) }
+    for l in abi.float_results { m.set_register(l, called.register(l)) }
+    true
+}

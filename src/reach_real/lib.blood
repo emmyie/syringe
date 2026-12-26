@@ -83,14 +83,23 @@ fn allowed(extent: core.Extent, n: u64, m: u64) -> (u64, u64) {
     }
 }
 
+/// What may be done through a pointer by the function itself: of one that may come back, what is claimed apart from
+/// that.
+fn effective(r: core.Reach) -> core.Reach {
+    let Some(a) = r.apart_from_result else { return r }
+    core.Reach { place: r.place, read: a.read, write: a.write, counts: a.counts }
+}
+
 /// What the harness is told of one of the two pointers.
 fn said(reach: [core.Reach], loc: core.Loc, n: u64, m: u64) -> str {
-    let r = core.reach_at(reach, core.Place.Register { loc })
+    let claim = core.reach_at(reach, core.Place.Register { loc })
+    let back: u64 = if claim.apart_from_result is .Some(_) { 1 } else { 0 }
+    let r = effective(claim)
     let (read_sort, read) = allowed(r.read.extent, n, m)
     let (write_sort, write) = allowed(r.write.extent, n, m)
     let before: u64 = if r.read.before || r.write.before { 1 } else { 0 }
     let counts: u64 = if r.counts == .No { 0 } else { 1 }
-    "$read_sort $read $write_sort $write $before $counts"
+    "$read_sort $read $write_sort $write $before $counts $back"
 }
 
 /// The cases for the functions of one program, and how many claims of them say something.
@@ -103,7 +112,7 @@ fn cases(claimed: [Claims], abi: core.Abi, seed: u64) -> (str, u64, u64) {
     for i in 0..claimed.len() {
         let c = claimed[i]
         for loc in [abi.integer_args[0], abi.integer_args[1]] {
-            let r = core.reach_at(c.reach, core.Place.Register { loc })
+            let r = effective(core.reach_at(c.reach, core.Place.Register { loc }))
             all += 1
             if r.read.extent != .Unknown && r.write.extent != .Unknown { told += 1 }
         }
