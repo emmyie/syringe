@@ -420,8 +420,10 @@ class Hosts(Base):
     def test_lost_connection(self):
         self.stop(self.host)
         (self.runtime / "syringe" / socket_name(self.program)).unlink()
-        self.start_host(self.program, "--die-after", "3")
+        dying = self.start_host(self.program, "--die-after", "3")
         self.error(self.get({"kind": "c", "at": MAIN}), "No connection to the project host", "Call again")
+        # While it dies it can still hold the socket.
+        dying.wait(timeout=10)
         self.start_host(self.program)
         self.ok(self.get({"kind": "c", "at": MAIN}))
 
