@@ -359,28 +359,155 @@ test "joined answers keep the second part of a result, and what one of them read
     assert joined(other, new) is .Some(s) && s.result == .Some(whole(0, 32)) && s.second is .None
 }
 
-test "what a function does with its parameters goes to its callers, and joined answers cannot take it back" {
+priv fn bytes(count: u64) -> core.Touch { core.Touch { extent: .Bytes { count }, before: false } }
+
+priv fn reads(k: u64, read: core.Touch) -> core.Reach {
+    core.Reach { place: on_stack(k).place, read, write: core.Touch.nothing() }
+}
+
+priv fn summed(params: u64, move reach: Vec<core.Reach>) -> core.Summary {
+    core.Summary { signature: with_params(params), reach: move reach }
+}
+
+test "what a function does with its parameters goes to its callers" {
     let x = called(2, [(at(1), at(0))])
-    let places: Vec<core.Place> = [whole(56, 64).place]
     let a = Analysis.new(x)
     assert a.next() == .Some(0)
-    a.result(0, .Some(core.Summary { signature: with_params(2), through: .Some(places.clone()) }), x)
+    a.result(0, .Some(summed(2, [reads(0, bytes(4))])), x)
     let known = a.known(1, x, false)
-    assert known.functions.len() == 1 && known.functions[0].through == .Some(places.clone())
-
-    let first = core.Summary { signature: with_params(2), through: .Some(places.clone()) }
-    let second = core.Summary { signature: with_params(2), through: .Some([whole(48, 64).place]) }
-    let silent = core.Summary { signature: with_params(2) }
-    assert joined_summary(first, second) is .Some(s) && s.through == .Some([whole(48, 64).place, whole(56, 64).place])
-    assert joined_summary(second, first) == joined_summary(first, second)
-    // Whoever cannot tell may do anything.
-    assert joined_summary(first, silent) is .Some(s) && s.through is .None
-    assert joined_summary(silent, first) is .Some(s) && s.through is .None
-    // A change of it alone is news.
+    assert known.functions.len() == 1 && known.functions[0].reach == [reads(0, bytes(4))]
+    // A change of the reach alone is news, but of its own sort.
     let b = Analysis.new(x)
-    assert b.take(0, .Some(first.clone()), false)
-    assert !b.take(0, .Some(first), false)
-    assert b.take(0, .Some(second), false)
+    assert b.take(0, .Some(summed(1, [reads(0, bytes(4))])), false) == .Signature
+    assert b.take(0, .Some(summed(1, [reads(0, bytes(4))])), false) == .Same
+    assert b.take(0, .Some(summed(1, [reads(0, bytes(8))])), false) == .Reach
+    assert b.take(0, .Some(summed(2, [reads(0, bytes(8))])), false) == .Signature
+    // After a refusal the answer before stays without its reach, which rested on less than is known now.
+    assert b.take(0, .None, true) == .Reach
+    assert b.known_one(0, x).reach == [] && b.known_one(0, x).signature is .Some(_)
+}
+
+test "joined reaches only grow, in two steps at most, whichever answer came first" {
+    let none = core.Touch.nothing()
+    let text = core.Touch { extent: .Text, before: false }
+    let kinds: [core.Touch; 4] = [none, bytes(4), bytes(8), text]
+    for a in kinds {
+        for b in kinds {
+            let one = summed(1, [reads(0, a)])
+            let two = summed(1, [reads(0, b)])
+            assert joined_reach(one, two) == joined_reach(two, one)
+            let read = core.reach_at(joined_reach(one, two), on_stack(0).place).read
+            if a == b { assert read == a }
+            else if a == none { assert read == b }
+            else if b == none { assert read == a }
+            else { assert read.extent == .Unknown && !read.before }
+        }
+    }
+    // Who took the parameter and says nothing of it cannot tell, and that is not listed.
+    let silent = summed(1, [])
+    assert joined_reach(summed(1, [reads(0, bytes(4))]), silent) == []
+    assert joined_reach(silent, summed(1, [reads(0, none)])) == []
+    // Who had not heard of the parameter says nothing against the other.
+    let fewer = summed(0, [])
+    assert joined_reach(fewer, summed(1, [reads(0, bytes(4))])) == [reads(0, bytes(4))]
+    assert joined_reach(summed(1, [reads(0, bytes(4))]), fewer) == [reads(0, bytes(4))]
+    // What is in front, once said, stays.
+    let front = core.Touch { extent: .Nothing, before: true }
+    let both = joined_reach(summed(1, [reads(0, front)]), summed(1, [reads(0, bytes(4))]))
+    assert core.reach_at(both, on_stack(0).place).read == core.Touch { extent: .Bytes { count: 4 }, before: true }
+}
+
+/// Every function has one parameter and hands it on to all it calls. The last one reads four bytes of it. One that calls
+/// itself hands itself the address eight bytes further on.
+priv fn reaching(a: Analysis, x: Index, f: u64) -> core.Summary {
+    let read = if f + 1 == x.functions.len() { bytes(4) } else { core.Touch.nothing() }
+    for k in a.known(f, x, false).functions {
+        let theirs = if k.signature is .Some(_) { core.reach_at(k.reach, on_stack(0).place).read }
+            else { core.Touch.unknown() }
+        let shifted: core.Touch = match theirs.extent {
+            .Bytes { count } => if k.at == at(f) { core.Touch { extent: .Bytes { count: count + 8 }, ..theirs } }
+                else { theirs },
+            _ => theirs,
+        }
+        read = read.union(shifted)
+    }
+    let entry = reads(0, read)
+    summed(1, if entry.is_unknown() { [] } else { [entry] })
+}
+
+priv fn reached(x: Index, width: u64, seed: u64) -> Analysis {
+    let a = Analysis.new(x)
+    let out: Vec<(u64, core.Summary)> = []
+    let steps: u64 = 0
+    while !a.complete() {
+        while out.len() < width {
+            let Some(f) = a.next() else { break }
+            out.push((f, reaching(a, x, f)))
+        }
+        let pick = core.noise(seed, steps, 1) % out.len()
+        let (f, summary) = (out[pick].0, out[pick].1.clone())
+        out[pick] = (out[out.len() - 1].0, out[out.len() - 1].1.clone())
+        out.truncate(out.len() - 1)
+        a.result(f, .Some(move summary), x)
+        steps += 1
+        assert steps < 100000
+    }
+    a
+}
+
+priv fn read_of(a: Analysis, x: Index, f: u64) -> core.Touch {
+    core.reach_at(a.known_one(f, x).reach, on_stack(0).place).read
+}
+
+test "the reach travels round a circle, and one that grows for ever is given up after a few rounds" {
+    let ring = called(40, [(at(i), at((i + 1) % 40)) for i in 0u64..40])
+    let around = reached(ring, 1, 1)
+    for f in 0u64..40 { assert read_of(around, ring, f) == bytes(4) }
+    // 3 hands p + 8 to itself.
+    let calls: Vec<(core.Addr, core.Addr)> = [(at(i), at((i + 1) % 6)) for i in 0u64..6]
+    calls.push((at(3), at(3)))
+    calls.sort_by { a, b => a.0.cmp(b.0) }
+    let growing = called(6, move calls)
+    let grown = reached(growing, 1, 1)
+    for f in 0u64..6 { assert read_of(grown, growing, f).extent == .Unknown }
+    assert grown.circles[grown.circle_of[0]].round <= 16
+    // Whoever works on it, and in whatever order.
+    let x = graph(60)
+    let one = packed(reached(x, 1, 1).known_all(x))
+    for seed in 2u64..12 { assert packed(reached(x, 1 + seed % 7, seed).known_all(x)) == one }
+    for seed in 2u64..12 {
+        assert packed(reached(growing, 1 + seed % 3, seed).known_all(growing)) == packed(grown.known_all(growing))
+    }
+}
+
+/// The signatures of analysed, with a reach that is another one in every answer: the worst an engine can do.
+priv fn signatures_beside_reach(x: Index, restless: bool) -> (Vec<core.Carrier>, u64, u64) {
+    let a = Analysis.new(x)
+    let steps: u64 = 0
+    while a.next() is .Some(f) {
+        let signature = growing(a, x, f)
+        let reach: Vec<core.Reach> = if restless { [reads(0, bytes(steps + 1))] } else { [] }
+        a.result(f, .Some(core.Summary { signature: move signature, reach: move reach }), x)
+        steps += 1
+        assert steps < 1000
+    }
+    assert a.complete()
+    let all: Vec<core.Carrier> = []
+    for f in 0..x.functions.len() {
+        let known = a.known_one(f, x)
+        // A circle that is left early tells no reach.
+        if a.unsettled > 0 { assert known.reach == [] }
+        if known.signature is .Some(s) { for c in s.params { all.push(c) } } else { all.push(on_stack(999)) }
+    }
+    (move all, a.unsettled, steps)
+}
+
+test "what becomes of the signatures does not depend on the reach" {
+    let x = called(3, [(at(0), at(1)), (at(1), at(0)), (at(1), at(2)), (at(2), at(1))])
+    let (quiet, left, steps) = signatures_beside_reach(x, false)
+    let (restless, as_left, more_steps) = signatures_beside_reach(x, true)
+    assert restless == quiet && as_left == left && left == 2
+    assert more_steps <= steps + 16 + 8 * 3 + 3
 }
 
 test "a second part of a result without the first is no answer, nor are too many places" {
@@ -388,9 +515,13 @@ test "a second part of a result without the first is no answer, nor are too many
     assert signature_fits(good)
     assert !signature_fits(core.Signature { result: .None, ..good.clone() })
     assert !signature_fits(core.Signature { second: .Some(whole(16, 0)), ..good.clone() })
-    assert summary_fits(core.Summary { signature: good.clone(), through: .Some([]) })
-    let many: Vec<core.Place> = [core.Place.Stack { offset: k * 8 } for k in 0u32..200]
-    assert !summary_fits(core.Summary { signature: good.clone(), through: .Some(move many) })
+    assert summary_fits(core.Summary { signature: good.clone() })
+    // Nor is a reach that is not in order, or of no parameter.
+    assert summary_fits(summed(2, [reads(0, bytes(1)), reads(1, bytes(2))]))
+    assert !summary_fits(summed(2, [reads(1, bytes(2)), reads(0, bytes(1))]))
+    assert !summary_fits(summed(2, [reads(0, bytes(1)), reads(0, bytes(1))]))
+    assert !summary_fits(summed(1, [reads(1, bytes(1))]))
+    assert !summary_fits(summed(1, [reads(0, bytes(0))]))
 }
 
 priv fn params(a: Analysis, f: u64) -> u64 {
