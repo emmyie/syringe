@@ -59,7 +59,7 @@ PLANTS = {
     "the end of one list taken for the end of the next": ("tables.blood", ">= g.start + run { run = 0 } }", ">= g.start + run { run = run + 0 } }",
         # Else such a function is refused.
         "tables.blood", "&& (x.at >= end || x.home >= end)", "&& false"),
-    "a list of texts ends where the program refers to one of them": ("tables.blood", "                if all > MOST_BYTES {\n", "                if all > MOST_BYTES || (run > 0 && next_place(places, x.home, end) < end) {\n"),
+    "a list of texts ends at the first word that is none": ("tables.blood", "if !cut || next_place(places, x.home, end + 1) != end { return .None }", "if !cut { return .None }"),
     "a table with texts of its own though their address counts": ("cells.blood", "let free = !address_counts(m, of, groups, n, texts)", "let free = true"),
     "copied and declared at once": ("tables.blood", "if at.wrapping_sub(g.start) <= g.data.len() { return true }", "if at.wrapping_sub(g.start) <= g.data.len() { return false }"),
     "a text in a table that is declared somewhere else": ("tables.blood", "if at.wrapping_sub(to) <= size { return true }", "if at.wrapping_sub(to) <= size { return false }"),
@@ -213,27 +213,6 @@ def compile_way(way, folder, parts):
     return made, said
 
 
-def told(code, line):
-    """Whether the C of the function in this line warns that these very constants may not be all."""
-    found = re.match(r"(\d+)([ab]) input \d+: constant behind the argument ([0-9a-f]+)", line)
-    if not found:
-        return False
-    text, at = code[int(found[1]), found[2]], int(found[3], 16)
-    if not text.startswith("// open"):
-        return False
-    warned = {int(a, 16) for a in re.findall(r"^// (?:open )?\w*?_([0-9a-f]+):", text, re.M)}
-    # Of all constants in the text the last one that begins in front of the address.
-    begins = [int(a, 16) for a in re.findall(rf"^static [^=;]*?\b\w+_([0-9a-f]{{6}})_{found[1]}{found[2]}\[", text, re.M)]
-    return max((a for a in begins if a <= at), default=0) in warned
-
-
-def left(code, line):
-    """Whether the function gives the address of a copy of constants away, as its C says, where this input shows it: in
-    memory or in the result."""
-    found = re.match(r"(\d+)([ab]) input \d+: (memory|result|second result|argument)\b", line)
-    return bool(found) and "goes to other parts of the program" in code[int(found[1]), found[2]]
-
-
 def frame_matters(command, text, code, line, layout):
     """Whether this input depends on where the stack lies, which no program decides: asked of the machine, at 400 places."""
     found = re.match(r"(\d+)([ab]) input (\d+): ", line)
@@ -321,10 +300,6 @@ def batch(command, ways, totals, folder, without=frozenset()):
                         continue
                     if line.startswith("skipped "):
                         totals[f"faults not compared, {way}"] += int(line.split()[1])
-                    elif told(code, line):
-                        totals["constants go on, as the text says"] += 1
-                    elif left(code, line):
-                        totals["the address of constants is given away, as the text says"] += 1
                     elif frame_matters(command, text, code, line, layout):
                         print(f"{way} {line.split(':')[0]}: depends on where the stack lies: not compared")
                         totals["depends on where the stack lies"] += 1
@@ -350,21 +325,30 @@ def main():
     p.add_argument("--ways", default=",".join(WAYS))
     p.add_argument("--show", type=int)
     p.add_argument("--file")
-    p.add_argument("--plant")
+    p.add_argument("--plant", help="the name of one, or all: ends with an error if one is not noticed")
+    p.add_argument("--then", type=int, help="the first of --count other functions, for the plants that the first ones do not show")
     p.add_argument("--no-build", action="store_true")
     p.add_argument("--no-warnings", action="store_true", help="compile without -Wall -Wextra, which take gcc most of its time")
     o = p.parse_args()
     if o.no_warnings:
         FLAGS[:] = [f for f in FLAGS if f not in ("-Wall", "-Wextra")] + ["-w"]
     if o.plant:
-        missed = 0
-        for name in PLANTS if o.plant == "all" else [o.plant]:
-            totals, seen = collections.Counter(), io.StringIO()
-            with contextlib.redirect_stdout(seen):
-                noticed = batch([build(name), "run", o.first, o.count, o.inputs], o.ways.split(","), totals, OUT / "plant")
+        names, missed = list(PLANTS) if o.plant == "all" else [o.plant], []
+        for name in names:
+            command = build(name)
+            for first, ways in ((o.first, o.ways), (o.then, "gcc-O0,gcc-O2")):
+                if first is None:
+                    continue
+                totals, seen = collections.Counter(), io.StringIO()
+                with contextlib.redirect_stdout(seen):
+                    noticed = batch([command, "run", first, o.count, o.inputs], ways.split(","), totals, OUT / "plant")
+                if noticed:
+                    break
             lines = [l for l in seen.getvalue().splitlines() if " input " in l or "are wrong" in l or "fault in" in l or "compile" in l]
             print(f"{'noticed' if noticed else 'MISSED '}  {name}: {lines[0][:150] if lines else ''} ({totals['functions']} functions)", flush=True)
-            missed += not noticed
+            if not noticed:
+                missed.append(name)
+        print(f"{'ERROR: ' if missed else ''}{len(names) - len(missed)} of {len(names)} plants noticed, {len(missed)} missed" + "".join(f"\n    {m}" for m in missed))
         return 1 if missed else 0
     generate = OUT / "generate" if o.no_build else build()
     if o.show is not None:
