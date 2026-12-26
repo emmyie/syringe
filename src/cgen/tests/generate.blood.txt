@@ -49,6 +49,9 @@ fn constants() -> core.Segment {
 
 const PIECES_AT: u64 = 0x800
 const PIECES: u64 = 64
+/// More of them, five in each of FILLED_ROUNDS * 128 bytes.
+const FILLED_AT: u64 = 0xe00
+const FILLED_ROUNDS: u64 = 4
 
 /// Texts, lists of texts and small tables, one behind the other as compilers put them: where, how much of it counts, and
 /// the bytes with what fills up the space behind. Who gets the address may read all that counts, and cgen is not told.
@@ -87,6 +90,36 @@ fn pieces() -> Vec<(u64, u64, Vec<u8>)> {
         let next = at + b.len()
         out.push((at, size, move b))
         at = next
+    }
+    for n in 0..FILLED_ROUNDS { for p in filled(FILLED_AT + 128 * n) { out.push(p.clone()) } }
+    out
+}
+
+/// Where inside of a piece something else is referred to: how far from its start, and whether that is certain.
+fn inside_of(n: u64) -> Option<(u64, bool)> {
+    if n < PIECES { return .None }
+    match (n - PIECES) % 5 { 2 => .Some((12, true)), 3 => .Some((3, false)), 4 => .Some((37, true)), _ => .None }
+}
+
+/// Texts with zeros behind them up to a multiple of 16. In front of a large array these fill up. In the others they count,
+/// and so does what follows them, although the program refers to that by itself: numbers that begin with a letter,
+/// a structure of characters with a number that may be an address, and a long array of characters.
+fn filled(at: u64) -> Vec<(u64, u64, Vec<u8>)> {
+    let rng = std.rand.seeded(at)
+    let out: Vec<(u64, u64, Vec<u8>)> = []
+    let from = 1 + 2 * rng.below(3)
+    let text: Vec<u8> = []
+    for _ in 0..3 + rng.below(6) { text.push(0x61 + rng.below(26).to_u8()) }
+    for _ in 0..1 + rng.below(3) { text.push(0) }
+    let size = text.len()
+    while (from + text.len()) % 16 != 0 { text.push(0) }
+    out.push((at + from, size, move text))
+    for (start, letters, zeros, more) in [(16u64, 0u64, 0u64, 20u64), (36, 1, 11, 12), (61, 1, 2, 10), (75, 3, 34, 8)] {
+        let b: Vec<u8> = []
+        for _ in 0..letters { b.push(0x61 + rng.below(26).to_u8()) }
+        for _ in 0..zeros { b.push(0) }
+        for _ in 0..more { b.push(1 + rng.below(255).to_u8()) }
+        out.push((at + start, b.len(), move b))
     }
     out
 }
@@ -180,7 +213,10 @@ fn table_from(v: u64) -> Option<str> {
 /// Where the variables of the small functions lie that get a pointer to them.
 const AIMED: u64 = 0xe00
 
-fn is_aimed(id: u64) -> bool { id % 16 == 9 }
+/// From here on every function is of one of the two small kinds, to look for a fault that shows in few of them.
+const ONLY_SMALL: u64 = 9_000_000
+
+fn is_aimed(id: u64) -> bool { if id >= ONLY_SMALL { id % 2 == 0 } else { id % 16 == 9 } }
 
 /// A function that uses a variable, and memory through a pointer that it was given, which often leads to that variable. The
 /// one access is wider than the other: only what is read or written shows how large the variable is at least. Nothing else is
@@ -220,6 +256,87 @@ b0:
     f
 }
 
+/// The functions of the C library that are really called. Compilers know what they do.
+const LIBRARY: [str; 4] = ["memset", "memcpy", "memmove", "strlen"]
+/// What they are among the imports.
+const LIBRARY_FIRST: u64 = 4
+
+fn is_from_library(name: str) -> bool { name == "memset" || name == "memcpy" || name == "memmove" || name == "strlen" }
+
+/// Do what one of them does, and say what it returns. None if it leaves the memory.
+fn library_call(mut m: core.Machine, which: u64, args: Vec<core.Bits>) -> Option<u64> {
+    let a = args[0].low()
+    if which == 3 {
+        for n in 0..0x2000u64 { if m.read(core.Addr.at(a + n), 1)?.low() == 0 { return .Some(n) } }
+        return .None
+    }
+    let bytes: Vec<u64> = []
+    for n in 0..args[2].low() { bytes.push(if which == 0 { args[1].low() & 0xff } else { m.read(core.Addr.at(args[1].low() + n), 1)?.low() }) }
+    for n in 0..bytes.len() { if !m.write(core.Addr.at(a + n), core.Bits.from_u64(bytes[n], 8)) { return .None } }
+    .Some(a)
+}
+
+fn is_told(id: u64) -> bool { if id >= ONLY_SMALL { id % 2 == 1 } else { id % 16 == 13 } }
+
+/// A function with one or two variables, some of which are one array in the program, that hands their addresses to functions
+/// of the C library between its own accesses. Like aimed: nothing else is in it.
+fn told(id: u64) -> core.Func {
+    let dice = core.noise(id, 0, 0x7a)
+    let w: u64 = 8 << (dice % 4)
+    let at = core.RANDOM_DATA + AIMED + 0x40 + 8 * (dice / 4 % 2)
+    // Inside of the array, at its end, or far away.
+    let more = [w / 8, 2 * w / 8, 5 * w / 8, 8 * w / 8, 0x60][dice / 8 % 5]
+    let out = "func 0x401000 ssa
+  signature (rdi:64 rsi:64 rdx:64) -> rax:64
+b0:
+  v0:64 = param 0
+  v1:64 = param 1
+  v2:64 = param 2
+  v3:64 = global 0x${hex(at)}
+  v4:64 = global 0x${hex(at + more)}
+  v5:64 = global 0x${hex(at + 0x100)}
+  v6:64 = const 7
+  v7:64 = and v0 v6
+  v8:64 = const ${w / 8}
+  v9:64 = mul v7 v8
+"
+    let which = dice / 0x8000 % 10
+    // The first element, or any of eight.
+    if dice / 64 % 3 != 0 || which == 9 { out.push("  v10:64 = add v3 v9\n") }
+    let place = if dice / 64 % 3 == 0 { "v3" } else { "v10" }
+    // How many bytes: any up to 7, or a number that everybody knows.
+    out.push(if dice / 256 % 2 == 0 { "  v11:64 = and v1 v6\n" } else { "  v11:64 = const ${1 + dice / 512 % 16}\n" })
+    out.push("  v12:32 = const ${dice / 0x4000 % 2 * 0xa5}\n")
+    out.push(if w == 64 { "  v13:64 = or v2 v2\n" } else { "  v13:$w = extract v2 0\n" })
+    // Both halves of what another function returns, handed on: in order, the wrong way round, and one of them twice.
+    if which == 8 {
+        out = out.replace("-> rax:64", "-> rax:64 + rdx:64")
+        out.push("  v20 = call 0x500000 (rdi:64) -> rax:64 + rdx:64 [v0]\n  v14:64 = after v20 rax\n  v15:64 = after v20 rdx\n")
+        out.push(["  return v14 v15\n", "  return v15 v14\n", "  return v14 v14\n", "  return v15 v15\n"][dice / 8 % 4])
+    }
+    match which {
+        8 => {}
+        0 => out.push("  v14:$w = load $place\n  v20 = call import 4 (rdi:64, rsi:32, rdx:64) -> rax:64 [v4 v12 v11]\n  v16:$w = load $place\n  v15:$w = sub v16 v14\n")
+        1 => out.push("  v14:$w = load v3\n  v17:8 = const 0\n  store v4 v17\n  v20 = call import 7 (rdi:64) -> rax:64 [v3]\n  v18:64 = after v20 rax\n${if w == 64 { "  v16:64 = or v18 v18\n" } else { "  v16:$w = extract v18 0\n" }}  v15:$w = sub v16 v14\n")
+        2 => out.push("  store $place v13\n  v20 = call import 5 (rdi:64, rsi:64, rdx:64) -> rax:64 [v5 v4 v11]\n  v15:$w = load v5\n")
+        3 => out.push("  v14:$w = load v3\n  v20 = call import 6 (rdi:64, rsi:64, rdx:64) -> rax:64 [v4 v5 v11]\n  v16:$w = load v3\n  v15:$w = sub v16 v14\n")
+        // From the start of the array into what is read by a name of its own.
+        4 => out.push("  v14:$w = load v4\n  v20 = call import 4 (rdi:64, rsi:32, rdx:64) -> rax:64 [v3 v12 v11]\n  v16:$w = load v4\n  v15:$w = sub v16 v14\n")
+        // The same without the library.
+        5 => out.push("  v14:$w = load v4\n  v17:8 = extract v12 0\n  v18:1 = const 0\n  fillmemory v3 v17 v11 v18\n  v16:$w = load v4\n  v15:$w = sub v16 v14\n")
+        // A number of an odd width, into one of the elements.
+        9 => { let odd = [24u64, 40, 48, 56][dice / 512 % 4]; out.push("  v14:$w = load v4\n  v17:$odd = extract v2 0\n  store v10 v17\n  v16:$w = load v4\n  v15:$w = sub v16 v14\n") }
+        // How long a text is, and again when it is cut off.
+        6 => out.push("  v20 = call import 7 (rdi:64) -> rax:64 [v3]\n  v21:64 = after v20 rax\n  v17:8 = const 0\n  store v4 v17\n  v22 = call import 7 (rdi:64) -> rax:64 [v3]\n  v23:64 = after v22 rax\n  v24:64 = sub v21 v23\n${if w == 64 { "  v15:64 = or v24 v24\n" } else { "  v15:$w = extract v24 0\n" }}")
+        _ => out.push("  v20 = call import 4 (rdi:64, rsi:32, rdx:64) -> rax:64 [v4 v12 v11]\n  v14:$w = load $place\n  v21 = call import 4 (rdi:64, rsi:32, rdx:64) -> rax:64 [v4 v12 v11]\n  v15:$w = xor v14 v13\n")
+    }
+    if which == 8 {} else if w == 64 { out.push("  return v15\n") } else { out.push("  v19:64 = zext v15\n  return v19\n") }
+    let r: Result<core.Func, core.SyntaxError> = try { .Ok(core.parse(out, core.x86_64())?) } catch { e => .Err(e) }
+    assert r is .Ok(_)
+    let .Ok(f) = r else { return core.random_func(id, options(id)) }
+    f
+}
+
 fn places_for(id: u64, f: core.Func) -> core.Places {
     let list: Vec<core.Referred> = []
     let n: u64 = 0
@@ -230,6 +347,7 @@ fn places_for(id: u64, f: core.Func) -> core.Places {
         if n % 6 == 1 && size > 3 && all[size - 2] == 0 && dice % 3 != 1 {
             list.push(core.Referred { at: core.Addr.at(where + size - 1), read: 0, write: 0, taken: false, maybe: true })
         }
+        if inside_of(n) is .Some((more, sure)) { list.push(core.Referred { at: core.Addr.at(where + more), read: 0, write: 0, taken: sure, maybe: !sure }) }
         n += 1
     }
     // Of a table mostly the start, and sometimes an element or a field of one.
@@ -421,6 +539,9 @@ fn image(symbols: bool) -> core.Image {
     for k in 0..4u64 {
         im.imports.push(core.Import { name: "import$k", version: "", kind: .Function, slot: .None, stubs: [core.Addr.at(0x50_0200 + 16 * k)] })
     }
+    for n in LIBRARY {
+        im.imports.push(core.Import { name: n.clone(), version: "", kind: .Function, slot: .None, stubs: [core.Addr.at(0x50_0200 + 16 * im.imports.len())] })
+    }
     if symbols {
         // Small and close together: an index into one of them often leads into another, as b[i - 4] does in real programs.
         let list = [("count", 0u64, 4u64), ("total", 8, 8), ("table", 16, 64), ("small", 80, 2), ("rest", 88, 40), ("others", 0x400, 0x200), ("sum", 0x800, 8)]
@@ -436,12 +557,13 @@ fn options(seed: u64) -> core.RandomOptions {
     let k = seed % 8
     core.RandomOptions {
         items: 3 + seed % 10, depth: 1 + (seed / 8) % 3, intrinsics: false, undefined: k == 5, faults: k == 1 || k == 6,
-        wide: k == 2 || k == 3, odd_widths: k == 4 || k == 3, calls: k != 7, memory: k != 7,
+        wide: k == 2 || k == 3, odd_widths: k == 4 || k == 3, calls: k != 7, memory: k != 7, pairs: true,
     }
 }
 
 fn made(id: u64) -> core.Func {
     if is_aimed(id) { return aimed(id) }
+    if is_told(id) { return told(id) }
     // C has no numbers of more than 128 bits, and a function with one of them says nothing about the others in it. One in
     // eight of the wide ones may keep them, to see that they are refused.
     let f = core.random_func(id, options(id))
@@ -687,8 +809,9 @@ fn too_wide(mut f: core.Func, b: u64, v: core.OpId, w: core.OpId, dice: u64) {
 /// Give a call in this block the address of constants, and read a byte of some near it.
 fn hand_constants(mut f: core.Func, b: u64, dice: u64) {
     let all = pieces()
-    let (at, size, _) = all[dice % PIECES]
-    let (other, far, _) = all[(dice % PIECES + dice / 64 % 3) % PIECES]
+    let first = dice % 64 + (if dice / 64 % 3 == 0 { dice / 256 % (all.len() - 63) } else { 0 })
+    let (at, size, _) = all[first]
+    let (other, far, _) = all[(first + dice / 64 % 3) % all.len()]
     let new: Vec<core.OpId> = []
     let done = false
     for o in f.blocks[b].ops.clone() {
@@ -701,7 +824,7 @@ fn hand_constants(mut f: core.Func, b: u64, dice: u64) {
         } else { .None }
         if place is .Some(n) {
             done = true
-            let more = if dice / 1024 % 4 == 0 { dice / 4096 % size } else { 0 }
+            let more = if dice / 1024 % 4 == 0 && first < PIECES { dice / 4096 % size } else { 0 }
             f.ops[i].args[n] = push_op(mut f, mut new, .Global { at: core.Addr.at(core.RANDOM_CONSTANTS + at + more) }, 64, [])
         }
         new.push(o)
@@ -1262,8 +1385,10 @@ fn trace(mut m: core.Machine, f: core.Func, places: core.Places, variables: Vec<
     if arch.register("df") is .Some(df) { m.set_register(df, core.Bits.zero(1)) }
     let words: Vec<u64> = Vec.filled(12, 0)
     let result: Option<core.Carrier> = .None
+    let more: Option<core.Carrier> = .None
     if f.signature is .Some(s) {
         result = s.result
+        more = s.second
         for i in 0..s.params.len() {
             let v = input_value(input, i, s.params[i].bits)
             // The pointer of a small function leads to its variable, right in front of it, or anywhere.
@@ -1294,6 +1419,12 @@ fn trace(mut m: core.Machine, f: core.Func, places: core.Places, variables: Vec<
                     .Value => ((target ?? 0) - 0x50_0000) / 16
                 }
                 let Some(s) = c.signature else { out.push("U no signature"); return out }
+                if at >= 32 + LIBRARY_FIRST {
+                    let Some(v) = library_call(mut m, at - 32 - LIBRARY_FIRST, args) else { out.push("U leaves the memory"); return out }
+                    m.clobber(c.preserved)
+                    if s.result is .Some(r) { if r.place is .Register { loc } { m.set_register(core.Loc { offset: loc.offset, bits: 64 }, core.Bits.from_u64(v, 64)) } }
+                    continue
+                }
                 let line = "C $at"
                 let after = ""
                 for i in 0..args.len() {
@@ -1329,6 +1460,11 @@ fn trace(mut m: core.Machine, f: core.Func, places: core.Places, variables: Vec<
                 if s.result is .Some(r) {
                     if r.place is .Register { loc } { m.set_register(core.Loc { offset: loc.offset, bits: 64 }, core.Bits.from_u64(v, 64)) }
                 }
+                let v2 = core.noise(input, calls, 300)
+                if s.second is .Some(r) {
+                    if r.place is .Register { loc } { m.set_register(core.Loc { offset: loc.offset, bits: 64 }, core.Bits.from_u64(v2, 64)) }
+                    after.push(" D ${hex(v2)}")
+                }
                 for (a, n, v) in slots { let _ = m.write(core.Addr.at(a), core.Bits.from_u64(v, (8 * n).to_u16())) }
                 // Often where read_behind_call reads: whether that is before or after the call has to matter.
                 let where = core.noise(input, calls, 4)
@@ -1339,10 +1475,12 @@ fn trace(mut m: core.Machine, f: core.Func, places: core.Places, variables: Vec<
                 line.push(" V ${hex(v)}$after M ${hex(there)} ${hex(what)}")
                 out.push(line)
             }
-            .Returned { value } => {
+            .Returned { value, second } => {
                 let bits: u16 = match result { .Some(r) => r.bits, .None => 0 }
                 let v: u64 = match value { .Some(x) => x.low(), .None => 0 }
-                out.push("Z r $bits ${hex(v)} H ${hex(memory_hash(m))}")
+                let bits2: u16 = match more { .Some(r) => r.bits, .None => 0 }
+                let v2: u64 = match second { .Some(x) => x.low(), .None => 0 }
+                out.push("Z r $bits ${hex(v)} $bits2 ${hex(v2)} H ${hex(memory_hash(m))}")
                 return out
             }
             .Stopped { .. } => { out.push("Z s 0 0 H ${hex(memory_hash(m))}"); return out }
@@ -1359,7 +1497,7 @@ fn renamed(c: core.Code, tail: str) -> str {
     let out = ""
     for t in c.tokens {
         out.push(t.text)
-        if t.kind is .Function | .Global && !t.text.starts_with("__builtin") { out.push(tail) }
+        if t.kind is .Function | .Global && !t.text.starts_with("__builtin") && !is_from_library(t.text) { out.push(tail) }
     }
     out
 }
@@ -1378,16 +1516,18 @@ fn one(mut out: str, id: u64, f: core.Func, im: core.Image, inputs: u64) {
                 // Where the text itself says that constants may go on, a difference there is no silent one.
                 let open = ""
                 for w in c.warnings {
-                    if std.text.contains(w.text, "nothing says how far") || std.text.contains(w.text, "more follows") || std.text.contains(w.text, "an index into it") || std.text.contains(w.text, "lowest 4 bits") { open.push(" ${w.text}\n//") }
+                    if std.text.contains(w.text, "nothing says how far") || std.text.contains(w.text, "more follows") || std.text.contains(w.text, "an index into it") || std.text.contains(w.text, "lowest 4 bits")
+                        || std.text.contains(w.text, "other parts of the program") { open.push(" ${w.text}\n//") }
                 }
                 made.push(if open.len > 0 { "// open$open\n${renamed(c, tail)}" } else { renamed(c, tail) })
-                for x in c.refs { names.push("S ${x.name}$tail ${hex(x.at.offset)}\n"); refs.push(("${x.name}$tail", x.at.offset)) }
+                for x in c.refs { if is_from_library(x.name) { continue }; names.push("S ${x.name}$tail ${hex(x.at.offset)}\n"); refs.push(("${x.name}$tail", x.at.offset)) }
             }
         }
     }
     out.push("#T $id 0\n$names")
     runs(mut out, id, f, im, places, [], inputs)
-    if variables_of(f, im) is .Some(variables) {
+    let apart_too: Option<Vec<Variable>> = if is_told(id) { .None } else { variables_of(f, im) }
+    if apart_too is .Some(variables) {
         out.push("#A $id ${variables.len()}\n")
         for (name, at) in refs { out.push("S $name ${hex(apart(variables, at))}\n") }
         for (at, v) in led_apart(variables) { out.push("W ${hex(at)} ${hex(v)}\n") }

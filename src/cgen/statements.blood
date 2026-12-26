@@ -169,6 +169,41 @@ priv fn address_of_variable(mut m: Maker, v: u32) -> u32 {
     add(mut m, .Prefix { op: .Address }, [name])
 }
 
+/// Whether an address leads into an object that may share memory with another one. Then every access has to be one that
+/// the compiler keeps in its place, and memcpy is none: the text says volatile, and the call drops it.
+priv fn may_share(m: Maker, address: core.OpId) -> bool {
+    for o in origins(m.f, address) {
+        let n = m.object[o.to_u64()]
+        if n != NONE { if m.objects[n.to_u64()].elem.kept { return true } }
+    }
+    false
+}
+
+/// The bytes of an odd width in such an object, one after the other: h[n] = part >> 8 * n, or part |= h[n] << 8 * n.
+priv fn shared_bytes(mut m: Maker, mut t: Vec<Statement>, address: core.OpId, h: u32, bits: u16, write: bool, mut out: Vec<u32>) fails { core.Refused } {
+    let place = helper(mut m, 64)
+    let all = wanted(mut m, address, .Unsigned)?
+    out.push(set_variable(mut m, mut t, place, all, 64))
+    let elem = Elem { kept: true, ..BYTE }
+    for n in 0..bits / 8 {
+        let base = read_variable(mut m, place, 64, 64, 63)
+        let p = as_pointer(mut m, base, elem)
+        let index = literal(mut m, n.to_u64(), false)
+        let byte = element(mut m, p, elem, .Some(index))
+        let by = literal(mut m, 8 * n.to_u64(), false)
+        let part = read_variable(mut m, h, bits, bits, bits - 1)
+        if write {
+            let x = if n == 0 { part } else { shift_right(mut m, part, by, 8 * n, bits) }
+            let low = as_unsigned(mut m, x, 8)
+            out.push(state(mut m, mut t, .Set { to: byte.node, value: low.node }, []))
+        } else {
+            let up = if n == 0 { byte } else { shift_left(mut m, byte, by, 8 * n, bits) }
+            let sum = ring(mut m, .Or, part, up, bits, false)
+            out.push(set_variable(mut m, mut t, h, sum, bits))
+        }
+    }
+}
+
 /// A width that no C type has goes through a wider variable, byte by byte. The bytes above are 0: memory is little-endian.
 priv fn load_odd(mut m: Maker, mut t: Vec<Statement>, i: u64, address: core.OpId, v: u32, mut out: Vec<u32>) fails { core.Refused } {
     let bits = m.f.ops[i].bits
@@ -176,12 +211,14 @@ priv fn load_odd(mut m: Maker, mut t: Vec<Statement>, i: u64, address: core.OpId
     let h = helper(mut m, bits)
     let zero = literal(mut m, 0, false)
     out.push(set_variable(mut m, mut t, h, zero, bits))
-    let to = address_of_variable(mut m, h)
-    let all = value(mut m, address)?
-    let from = as_pointer(mut m, all, BYTE)
-    let size = literal(mut m, (bits / 8).to_u64(), false)
-    let node = call_word(mut m, "__builtin_memcpy", [to, from.node, size.node])
-    out.push(state(mut m, mut t, .Do { node }, []))
+    if may_share(m, address) { shared_bytes(mut m, mut t, address, h, bits, false, mut out)? } else {
+        let to = address_of_variable(mut m, h)
+        let all = value(mut m, address)?
+        let from = as_pointer(mut m, all, BYTE)
+        let size = literal(mut m, (bits / 8).to_u64(), false)
+        let node = call_word(mut m, "__builtin_memcpy", [to, from.node, size.node])
+        out.push(state(mut m, mut t, .Do { node }, []))
+    }
     let e = read_variable(mut m, h, bits, bits, bits - 1)
     out.push(set_variable(mut m, mut t, v, e, bits))
 }
@@ -215,6 +252,7 @@ priv fn store(mut m: Maker, mut t: Vec<Statement>, id: core.OpId, mut out: Vec<u
     let h = helper(mut m, bits)
     let e = value(mut m, args[1])?
     out.push(set_variable(mut m, mut t, h, e, bits))
+    if may_share(m, args[0]) { return shared_bytes(mut m, mut t, args[0], h, bits, true, mut out)? }
     let all = value(mut m, args[0])?
     let to = as_pointer(mut m, all, BYTE)
     let from = address_of_variable(mut m, h)

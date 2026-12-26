@@ -6,7 +6,14 @@ priv enum Ty {
     Bool
     Int { bits: u16, signed: bool }
     Pointer { to: Elem }
+    /// What a function gives back in two registers: PAIR.
+    Pair
 }
+
+/// Two whole registers are what a structure of two such numbers is returned in, on x86-64 and on ARM64 alike. A part that
+/// uses less of its register says nothing about the rest, and nobody reads it.
+const PAIR: str = "struct pair"
+const PAIR_PARTS: [str; 2] = ["first", "second"]
 
 /// What a pointer or an array holds. bits 0 is void.
 @derive(Copy, Eq, Show)
@@ -56,6 +63,10 @@ priv enum Form {
     Choose
     /// The function, then its arguments.
     Call
+    /// One of the two parts of a pair.
+    Part { second: bool }
+    /// A pair of its two parts.
+    Pair
     /// An unnamed variable of this type, by its address: where a builtin puts what nobody reads.
     Scratch { of: Ty }
 }
@@ -154,6 +165,8 @@ priv struct Maker {
     reads: Map<(u32, u32), u64>
     /// The name of the last parameter.
     last: u32
+    /// The name of the function that hides where a pointer comes from, if the text needs it.
+    hider: u32
     /// By variable.
     types: Vec<Ty>
     called: Vec<u32>
@@ -187,7 +200,7 @@ priv fn signed(bits: u16) -> Ty { .Int { bits, signed: true } }
 priv fn is_pointer(t: Ty) -> bool { t is .Pointer { .. } }
 
 priv fn ty_bits(t: Ty) -> u16 {
-    match t { .Bool => 1, .Int { bits, .. } => bits, .Pointer { .. } => 64 }
+    match t { .Bool => 1, .Int { bits, .. } => bits, .Pointer { .. } => 64, .Pair => 128 }
 }
 
 /// What C computes in when it sees an integer of this type: everything smaller than int becomes int.
@@ -213,6 +226,7 @@ priv fn of_type(node: u32, ty: Ty) -> Ex {
         .Bool => Ex { node, ty, below: false, reach: 1 }
         .Int { bits, signed } => Ex { node, ty, below: signed, reach: if signed { bits - 1 } else { bits } }
         .Pointer { .. } => Ex { node, ty, below: false, reach: 64 }
+        .Pair => Ex { node, ty, below: false, reach: 128 }
     }
 }
 
@@ -222,6 +236,7 @@ priv fn holds(t: Ty, below: bool, reach: u16) -> bool {
         .Bool => !below && reach <= 1
         .Int { bits, signed } => if signed { reach <= bits - 1 } else { !below && reach <= bits }
         .Pointer { .. } => !below && reach <= 64
+        .Pair => false
     }
 }
 

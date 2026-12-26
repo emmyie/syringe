@@ -80,6 +80,34 @@ test "zeros behind a text may count" {
     assert has(x, ["data_610000[4] = {65, 0, 0, 0};"]) == ""
 }
 
+/// Print the constants at 0x610000 with a format at 0x610020: name is what the function is called.
+fn printed_by(name: str, format: str, next: Vec<u64>) -> str {
+    let im = constants(bytes_of(["hello||||||", "|||||||||||||||||||||", "$format|"]))
+    im.imports = [core.Import { name: name.clone(), version: "", kind: .Function, slot: .None, stubs: [] }]
+    told(im, "func 0x401000 ssa
+  signature (rdi:32)
+b0:
+  v0:32 = param 0
+  v1:64 = global 0x610020
+  v2:64 = global 0x610000
+  v3:64 = const 0
+  v4 = call import 0 (rdi:64, rsi:32, rdx:64, ...) -> eax:32 [v1 v0 v2]
+  return
+", next)
+}
+
+test "behind the zero of a text nothing matters to a function that reads a text" {
+    let c = printed_by("printf", "%-*s", [0, 16, 32])
+    assert has(c, ["\"%-*s\", a1, \"hello\")"]) == ""
+    assert lacks(c, ["WARNING", "static"]) == ""
+    // Not if the argument is a number, or if it cannot be told which one it is.
+    for format in ["%d%p", "%2$$s", "%f%s", "%d%ls", "%d%d%s"] {
+        assert has(printed_by("printf", format, [0, 16, 32]), ["WARNING data_610000: nothing says how far"]) == ""
+    }
+    // Nor if the function is another one.
+    assert has(printed_by("print", "%d%s", [0, 16, 32]), ["WARNING data_610000: nothing says how far"]) == ""
+}
+
 test "texts one behind the other are taken together, and the reader is told" {
     let c = handed(["one|two|"], [0, 8])
     assert has(c, ["data_610000[8] = ", "WARNING data_610000: more follows the text"]) == ""
@@ -442,4 +470,43 @@ b0:
   return v20
 ", [16])
     assert has(c, ["extern const u32 data_610000[]", "extern const uint8_t data_610010[]"]) == ""
+}
+
+test "the jump table behind an array is not part of it" {
+    // Eight numbers, read with an index that nothing limits, and behind them two places in the function at 0x500000.
+    let im = constants(bytes_of(["12345678"]))
+    for w in 0..2u64 {
+        let v = 0x50_0010 + 8 * w
+        for n in 0..8u64 { im.segments[3].bytes[8 + 8 * w + n] = (v >> (8 * n)).to_u8() }
+    }
+    im.listed_starts = [core.Addr.at(0x50_0000)]
+    let read = "func 0x401000 ssa
+  signature (rdi:64) -> eax:32
+b0:
+  v0:64 = param 0
+  v1:64 = global 0x610000
+  v2:64 = add v1 v0
+  v3:8 = load v2
+  v4:32 = zext v3
+  return v4
+"
+    let c = told(im.clone(), read, [0])
+    assert has(c, ["[8] = ", "WARNING data_610000: an index into it may go further than"]) == ""
+    assert lacks(c, ["500010", "refused"]) == ""
+    // A function's start is one: then it is a table of a pointer, and the name is right.
+    im.listed_starts.push(core.Addr.at(0x50_0010))
+    im.listed_starts.push(core.Addr.at(0x50_0018))
+    assert has(told(im.clone(), read, [0]), ["fn_500010", "fn_500018"]) == ""
+    // Who reads such a place itself gets the program's own table and no name.
+    im.listed_starts = [core.Addr.at(0x50_0000)]
+    let direct = "func 0x401000 ssa
+  signature () -> rax:64
+b0:
+  v1:64 = global 0x610008
+  v3:64 = load v1
+  return v3
+"
+    let d = told(im, direct, [8])
+    assert has(d, ["is only declared: it holds the address 0x500010, which is inside a function"]) == ""
+    assert lacks(d, ["fn_500010"]) == ""
 }

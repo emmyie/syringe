@@ -82,7 +82,10 @@ priv fn library_proto(l: core.LibraryFunction, s: core.Signature) -> Option<Prot
 
 priv fn carrier_bits(c: core.Carrier) -> u16 { if c.bits == 1 { 1 } else { container(c.bits) } }
 
-/// The library's idea of every function called here, by the number of the call.
+/// The library's idea of every function called here, by the number of the call. A program that gets functions from
+/// elsewhere gets the library's from there too: what has such a name in the program itself is another function. A program
+/// that gets nothing has the library in it, and maybe a function of its own called error or send. Only the names that C
+/// itself reserves are the library's for certain.
 priv fn find_library(im: core.Image, known: core.Known, mut m: Maker) {
     let seen: Map<str, u32> = Map.new()
     for c in 0..m.f.calls.len() {
@@ -90,7 +93,7 @@ priv fn find_library(im: core.Image, known: core.Known, mut m: Maker) {
         if m.f.calls[c].signature.is_none() { continue }
         let name = match m.f.calls[c].to {
             .Import { index } => if index.to_u64() < im.imports.len() { im.imports[index.to_u64()].name.clone() } else { "" }
-            .Function { at } => known_name(im, known, at)
+            .Function { at } => if im.imports.len() == 0 { reserved(known_name(im, known, at)) } else { "" }
             .Value => ""
         }
         if name.len() == 0 { continue }
@@ -104,6 +107,23 @@ priv fn find_library(im: core.Image, known: core.Known, mut m: Maker) {
         m.library[c] = index
     }
 }
+
+/// The name, if C keeps it for its library, else nothing.
+priv fn reserved(name: str) -> str {
+    for start in ["str", "mem", "wcs", "__"] { if std.text.starts_with(name, start) { return name.clone() } }
+    for n in STANDARD { if name == n { return name.clone() } }
+    ""
+}
+
+/// The functions of <stdio.h>, <stdlib.h> and <time.h> in standard C.
+priv const STANDARD: [str; 78] = [
+    "remove", "rename", "tmpfile", "tmpnam", "fclose", "fflush", "fopen", "freopen", "setbuf", "setvbuf", "fprintf", "fscanf",
+    "printf", "scanf", "snprintf", "sprintf", "sscanf", "vfprintf", "vprintf", "vsnprintf", "vsprintf", "vsscanf", "fgetc", "fgets",
+    "fputc", "fputs", "getc", "getchar", "putc", "putchar", "puts", "ungetc", "fread", "fwrite", "fgetpos", "fseek", "fsetpos",
+    "ftell", "rewind", "clearerr", "feof", "ferror", "perror", "atof", "atoi", "atol", "atoll", "rand", "srand", "calloc", "free",
+    "malloc", "realloc", "abort", "atexit", "exit", "_Exit", "getenv", "system", "bsearch", "qsort", "abs", "labs", "llabs", "div",
+    "ldiv", "mblen", "mbtowc", "mbstowcs", "clock", "difftime", "mktime", "time", "asctime", "ctime", "gmtime", "localtime", "signal",
+]
 
 /// Whether this address is compared, or a distance is taken from it. The other side may have come back from a call that
 /// got the same address, so all uses of it have to be one object in the C.
@@ -182,7 +202,8 @@ priv fn find_texts(im: core.Image, places: core.Places, mut m: Maker) {
                 // The whole text and not more, with its 0 or without.
                 .Bytes { count } => {
                     let size = text_size(im, at.offset) ?? 0
-                    if size < 2 || (count != size && count + 1 != size) { continue }
+                    let empty = count == 1 && im.constant(at, 1) is .Some(0)
+                    if !empty && (size < 2 || (count != size && count + 1 != size)) { continue }
                 }
                 _ => continue
             }

@@ -46,6 +46,8 @@ PRELUDE = """#include <stdint.h>
 #include <stddef.h>
 #include <string.h>
 """
+# Every function that needs it brings it along, and a file may have it only once.
+PAIR = "struct pair { uint64_t first, second; };\n"
 CHUNKS = 2
 # Where the variables are: as in the program, and each on its own page, with something else in every old place.
 LAYOUTS = {"T": "", "A": " apart"}
@@ -107,6 +109,12 @@ PLANTS = {
     "constants whose address is a number": ("objects.blood", "&& !stays_address(m.f, m.k, m.p, touch.op) { g.write = true }", "&& false { g.write = true }"),
     "zeros behind a text left out": ("tables.blood", "let literal = ends && (gap == 0 ||", "let literal = ends && (gap >= 0 ||"),
     "more texts behind a text left out": ("tables.blood", "    if more < next {\n", "    if more < next && size > 1 { return Stretch { count: size, literal: true, why: \"\" } }\n    if more < next {\n"),
+    "a pair the wrong way round": ("structure.blood", "add(mut m, .Pair, [parts[0], parts[1]])", "add(mut m, .Pair, [parts[1], parts[0]])"),
+    "the second part of a result is the first": ("express.blood", ".Part { second: from >= 64 }", ".Part { second: false }"),
+    "a second part that nobody compares": ("structure.blood", "if !(x.form is .Part { second: false }) || !(y.form is .Part { second: true }) { return .None }", "if !(x.form is .Part { .. }) || !(y.form is .Part { .. }) { return .None }"),
+    "a function of the library gets the address of a variable that may overlap another": ("calls.blood", "if m.library[index.to_u64()] != NONE {", "if false {"),
+    "an address that goes to the library reaches no other variable": ("objects.blood", "g.loose = g.loose || !(named || told)", "g.loose = g.loose"),
+    "memcpy into a variable that may overlap another": ("statements.blood", "if may_share(m, args[0]) { return shared_bytes(", "if false { return shared_bytes("),
     "zeros cut off by a number": ("tables.blood", "far - at < MOST_BYTES && im", "places.find(core.Addr.at(far)).is_none() && im"),
     "zeros behind an address in the same field left out": ("tables.blood", "let ends = next == end || ", "let ends = true || "),
     "a case that its type does not have": ("structure.blood", "if !fits { e =", "if false { e ="),
@@ -216,6 +224,13 @@ def told(code, line):
     return max((a for a in begins if a <= at), default=0) in warned
 
 
+def left(code, line):
+    """Whether the function gives the address of a copy of constants away, as its C says, where this input shows it: in
+    memory or in the result."""
+    found = re.match(r"(\d+)([ab]) input \d+: (memory|result|second result|argument)\b", line)
+    return bool(found) and "goes to other parts of the program" in code[int(found[1]), found[2]]
+
+
 def frame_matters(command, text, code, line, layout):
     """Whether this input depends on where the stack lies, which no program decides: asked of the machine, at 400 places."""
     found = re.match(r"(\d+)([ab]) input (\d+): ", line)
@@ -253,7 +268,7 @@ def batch(command, ways, totals, folder, without=frozenset()):
         return False
     parts = [keys[n::CHUNKS] for n in range(CHUNKS)]
     for n, part in enumerate(parts):
-        (folder / f"part{n}.c").write_text(PRELUDE + "\n".join(code[k] for k in part))
+        (folder / f"part{n}.c").write_text(PRELUDE + PAIR + "\n".join(code[k].replace(PAIR, "") for k in part))
     own = [f"fn_401000_{i}{w}" for i, w in keys]
     (folder / "table.c").write_text("".join(f"extern char {n}[];\n" for n in own) + "char *const table[] = {"
                                     + ",".join(own) + "};\nconst char *const narrow[] = {"
@@ -305,6 +320,8 @@ def batch(command, ways, totals, folder, without=frozenset()):
                         totals[f"faults not compared, {way}"] += int(line.split()[1])
                     elif told(code, line):
                         totals["constants go on, as the text says"] += 1
+                    elif left(code, line):
+                        totals["the address of constants is given away, as the text says"] += 1
                     elif frame_matters(command, text, code, line, layout):
                         print(f"{way} {line.split(':')[0]}: depends on where the stack lies: not compared")
                         totals["depends on where the stack lies"] += 1

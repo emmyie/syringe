@@ -35,13 +35,17 @@ asm(".globl invoke\ninvoke:\n"
     "mov %rdi,%rax\nmov %rsi,%r11\n"
     "push 88(%r11)\npush 80(%r11)\npush 72(%r11)\npush 64(%r11)\npush 56(%r11)\npush 48(%r11)\n"
     "mov (%r11),%rdi\nmov 8(%r11),%rsi\nmov 16(%r11),%rdx\nmov 24(%r11),%rcx\nmov 32(%r11),%r8\nmov 40(%r11),%r9\n"
-    "call *%rax\nlea -8(%rbp),%rsp\npop %rbx\npop %rbp\nret\n"
+    "call *%rax\nmov %rdx,second_given(%rip)\nlea -8(%rbp),%rsp\npop %rbx\npop %rbp\nret\n"
     /* What a callee may destroy is destroyed. */
     ".globl stub\nstub:\n"
     "lea 8(%rsp),%r10\npush %r9\npush %r8\npush %rcx\npush %rdx\npush %rsi\npush %rdi\n"
     "mov %rsp,%rdi\nmov %r10,%rsi\nmov %r11d,%edx\nsub $8,%rsp\ncall on_call\nadd $56,%rsp\n"
     "mov $0x5a5a5a5a5a5a5a5a,%rcx\nmov %rcx,%rdx\nmov %rcx,%rsi\nmov %rcx,%rdi\nmov %rcx,%r8\nmov %rcx,%r9\n"
+    "mov second_result(%rip),%rdx\n"
     "mov %rcx,%r10\nmov %rcx,%r11\nret\n");
+
+/* What lies in rdx after a function: the second part of its result, or noise. */
+uint64_t second_given, second_result;
 
 /* What the machine fills its memory with: core.noise. */
 static uint64_t mixed(uint64_t z)
@@ -170,7 +174,13 @@ uint64_t on_call(uint64_t *registers, uint64_t *stack, unsigned callee)
     if (*word() == 'X')
         siglongjmp(out, GONE);
     uint64_t result = hexadecimal();
-    while (*word() == 'W') {
+    second_result = 0x5a5a5a5a5a5a5a5au;
+    char *next;
+    while (*(next = word()) == 'W' || *next == 'D') {
+        if (*next == 'D') {
+            second_result = hexadecimal();
+            continue;
+        }
         long place = decimal(), count = decimal();
         uint64_t v = hexadecimal();
         memcpy((void *)(place < 6 ? registers[place] : stack[place - 6]), &v, count);
@@ -251,6 +261,12 @@ static int run(void *function, const char *widen, char *start, const char *way, 
         uint64_t should = hexadecimal();
         if (bits && masked(is, bits) != should) {
             snprintf(problem, sizeof problem, "result is %llx, should be %llx", (unsigned long long)masked(is, bits), (unsigned long long)should);
+            return 1;
+        }
+        bits = decimal();
+        should = hexadecimal();
+        if (bits && masked(second_given, bits) != should) {
+            snprintf(problem, sizeof problem, "second result is %llx, should be %llx", (unsigned long long)masked(second_given, bits), (unsigned long long)should);
             return 1;
         }
         how = sigsetjmp(out, 1);

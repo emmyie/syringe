@@ -25,7 +25,7 @@ priv fn read_variable(mut m: Maker, v: u32, w: u16, high: u16, spread: u16) -> E
         .Int { signed: s, .. } =>
             if high < w { Ex { below: false, reach: high, ..e } }
             else if s { Ex { reach: spread, ..e } } else { Ex { reach: w, ..e } }
-        .Bool | .Pointer { .. } => e
+        .Bool | .Pointer { .. } | .Pair => e
     }
 }
 
@@ -77,7 +77,10 @@ priv fn expression(mut m: Maker, i: u64) -> Ex fails { core.Refused } {
         .Call { index } => call(mut m, i, index)?
         .After { loc } => {
             let e = value(mut m, args[0])?
-            extracted(mut m, e, after_from(m.f, args[0], loc), value_bits(m.f, args[0].index()))
+            let from = after_from(m.f, args[0], loc)
+            if !gives_pair(m.f, args[0].raw) { return extracted(mut m, e, from, value_bits(m.f, args[0].index())) }
+            let part = of_type(add(mut m, .Part { second: from >= 64 }, [e.node]), unsigned(64))
+            extracted(mut m, part, from % 64, 64)
         }
         _ => fail refuse("fault in Syringe: an operation without an expression")
     }
@@ -91,9 +94,12 @@ priv fn extracted(mut m: Maker, e: Ex, from: u16, w: u16) -> Ex {
     shift_right(mut m, e, by, from, w)
 }
 
-/// Where in the result of a call the part lies that an After reads, in bits.
+/// Where in the result of a call the part lies that an After reads, in bits. The second register counts from 64 on.
 priv fn after_from(f: core.Func, call: core.OpId, loc: core.Loc) -> u16 {
     if f.ops[call.index()].kind is .Call { index } {
+        if f.calls[index.to_u64()].signature is .Some(s) { if s.second is .Some(r) { if r.place is .Register { loc: at } {
+            if loc.offset >= at.offset && loc.offset < at.offset + 8 { return 64 + ((loc.offset - at.offset) * 8).to_u16() }
+        } } }
         if f.calls[index.to_u64()].signature is .Some(s) { if s.result is .Some(r) { if r.place is .Register { loc: at } {
             if loc.offset >= at.offset { return ((loc.offset - at.offset) * 8).to_u16() }
         } } }
