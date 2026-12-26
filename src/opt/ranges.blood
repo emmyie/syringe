@@ -172,36 +172,64 @@ struct Indexes {
     counters: Vec<i64>
     /// What is stored into the frame: the offset and the store, sorted by offset.
     stores: Vec<(i64, core.OpId)>
-    /// Addresses in the frame that are used for more than loading and storing there, sorted.
-    taken: Vec<i64>
+    reached: Reached
     steps: u64
+    /// Set when a range was read from a variable of the frame that others may write as well.
+    unfollowed: bool
+    /// The tests passed on the way to where the range is asked for, each with the value that it compared.
+    passed: Vec<(core.OpId, Test)>
 }
 
-fn taken_slots(f: core.Func) -> Vec<i64> {
-    let out: Vec<i64> = []
+/// The parts of the frame that others can write: from and up to which offset.
+struct Reached {
+    parts: Vec<(i64, i64)>
+    everything: bool
+}
+
+/// Whoever is given an address in the frame reaches the whole object around it, to either side, as one that has the
+/// address of a member of a structure does. Where the frame's slots keep two things apart, they are two objects.
+fn reached_by_others(f: core.Func) -> Reached {
+    let out = Reached { parts: [], everything: false }
+    let given = Vec.filled(f.slots.len(), false)
     for b in 0..f.blocks.len() {
         for id in f.blocks[b].ops {
             let o = f.ops[id.index()]
+            // Comparing an address does not give it to anybody.
+            if o.kind is .Compare { .. } { continue }
             for k in 0..o.args.len() {
-                if kind(f, o.args[k]) is .Frame { offset } && !(k == 0 && o.kind is .Load { .. } | .Store { .. }) {
-                    out.push(offset)
+                let .Frame { offset } = kind(f, o.args[k]) else { continue }
+                if k == 0 && o.kind is .Load { .. } | .Store { .. } { continue }
+                let Some(n) = slot_around(f.slots, offset) else {
+                    out.everything = true
+                    continue
+                }
+                if !given[n] {
+                    given[n] = true
+                    out.parts.push((f.slots[n].offset, f.slots[n].offset + f.slots[n].size.to_i64()))
                 }
             }
         }
     }
-    out.sort_unstable()
     out
 }
 
-/// Whether an address inside the variable is one of those, so that others can write it.
-fn is_taken(taken: Vec<i64>, offset: i64, bytes: i64) -> bool {
-    let lo: u64 = 0
-    let hi = taken.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if taken[mid] < offset { lo = mid + 1 } else { hi = mid }
+/// The position of the slot that holds the offset, or ends at it, as the address behind an array does.
+priv fn slot_around(slots: Vec<core.Slot>, offset: i64) -> Option<u64> {
+    for n in 0..std.num.min(slots.len(), MOST_SLOTS) {
+        let s = slots[n]
+        if offset >= s.offset && offset - s.offset <= s.size.to_i64() { return .Some(n) }
     }
-    lo < taken.len() && taken[lo] < offset + bytes
+    .None
+}
+
+/// So many slots are told apart.
+const MOST_SLOTS: u64 = 256
+
+/// Whether others can write any of the bytes.
+fn others_write(r: Reached, offset: i64, bytes: i64) -> bool {
+    if r.everything { return true }
+    for part in r.parts { if part.0 < offset + bytes && offset < part.1 { return true } }
+    false
 }
 
 /// The widest value there is, in bytes, and how many stores near a variable are looked at.
@@ -264,20 +292,190 @@ fn slot_step(f: core.Func, v: core.OpId, offset: i64, bits: u16) -> Option<i64> 
     .None
 }
 
-/// The values of what is loaded from the frame: those that this function itself stores there. Not proof, since a
-/// callee given the address could write others; the names chosen from it keep the value of every address.
+/// So many operations are looked back through from a load.
+const MOST_BACK: u64 = 256
+
+/// A test on the way to a use that says something about a value: how it compares with the number, whether the value
+/// stands on the left, and whether the test came out true.
+@derive(Copy)
+struct Test {
+    op: core.Compare
+    number: i64
+    left: bool
+    held: bool
+}
+
+/// What the only way to a load says about the variable it reads.
+struct Way {
+    /// The store that put there what is read, if one stands on that way.
+    store: Option<core.OpId>
+    tests: Vec<Test>
+}
+
+/// A variable: one of the frame at an offset, or one of the program at an address.
+@derive(Copy)
+struct Variable {
+    global: bool
+    at: i64
+}
+
+priv fn variable_of(f: core.Func, address: core.OpId) -> Option<Variable> {
+    match kind(f, address) {
+        .Frame { offset } => .Some(Variable { global: false, at: offset })
+        .Global { at } => if at.space == core.MEMORY { .Some(Variable { global: true, at: at.offset.to_i64() }) } else {
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Goes back from the load of a variable through its block and the blocks that are the one way into it, up to the
+/// store that it reads, and notes the tests passed on the way. What is stored through a pointer is taken not to be
+/// stored into the variable; a call in between may have written to one of the program, or one that others reach.
+///
+/// Whoever asks what a variable holds where it is read has to ask this first: what is stored somewhere in the
+/// function need not be what is read there.
+fn way_to(f: core.Func, known: Indexes, v: core.OpId, bytes: i64) -> Way {
+    let way = Way { store: .None, tests: [] }
+    let Some(variable) = variable_of(f, f.ops[v.index()].args[0]) else { return way }
+    let b = f.ops[v.index()].block.index()
+    let n: u64 = 0
+    while n < f.blocks[b].ops.len() && f.blocks[b].ops[n] != v { n += 1 }
+    if n >= f.blocks[b].ops.len() { return way }
+    // Tests that were passed, each with the load that it looked at, which is further back.
+    let passed: Vec<(core.OpId, Test)> = []
+    for _ in 0..MOST_BACK {
+        while n == 0 {
+            if f.blocks[b].preds.len() != 1 { return way }
+            let p = f.blocks[b].preds[0].index()
+            if test_between(f, p, b) is .Some(found) && reads(f, found.0, variable, bytes) { passed.push(found) }
+            b = p
+            n = f.blocks[b].ops.len()
+        }
+        n -= 1
+        let id = f.blocks[b].ops[n]
+        for one in passed { if one.0 == id { way.tests.push(one.1) } }
+        let o = f.ops[id.index()]
+        if o.kind is .Call { .. } && (variable.global || others_write(known.reached, variable.at, bytes)) { return way }
+        if !(o.kind is .Store { .. }) { continue }
+        let Some(to) = variable_of(f, o.args[0]) else { continue }
+        let wide = (width(f, o.args[1]).to_i64() + 7) / 8
+        if to.global != variable.global || to.at + wide <= variable.at || to.at >= variable.at + bytes { continue }
+        if to.at == variable.at && wide == bytes { way.store = .Some(id) }
+        return way
+    }
+    way
+}
+
+/// The value compared with a number by which block p goes on to block b, and how the test came out.
+priv fn test_between(f: core.Func, p: u64, b: u64) -> Option<(core.OpId, Test)> {
+    let n = f.blocks[p].ops.len()
+    if n == 0 || f.blocks[p].succs.len() != 2 || f.blocks[p].succs[0] == f.blocks[p].succs[1] { return .None }
+    let last = f.ops[f.blocks[p].ops[n - 1].index()]
+    if !(last.kind is .Branch) { return .None }
+    let condition = last.args[0]
+    let held = f.blocks[p].succs[0].index() == b
+    if f.ops[condition.index()].kind is .Unary { op } && op == .Not {
+        condition = f.ops[condition.index()].args[0]
+        held = !held
+    }
+    let o = f.ops[condition.index()]
+    let .Compare { op } = o.kind else { return .None }
+    for k in 0..2u64 {
+        if signed_of(f, o.args[1 - k]) is .Some(number) {
+            return .Some((o.args[k], Test { op, number, left: k == 0, held }))
+        }
+    }
+    .None
+}
+
+/// The tests that every way to the block passes last: those in the blocks that are the one way into it. What they say
+/// of a value holds wherever the value is used in the block.
+fn tests_on_way(f: core.Func, block: core.BlockId) -> Vec<(core.OpId, Test)> {
+    let out: Vec<(core.OpId, Test)> = []
+    let b = block.index()
+    for _ in 0..MOST_BACK {
+        if f.blocks[b].preds.len() != 1 { break }
+        let p = f.blocks[b].preds[0].index()
+        if test_between(f, p, b) is .Some(found) { out.push(found) }
+        b = p
+    }
+    out
+}
+
+/// Whether the value is what is loaded from the variable of so many bytes.
+priv fn reads(f: core.Func, v: core.OpId, variable: Variable, bytes: i64) -> bool {
+    let o = f.ops[v.index()]
+    o.kind is .Load { .. } && o.bits.to_i64() == bytes * 8 && variable_of(f, o.args[0]) is .Some(from)
+        && from.global == variable.global && from.at == variable.at
+}
+
+/// What the test leaves of the range.
+priv fn tested(a: Span, t: Test) -> Span {
+    let c = t.number
+    let (equal, less, at_most) = (t.op == .Equal || t.op == .NotEqual,
+        t.op == .LessSigned || t.op == .LessUnsigned, t.op == .LessEqualSigned || t.op == .LessEqualUnsigned)
+    if equal {
+        if t.held == (t.op == .Equal) { return exactly(c) }
+        let lo: Option<i64> = if a.lo is .Some(x) && x == c { .Some(c + 1) } else { a.lo }
+        let hi: Option<i64> = if a.hi is .Some(x) && x == c { .Some(c - 1) } else { a.hi }
+        return Span { lo, hi }
+    }
+    if !less && !at_most { return a }
+    // The test says that the variable is below some number, or that it is above one.
+    let below = t.left == t.held
+    let limit = if below {
+        if less == t.held { c - 1 } else { c }
+    } else {
+        if less == t.held { c + 1 } else { c }
+    }
+    if t.op == .LessUnsigned || t.op == .LessEqualUnsigned {
+        // Unsigned, only staying below a number that is not negative says something.
+        if !below || c < 0 { return a }
+        let lo: Option<i64> = if a.lo is .Some(x) && x > 0 { a.lo } else { .Some(0) }
+        return Span { lo, hi: .Some(lower(a.hi, limit)) }
+    }
+    if below {
+        Span { lo: a.lo, hi: .Some(lower(a.hi, limit)) }
+    } else {
+        Span { lo: .Some(if a.lo is .Some(x) && x > limit { x } else { limit }), hi: a.hi }
+    }
+}
+
+priv fn lower(a: Option<i64>, b: i64) -> i64 { if a is .Some(x) && x < b { x } else { b } }
+
+/// The values of what is loaded from the frame: what the store before it put there, or else those that this function
+/// stores there anywhere, as far as the tests on the way leave them. Not proof, since a callee given the address
+/// could write others; the names chosen from it keep the value of every address.
 fn slot_span(f: core.Func, mut known: Indexes, v: core.OpId, depth: u32) -> Span {
     let o = f.ops[v.index()]
     let .Load { space } = o.kind else { return unknown_span() }
     let .Frame { offset } = kind(f, o.args[0]) else { return unknown_span() }
     if space != core.MEMORY || (o.bits != 32 && o.bits != 64) { return unknown_span() }
+    let bytes = o.bits.to_i64() / 8
+    let way = way_to(f, known, v, bytes)
+    // A counter that is taken down and then used is not what it was set to at the start.
+    let out = if way.store is .Some(store) {
+        span_of(f, mut known, f.ops[store.index()].args[1], depth)
+    } else {
+        all_stored(f, mut known, offset, o.bits, depth)
+    }
+    for t in way.tests { out = tested(out, t) }
+    // Then what is stored here is not all that the variable can hold.
+    if others_write(known.reached, offset, bytes) { known.unfollowed = true }
+    out
+}
+
+/// The values that this function stores into the variable, joined; a step on the variable itself takes the bound on
+/// its side away.
+priv fn all_stored(f: core.Func, mut known: Indexes, offset: i64, bits: u16, depth: u32) -> Span {
     let joined: Option<Span> = .None
     let up = false
     let down = false
-    let Some(stores) = stores_to(f, known, offset, o.bits.to_i64() / 8) else { return unknown_span() }
+    let Some(stores) = stores_to(f, known, offset, bits.to_i64() / 8) else { return unknown_span() }
     for store in stores {
         let value = f.ops[store.index()].args[1]
-        if slot_step(f, value, offset, o.bits) is .Some(step) {
+        if slot_step(f, value, offset, bits) is .Some(step) {
             up = up || step > 0
             down = down || step < 0
             continue
@@ -289,8 +487,14 @@ fn slot_span(f: core.Func, mut known: Indexes, v: core.OpId, depth: u32) -> Span
     Span { lo: if down { .None } else { j.lo }, hi: if up { .None } else { j.hi } }
 }
 
-/// The values of a whole number. A heuristic for choosing names: a counter is taken not to go round.
+/// The values of a whole number where it is used. A heuristic for choosing names: a counter is taken not to go round.
 fn span_of(f: core.Func, mut known: Indexes, v: core.OpId, depth: u32) -> Span {
+    let out = span_anywhere(f, mut known, v, depth)
+    for one in known.passed { if one.0 == v { out = tested(out, one.1) } }
+    out
+}
+
+fn span_anywhere(f: core.Func, mut known: Indexes, v: core.OpId, depth: u32) -> Span {
     if signed_of(f, v) is .Some(c) { return exactly(c) }
     if depth == 0 || known.steps == 0 { return unknown_span() }
     known.steps -= 1

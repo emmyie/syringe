@@ -78,8 +78,8 @@ priv fn begins_here(im: core.Image, order: Vec<u32>, n: u64) -> bool {
 }
 
 /// The start of an object of known size that begins a few bytes behind the number.
-priv fn begins_behind(im: core.Image, order: Vec<u32>, n: u64) -> Option<u64> {
-    for d in 1..BEFORE_AT_MOST + 1 {
+priv fn begins_behind(im: core.Image, order: Vec<u32>, n: u64, reach: u64) -> Option<u64> {
+    for d in 1..reach + 1 {
         if object_at(im, order, n + d) is .Some(o) && o.start == n + d && o.size > 0 { return .Some(o.start) }
     }
     .None
@@ -114,20 +114,32 @@ priv fn never_in(p: Points, starts: Vec<u64>, front: Option<u64>) -> bool {
 }
 
 /// A comparison or difference with such a number, where the other side is not known to be somewhere else.
-priv fn unanswered_comparison(im: core.Image, order: Vec<u32>, f: core.Func, g: Graph, of_source: Vec<u64>,
-    starts: Vec<u64>, from: Vec<u64>, id: core.OpId, k: u64, mut said: Vec<core.Warning>) {
+priv fn unanswered_comparison(im: core.Image, order: Vec<u32>, f: core.Func, g: Graph, known: Indexes,
+    of_source: Vec<u64>, starts: Vec<u64>, from: Vec<u64>, id: core.OpId, k: u64, mut said: Vec<core.Warning>) {
     let this = compared_points(f, g, id, k)
-    if !stands_still(this) { return }
+    if this.looped { return }
+    let exact = stands_still(this)
     let other = compared_points(f, g, id, 1 - k)
     // A comparison with nothing, or with some other fixed number, is not where a walk ends.
     if other.into.len() == 0 && const_of(f, f.ops[id.index()].args[1 - k]) is .Some(_) { return }
+    // Asked only whether it is equal to the number, and never moved: it is no walk that ends there, so the number
+    // is the start of what lies at it.
+    if f.ops[id.index()].kind is .Compare { op } && (op == .Equal || op == .NotEqual)
+        && stays_put(f, known, f.ops[id.index()].args[1 - k]) { return }
+    // A walk down ends a whole step in front of its array.
+    let reach = std.num.max(BEFORE_AT_MOST, std.num.min(step_down(f, known, f.ops[id.index()].args[1 - k]), STEP_AT_MOST))
     for one in this.into {
+        if !(one.offset.lo is .Some(lo) && lo >= 0) { continue }
         let i = one.source.to_u64()
         let n = g.sources[i].at
         if starts[i] != n || of_source[i] != 0 || !beside_data(im, n) { continue }
-        let front = array_before(im, order, from, n)
-        if front is .Some(a) && (among_texts(im, a, n) || !begins_here(im, order, n)) { continue }
-        let behind: Option<u64> = if front is .None { begins_behind(im, order, n) } else { .None }
+        let found = array_before(im, order, from, n)
+        if found is .Some(a) && among_texts(im, a, n) { continue }
+        // Where nothing begins at the number, nothing else than the array in front can be meant by it from behind.
+        let front: Option<u64> = if begins_here(im, order, n) { found } else { .None }
+        // With an index added to the number only what begins behind it is in doubt.
+        if !exact && front is .Some(_) { continue }
+        let behind: Option<u64> = if front is .None { begins_behind(im, order, n, reach) } else { .None }
         if front is .None && behind is .None { continue }
         // It walks what begins here, or cannot be where the array in front ends.
         if one_start(other, starts) is .Some(t) && t == n { continue }
@@ -140,12 +152,100 @@ priv fn unanswered_comparison(im: core.Image, order: Vec<u32>, f: core.Func, g: 
     }
 }
 
+/// The largest step of a walk that is looked for.
+const STEP_AT_MOST: u64 = 256
+
+/// How far the value goes down each time: by what is taken from the variable or phi it is, before it is put back.
+/// Nothing if it does not.
+@overflow(wrap)
+priv fn step_down(f: core.Func, known: Indexes, v: core.OpId) -> u64 {
+    let o = f.ops[v.index()]
+    let kept: Vec<core.OpId> = [v]
+    match o.kind {
+        .Phi => for a in o.args { kept.push(a) }
+        .Load { space } => if space == core.MEMORY && o.bits == 64 {
+            let at = kind(f, o.args[0])
+            if at is .Frame { offset } && stores_to(f, known, offset, 8) is .Some(stores) {
+                for store in stores { kept.push(f.ops[store.index()].args[1]) }
+            }
+            if at is .Global { at: place } {
+                let stores = global_stores(f)
+                for n in first_global(stores, place.offset)..stores.len() {
+                    if stores[n].0 != place.offset || kept.len() > MOST_SOURCES { break }
+                    kept.push(f.ops[stores[n].1.index()].args[1])
+                }
+            }
+        }
+        _ => {}
+    }
+    for value in kept {
+        let Some((op, a, c)) = binary(f, value) else { continue }
+        let Some(n) = const_of(f, c) else { continue }
+        let down: u64 = if op == .Subtract { n } else if op == .Add { 0 - n } else { continue }
+        // What is compared may already be a step down from the variable.
+        if down > 0 && down <= STEP_AT_MOST && (value == v || same_place(f, a, v)) { return down }
+    }
+    0
+}
+
+/// Whether two values are the same one, or read from the same variable.
+priv fn same_place(f: core.Func, a: core.OpId, b: core.OpId) -> bool {
+    if a == b { return true }
+    if !(kind(f, a) is .Load { .. }) || !(kind(f, b) is .Load { .. }) { return false }
+    let (p, q) = (kind(f, arg(f, a, 0)), kind(f, arg(f, b, 0)))
+    (p is .Frame { offset } && q is .Frame { offset: other } && offset == other)
+        || (p is .Global { at } && q is .Global { at: there } && at.offset == there.offset)
+}
+
+/// The parameter that the value is: itself, or read back from the variable of the frame that only ever holds it.
+priv fn parameter_in(f: core.Func, known: Indexes, v: core.OpId) -> Option<core.OpId> {
+    if f.ops[v.index()].kind is .Param { .. } { return .Some(v) }
+    let o = f.ops[v.index()]
+    let .Load { space } = o.kind else { return .None }
+    let .Frame { offset } = kind(f, o.args[0]) else { return .None }
+    if space != core.MEMORY || o.bits != 64 || others_write(known.reached, offset, 8) { return .None }
+    let Some(stores) = stores_to(f, known, offset, 8) else { return .None }
+    let found: Option<core.OpId> = .None
+    for store in stores {
+        let value = f.ops[store.index()].args[1]
+        if !(f.ops[value.index()].kind is .Param { .. }) || (found is .Some(p) && p != value) { return .None }
+        found = .Some(value)
+    }
+    found
+}
+
+/// Whether the value is a parameter from which the function never goes on to another place: nothing that is added
+/// to it is kept, handed on or compared.
+priv fn stays_put(f: core.Func, known: Indexes, v: core.OpId) -> bool {
+    let Some(param) = parameter_in(f, known, v) else { return false }
+    let stepped = Vec.filled(f.ops.len(), false)
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let Some((op, a, c)) = binary(f, id) else { continue }
+            if (op != .Add && op != .Subtract) || const_of(f, c) is .None { continue }
+            if parameter_in(f, known, a) is .Some(p) && p == param { stepped[id.index()] = true }
+        }
+    }
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let o = f.ops[id.index()]
+            for k in 0..o.args.len() {
+                // A member read or written through it does not move it.
+                if stepped[o.args[k].index()] && !(k == 0 && o.kind is .Load { .. } | .Store { .. }) { return false }
+            }
+        }
+    }
+    true
+}
+
 /// A number that is handed on as it stands: its source, and the value that hands it on. The sources that one
 /// value can be are one or the other of them, not two that go together.
 @derive(Copy)
 struct Handed {
     source: u64
     value: core.OpId
+    /// Whether it is the number itself, and not the number with an index added.
+    exact: bool
 }
 
 /// What an operation hands on as it stands: stored, returned, or an argument of a function that is not the
@@ -162,8 +262,14 @@ priv fn handed_on(im: core.Image, f: core.Func, g: Graph, id: core.OpId) -> Vec<
         }
         if !taken { continue }
         let p = contribution(f, g, id, k)
-        if !stands_still(p) { continue }
-        for one in p.into { out.push(Handed { source: one.source.to_u64(), value: o.args[k] }) }
+        if p.looped { continue }
+        // A walk down that starts at an index stops at a number in front of its array with the index added.
+        let exact = stands_still(p)
+        for one in p.into {
+            if one.offset.lo is .Some(lo) && lo >= 0 {
+                out.push(Handed { source: one.source.to_u64(), value: o.args[k], exact })
+            }
+        }
     }
     out
 }
@@ -224,12 +330,25 @@ priv fn say_pair(im: core.Image, order: Vec<u32>, f: core.Func, g: Graph, starts
     let i = one.source
     let n = g.sources[i].at
     if starts[i] != n || said.len() >= MOST_ADDRESS_WARNINGS || !beside_data(im, n) { return }
-    let Some(front) = array_before(im, order, from, n) else { return }
-    if among_texts(im, front, n) || !begins_here(im, order, n) { return }
+    // The array in front that ends at the number, or else the one that begins just behind it.
+    let found = array_before(im, order, from, n)
+    if found is .Some(a) && among_texts(im, a, n) { return }
+    let front: Option<u64> = if begins_here(im, order, n) { found } else { .None }
+    let (low, high) = match front {
+        .Some(a) => {
+            if !one.exact { return }
+            (a, n - 1)
+        }
+        .None => {
+            let Some(next) = begins_behind(im, order, n, BEFORE_AT_MOST) else { return }
+            let Some(object) = object_at(im, order, next) else { return }
+            (next, next + object.size)
+        }
+    }
     for other in beside {
         let at = g.sources[other.source].at
-        if other.value != one.value && at >= front && at < n {
-            let choice = Choice { start: n, guessed: true, other: front, border: false }
+        if other.value != one.value && at >= low && at <= high {
+            let choice = Choice { start: n, guessed: true, other: front ?? low, border: false }
             said.push(warning_about(f, user, n, choice))
             return
         }
@@ -238,8 +357,8 @@ priv fn say_pair(im: core.Image, order: Vec<u32>, f: core.Func, g: Graph, starts
 
 /// Says so for every number that may be the end of a walk over the array in front of it and was not shown to be
 /// either that or the start of what follows.
-priv fn warn_unanswered(im: core.Image, order: Vec<u32>, f: core.Func, g: Graph, of_source: Vec<u64>,
-    starts: Vec<u64>, mut said: Vec<core.Warning>) {
+priv fn warn_unanswered(im: core.Image, order: Vec<u32>, f: core.Func, g: Graph, known: Indexes,
+    of_source: Vec<u64>, starts: Vec<u64>, mut said: Vec<core.Warning>) {
     let from = walk_starts(im, f, g)
     for b in 0..f.blocks.len() {
         for id in f.blocks[b].ops {
@@ -247,7 +366,9 @@ priv fn warn_unanswered(im: core.Image, order: Vec<u32>, f: core.Func, g: Graph,
             let takes = f.ops[id.index()].kind is .Compare { .. }
                 || (binary(f, id) is .Some((op, _, _)) && op == .Subtract)
             if !takes || width(f, f.ops[id.index()].args[0]) != 64 { continue }
-            for k in 0..2u64 { unanswered_comparison(im, order, f, g, of_source, starts, from, id, k, mut said) }
+            for k in 0..2u64 {
+                unanswered_comparison(im, order, f, g, known, of_source, starts, from, id, k, mut said)
+            }
         }
     }
     unanswered_pairs(im, order, f, g, starts, mut said)

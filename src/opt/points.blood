@@ -40,19 +40,22 @@ struct Points {
     many: bool
     /// It goes through a loop.
     looped: bool
+    /// Its offsets rest on a range that was read from a variable which others may write as well.
+    shaky: bool
     grown: u32
 }
 
-fn no_points() -> Points { Points { into: [], other: false, many: false, looped: false, grown: 0 } }
+fn no_points() -> Points { Points { into: [], other: false, many: false, looped: false, shaky: false, grown: 0 } }
 
-fn unknown_points() -> Points { Points { into: [], other: true, many: false, looped: false, grown: 0 } }
+fn unknown_points() -> Points { Points { into: [], other: true, many: false, looped: false, shaky: false, grown: 0 } }
 
 fn one_source(source: u32) -> Points {
-    Points { into: [Into { source, offset: exactly(0) }], other: false, many: false, looped: false, grown: 0 }
+    let into: Vec<Into> = [Into { source, offset: exactly(0) }]
+    Points { into, other: false, many: false, looped: false, shaky: false, grown: 0 }
 }
 
 fn copied(p: Points) -> Points {
-    Points { into: p.into.clone(), other: p.other, many: p.many, looped: p.looped, grown: 0 }
+    Points { into: p.into.clone(), other: p.other, many: p.many, looped: p.looped, shaky: p.shaky, grown: 0 }
 }
 
 /// What both can be.
@@ -60,6 +63,7 @@ fn join_points(mut a: Points, b: Points) {
     a.other = a.other || b.other
     a.many = a.many || b.many
     a.looped = a.looped || b.looped
+    a.shaky = a.shaky || b.shaky
     for one in b.into {
         let n: u64 = 0
         while n < a.into.len() && a.into[n].source < one.source { n += 1 }
@@ -137,6 +141,7 @@ priv fn end_operand(im: core.Image, f: core.Func, mut known: Indexes, id: core.O
         let .Const { value } = kind(f, number) else { continue }
         if width(f, number) != 64 { continue }
         known.steps = MOST_SPAN_STEPS
+        known.passed = tests_on_way(f, f.ops[id.index()].block)
         let span = span_of(f, mut known, index, MOST_WALK)
         let off = match (span.lo, span.hi) {
             (.Some(lo), _) if lo < 0 => lo
@@ -216,8 +221,13 @@ priv fn first_global(stores: Vec<(u64, core.OpId)>, at: u64) -> u64 {
 
 /// What is loaded from a variable of the program: what this function stores there, and anything else, since
 /// other code writes it too.
-priv fn global_points(f: core.Func, g: Graph, stores: Vec<(u64, core.OpId)>, at: u64) -> Points {
+priv fn global_points(f: core.Func, g: Graph, known: Indexes, stores: Vec<(u64, core.OpId)>, at: u64,
+    load: core.OpId) -> Points {
     let out = unknown_points()
+    if way_to(f, known, load, 8).store is .Some(store) {
+        join_points(mut out, contribution(f, g, store, 1))
+        return out
+    }
     let first = first_global(stores, at)
     let n = first
     while n < stores.len() && stores[n].0 == at && n - first < MOST_SLOT_USES {
@@ -227,13 +237,19 @@ priv fn global_points(f: core.Func, g: Graph, stores: Vec<(u64, core.OpId)>, at:
     out
 }
 
-/// What is loaded from a variable of the frame: what the function stores there. Where something writes a part of
-/// it, or others can write it, it can also be anything.
-priv fn slot_points(f: core.Func, g: Graph, known: Indexes, offset: i64) -> Points {
+/// What is loaded from a variable of the frame: what the store on the only way to the load put there, or else what
+/// the function stores there anywhere. Where something writes a part of it, or others can write it, it can also be
+/// anything.
+priv fn slot_points(f: core.Func, g: Graph, known: Indexes, offset: i64, load: core.OpId) -> Points {
     let Some(stores) = stores_to(f, known, offset, 8) else { return unknown_points() }
     let out = no_points()
-    for store in stores { join_points(mut out, contribution(f, g, store, 1)) }
-    if stores.len() == 0 || is_taken(known.taken, offset, 8) { out.other = true }
+    // A pointer that was taken down and then read is not the one that it was set to at the start.
+    if way_to(f, known, load, 8).store is .Some(store) {
+        join_points(mut out, contribution(f, g, store, 1))
+    } else {
+        for store in stores { join_points(mut out, contribution(f, g, store, 1)) }
+    }
+    if stores.len() == 0 || others_write(known.reached, offset, 8) { out.other = true }
     out
 }
 
@@ -266,9 +282,9 @@ priv fn points_at(f: core.Func, g: Graph, mut known: Indexes, stores: Vec<(u64, 
         .ZeroExtend | .SignExtend => contribution(f, g, id, 0)
         .Extract { from } => if from == 0 { contribution(f, g, id, 0) } else { no_points() }
         .Load { .. } => match slot_read(f, id) {
-            .Some(offset) => slot_points(f, g, known, offset)
+            .Some(offset) => slot_points(f, g, known, offset, id)
             .None => match global_slot(f, id) {
-                .Some(at) => global_points(f, g, stores, at)
+                .Some(at) => global_points(f, g, known, stores, at, id)
                 .None => unknown_points()
             }
         }
@@ -302,9 +318,16 @@ priv fn summed(f: core.Func, mut known: Indexes, id: core.OpId, op: core.Binary,
         return shifted_points(if left { a } else { b }, unknown_span())
     }
     known.steps = MOST_SPAN_STEPS
+    known.unfollowed = false
+    known.passed = tests_on_way(f, f.ops[id.index()].block)
     let index = span_of(f, mut known, if left { y } else { x }, MOST_WALK)
-    if op == .Subtract { return shifted_points(a, negated_span(index)) }
-    shifted_points(if left { a } else { b }, index)
+    let out = if op == .Subtract {
+        shifted_points(a, negated_span(index))
+    } else {
+        shifted_points(if left { a } else { b }, index)
+    }
+    out.shaky = out.shaky || known.unfollowed
+    out
 }
 
 /// Joins the new into the old value. Returns whether that changed it, after giving up the bounds that keep moving.
@@ -313,7 +336,8 @@ priv fn grow(mut g: Graph, id: core.OpId, move new: Points) -> bool {
     let joined = copied(g.values[i])
     join_points(mut joined, new)
     let changed = joined.other != g.values[i].other || joined.many != g.values[i].many
-        || joined.looped != g.values[i].looped || joined.into.len() != g.values[i].into.len()
+        || joined.looped != g.values[i].looped || joined.shaky != g.values[i].shaky
+        || joined.into.len() != g.values[i].into.len()
     let moved = false
     for one in joined.into {
         for old in g.values[i].into {
