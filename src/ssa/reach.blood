@@ -328,3 +328,48 @@ priv fn meeting(id: core.OpId, a: Shape, b: Shape) -> Reach {
         }
     }
 }
+
+/// What the function that is called here does through its argument n, with its signature, if that is known.
+priv fn told_of(f: core.Func, known: core.Known, call: core.OpId, n: u64) -> Option<(core.Signature, core.Reach)> {
+    let .Call { index } = f.ops[call.index()].kind else { return .None }
+    let .Function { at } = f.calls[index.to_u64()].to else { return .None }
+    let k = known.find(at)?
+    let s = k.signature.clone()?
+    if n >= s.params.len() { return .None }
+    let place = s.params[n].place
+    .Some((move s, core.reach_at(k.reach, place)))
+}
+
+/// How many bytes from the address on a callee with this signature touches at most, if this call shows it.
+priv fn bytes_from(f: core.Func, call: core.OpId, s: core.Signature, t: core.Touch) -> Option<i64> {
+    if t.before { return .None }
+    match t.extent {
+        .Nothing => .Some(0)
+        .Bytes { count } => if count < FAR.to_u64() { .Some(count.to_i64()) } else { .None }
+        .Times { argument, bits, sign_extended, scale, extra } => {
+            let n = s.params.find_index { p => p.place == argument }?
+            let v = number_of(f, f.ops[call.index()].args[n])?
+            let low = v & core.low_mask(bits)
+            let m = if sign_extended { core.small_signed(low, bits) } else if low < FAR.to_u64() { low.to_i64() } else { return .None }
+            if m >= FAR || m <= -FAR || extra >= FAR || extra <= -FAR { return .None }
+            let end = m * scale.to_i64() + extra
+            if end < FAR { .Some(std.num.max(end, 0)) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// An address that goes to a function of which is known how many bytes it touches there. The function must not do anything
+/// else with it: one that compares it with another address counts on the two being in one piece.
+priv fn as_told(im: core.Image, f: core.Func, known: core.Known, r: Reach) -> Reach {
+    if r.way != Way.Open || r.last != r.first + 1 { return r }
+    let .Frame { offset } = f.ops[f.ops[r.op.index()].args[r.first].index()].kind else { return r }
+    let Some((s, k)) = told_of(f, known, r.op, r.first) else { return r }
+    if k.counts != core.Counts.No { return r }
+    let (Option.Some(read), Option.Some(write)) = (bytes_from(f, r.op, s, k.read), bytes_from(f, r.op, s, k.write)) else { return r }
+    // One that touches nothing still gets the address of something.
+    let high = offset + std.num.max(std.num.max(read, write), 1)
+    // What it may touch is an upper bound, and no object has the return address in it or more arguments than there can be.
+    if (offset < 0 && high > 0) || high > end_of_arguments(im) { return r }
+    Reach { low: offset, high, way: .Bounded, ..r }
+}

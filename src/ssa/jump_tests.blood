@@ -1,0 +1,172 @@
+namespace ssa
+
+// What is left of a jump through a table when the switch is known.
+
+/// A program with this at 0x2000, which nothing changes.
+fn with_table(entries: [u64], bytes: u64) -> core.Image {
+    let im = test_image()
+    let all: Vec<u8> = []
+    for e in entries { for k in 0..bytes { all.push(((e >> (8 * k)) & 255).to_u8()) } }
+    im.segments.push(core.Segment { start: core.Addr.at(0x2000), size: 4096, bytes: move all, access: core.Access { read: true } })
+    im
+}
+
+/// The table is read as clang does it without optimisation. FIRST is what the case for 0 does, LAST what comes before the
+/// return.
+const THROUGH_A_TABLE: str = "func 0x1000 machine\nb0: start=0x1000\n  v1:64 = get rdi\n  v2:64 = const 8\n  v3:64 = mul v1 v2\n  v4:64 = const 0x2000\n  v5:64 = add v3 v4\n  v6:64 = load v5\n  put rax v6\n  switch v1 [0 b1, 1 b2] b3\nb1: start=0x1010 preds b0\nFIRST  jump b4\nb2: start=0x1020 preds b0\n  v20:16 = const 30000\n  put ax v20\n  jump b4\nb3: start=0x1030 preds b0\n  v30:64 = const 999\n  put rax v30\n  jump b4\nb4: start=0x1040 preds b1 b2 b3\nLAST  return\n"
+
+/// How many bits the function returns, and what is said about it.
+fn returned_by(im: core.Image, text: str) -> str needs { std.test.Asserts } {
+    let g = must_convert(im, read_func(text), core.Known.none())
+    let loads: u64 = 0
+    for b in g.blocks { for id in b.ops { if g.ops[id.index()].kind is .Load { .. } { loads += 1 } } }
+    let s = g.signature ?? core.Signature { params: [], result: .None, variadic: false, stops: false, kept: [], origin: .Inferred }
+    let out = if s.result is .Some(r) { "${r.bits} bits" } else { "nothing" }
+    if loads > 0 { out = "$out, $loads loads" }
+    for w in g.warnings {
+        if w.text.contains("only there to jump to") { out = "$out, said" }
+        if w.text.contains("returns nothing that it has set") { out = "$out, sometimes nothing" }
+    }
+    out
+}
+
+fn table_case(first: str, last: str = "") -> str { THROUGH_A_TABLE.replace("FIRST", first).replace("LAST", last) }
+
+const SET_16: str = "  v10:16 = const 12\n  put ax v10\n"
+
+test "the address of a jump above a short result is left out, and it is said" {
+    // Another way sets more, which nobody can want who cannot tell the ways apart.
+    let wide = table_case(SET_16).replace("v30:64 = const 999", "v30:64 = get rsi")
+    std.test.assert_eq("wider elsewhere", returned_by(with_table([0x1010, 0x1020], 8), wide), "16 bits, said")
+    std.test.assert_eq("addresses", returned_by(with_table([0x1010, 0x1020], 8), table_case(SET_16)), "16 bits, said")
+}
+
+test "the address of a jump is no result" {
+    let im = with_table([0x1010, 0x1020], 8)
+    let nowhere = table_case("").replace("  put ax v20\n", "").replace("  put rax v30\n", "")
+    std.test.assert_eq("on every way", returned_by(im, nowhere), "nothing")
+    // Only its lower half on one of them.
+    let half = nowhere.replace("preds b0\n  v20", "preds b0\n  v11:32 = get eax\n  v12:64 = zext v11\n  put rax v12\n  v20")
+    std.test.assert_eq("half of it", returned_by(im, half), "nothing")
+    // Where the others set something, there is a result.
+    std.test.assert_eq("on one way", returned_by(im, table_case("")), "16 bits, sometimes nothing")
+    // Its bits 16 to 31, and its lowest 8 below a number.
+    let middle = "  v10:16 = const 12\n  put ax v10\n  v11:32 = get eax\n  v12:16 = extract v11 16\n  v13:64 = zext v12\n  put rax v13\n"
+    std.test.assert_eq("a part from its middle", returned_by(im, table_case(middle)), "16 bits, sometimes nothing")
+    // The same where the ways have met: above the short number is the address, whichever way was taken.
+    let met = "  v41:32 = get eax\n  v42:16 = extract v41 16\n  v43:64 = zext v42\n  put rax v43\n"
+    std.test.assert_eq("a part from its middle", returned_by(im, table_case("  v10:16 = const 12\n  put ax v10\n", met)), "nothing")
+    std.test.assert_eq("its lowest part", returned_by(im, table_case("  v10:8 = const 12\n  put ah v10\n")), "16 bits, sometimes nothing")
+}
+
+test "the address of a jump is no second part of a result" {
+    let text = table_case("").replace("put rax v6", "put rdx v6").replace("  put ax v20\n", "  v21:64 = get rsi\n  put rdx v21\n").replace("LAST", "").replace("start=0x1040 preds b1 b2 b3\n", "start=0x1040 preds b1 b2 b3\n  v50:64 = get rsi\n  put rax v50\n")
+    let g = must_convert(with_table([0x1010, 0x1020], 8), read_func(text), core.Known { asked: true, ..core.Known.none() })
+    let Some(s) = g.signature else { return }
+    assert s.result.is_some() && s.second.is_none()
+}
+
+test "what comes from a table that is not the one of the switch stays" {
+    // One entry leads elsewhere.
+    std.test.assert_eq("another place", returned_by(with_table([0x1010, 0x1021], 8), table_case(SET_16)), "64 bits, 1 loads")
+    // The table can be changed.
+    let im = with_table([0x1010, 0x1020], 8)
+    im.segments[0].access = core.Access { read: true, write: true }
+    std.test.assert_eq("not constant", returned_by(im, table_case(SET_16)), "64 bits, 1 loads")
+    // The steps are not those of a table.
+    std.test.assert_eq("steps", returned_by(with_table([0x1010, 0x1020], 8), table_case(SET_16).replace("const 8", "const 16")), "64 bits, 1 loads")
+}
+
+test "the address of a jump that something else is done with stays" {
+    let kept = "  v40:64 = get rax\n  v41:64 = global 0x600000\n  store v41 v40\n"
+    std.test.assert_eq("stored", returned_by(with_table([0x1010, 0x1020], 8), table_case(SET_16, kept)), "64 bits, 1 loads")
+    let times = "  v40:64 = get rax\n  v41:64 = const 3\n  v42:64 = mul v40 v41\n  put rax v42\n"
+    std.test.assert_eq("calculated with", returned_by(with_table([0x1010, 0x1020], 8), table_case(SET_16, times)), "64 bits, 1 loads")
+}
+
+test "distances to the cases are the same as addresses" {
+    let far = table_case(SET_16).replace("const 8\n", "const 4\n").replace("v6:64 = load v5\n  put rax v6", "v6:32 = load v5\n  v7:64 = sext v6\n  v8:64 = add v7 v4\n  put rax v8")
+    // From the table back to the code.
+    std.test.assert_eq("back", returned_by(with_table([0xffff_f010, 0xffff_f020], 4), far), "16 bits, said")
+    std.test.assert_eq("elsewhere", returned_by(with_table([0xffff_f010, 0xffff_f024], 4), far), "64 bits, 1 loads")
+    let stored = far.replace("  switch v1", "  v41:64 = global 0x600000\n  store v41 v8\n  switch v1")
+    std.test.assert_eq("stored", returned_by(with_table([0xffff_f010, 0xffff_f020], 4), stored), "64 bits, 1 loads")
+    // Not made wider with their sign, they lead nowhere.
+    std.test.assert_eq("no sign", returned_by(with_table([0xffff_f010, 0xffff_f020], 4), far.replace("sext v6", "zext v6")), "64 bits, 1 loads")
+}
+
+/// 0x9000 takes an address in rdi and a number in rsi, and touches this much from there on.
+fn touches_there(extent: core.Extent, counts: core.Counts = .No, before: bool = false) -> core.Known {
+    let args = test_image().abi.integer_args
+    let place = core.Place.Register { loc: args[0] }
+    let params: Vec<core.Carrier> = [core.Carrier { place, bits: 64 }, core.Carrier { place: .Register { loc: args[1] }, bits: 64 }]
+    let s = core.Signature { params, result: .None, variadic: false, stops: false, kept: [], origin: .Inferred }
+    let t = core.Touch { extent, before }
+    core.Known { functions: [core.KnownFunction { at: core.Addr.at(0x9000), name: "f", signature: .Some(s), reach: [core.Reach { place, read: t, write: t, counts }] }] }
+}
+
+fn with_read(k: core.Known, count: u64) -> core.Known {
+    let out = k.clone()
+    out.functions[0].reach[0].read = core.Touch { extent: .Bytes { count }, before: false }
+    out
+}
+
+const HANDS_OUT: str = "func 0x1000 machine\nb0:\n  v1:64 = get rsp\n  v2:64 = const WHERE\n  v3:64 = add v1 v2\n  put rdi v3\n  v4:64 = const COUNT\n  put rsi v4\n  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  v5:8 = load v3\n  v6:64 = zext v5\n  put rax v6\n  return\n"
+
+/// The variables that stay memory, the widths of what is taken on the stack, and whether there may be more.
+fn stack_after(place: str, count: str, known: core.Known) -> str needs { std.test.Asserts } {
+    let g = must_convert(test_image(), read_func(HANDS_OUT.replace("WHERE", place).replace("COUNT", count)), known)
+    let out = ""
+    for s in g.slots { out = "$out ${s.offset}+${s.size}" }
+    if g.signature is .Some(s) {
+        for p in s.params { if p.place is .Stack { .. } { out = "$out, ${p.bits}" } }
+        if s.more { out = "$out, more" }
+    }
+    out
+}
+
+test "an argument on the stack is as large as what the function called can touch" {
+    let times = core.Extent.Times { argument: .Register { loc: test_image().abi.integer_args[1] }, bits: 64, sign_extended: false, scale: 1, extra: 0 }
+    std.test.assert_eq("one", stack_after("8", "1", touches_there(times)), " 8+8, 8")
+    std.test.assert_eq("three", stack_after("8", "3", touches_there(times)), " 8+8, 32")
+    std.test.assert_eq("nine", stack_after("8", "9", touches_there(times)), " 8+16, 64, 8")
+    std.test.assert_eq("a fixed number", stack_after("16", "1", touches_there(.Bytes { count: 2 })), " 16+8, 64, 16")
+    // Steps, a number of 32 bits, and one with a sign.
+    let first = core.Extent.Times { argument: .Register { loc: test_image().abi.integer_args[1] }, bits: 32, sign_extended: true, scale: 2, extra: 1 }
+    std.test.assert_eq("steps", stack_after("8", "3", touches_there(first)), " 8+8, 64")
+    std.test.assert_eq("32 bits", stack_after("8", "0x100000001", touches_there(first)), " 8+8, 32")
+    std.test.assert_eq("less than none", stack_after("8", "-1", touches_there(first)), " 8+8, 8")
+    // As far as it reads or writes, whichever is more.
+    std.test.assert_eq("reads more", stack_after("8", "1", with_read(touches_there(.Bytes { count: 1 }), 4)), " 8+8, 32")
+    std.test.assert_eq("writes more", stack_after("8", "1", with_read(touches_there(.Bytes { count: 4 }), 1)), " 8+8, 32")
+    // Nobody can tell, or it is so much that nobody may count with it.
+    let open = " 8+8, 64, more"
+    std.test.assert_eq("any", stack_after("8", "1", touches_there(.Unknown)), open)
+    std.test.assert_eq("a text", stack_after("8", "1", touches_there(.Text)), open)
+    std.test.assert_eq("in front", stack_after("8", "1", touches_there(times, .No, true)), open)
+    std.test.assert_eq("compared", stack_after("8", "1", touches_there(times, .Unknown)), open)
+    std.test.assert_eq("-1 times", stack_after("8", "-1", touches_there(times)), open)
+    std.test.assert_eq("too many", stack_after("8", "1", touches_there(.Bytes { count: 0xffff_ffff })), open)
+    std.test.assert_eq("more than fit", stack_after("8", "1", touches_there(.Bytes { count: 100000 })), open)
+    // From the frame past the return address.
+    std.test.assert_eq("out of the frame", stack_after("-24", "1", touches_there(.Bytes { count: 25 })), " -24+24")
+    std.test.assert_eq("in the frame", stack_after("-24", "1", touches_there(.Bytes { count: 24 })), " -24+24")
+}
+
+/// Two variables next to each other, whose addresses go to two calls.
+const ONE_CALL_EACH: str = "func 0x1000 machine\nb0:\n  v1:64 = get rsp\n  v2:64 = const -24\n  v3:64 = add v1 v2\n  put rsp v3\n  put rdi v3\n  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  v4:64 = get rsp\n  v5:64 = const 8\n  v6:64 = add v4 v5\n  put rdi v6\n  call 0x9000 keeps(rbx, rsp, rbp, r12, r13, r14, r15)\n  v7:64 = load v4\n  v8:64 = load v6\n  v9:64 = sub v7 v8\n  put rax v9\n  v10:64 = const 24\n  v11:64 = add v4 v10\n  put rsp v11\n  return\n"
+
+test "two variables of which others touch only one each stay apart, and each call gets its own" {
+    let g = must_convert(test_image(), read_func(ONE_CALL_EACH), touches_there(.Bytes { count: 8 }))
+    assert g.slots == [core.Slot { offset: -24, size: 8 }, core.Slot { offset: -16, size: 8 }]
+    let given: Vec<i64> = []
+    for b in g.blocks { for id in b.ops {
+        if g.ops[id.index()].kind is .Call { .. } {
+            if g.ops[g.ops[id.index()].args[0].index()].kind is .Frame { offset } { given.push(offset) } else { given.push(0) }
+        }
+    } }
+    assert given == [-24, -16]
+    // One byte more, and they are one.
+    let wide = must_convert(test_image(), read_func(ONE_CALL_EACH), touches_there(.Bytes { count: 9 }))
+    assert wide.slots == [core.Slot { offset: -24, size: 17 }]
+}

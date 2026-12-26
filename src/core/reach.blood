@@ -42,8 +42,16 @@ pub enum Counts {
     Unknown
 }
 
+/// What is done through an address by a function that may give it back as its result.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Apart {
+    read: Touch
+    write: Touch
+    counts: Counts
+}
+
 /// What a function does through one parameter. An address that is stored, returned or handed to something unknown is
-/// Unknown both ways, with before set.
+/// Unknown both ways, with before set; see apart_from_result for one that only comes back.
 @derive(Copy, Eq, Show, bind.Pack)
 pub struct Reach {
     /// The parameter, by its place in the signature.
@@ -52,6 +60,10 @@ pub struct Reach {
     write: Touch
     /// Whether the address itself is used as a number.
     counts: Counts = .Unknown
+    /// Set for a function that may give the address back as its result, unchanged: what it does apart from that. The
+    /// fields above then say Unknown, which is the truth for whoever does not follow the result. Whoever follows it,
+    /// and takes the result to be possibly this address, may go by these instead.
+    apart_from_result: Option<Apart> = .None
 }
 
 /// A longer reach than this is not told: it is Unknown.
@@ -68,7 +80,16 @@ pub fn Touch.is_nothing(a: Touch) -> bool { a.extent == .Nothing && !a.before }
 pub fn Reach.unknown(place: Place) -> Reach { Reach { place, read: Touch.unknown(), write: Touch.unknown() } }
 
 pub fn Reach.is_unknown(r: Reach) -> bool {
-    r.read == Touch.unknown() && r.write == Touch.unknown() && r.counts == .Unknown
+    r.read == Touch.unknown() && r.write == Touch.unknown() && r.counts == .Unknown && r.apart_from_result is .None
+}
+
+pub fn Apart.says_nothing(a: Apart) -> bool {
+    a.read == Touch.unknown() && a.write == Touch.unknown() && a.counts == .Unknown
+}
+
+/// The entry for an address that may come back, with what is done apart from that.
+pub fn Reach.given_back(place: Place, apart: Apart) -> Reach {
+    Reach { apart_from_result: .Some(apart), ..Reach.unknown(place) }
 }
 
 /// Of two ways or two answers: one that does is enough, and one that nobody can tell outweighs one that does not.
@@ -137,6 +158,14 @@ pub fn verify_reach(list: [Reach], s: Signature) -> Vec<str> {
         if r.is_unknown() { out.push("entry $i says nothing and should be left out") }
         check_extent(r.read.extent, s, i, mut out)
         check_extent(r.write.extent, s, i, mut out)
+        let Some(a) = r.apart_from_result else { continue }
+        check_extent(a.read.extent, s, i, mut out)
+        check_extent(a.write.extent, s, i, mut out)
+        if r.read != Touch.unknown() || r.write != Touch.unknown() || r.counts != .Unknown {
+            out.push("entry $i comes back and yet says what is done with it")
+        }
+        if a.says_nothing() { out.push("entry $i says nothing of what is done apart from the result") }
+        if !(s.result is .Some(c) && c.bits == 64) { out.push("entry $i comes back from a function that gives no address") }
     }
     out
 }
@@ -163,7 +192,7 @@ fn check_extent(e: Extent, s: Signature, i: u64, mut out: Vec<str>) {
 // The text form, one entry to a part:
 //
 //   REACH   [ENTRY (; ENTRY)...]
-//   ENTRY   PLACE read TOUCH write TOUCH [counts yes|no]
+//   ENTRY   PLACE [given back] read TOUCH write TOUCH [counts yes|no]
 //   TOUCH   EXTENT [before]
 //   EXTENT  none | text | any | NUMBER | times PLACE BITS zero|sign SCALE EXTRA
 //   PLACE   a register name of 64 bits or more, or stack+OFFSET
@@ -173,11 +202,16 @@ pub fn show_reach(list: [Reach], arch: Arch) -> str {
     for i in 0..list.len() {
         if i > 0 { out.push("; ") }
         push_place(mut out, list[i].place, arch)
+        // Of an address that comes back, what is done apart from that is the only thing there is to say.
+        let (read, write, counts) = match list[i].apart_from_result {
+            .Some(a) => { out.push(" given back"); (a.read, a.write, a.counts) },
+            .None => (list[i].read, list[i].write, list[i].counts),
+        }
         out.push(" read")
-        push_touch(mut out, list[i].read, arch)
+        push_touch(mut out, read, arch)
         out.push(" write")
-        push_touch(mut out, list[i].write, arch)
-        match list[i].counts {
+        push_touch(mut out, write, arch)
+        match counts {
             .No => out.push(" counts no"),
             .Yes => out.push(" counts yes"),
             .Unknown => {},
@@ -223,6 +257,11 @@ pub fn parse_reach(text: view str, arch: Arch) -> Option<Vec<Reach>> {
             at += 1
         }
         let place = read_place(word_at(words, mut at)?, arch)?
+        let back = at < words.len() && words[at] == "given"
+        if back {
+            at += 1
+            if word_at(words, mut at)? != "back" { return .None }
+        }
         if word_at(words, mut at)? != "read" { return .None }
         let read = read_touch(words, mut at, arch)?
         if word_at(words, mut at)? != "write" { return .None }
@@ -234,7 +273,8 @@ pub fn parse_reach(text: view str, arch: Arch) -> Option<Vec<Reach>> {
             if word != "yes" && word != "no" { return .None }
             counts = if word == "yes" { Counts.Yes } else { Counts.No }
         }
-        out.push(Reach { place, read, write, counts })
+        out.push(if back { Reach.given_back(place, Apart { read, write, counts }) }
+            else { Reach { place, read, write, counts } })
     }
     .Some(out)
 }

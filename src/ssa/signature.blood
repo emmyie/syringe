@@ -30,6 +30,8 @@ priv struct Evidence {
     murky: bool = false
     /// On some path the register holds rubbish above what the program put there.
     rubbish: bool = false
+    /// The lowest bit that belongs to the address of a jump on some path. Nobody can want that.
+    jump: Option<u16> = .None
     /// The width that holds all that was given on any path, and that of the register, or 0 if nothing was given.
     extent: u16 = 0
     bits: u16 = 0
@@ -38,7 +40,13 @@ priv struct Evidence {
 /// How wide the result is. Without rubbish it is all of the register: if the program fills it, nobody can tell whether
 /// that is meant. With rubbish it ends where the rubbish starts, and not where the number in it happens to end: zeros that
 /// the program wrote are part of the result. Never less, for whatever is cut off here is lost to the callers. What is given and not used costs nothing.
-priv fn Evidence.width(e: Evidence) -> u16 { if e.rubbish { std.num.min(rounded(std.num.max(e.extent, 8)), e.bits) } else { e.bits } }
+///
+/// Where the address of a jump stands on some path, it ends below that, whatever stands there on the others: a caller cannot
+/// know which path was taken.
+priv fn Evidence.width(e: Evidence) -> u16 {
+    let bits = if e.rubbish { std.num.min(rounded(std.num.max(e.extent, 8)), e.bits) } else { e.bits }
+    if e.jump is .Some(n) { std.num.min(bits, rounded_down(n)) } else { bits }
+}
 
 /// Whether a value was only made to check that the stack is unharmed: compilers keep a number in the thread's memory,
 /// save it in the frame and compare the two before the return, by subtracting or in some other way. By then the frame's
@@ -107,6 +115,13 @@ priv fn evidence(f: core.Func, offered: Offered, given: Vec<Given>, unset: Set<u
             out.nothing = true
             out.gone = out.gone || t.lost || unset.contains(v.raw)
             if unset.contains(v.raw) { continue }
+        }
+        if first_of_jump(f, offered.jumps, v) is .Some(n) {
+            // Only that, or parts of a number that is no number any more on this path.
+            if n < 8 {
+                out.nothing = true
+                out.gone = true
+            } else { out.jump = .Some(std.num.min(out.jump ?? n, n)) }
         }
         let extent = if g.place { std.num.max(g.extent(bits), std.num.min(bits, 64)) } else { g.extent(bits) }
         if !g.is_clean() && g.is_mixed(bits) { out.murky = true }
@@ -202,6 +217,7 @@ priv fn decide_result(im: core.Image, mut f: core.Func, plans: Vec<Plan>, offere
     let e = if chosen == ends.float { float } else { integer }
     if e.nothing { warn(mut f, last, "on some paths the function returns nothing that it has set") }
     if e.murky { warn(mut f, last, "what the function returns is made from something that nothing has set") }
+    if e.jump is .Some(_) { warn(mut f, last, "returns ${e.width()} bits: above them the register still holds an address that was only there to jump to, and that is left out") }
     if chosen != ends.integer { second = .None }
     .Some(Chosen { place: k, bits: if e.bits > 0 { e.width() } else { std.num.min(ends.reads[k].bits, im.arch.pointer_bits) }, second, has_more: has_more && chosen == ends.integer })
 }

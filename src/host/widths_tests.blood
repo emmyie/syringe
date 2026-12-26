@@ -1,0 +1,283 @@
+/// How much is looked at of results, over all calls.
+namespace host
+
+/// Who looks at how much of whose result: (caller, callee, whatever happens, if all of the caller's own is looked at). silent
+/// callers say nothing. Those in more leave a second number, some of it from the results in left, and give it if they are
+/// asked. passes: whose they hand on instead.
+struct Looking {
+    looks: Vec<(u64, u64, u16, u16)>
+    silent: Vec<u64> = []
+    more: Vec<u64> = []
+    left: Vec<(u64, u64)> = []
+    asks: Vec<(u64, u64)> = []
+    passes: Vec<(u64, u64)> = []
+}
+
+priv fn look_of(l: (u64, u64, u16, u16)) -> core.Look {
+    core.Look { at: at(l.1), none: l.2, eight: upto(l, 8), sixteen: upto(l, 16), half: upto(l, 32), all: upto(l, 64) }
+}
+
+priv fn upto(l: (u64, u64, u16, u16), own: u16) -> u16 { std.num.max(l.2, std.num.min(l.3, own)) }
+
+priv fn Looking.answer(e: Looking, f: u64, known: core.Known) -> core.Summary {
+    let s = core.Summary { signature: with_params(f % 3) }
+    s.signature.result = .Some(part(0))
+    if e.more.contains(f) { if known.asked { s.signature.second = .Some(part(1)) } else { s.has_more = true } }
+    for p in e.passes { if p.0 == f { if known_with_two(known, p.1) { s.signature.second = .Some(part(1)) } else { s.passes_on.push(at(p.1)) } } }
+    for p in e.asks { if p.0 == f && !known_with_two(known, p.1) { s.asks.push(at(p.1)) } }
+    if e.silent.contains(f) { return s }
+    for l in e.looks {
+        if l.0 != f { continue }
+        let look = look_of(l)
+        if e.left.contains((l.0, l.1)) {
+            // Once it gives the number back, everything of it is.
+            if s.signature.second.is_some() { look = look_of((l.0, l.1, 64, 64)) } else { look.left = s.has_more }
+        }
+        s.looks.push(look)
+    }
+    s
+}
+
+/// Everything done, in an order made from the seed.
+priv fn looked_all(e: Looking, x: Index, seed: u64) -> Analysis {
+    let a = Analysis.new(x)
+    let out: Vec<u64> = []
+    let steps: u64 = 0
+    while !a.complete() && steps < 100000 {
+        while out.len() < 1 + seed % 7 { if a.next() is .Some(f) { out.push(f) } else { break } }
+        let pick = core.noise(seed, steps, 5) % std.num.max(out.len(), 1)
+        let f = out[pick]
+        out[pick] = out[out.len() - 1]
+        out.truncate(out.len() - 1)
+        a.result(f, .Some(e.answer(f, a.known(f, x, false))), x)
+        steps += 1
+    }
+    a
+}
+
+/// The width of the result of g as the C of f is told it. 0: none.
+priv fn told_width(a: Analysis, x: Index, f: u64, g: u64) -> u16 {
+    if a.known(f, x, true).find(at(g)) is .Some(k) { if k.signature is .Some(s) { if s.result is .Some(c) { return c.bits } } }
+    0
+}
+
+priv fn own_widths(a: Analysis, x: Index) -> Vec<u16> { [told_width(a, x, f, f) for f in 0..x.functions.len()] }
+
+test "a result is as wide as the widest look of all callers" {
+    // 0 and 1 call 2 to 5. Nobody calls 0 and 1.
+    let x = called(6, [(at(0), at(2)), (at(0), at(3)), (at(0), at(4)), (at(1), at(2)), (at(1), at(3)), (at(1), at(5))])
+    let e = Looking { looks: [(0, 2, 8, 8), (1, 2, 32, 32), (0, 3, 0, 0), (1, 3, 0, 0), (0, 4, 1, 1), (1, 5, 33, 33)] }
+    let a = looked_all(e, x, 1)
+    assert own_widths(a, x) == [64, 64, 32, 0, 8, 64]
+    // Both the callers are told the same, and what a summary rests on stays as wide as it was.
+    assert told_width(a, x, 0, 3) == 0 && told_width(a, x, 1, 2) == 32
+    if a.known(0, x, false).find(at(3)) is .Some(k) { assert k.signature is .Some(s) && s.result == .Some(part(0)) }
+}
+
+test "a caller that cannot be seen or says nothing looks at everything" {
+    let x = called(3, [(at(0), at(1)), (at(0), at(2))])
+    let e = Looking { looks: [(0, 1, 8, 8), (0, 2, 0, 0)] }
+    assert own_widths(looked_all(e, x, 1), x) == [64, 8, 0]
+    for r in [proto.Reached.Pointers, proto.Reached.Outside, proto.Reached.Unclear] {
+        let y = called(3, [(at(0), at(1)), (at(0), at(2))])
+        y.functions[1].reached = r
+        assert own_widths(looked_all(e, y, 1), y) == [64, 64, 0]
+    }
+    assert own_widths(looked_all(Looking { silent: [0], ..e.clone() }, x, 1), x) == [64, 64, 64]
+    // It says nothing of one of them.
+    assert own_widths(looked_all(Looking { looks: [(0, 1, 8, 8)] }, x, 1), x) == [64, 8, 64]
+    // No summary at all.
+    let a = Analysis.new(x)
+    while a.next() is .Some(f) { a.result(f, if f == 0 { Option<core.Summary>.None } else { .Some(e.answer(f, a.known(f, x, false))) }, x) }
+    assert a.complete() && told_width(a, x, 1, 1) == 64
+}
+
+test "a second number that is left there only counts if somebody asks for it" {
+    // 0 calls 1, 1 calls 2, and 3 calls 1 too. 1 leaves what 2 gives it in the second register.
+    let x = called(4, [(at(0), at(1)), (at(1), at(2)), (at(3), at(1))])
+    let e = Looking { looks: [(0, 1, 8, 8), (1, 2, 16, 16), (3, 1, 0, 0)], more: [1], left: [(1, 2)] }
+    assert own_widths(looked_all(e, x, 1), x) == [64, 8, 16, 64]
+    assert own_widths(looked_all(Looking { asks: [(3, 1)], ..e.clone() }, x, 1), x) == [64, 64, 64, 64]
+}
+
+test "one that is asked for a second number too late to give it looks at everything it leaves there" {
+    let x = called(4, [(at(0), at(1)), (at(1), at(2)), (at(3), at(1))])
+    let e = Looking { looks: [(0, 1, 8, 8), (1, 2, 16, 16), (3, 1, 0, 0)], more: [1], left: [(1, 2)] }
+    for late in [false, true] {
+        let a = Analysis.new(x)
+        // As after the last pass that is allowed: the question is known, and the answer is the one from before.
+        a.asked[1] = late
+        for f in [2u64, 1, 0, 3] { a.result(f, .Some(e.answer(f, core.Known.none())), x) }
+        assert a.complete() && own_widths(a, x) == [64, 8, if late { 64 } else { 16 }, 64]
+    }
+}
+
+test "one that hands a result on can still be asked for a second number, and then gives back two" {
+    // 0 calls 1, 1 hands on what 2 gives, and 3 asks 1. For 2 alone nobody has looked at 3.
+    let x = called(4, [(at(0), at(1)), (at(1), at(2)), (at(3), at(1))])
+    let e = Looking { looks: [(0, 1, 8, 8), (1, 2, 0, 64), (3, 1, 0, 0)], more: [1], asks: [(3, 1)] }
+    let a = Analysis.new(x)
+    for f in [2u64, 1, 0] { a.result(f, .Some(e.answer(f, core.Known.none())), x) }
+    assert a.settled(0) && !a.settled(3)
+    // As much as is known now, 8 bits would do.
+    let first = a.missing(2, x)
+    assert first.matters && first.callers.contains(3) && !first.asked
+    a.result(3, .Some(e.answer(3, core.Known.none())), x)
+    while a.next() is .Some(f) { a.result(f, .Some(e.answer(f, a.known(f, x, false))), x) }
+    assert a.complete() && own_widths(a, x) == [64, 64, 64, 64]
+}
+
+test "what is handed on is looked at as far as the caller's own result is" {
+    // 0 calls 1, and each hands the result of the next on. In the end 16 bits are looked at.
+    let n = 3000u64
+    let x = called(n, [(at(i), at(i + 1)) for i in 0..n - 1])
+    let on: Vec<(u64, u64, u16, u16)> = [(i, i + 1, 0u16, 64u16) for i in 1..n - 1]
+    on.push((0, 1, 16, 16))
+    let a = looked_all(Looking { looks: on.clone() }, x, 1)
+    for w in own_widths(a, x).slice(1, n) { assert w == 16 }
+    // One of them needs more for itself: so do all behind it.
+    on.push((500, 501, 32, 64))
+    on.retain { l => !(l.0 == 500 && l.2 == 0) }
+    let b = own_widths(looked_all(Looking { looks: on }, x, 1), x)
+    assert b[500] == 16 && b[501] == 32 && b[n - 1] == 32
+    // Two that hand each other their results, and nobody else looks: there is none.
+    let y = called(3, [(at(0), at(1)), (at(1), at(2)), (at(2), at(1))])
+    let c = Looking { looks: [(0, 1, 0, 0), (1, 2, 0, 64), (2, 1, 0, 64)] }
+    assert own_widths(looked_all(c, y, 1), y) == [64, 0, 0]
+}
+
+test "a circle cannot vouch for itself" {
+    // 0 calls itself. 1 and 2 call each other. 3 and 4 do too, and 5, whom nobody calls, begins with 3. 6 is called by 7
+    // alone, which hands the result on, and 7 calls itself.
+    let x = called(8, [(at(0), at(0)), (at(1), at(2)), (at(2), at(1)), (at(3), at(4)), (at(4), at(3)), (at(5), at(3)), (at(7), at(6)), (at(7), at(7))])
+    let e = Looking { looks: [(0, 0, 0, 64), (1, 2, 0, 64), (2, 1, 8, 64), (3, 4, 0, 64), (4, 3, 0, 64), (5, 3, 16, 16), (7, 6, 0, 64), (7, 7, 0, 64)] }
+    assert own_widths(looked_all(e, x, 1), x) == [64, 64, 64, 16, 16, 64, 64, 64]
+    // 5 hands the result of the circle on. Whoever wants that is not seen.
+    e.looks[5] = (5, 3, 0, 64)
+    assert own_widths(looked_all(e, x, 1), x) == [64, 64, 64, 64, 64, 64, 64, 64]
+}
+
+test "whether somebody unseen may want the second number is not for the circle to say" {
+    let x = called(4, [(at(0), at(0)), (at(1), at(2)), (at(2), at(1)), (at(3), at(3)), (at(0), at(3))])
+    let a = looked_all(Looking { looks: [], more: [0, 1, 2, 3] }, x, 1)
+    assert [a.is_unseen(f, x) for f in 0..4u64] == [true, true, true, false]
+}
+
+/// Whether some caller leads to f that f does not lead to, or f has one from outside its circle: by following all calls.
+priv fn begun_by_others(x: Index, f: u64) -> bool {
+    let below = Set.new<u64>()
+    let work: Vec<u64> = [f]
+    while work.try_pop() is .Some(g) { if below.insert(g) { for c in x.calls[g] { work.push(c) } } }
+    let above = Set.new<u64>()
+    work.push(f)
+    while work.try_pop() is .Some(g) { if above.insert(g) { for c in x.callers[g] { work.push(c) } } }
+    above.items_view().any { g => !below.contains(g) }
+}
+
+/// 40 functions in pieces of five that do not call each other. Each begins with a circle of one, two or three.
+priv fn in_pieces(seed: u64) -> Index {
+    let calls: Vec<(core.Addr, core.Addr)> = []
+    for i in 0..40u64 {
+        if i % 5 < 4 { calls.push((at(i), at(i + 1))) }
+        if i % 5 == core.noise(seed, i / 5, 95) % 4 { calls.push((at(i), at(i / 5 * 5))) }
+    }
+    called(40, move calls)
+}
+
+/// The same as widths_of, by going over everything until nothing changes.
+priv fn by_hand(e: Looking, x: Index) -> Vec<u16> {
+    let wide = Vec.filled(x.functions.len(), 0u16)
+    // Who gives back two in the end: who is asked and has one, and who hands on what such a one gives.
+    let asked = Vec.filled(wide.len(), false)
+    for p in e.asks { asked[p.1] = true }
+    for _round in 0..wide.len() { for p in e.passes { if asked[p.0] { asked[p.1] = true } } }
+    let two = [asked[f] && e.more.contains(f) for f in 0..wide.len()]
+    for _round in 0..wide.len() { for p in e.passes { if two[p.1] { two[p.0] = true } } }
+    for f in 0..wide.len() { if x.functions[f].reached != proto.Reached.Calls || !begun_by_others(x, f) || two[f] { wide[f] = 64 } }
+    let changed = true
+    while changed {
+        changed = false
+        for f in 0..wide.len() {
+            for c in x.callers[f] {
+                let n: u16 = 64
+                if !e.silent.contains(c) { for l in e.looks { if l.0 == c && l.1 == f && !(two[c] && e.left.contains((c, f))) { n = std.num.max(l.2, std.num.min(l.3, wide[c])) } } }
+                let up: u16 = if n == 0 { 0 } else if n <= 8 { 8 } else if n <= 16 { 16 } else if n <= 32 { 32 } else { 64 }
+                if up > wide[f] {
+                    wide[f] = up
+                    changed = true
+                }
+            }
+        }
+    }
+    wide
+}
+
+test "widths are the same in any order, for one alone, and as counted by hand" {
+    for seed in 1u64..60 {
+        let x = if seed % 2 == 0 { in_pieces(seed) } else { graph(40) }
+        let looks: Vec<(u64, u64, u16, u16)> = []
+        let sizes: [u16; 6] = [0, 0, 7, 16, 32, 64]
+        for c in 0..40u64 { for g in x.calls[c] {
+            let r = core.noise(seed, c, g)
+            looks.push((c, g, sizes[r % 5], sizes[r / 7 % 6]))
+        } }
+        for f in 0..40u64 {
+            let r = core.noise(seed, f, 99)
+            x.functions[f].size = r % 50
+            if r % 11 == 0 { x.functions[f].reached = .Pointers }
+        }
+        let e = Looking { looks, silent: [f for f in 0..40u64 if core.noise(seed, f, 98) % 19 == 0], more: [f for f in 0..40u64 if core.noise(seed, f, 97) % 5 == 0] }
+        for l in e.looks {
+            let r = core.noise(seed, l.0 * 64 + l.1, 96)
+            if r % 3 == 0 && e.more.contains(l.0) { e.left.push((l.0, l.1)) }
+            if r / 3 % (5 + seed) == 0 { e.asks.push((l.0, l.1)) }
+            // One number is left there: its own or that of one other.
+            if r / 111 % 4 == 0 && !e.more.contains(l.0) && !e.passes.any({ p => p.0 == l.0 }) { e.passes.push((l.0, l.1)) }
+        }
+        let a = looked_all(e, x, seed)
+        assert a.complete() && own_widths(a, x) == by_hand(e, x)
+        for f in 0..40u64 {
+            // As the command line does it.
+            let b = Analysis.new(x)
+            b.hurry(f, x)
+            let steps: u64 = 0
+            while steps < 100000 {
+                steps += 1
+                if b.settled(f) {
+                    let m = b.missing(f, x)
+                    if m.asked || m.pointers {
+                        while b.next() is .Some(g) { b.result(g, .Some(e.answer(g, b.known(g, x, false))), x) }
+                        break
+                    }
+                    if m.callers.len() == 0 {
+                        assert !m.matters
+                        break
+                    }
+                    for c in m.callers { b.hurry(c, x) }
+                }
+                let Some(g) = b.next() else { break }
+                b.result(g, .Some(e.answer(g, b.known(g, x, false))), x)
+            }
+            assert packed(b.known(f, x, true)) == packed(a.known(f, x, true))
+        }
+    }
+}
+
+test "that callers can still make a result narrower is said" {
+    // 0 and 1 call 2.
+    let x = called(3, [(at(0), at(2)), (at(1), at(2))])
+    x.functions[0].size = 9
+    x.functions[1].size = 5
+    let e = Looking { looks: [(0, 2, 8, 8), (1, 2, 64, 64)] }
+    let a = Analysis.new(x)
+    a.result(2, .Some(e.answer(2, core.Known.none())), x)
+    // The smaller of the two first.
+    assert a.settled(2) && a.missing(2, x).matters && a.missing(2, x).callers[0] == 1
+    assert told_width(a, x, 2, 2) == 64
+    let b = a.clone()
+    // 1 looks at everything, so it does not matter what 0 does.
+    a.result(1, .Some(e.answer(1, core.Known.none())), x)
+    assert !a.complete() && !a.missing(2, x).matters
+    b.result(0, .Some(e.answer(0, core.Known.none())), x)
+    assert b.missing(2, x).matters && b.missing(2, x).callers[0] == 1
+}

@@ -231,14 +231,38 @@ pub struct Offered {
     variable_from: u64
     /// About the second register for results, at the returns.
     second: Second
+    /// As in Renamer.
+    jumps: Set<u32>
+    /// Registers for arguments of which a part was made wider.
+    widened: Set<u32>
 }
 
 priv fn offered_of(im: core.Image, f: core.Func, r: Renamer, plans: Vec<Plan>, ends: Ends) -> Offered {
     let all = traits_of(im, f, r, plans)
-    let out = Offered { first: Map.new<u32, u64>(), traits: [], variable_from: im.abi.integer_args.len(), second: second_of(im, f, r, ends, all) }
+    let out = Offered { first: Map.new<u32, u64>(), traits: [], variable_from: im.abi.integer_args.len(), second: second_of(im, f, r, ends, all), jumps: r.jumps.clone(), widened: widened_entries(im, f) }
     for o in r.offers {
         if !out.first.contains(o.op.raw) { out.first.insert(o.op.raw, out.traits.len()) }
         out.traits.push(all[o.definition.to_u64()])
+    }
+    out
+}
+
+/// The registers of which the function takes a part and makes it wider at the start, as nobody does who only moves what is
+/// left in a register: that takes all of it, or its lower half, for which many machines have the same instruction. Later
+/// this can be gone, if nobody looks at more than the part.
+priv fn widened_entries(im: core.Image, f: core.Func) -> Set<u32> {
+    let out = Set.new<u32>()
+    for b in f.blocks {
+        for id in b.ops {
+            let from = match f.ops[id.index()].kind {
+                .SignExtend => f.ops[id.index()].args[0]
+                .ZeroExtend => if f.ops[f.ops[id.index()].args[0].index()].bits * 2 < im.arch.pointer_bits { f.ops[id.index()].args[0] } else { continue }
+                _ => continue
+            }
+            // Before anything is made narrower the part is taken out of the whole.
+            if f.ops[from.index()].kind is .Extract { from: 0 } { from = f.ops[from.index()].args[0] }
+            if f.ops[from.index()].kind is .Entry { loc } { out.insert(loc.offset) }
+        }
     }
     out
 }

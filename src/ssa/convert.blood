@@ -20,27 +20,10 @@ pub fn study(im: core.Image, f: core.Func, known: core.Known) -> core.Summary fa
     let Some(s) = std.mem.take(mut work.signature) else { fail core.Refused { reason: "the function has no signature" } }
     if told.certain is .Some(list) && !s.variadic { s.params = list.clone() }
     if open { leave_open(im, work, mut s) }
-    core.Summary { signature: move s, asks: told.asks.clone(), passes_on: told.passes_on.clone(), has_more: told.has_more, asks_pointers: told.asks_pointers }
-}
-
-/// For each of the calls of a converted function, how many low bits of the result are looked at.
-pub fn bits_looked_at(f: core.Func) -> Vec<u16> {
-    let out: Vec<u16> = Vec.filled(f.calls.len(), 0)
-    let need = needs(f, [], heights(f, Tree.of(f)))
-    for b in f.blocks {
-        for id in b.ops {
-            let .After { loc } = f.ops[id.index()].kind else { continue }
-            if need[id.index()] == 0 { continue }
-            let .Call { index } = f.ops[f.ops[id.index()].args[0].index()].kind else { continue }
-            let Some(s) = f.calls[index.to_u64()].signature else { continue }
-            let Some(c) = s.result else { continue }
-            let .Register { loc: at } = c.place else { continue }
-            if !at.overlaps(loc) || loc.offset < at.offset { continue }
-            let n = ((loc.offset - at.offset) * 8).to_u16() + need[id.index()]
-            out[index.to_u64()] = std.num.max(out[index.to_u64()], n)
-        }
-    }
-    out
+    // A handler can find a result in a register that was kept for it, and an open jump leads to who knows what.
+    let hidden = open || f.blocks.any({ b => b.handler.is_some() })
+    let looks = looks_of(im, work, told.fed, hidden)
+    core.Summary { signature: move s, asks: told.asks.clone(), passes_on: told.passes_on.clone(), has_more: told.has_more, asks_pointers: told.asks_pointers, looks }
 }
 
 /// Make the values as few and as narrow as they can be, and forget reads that only seem to be some.
@@ -63,6 +46,8 @@ priv struct Told {
     passes_on: Vec<core.Addr> = []
     has_more: bool = false
     asks_pointers: bool = false
+    /// The calls whose result went into what it leaves in the second register, if it leaves something there.
+    fed: Set<u32>
 }
 
 /// brief: only the signature is wanted. Then a function with a variable number of arguments gets it and stays as it is.
@@ -75,12 +60,12 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
     let written = written_bytes(im, f)
     let kept = kept_registers(im, f, written)
     let ends = ends_of(im, f, plans, own)
-    let told = Told {}
+    let told = Told { fed: Set.new() }
     let r = registers_to_values(im, mut f, plans, ends)?
     let tree = Tree.of(f)
     let cut = cut_halves(im, mut f, plans, r.halves)
     settle(mut f, tree)
-    if drop_probes(im, mut f, r) { settle(mut f, tree) }
+    if forget_idle(im, mut f, mut r) { settle(mut f, tree) }
     if brief { judge_rest(im, mut f) }
     let offered = offered_of(im, f, r, plans, ends)
     let is_main = !(given is .Some(s) && !(s.origin is .Inferred)) && starts_program(known, f.entry)
@@ -95,7 +80,7 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
     // There if it does not hand a list of its arguments on.
     let quiet: Option<Quiet> = .None
     if given.is_none() { variadic = variadic_signature(im, mut f, plans, offered, ends, frame, kept)? } else if given is .Some(s) { variadic = s.variadic }
-    if variadic && brief { return Told { asks: asks_of(im, f, plans, frame.pushed), asks_pointers: asks_through_pointers(im, f, plans, frame.pushed) } }
+    if variadic && brief { return Told { asks: asks_of(im, f, plans, frame.pushed), asks_pointers: asks_through_pointers(im, f, plans, frame.pushed), fed: Set.new() } }
     if variadic {
         if given.is_none() { own = f.signature.clone() }
         if own is .Some(s) { quiet = take_lists(im, mut f, s)? }
@@ -103,7 +88,7 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
         narrow(im, mut f, tree)
     }
     frame.fixed = !variadic
-    memory_to_values(im, mut f, mut frame, ends, fetches, quiet)?
+    memory_to_values(im, mut f, mut frame, ends, fetches, quiet, known)?
 
     check_preserved(im, mut f, ends)
     let given_back = Answer {}
@@ -116,7 +101,7 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
         told.has_more = c.has_more
     }
     if known.asked && given_back.second.is_none() { warn_return(mut f, "callers use a second part of the result, which is not found here") }
-    if brief { told.passes_on = left_there(im, f, plans, ends) }
+    if brief { told = with_left_there(im, f, plans, ends, told) }
     if is_main && returns(f) && ends.integer is .Some(k) { given_back = chosen_answer(ends, Chosen { place: k, bits: 32, second: .None }) }
     if frame.doubtful && given_back.result.is_none() { warn_return(mut f, "the function may return the argument that it pushes") }
     keep_result(im, mut f, given_back)
@@ -143,7 +128,7 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
         }
     }
     settle_idle(mut f, idle, plans, signature)
-    doubt_params(im, mut f, need, signature)
+    doubt_params(im, mut f, need, signature, offered.widened)
     // This can make an argument wider, and what the function hands to itself follows.
     finish_params(im, mut f, need, mut signature)
     finish_calls(im, mut f, mut plans, mut signature)
@@ -158,7 +143,7 @@ priv fn analyse(im: core.Image, mut f: core.Func, known: core.Known, given: Opti
     if brief { told = Told { asks: asks_of(im, f, plans, frame.pushed), asks_pointers: asks_through_pointers(im, f, plans, frame.pushed), ..told } }
     finish_results(im, mut f, plans, signature, frame.pushed)
     report_doubts(im, mut f, known, frame)
-    name_owners(im, mut f, mut frame)
+    name_owners(im, mut f, mut frame, known)
     if variadic { check_lists(im, f, frame.slots)? }
     f.slots = std.mem.take(mut frame.slots)
     f.signature = .Some(move signature)

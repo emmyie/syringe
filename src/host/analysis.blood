@@ -94,6 +94,8 @@ pub struct Analysis {
     /// What was known before this pass of the functions that are done again, and which of them turned out differently.
     before: Map<u64, Sig>
     changed: Set<u64>
+    /// How much is looked at of the result of each function, once all are done.
+    widths: Vec<u16>
 }
 
 /// From this round of a circle on, a new answer is joined with the one before.
@@ -111,6 +113,7 @@ pub fn Analysis.empty() -> Analysis {
     Analysis {
         circles: [], circle_of: [], states: [], queued: [], urgent: Queue.new(), ready: Queue.new(), done: 0,
         finished: [], unsettled: 0, asked: [], passes: 0, asked_now: [], before: Map.new(), changed: Set.new(),
+        widths: [],
     }
 }
 
@@ -177,6 +180,11 @@ fn Analysis.start(mut a: Analysis, c: u64) {
     }
 }
 
+/// Whether nobody who is seen calls f, apart from those that f itself leads to. If functions only call each other, somebody
+/// who is not seen begins with one of them, or none of them ever runs. What they do with each other's results says nothing
+/// about what that one wants.
+fn Analysis.is_uncalled(a: Analysis, f: u64) -> bool { a.circles[a.circle_of[f]].users.is_empty() }
+
 /// Whether all that f calls is known. Only can_gain and the callers can still change something then.
 pub fn Analysis.settled(a: Analysis, f: u64) -> bool { a.circles[a.circle_of[f]].done }
 
@@ -198,6 +206,12 @@ pub struct Missing {
 pub fn Analysis.missing(a: Analysis, f: u64, x: Index) -> Missing {
     let out = Missing {}
     if a.complete() { return out }
+    let roots: Vec<u64> = x.calls[f].clone()
+    roots.push(f)
+    let widths = a.widths_of(roots, x)
+    for g in roots { if widths.least.lookup(g) != widths.most.lookup(g) { out.matters = true } }
+    out.callers = widths.open.clone()
+    out.asked = widths.asked
     if a.leaves_more(f) && x.functions[f].reached == proto.Reached.Pointers {
         out.pointers = true
         out.matters = true
@@ -225,7 +239,7 @@ fn Analysis.is_unseen(a: Analysis, f: u64, x: Index) -> bool {
         .Outside => true
         // Most of these have no caller here that is seen.
         .Pointers => a.states.any({ s => if s is .Value(v) { v.asks_pointers } else { false } })
-        .Calls => x.callers[f].is_empty()
+        .Calls | .Unclear => a.is_uncalled(f)
     }
 }
 
@@ -458,6 +472,12 @@ fn Analysis.finish(mut a: Analysis, c: u64, x: Index) {
         }
     }
     if a.done == a.states.len() { a.ask(x) }
+    // Nobody is asked any more: once for all.
+    if a.done == a.states.len() {
+        let all: Vec<u64> = [f for f in 0..a.states.len()]
+        let found = a.widths_of(all, x).most
+        a.widths = [found.lookup(f) ?? EVERYTHING for f in all]
+    }
 }
 
 /// Whether f has been done again and came out differently for those that call it.
@@ -519,23 +539,27 @@ fn Analysis.ask(mut a: Analysis, x: Index) {
     for c in again { if a.circles[c].waits == 0 { a.start(c) } }
 }
 
-fn Analysis.known_one(a: Analysis, f: u64, x: Index) -> core.KnownFunction {
+/// width: how much of the result is looked at, if that is known.
+fn Analysis.known_one(a: Analysis, f: u64, x: Index, width: Option<u16> = .None) -> core.KnownFunction {
     let (at, name) = (x.functions[f].at, x.functions[f].name.clone())
     match a.states[f] {
-        .Value(s) => core.KnownFunction { at, name, signature: .Some(s.signature.clone()), reach: s.reach.clone() },
+        .Value(s) => core.KnownFunction { at, name, signature: .Some(narrowed(s.signature, width ?? EVERYTHING)), reach: s.reach.clone() },
         _ => core.KnownFunction { at, name, signature: .None },
     }
 }
 
 /// What a job about f is told: the functions it calls, and itself if with_self. The names are the file's own, never
-/// the user's: a rename must not change what is derived.
+/// the user's: a rename must not change what is derived. For the C, results are only as wide as somebody looks at them; what a
+/// summary says rests on what the functions themselves do.
 pub fn Analysis.known(a: Analysis, f: u64, x: Index, with_self: bool) -> core.Known {
     let list: Vec<u64> = x.calls[f].clone()
     if with_self && !list.contains(f) {
         list.push(f)
         list.sort_unstable()
     }
-    core.Known { functions: [a.known_one(g, x) for g in list if !a.is_unheard(f, g)], asked: a.asked[f], unseen: with_self && a.is_unseen(f, x) }
+    let widths: Map<u64, u16> = Map.new()
+    if with_self { widths = if a.widths.len() > 0 { a.kept_widths(list) } else { a.widths_of(list, x).most } }
+    core.Known { functions: [a.known_one(g, x, widths.lookup(g)) for g in list if !a.is_unheard(f, g)], asked: a.asked[f], unseen: with_self && a.is_unseen(f, x) }
 }
 
 /// Whether g is in the circle of f and nobody has looked at any of its members yet.

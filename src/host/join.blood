@@ -24,10 +24,7 @@ fn joined_reach(old: core.Summary, new: core.Summary) -> Vec<core.Reach> {
         let one: Option<core.Reach> = said(old, place)
         let two: Option<core.Reach> = said(new, place)
         let joined = match (one, two) {
-            (.Some(a), .Some(b)) => core.Reach {
-                place, read: settled_touch(a.read, b.read), write: settled_touch(a.write, b.write),
-                counts: a.counts.union(b.counts),
-            },
+            (.Some(a), .Some(b)) => joined_entry(a, b),
             (.Some(a), .None) => a,
             (.None, .Some(b)) => b,
             (.None, .None) => continue,
@@ -35,6 +32,33 @@ fn joined_reach(old: core.Summary, new: core.Summary) -> Vec<core.Reach> {
         if !joined.is_unknown() { out.push(joined) }
     }
     out
+}
+
+/// Two entries for one parameter.
+fn joined_entry(a: core.Reach, b: core.Reach) -> core.Reach {
+    let counts = a.counts.union(b.counts)
+    let read = settled_touch(a.read, b.read)
+    let write = settled_touch(a.write, b.write)
+    if a.apart_from_result is .None && b.apart_from_result is .None {
+        return core.Reach { place: a.place, read, write, counts }
+    }
+    // One says that the address may come back. The other has to say what it does with it apart from that.
+    let (Some(x), Some(y)) = (apart_of(a), apart_of(b)) else {
+        return core.Reach { counts, ..core.Reach.unknown(a.place) }
+    }
+    let apart = core.Apart {
+        read: settled_touch(x.read, y.read), write: settled_touch(x.write, y.write), counts: x.counts.union(y.counts),
+    }
+    if apart.says_nothing() { return core.Reach { counts, ..core.Reach.unknown(a.place) } }
+    core.Reach.given_back(a.place, apart)
+}
+
+/// What an entry says is done with the address, one that comes back left aside. None if it may be anything, so that
+/// the address may come back in it too.
+fn apart_of(r: core.Reach) -> Option<core.Apart> {
+    if r.apart_from_result is .Some(a) { return .Some(a) }
+    if r.counts != .No && r.read == core.Touch.unknown() && r.write == core.Touch.unknown() { return .None }
+    .Some(core.Apart { read: r.read, write: r.write, counts: r.counts })
 }
 
 /// What an answer says of the parameter at this place. None if it does not take one there.

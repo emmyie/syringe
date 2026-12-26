@@ -410,7 +410,7 @@ priv const ATTEMPTS: u64 = 12
 
 /// Turn as much of the frame into values as can be shown to be right. The rest is listed in frame.slots. quiet is there if
 /// the function takes a variable number of arguments and does not hand a list of them on.
-priv fn memory_to_values(im: core.Image, mut f: core.Func, mut frame: Frame, ends: Ends, arguments: [core.OpId], quiet: Option<Quiet>) -> () fails { core.Refused } {
+priv fn memory_to_values(im: core.Image, mut f: core.Func, mut frame: Frame, ends: Ends, arguments: [core.OpId], quiet: Option<Quiet>, known: core.Known) -> () fails { core.Refused } {
     let first = touches_of(im, f)?
     let (apart, saves) = find_apart(im, f, first, arguments)
     frame.apart = move apart
@@ -465,7 +465,7 @@ priv fn memory_to_values(im: core.Image, mut f: core.Func, mut frame: Frame, end
         }
         // Other addresses can have become constant by now. What was a load or store at one of them is a value.
         for x in done { frame.touched = highest_touched(im, frame.touched, x.0, x.1 - x.0) }
-        let found = reaches(im, g)
+        let found = [as_told(im, g, known, r) for r in reaches(im, g)]
         if conflicts(im, g, frame, found, done, mut doubts)? { continue }
         frame.slots = slots_of(im, mut g, frame, found)
         for r in found {
@@ -474,7 +474,7 @@ priv fn memory_to_values(im: core.Image, mut f: core.Func, mut frame: Frame, end
             // A structure that is handed over whole lies there like several arguments.
             warn(mut g, r.op, "the argument on the stack whose address is used here may be larger")
         }
-        store_arguments(im, mut g, mut frame)?
+        store_arguments(im, mut g, mut frame, found)?
         for id in unwritten { frame.unwritten.push(id) }
         frame.lost = move lost
         f = move g
@@ -569,11 +569,13 @@ priv fn slots_of(im: core.Image, mut f: core.Func, frame: Frame, found: Vec<Reac
     [core.Slot { offset: x.0, size: (x.1 - x.0).to_u64() } for x in all]
 }
 
-/// Arguments on the stack that stay memory are variables whose address is used. They get what was handed over at the start.
-priv fn store_arguments(im: core.Image, mut f: core.Func, mut frame: Frame) -> () fails { core.Refused } {
+/// Arguments on the stack that stay memory are variables whose address is used. They get what was handed over at the start,
+/// of each as much as anything in found can touch: a caller need not have set more.
+priv fn store_arguments(im: core.Image, mut f: core.Func, mut frame: Frame, found: Vec<Reach>) -> () fails { core.Refused } {
     let first = im.abi.stack_args_at.to_i64()
     let step = im.abi.stack_arg_step
     let at = Spot { block: core.BlockId { raw: 0 }, source: core.NO_SOURCE, out: [] }
+    let open = found.any({ r => r.way == Way.Open && r.high >= first })
     for x in frame.slots {
         let end = x.offset + x.size.to_i64()
         if end <= first { continue }
@@ -581,7 +583,11 @@ priv fn store_arguments(im: core.Image, mut f: core.Func, mut frame: Frame) -> (
         frame.touched = std.num.max(frame.touched, end)
         for k in 0..x.size / step.to_u64() {
             let offset = x.offset + k.to_i64() * step.to_i64()
-            let bits = (step * 8).to_u16()
+            let most = offset + step.to_i64()
+            let end = if open { most } else { offset }
+            for r in found { if r.low < most && r.high > offset { end = std.num.max(end, std.num.min(r.high, most)) } }
+            if end == offset { continue }
+            let bits = std.num.min(rounded(((end - offset) * 8).to_u16()), (step * 8).to_u16())
             let v = make(mut f, mut at, .Entry { loc: core.Loc { offset: ON_STACK + offset.to_u32(), bits } }, bits, [])
             let a = make(mut f, mut at, .Frame { offset }, im.arch.pointer_bits, [])
             let _ = make(mut f, mut at, .Store { space: 0 }, 0, [a, v])

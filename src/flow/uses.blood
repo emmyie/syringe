@@ -26,8 +26,11 @@ pub struct Uses {
     direct: Vec<core.Referred>
     /// Every (address, instruction that names it), also from code that no function covers, for `places`.
     named: Vec<(u64, u64)>
-    /// Code that was followed leads to bytes that are no instruction known here, which may name anything.
+    /// Somewhere in the code are bytes that are no instruction known here, which may name anything: where code that was
+    /// followed leads, or in code that nothing was seen to lead to.
     unread: bool
+    /// What the code that no function covers may name, sorted, each once.
+    hidden: Vec<u64>
 }
 
 /// Where the use of to starts in all, or would.
@@ -123,8 +126,12 @@ pub fn uses(im: core.Image, found: Vec<Found>) -> Uses needs { core.Cpu } {
             if to is .Some(t) { calls.push(CallEdge { from: f.at, to: core.Addr.at(t) }) }
         }
     }
-    let unread = cannot_be_read(im, move goes, read)
+    let unread = cannot_be_read(im, move goes, read) || has_unknown_code(im, read.clone(), direct)
+    let seen = named.len()
     names_unseen(im, move read, mut named)
+    let hidden = [named[k].0 for k in seen..named.len()]
+    hidden.sort_unstable()
+    hidden.dedup()
     for r in im.relocations {
         if r.value is .Inside { to } { all.push(Use { at: r.at, function: .None, to, how: .Address }) }
     }
@@ -135,7 +142,7 @@ pub fn uses(im: core.Image, found: Vec<Found>) -> Uses needs { core.Cpu } {
     }
     calls.dedup_by { a, b => a == b }
     // Put together at once: most addresses are named many times.
-    Uses { all, calls, direct: by_place(move direct), named, unread }
+    Uses { all, calls, direct: by_place(move direct), named, unread, hidden }
 }
 
 priv fn use_order(a: Use, b: Use) -> std.Ordering {

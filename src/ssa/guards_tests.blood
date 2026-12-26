@@ -76,6 +76,36 @@ test "a flag that can be set without the register keeps the argument, with a war
     assert told
 }
 
+test "an argument of which a part was made wider is one, even if only the part is wanted in the end" {
+    let text = r#"func 0x1000 machine
+b0:
+  v0:32 = get esi
+  v1:32 = const 0
+  v2:1 = eq v0 v1
+  branch v2 b1 b2
+b1: preds b0
+  TAKEN
+  put r11 v4
+  jump b3
+b2: preds b0
+  v5:16 = const 5
+  put r11w v5
+  jump b3
+b3: preds b1 b2
+  v6:64 = global 0x600000
+  v7:16 = get r11w
+  store v6 v7
+  return
+"#
+    for (taken, sure) in [("v3:16 = get dx\n  v4:64 = sext v3", true), ("v3:16 = get dx\n  v4:64 = zext v3", true), ("v4:64 = get rdx", false)] {
+        // Of what only moves all of it is wanted: taking a part of it would be a use as well.
+        let all = if sure { text.clone() } else { text.replace("r11w", "r11").replace(":16", ":64") }
+        let g = check_text(all.replace("TAKEN", taken), 30)
+        std.test.assert_eq(taken, takes(g).contains(reg("rdx").offset), true)
+        std.test.assert_eq(taken, g.warnings.any({ w => w.text.ends_with("is a guess") }), !sure)
+    }
+}
+
 test "a flag that belongs to a later round than the value says nothing" {
     // r9 takes over rcx at the end of each round, and is used in the next one, when the flag is already another.
     let g = check_text(r#"func 0x1000 machine
