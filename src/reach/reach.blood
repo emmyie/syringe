@@ -1,11 +1,240 @@
+/// How far a function reads and writes through each of its parameters. The answer is an upper bound, built so that
+/// whatever is not understood comes out as unknown: an address that is stored, returned, handed on to something of
+/// which nothing is known or changed in a way that is not followed.
 namespace reach
 
-/// What can be said about the reach of the parameters of f, a function in stage Machine of the signature given.
-///
-/// known holds what is known of the functions that f calls. Those in later, sorted, are functions whose answer is
-/// still to come, in a circle of calls that is being worked out: they are taken to do nothing for now. An answer that
-/// rests on that is only good once it has been worked out again with their answers, until nothing changes.
+/// Parameters beyond this many are not told.
+const MOST_PARAMS: u64 = 32
+/// Events times parameters, and nodes times parameters, beyond which a function is given up.
+const MOST_WORK: u64 = 4_000_000
+
+/// Why nothing is told of a parameter. For whoever wants to know what the analysis lacks.
+@derive(Copy, Eq, Show)
+pub enum Why {
+    /// It is told.
+    Told
+    /// The function has a way through it that cannot be followed, or is too large.
+    Function
+    /// The address is stored, returned, or handed to something that nothing is known of.
+    GetsOut
+    /// An access at a value that is made of the address in a way that is not followed.
+    Lost
+    /// An access whose end the code does not show.
+    Unbounded
+    /// A callee reads a text from a place behind the address.
+    TextFurtherOn
+    /// A callee's answer for it is unknown.
+    Callee
+}
+
+/// The position of a reason among them.
+pub fn Why.number(w: Why) -> u64 {
+    match w {
+        .Told => 0, .Function => 1, .GetsOut => 2, .Lost => 3, .Unbounded => 4, .TextFurtherOn => 5, .Callee => 6,
+    }
+}
+
+/// The answer for one parameter, and what was seen on the way.
+pub struct Finding {
+    reach: core.Reach
+    /// Whether the value or one made of it is the base of an address that is accessed or handed on.
+    used: bool
+    why: Why
+    /// Where the address first got out, if it did.
+    out: Option<Out>
+}
+
+/// What f does through each parameter of its signature that can be an address. f is in stage Machine or Ssa, known
+/// says what its callees do, and later (sorted) lists those whose answer is still to come: for now they are taken to
+/// do nothing.
 pub fn analyse(im: core.Image, f: core.Func, signature: core.Signature, known: core.Known, later: [core.Addr])
     -> Vec<core.Reach> {
-    []
+    let out: Vec<core.Reach> = []
+    for finding in explain(im, f, signature, known, later) {
+        if !finding.reach.is_unknown() { out.push(finding.reach) }
+    }
+    out
+}
+
+/// Parameters that can hold an address: whole numbers that are as wide as one. In the order of Place.rank.
+fn candidates(im: core.Image, signature: core.Signature) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..std.num.min(signature.params.len(), MOST_PARAMS) {
+        let c = signature.params[i]
+        if c.bits != 64 { continue }
+        if c.place is .Register { loc } && im.abi.float_args.any({ l => l.offset == loc.offset }) { continue }
+        out.push(i.to_u32())
+    }
+    out.sort_by_key { i => signature.params[i.to_u64()].place.rank() }
+    out
+}
+
+fn unknown(signature: core.Signature, param: u32, why: Why) -> Finding {
+    Finding { reach: core.Reach.unknown(signature.params[param.to_u64()].place), used: false, why, out: Option.None }
+}
+
+/// As analyse, with an entry for every parameter that can be an address.
+pub fn explain(im: core.Image, f: core.Func, signature: core.Signature, known: core.Known, later: [core.Addr])
+    -> Vec<Finding> {
+    let params = candidates(im, signature)
+    let out: Vec<Finding> = []
+    if params.is_empty() { return out }
+    let Some(values) = walk(im, f, signature, known, later) else {
+        for i in params { out.push(unknown(signature, i, .Function)) }
+        return out
+    }
+    let needed = asked(values)
+    let work = (values.events.len() + needed.len() * 4) * params.len()
+    let s = sums(values.g, needed)
+    for i in params {
+        let view: Option<View> = if work > MOST_WORK * 4 { Option.None } else { view_of(values.g, s, needed, i) }
+        let finding = match view {
+            .Some(view) => answer(values, s, view, signature, i),
+            .None => unknown(signature, i, .Function),
+        }
+        out.push(finding)
+    }
+    out
+}
+
+/// The nodes that the events speak of, and all that these are made of, in the order in which they were made.
+fn asked(values: Values) -> Vec<u32> {
+    let open: Vec<u32> = []
+    for e in values.events {
+        match e {
+            .Access { address, count, backwards, .. } => {
+                open.push(address)
+                if count != NONE { open.push(count); open.push(backwards) }
+            },
+            .Escape { value, .. } => open.push(value),
+            .Handed { value, read, write } => {
+                open.push(value)
+                if read.count != NONE { open.push(read.count) }
+                if write.count != NONE { open.push(write.count) }
+            },
+        }
+    }
+    let seen: Vec<bool> = Vec.filled(values.g.nodes.len(), false)
+    let out: Vec<u32> = []
+    while (try open.pop()) is .Ok(n) {
+        if seen[n.to_u64()] { continue }
+        seen[n.to_u64()] = true
+        out.push(n)
+        values.g.parts(n, mut open)
+    }
+    out.sort_by_key { n => n }
+    out
+}
+
+/// What all events together say about one parameter.
+struct Total { read: core.Touch, write: core.Touch, used: bool, why: Why, out: Option<Out> }
+
+fn Total.add(mut t: Total, read: bool, write: bool, touch: core.Touch, why: Why) {
+    if read { t.read = t.read.union(touch) }
+    if write { t.write = t.write.union(touch) }
+    if touch.extent == .Unknown && t.why == .Told { t.why = why }
+}
+
+fn Total.lose(mut t: Total, read: bool, write: bool, why: Why) {
+    t.add(read, write, core.Touch.unknown(), why)
+}
+
+/// The bytes up to hi, counted from the parameter's address.
+fn extent_of(signature: core.Signature, hi: Upper) -> core.Extent {
+    match hi {
+        .Num { value } => if value <= 0 { .Nothing }
+        else if value.to_u64() <= core.MOST_REACH { .Bytes { count: value.to_u64() } }
+        else { .Unknown },
+        .Counted { param, bits, sign_extended, scale, add } => {
+            let most = core.MOST_REACH.to_i64()
+            if param.to_u64() >= signature.params.len() || scale > core.MOST_SCALE.to_i64() || add > most
+                || add < -most { return .Unknown }
+            let argument = signature.params[param.to_u64()].place
+            .Times { argument, bits, sign_extended, scale: scale.to_u32(), extra: add }
+        },
+        .Any => .Unknown,
+    }
+}
+
+fn in_front(lo: Lower) -> bool { !lo.bounded || lo.low < 0 }
+
+/// An access of width bytes, count times, at an address that is made of the parameter.
+fn accessed(mut total: Total, values: Values, s: Sums, view: View, signature: core.Signature, t: Told, width: u32,
+    count: u32, backwards: u32, read: bool, write: bool) {
+    let span: Upper = if count == NONE {
+        .Num { value: width.to_i64() }
+    } else {
+        if values.g.number(count) == .Some(0) { return }
+        if values.g.number(backwards) != .Some(0) { total.lose(read, write, .Unbounded); return }
+        view.count_of(values.g, s, count).times(width.to_i64())
+    }
+    let extent = extent_of(signature, t.hi.plus(span))
+    total.add(read, write, core.Touch { extent, before: in_front(t.lo) }, .Unbounded)
+}
+
+/// What a callee does through the address it is handed, seen from the parameter.
+fn handed(mut total: Total, values: Values, s: Sums, view: View, signature: core.Signature, t: Told, d: Demand,
+    write: bool) {
+    if d.kind == .Nothing && !d.before { return }
+    if !t.is_address() {
+        total.lose(!write, write, .Lost)
+        return
+    }
+    total.used = true
+    let before = d.before || in_front(t.lo)
+    let extent: core.Extent = match d.kind {
+        .Nothing => .Nothing,
+        .Bytes => if d.extra <= 0 { .Nothing } else { extent_of(signature, t.hi.plus(.Num { value: d.extra })) },
+        // A text that begins further on stands behind bytes of which nothing says that they were read.
+        .Text => if t.lo.bounded && t.lo.low == 0 && t.hi == (Upper.Num { value: 0 }) { .Text } else { .Unknown },
+        .Counted => {
+            let count = view.count_of(values.g, s, d.count).times(d.scale.to_i64())
+            extent_of(signature, t.hi.plus(count).plus(.Num { value: d.extra }))
+        },
+        .Unknown => .Unknown,
+    }
+    let why: Why = if d.kind == .Text { .TextFurtherOn } else if d.kind == .Unknown { .Callee } else { .Unbounded }
+    total.add(!write, write, core.Touch { extent, before }, why)
+}
+
+/// Whether an address is one of the parameter's memory, and not a number that happens to be in an address of
+/// something else, as an index into a table is.
+fn based(s: Sums, g: Graph, address: u32) -> bool {
+    for (a, c) in s.of[address.to_u64()].terms {
+        if c != 0 && (g.node(a) is .Global { .. } || g.node(a) is .Frame { .. }) { return false }
+    }
+    s.of[address.to_u64()].add < 0x1000_0000 && s.of[address.to_u64()].add > -0x1000_0000
+}
+
+fn answer(values: Values, s: Sums, view: View, signature: core.Signature, param: u32) -> Finding {
+    let total = Total {
+        read: core.Touch.nothing(), write: core.Touch.nothing(), used: false, why: .Told, out: Option.None,
+    }
+    for e in values.events {
+        match e {
+            .Access { address, width, count, backwards, read, write } => {
+                let t = view.of(address)
+                if !t.reached || !t.touches() { continue }
+                if based(s, values.g, address) { total.used = true }
+                if !t.is_address() { total.lose(read, write, .Lost); continue }
+                accessed(mut total, values, s, view, signature, t, width, count, backwards, read, write)
+            },
+            .Escape { value, by } => {
+                let t = view.of(value)
+                if t.reached && t.depends() {
+                    if total.why == .Told { total.out = Option.Some(by) }
+                    total.lose(true, true, .GetsOut)
+                }
+            },
+            .Handed { value, read, write } => {
+                let t = view.of(value)
+                if !t.reached || !t.touches() { continue }
+                handed(mut total, values, s, view, signature, t, read, false)
+                handed(mut total, values, s, view, signature, t, write, true)
+            },
+        }
+    }
+    let place = signature.params[param.to_u64()].place
+    let reach = core.Reach { place, read: total.read, write: total.write }
+    Finding { reach, used: total.used, why: total.why, out: total.out }
 }

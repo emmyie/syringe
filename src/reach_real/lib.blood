@@ -1,0 +1,187 @@
+/// Holds what is claimed of the functions of generated programs against what their machine code really does: each is
+/// called with its pointers placed so that an access outside the claim faults.
+namespace reach_real
+
+fn run(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 600_000_000_000
+    try {
+        let out = std.sys.Process.run(cmd)?
+        .Some(out.stdout.clone())
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.sys.Nonzero { .. } => .None
+    }
+}
+
+/// Compile the program with its harness. compiler is "gcc" or "clang"; clang is the one the build uses.
+fn compile(compiler: str, source: str, out: str, level: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = []
+    let program: str = if compiler == "clang" {
+        args.push(std.sys.Env.var("BLOOD_CC") ?? "clang")
+        "sh"
+    } else { "gcc" }
+    for f in [level.clone(), "-w", "-o", out.clone(), source.clone(), "reach_real/harness.c"] { args.push(f.clone()) }
+    run(program, args) is .Some(_)
+}
+
+/// What is claimed of each function, by name. Nothing for one of which there is no signature.
+struct Claims { name: str, reach: Vec<core.Reach> }
+
+/// Of the generated functions only, or of all.
+fn claims_of(bytes: Vec<u8>, generated: bool) -> Option<Vec<Claims>> needs { core.Cpu } {
+    let program = try { engine.load(bytes)? } catch { engine.Unreadable { .. } => return .None }
+    let index = host.Index.new(program.status(), program.rows(), program.globals(), program.calls(),
+        program.references())
+    let analysis = host.Analysis.new(index)
+    while analysis.next() is .Some(g) {
+        let known = analysis.known(g, index, false)
+        analysis.result(g, program.summarise(index.functions[g].at, known), index)
+    }
+    let out: Vec<Claims> = []
+    for f in 0..index.functions.len() {
+        let name = index.functions[f].name.clone()
+        if generated && !is_generated(name) { continue }
+        let known = analysis.known(f, index, true)
+        if known.find(index.functions[f].at) is .Some(k) { out.push(Claims { name, reach: k.reach.clone() }) }
+    }
+    .Some(out)
+}
+
+/// Whether the name is f and then a number.
+fn is_generated(name: view str) -> bool {
+    let bytes: [u8] = name
+    if bytes.len() < 2 || bytes[0] != 'f' { return false }
+    for i in 1..bytes.len() { if bytes[i] < '0' || bytes[i] > '9' { return false } }
+    true
+}
+
+/// Beyond this a buffer is as good as endless.
+const MOST: u64 = 0x1_0000_0000
+
+/// How many bytes of one direction may be accessed, as the harness is told: the sort and the number.
+fn allowed(extent: core.Extent, n: u64, m: u64) -> (u64, u64) {
+    match extent {
+        .Nothing => (0, 0),
+        .Text => (1, 0),
+        .Bytes { count } => (0, count),
+        .Unknown => (2, 0),
+        .Times { argument, bits, sign_extended, scale, extra } => {
+            let value: u64 = match argument {
+                // The third and fourth argument of the functions, which are n and m.
+                .Register { loc } => if loc.offset == 16 { n } else if loc.offset == 8 { m } else { return (2, 0) },
+                .Stack { .. } => return (2, 0),
+            }
+            let low = value & core.low_mask(bits)
+            let top = 1u64 << (bits.to_u64() - 1)
+            let wide = if sign_extended && low & top != 0 { low | ~core.low_mask(bits) } else { low }
+            if wide >= MOST { return (2, 0) }
+            let total = (wide * scale.to_u64()).to_i64() + extra
+            if total < 0 { (0, 0) } else { (0, total.to_u64()) }
+        },
+    }
+}
+
+/// What the harness is told of one of the two pointers.
+fn said(reach: [core.Reach], loc: core.Loc, n: u64, m: u64) -> str {
+    let r = core.reach_at(reach, core.Place.Register { loc })
+    let (read_sort, read) = allowed(r.read.extent, n, m)
+    let (write_sort, write) = allowed(r.write.extent, n, m)
+    let before: u64 = if r.read.before || r.write.before { 1 } else { 0 }
+    "$read_sort $read $write_sort $write $before"
+}
+
+/// The cases for the functions of one program, and how many claims of them say something.
+fn cases(claimed: [Claims], abi: core.Abi, seed: u64) -> (str, u64, u64) {
+    let out: str = ""
+    let told: u64 = 0
+    let all: u64 = 0
+    // The values that the lengths and indices take.
+    let values: [u64; 9] = [0, 1, 2, 4, 7, 16, 33, 100, 255]
+    for i in 0..claimed.len() {
+        let c = claimed[i]
+        for loc in [abi.integer_args[0], abi.integer_args[1]] {
+            let r = core.reach_at(c.reach, core.Place.Register { loc })
+            all += 1
+            if r.read.extent != .Unknown && r.write.extent != .Unknown { told += 1 }
+        }
+        for t in 0..10u64 {
+            let n = values[core.noise(seed, i, t) % 9]
+            let m = values[core.noise(seed, t, i + 100) % 9]
+            let length = core.noise(seed, i + 200, t) % 40
+            let data = core.noise(seed, i + 300, t) % 100000
+            let a = said(c.reach, abi.integer_args[0], n, m)
+            let b = said(c.reach, abi.integer_args[1], n, m)
+            out.push("${c.name} $n $m $length $data $a $b\n")
+        }
+    }
+    (out, told, all)
+}
+
+/// What one program built in one way shows: the faults, and how many claims say something.
+struct Judged { faults: Vec<str>, told: u64, all: u64, ran: u64, crashed: u64 }
+
+fn judged(seed: u64, compiler: str, level: str, dir: str)
+    -> Judged needs { std.sys.Process, std.sys.Env, std.sys.Fs, core.Cpu } {
+    let out = Judged { faults: [], told: 0, all: 0, ran: 0, crashed: 0 }
+    let source = "$dir/p$seed.c"
+    let binary = "$dir/p$seed$compiler$level"
+    let list = "$dir/p$seed$compiler$level.cases"
+    try { std.sys.Fs.write(source, std.bytes.of_str(program(seed, 40)))? } catch {
+        std.sys.IoError { .. } => { out.faults.push("cannot write $source"); return out }
+    }
+    if !compile(compiler, source, binary, level) { out.faults.push("$source does not compile"); return out }
+    let bytes = try { std.sys.Fs.read(binary)? } catch {
+        std.sys.IoError { .. } => { out.faults.push("cannot read $binary"); return out }
+    }
+    let abi = core.sysv_x86_64()
+    let Some(claimed) = claims_of(bytes, true) else { out.faults.push("$binary cannot be loaded"); return out }
+    if claimed.len() < 40 { out.faults.push("$binary: only ${claimed.len()} functions found") }
+    let (text, told, all) = cases(claimed, abi, seed)
+    out.told = told
+    out.all = all
+    try { std.sys.Fs.write(list, std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => { out.faults.push("cannot write $list"); return out }
+    }
+    let Some(said_) = run(binary, [list.clone()]) else { out.faults.push("$binary does not run"); return out }
+    let detail: str = ""
+    for line in said_.lines() {
+        if line.starts_with("param ") { detail = "$line" }
+        else if line.starts_with("FAULT ") {
+            let words: Vec<str> = [w.clone() for w in line.split(" ")]
+            let name = words[1].clone()
+            let reach = claimed.find_index({ c => c.name == name })
+            let what: str = if reach is .Some(i) { core.show_reach(claimed[i].reach, core.x86_64()) } else { "" }
+            out.faults.push("$compiler $level seed $seed $line: $detail; claimed $what")
+        } else if line.starts_with("ran ") {
+            let words: Vec<str> = [w.clone() for w in line.split(" ")]
+            out.ran = std.num.parse_u64(words[1]) ?? 0
+            out.crashed = std.num.parse_u64(words[3]) ?? 0
+        }
+    }
+    out
+}
+
+/// The claims of a program that do not read as its source says they should, one line each.
+fn not_as_written(source: str, claimed: [Claims]) -> (Vec<str>, u64) {
+    let out: Vec<str> = []
+    let looked_at: u64 = 0
+    let arch = core.x86_64()
+    for line in source.lines() {
+        if !line.starts_with("//! ") { continue }
+        looked_at += 1
+        let words: Vec<str> = [w.clone() for w in line.split(" ") if w.len() > 0]
+        let (name, register) = (words[1].clone(), words[2].clone())
+        let Some(i) = claimed.find_index({ c => c.name == name }) else {
+            out.push("$name: not found")
+            continue
+        }
+        let Some(loc) = arch.register(register) else { continue }
+        let r = core.reach_at(claimed[i].reach, core.Place.Register { loc })
+        let said_: str = if r.is_unknown() { "$register unknown" } else { core.show_reach([r], core.x86_64()) }
+        let wanted: str = line[4..line.len()].clone()
+        if "$name $said_" != wanted { out.push("$name $said_, not: $wanted") }
+    }
+    (out, looked_at)
+}

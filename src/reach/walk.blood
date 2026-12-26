@@ -1,0 +1,481 @@
+/// Goes through a function until it is known what each register and each piece of its own stack memory can hold,
+/// then once more to write down everything that is done with a value: an access at it, handing it to a function of
+/// whose reach something is known, or letting it go where nothing follows it.
+namespace reach
+
+/// How often the blocks are gone through at most, and from when on a value that once came in two forms stays two.
+const MOST_PASSES: u64 = 32
+const STICKY_FROM: u64 = 8
+/// Operations and values looked at. A function that needs more is given up.
+const MOST_STEPS: u64 = 3_000_000
+const MOST_SPANS: u64 = 32
+/// Cells of the state that stand for stack memory, apart from those for registers.
+const STACK_CELL: u32 = 0x4000_0000
+const PHI_CELL: u32 = 0x8000_0000
+
+/// A piece of the register file that is only ever read and written whole.
+@derive(Copy)
+struct Cell { offset: u32, bytes: u32, bits: u16 }
+
+/// What the frame holds: bytes bytes at offset from the stack pointer of the start.
+@derive(Copy, Eq)
+struct Held { offset: i64, bytes: u32, node: u32 }
+
+struct State { regs: Vec<u32>, stack: Vec<Held> }
+
+/// What a function that is handed an address does through it, in one direction. See core.Extent.
+@derive(Copy, Eq)
+pub enum Wanted {
+    Nothing
+    /// extra bytes.
+    Bytes
+    Text
+    /// count times scale, plus extra.
+    Counted
+    Unknown
+}
+
+@derive(Copy, Eq)
+pub struct Demand { kind: Wanted, count: u32, scale: u64, extra: i64, before: bool }
+
+pub fn Demand.nothing() -> Demand { Demand { kind: .Nothing, count: NONE, scale: 0, extra: 0, before: false } }
+
+pub fn Demand.of(kind: Wanted) -> Demand { Demand { kind, count: NONE, scale: 0, extra: 0, before: false } }
+
+pub fn Demand.bytes(count: i64) -> Demand { Demand { kind: .Bytes, count: NONE, scale: 0, extra: count, before: false } }
+
+pub fn Demand.unknown(before: bool) -> Demand { Demand { kind: .Unknown, count: NONE, scale: 0, extra: 0, before } }
+
+fn Demand.is_nothing(d: Demand) -> bool { d.kind == .Nothing && !d.before }
+
+/// Where a value goes that nothing follows.
+@derive(Copy, Eq, Show)
+pub enum Out {
+    /// Into memory.
+    Stored
+    Returned
+    /// To a callee of which nothing is known, or beyond the arguments of one.
+    Unknown
+    /// To a function of the C library that keeps it, or that is not understood.
+    Library
+    /// To a callee whose answer for it is unknown.
+    Callee
+    /// Into a parameter that is narrower than an address.
+    Narrow
+    /// Into memory of the frame whose address got out, or that is read at a place that is not known.
+    Frame
+    Other
+}
+
+pub enum Event {
+    /// width bytes at address; if count is a node, that many times, further on each time unless backwards is 1.
+    Access { address: u32, width: u32, count: u32, backwards: u32, read: bool, write: bool }
+    /// The value goes where nothing follows it.
+    Escape { value: u32, by: Out }
+    /// An address is handed to a function of which something is known.
+    Handed { value: u32, read: Demand, write: Demand }
+}
+
+/// What happens in a function with its values.
+pub struct Values {
+    g: Graph
+    events: Vec<Event>
+}
+
+/// A stretch of the frame whose address got out. Others may read and write it at any time.
+@derive(Copy)
+struct Span { low: i64, high: i64 }
+
+/// The function and what is known around it.
+struct Job {
+    /// Whether registers are values already, and calls list their arguments.
+    ssa: bool
+    stack: core.Loc
+    pushes: i64
+}
+
+struct Walk {
+    g: Graph
+    cells: Vec<Cell>
+    /// The node of each operation's value.
+    values: Vec<u32>
+    stack_cells: Map<(i64, u32), u32>
+    events: Vec<Event>
+    /// What a library function gives back, by call, where that is one of its arguments.
+    results: Map<u32, u32>
+    exposed: Vec<Span>
+    grown: bool
+    sticky: bool
+    steps: u64
+    failed: bool
+}
+
+/// The blocks in an order in which each comes after one of those that lead to it.
+fn in_order(f: core.Func) -> Vec<u32> {
+    let seen: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    let after: Vec<u32> = []
+    let open: Vec<(u32, u32)> = [(0, 0)]
+    seen[0] = true
+    while (try open.pop()) is .Ok((b, i)) {
+        let succs = f.blocks[b.to_u64()].succs
+        if i.to_u64() >= succs.len() {
+            after.push(b)
+            continue
+        }
+        open.push((b, i + 1))
+        let s = succs[i.to_u64()].raw
+        if !seen[s.to_u64()] {
+            seen[s.to_u64()] = true
+            open.push((s, 0))
+        }
+    }
+    after.reverse()
+    after
+}
+
+/// The registers that the function or its calls name, cut where one of them begins or ends inside another.
+fn cells_of(move locs: Vec<core.Loc>) -> Vec<Cell> {
+    locs.sort_by_key { l => ((l.offset.to_u64()) << 16) | l.bits.to_u64() }
+    let cuts: Vec<u32> = []
+    for l in locs {
+        cuts.push(l.offset)
+        cuts.push(l.offset + l.bytes())
+    }
+    cuts.sort_by_key { c => c }
+    let out: Vec<Cell> = []
+    // The locs that begin at or before the cut and end behind it.
+    let next: u64 = 0
+    let end: u32 = 0
+    let wide: u32 = 0
+    for i in 0..cuts.len() {
+        if i + 1 >= cuts.len() || cuts[i + 1] == cuts[i] { continue }
+        let (from, to) = (cuts[i], cuts[i + 1])
+        while next < locs.len() && locs[next].offset <= from {
+            end = std.num.max(end, locs[next].offset + locs[next].bytes())
+            if locs[next].bits != 1 { wide = std.num.max(wide, locs[next].offset + locs[next].bytes()) }
+            next += 1
+        }
+        if end <= from { continue }
+        let bits: u16 = if wide > from { ((to - from) * 8).to_u16() } else { 1 }
+        out.push(Cell { offset: from, bytes: to - from, bits })
+    }
+    out
+}
+
+fn Walk.cell_at(w: Walk, offset: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = w.cells.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if w.cells[mid].offset < offset { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn Walk.get(mut w: Walk, st: State, loc: core.Loc) -> u32 {
+    let i = w.cell_at(loc.offset)
+    // Every register that is named has its cells.
+    if i >= w.cells.len() { w.failed = true; return w.g.unknown(NONE, 0, loc.bits) }
+    let value = st.regs[i]
+    let have = w.cells[i].bytes
+    while have < loc.bytes() && i + 1 < w.cells.len() {
+        i += 1
+        value = w.g.concat(st.regs[i], value)
+        have += w.cells[i].bytes
+    }
+    if w.g.width(value) != loc.bits { value = w.g.extract(value, 0, loc.bits) }
+    value
+}
+
+fn Walk.fitted(mut w: Walk, value: u32, bits: u16) -> u32 {
+    let have = w.g.width(value)
+    if have == bits { value } else if have < bits { w.g.zero_extend(value, bits) } else { w.g.extract(value, 0, bits) }
+}
+
+fn Walk.put(mut w: Walk, mut st: State, loc: core.Loc, value: u32) {
+    let i = w.cell_at(loc.offset)
+    let done: u32 = 0
+    while done < loc.bytes() && i < w.cells.len() {
+        let c = w.cells[i]
+        let part = if done == 0 && c.bytes >= loc.bytes() { w.fitted(value, c.bits) }
+        else { w.g.extract(value, (done * 8).to_u16(), c.bits) }
+        st.regs[i] = part
+        done += c.bytes
+        i += 1
+    }
+}
+
+/// What the frame holds at this place.
+fn Walk.held(mut w: Walk, st: State, offset: i64, bytes: u32, from: u32) -> u32 {
+    if offset > i64.MAX - bytes.to_i64() { return w.g.unknown(from, 0, (bytes * 8).to_u16()) }
+    let end = offset + bytes.to_i64()
+    let pieces: Vec<Held> = []
+    let first = first_behind(st.stack, offset)
+    for i in first..st.stack.len() {
+        if st.stack[i].offset >= end { break }
+        pieces.push(st.stack[i])
+    }
+    w.steps += pieces.len()
+    let bits = (bytes * 8).to_u16()
+    if pieces.is_empty() { return w.g.unknown(from, 0, bits) }
+    // Put together from the pieces, if they leave no gap.
+    let at = offset
+    let value: u32 = NONE
+    for h in pieces {
+        let h_end = h.offset + h.bytes.to_i64()
+        if h.offset > at { break }
+        let take = std.num.min(h_end, end) - at
+        let skip = at - h.offset
+        let part = w.g.extract(h.node, (skip * 8).to_u64().to_u16(), (take * 8).to_u64().to_u16())
+        value = if value == NONE { part } else { w.g.concat(part, value) }
+        at += take
+    }
+    if at == end { return value }
+    let mixed: u32 = NONE
+    for h in pieces { mixed = if mixed == NONE { h.node } else { w.g.mix(from, mixed, h.node, bits) } }
+    w.g.mix(from, mixed, NONE, bits)
+}
+
+/// The position of the first piece that reaches behind offset.
+fn first_behind(stack: [Held], offset: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = stack.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if stack[mid].offset + stack[mid].bytes.to_i64() <= offset { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Forget what lies at these bytes, and keep what is left of the pieces that reach over them.
+fn Walk.cleared(mut w: Walk, mut st: State, offset: i64, end: i64) -> u64 {
+    let first = first_behind(st.stack, offset)
+    let last = first
+    while last < st.stack.len() && st.stack[last].offset < end { last += 1 }
+    w.steps += last - first + (st.stack.len() - last) / 16
+    if first == last { return first }
+    let low = st.stack[first]
+    let high = st.stack[last - 1]
+    let rest: Vec<Held> = []
+    for i in last..st.stack.len() { rest.push(st.stack[i]) }
+    st.stack.truncate(first)
+    if low.offset < offset {
+        let bytes = (offset - low.offset).to_u64().to_u32()
+        let node = w.g.extract(low.node, 0, (bytes * 8).to_u16())
+        st.stack.push(Held { offset: low.offset, bytes, node })
+    }
+    let at = st.stack.len()
+    let high_end = high.offset + high.bytes.to_i64()
+    if high_end > end {
+        let bytes = (high_end - end).to_u64().to_u32()
+        let skip = (end - high.offset).to_u64().to_u32()
+        let node = w.g.extract(high.node, (skip * 8).to_u16(), (bytes * 8).to_u16())
+        st.stack.push(Held { offset: end, bytes, node })
+    }
+    for h in rest { st.stack.push(h) }
+    at
+}
+
+fn Walk.keep(mut w: Walk, mut st: State, offset: i64, value: u32) {
+    let bytes = (w.g.width(value).to_u32() + 7) / 8
+    let value = if bytes * 8 != w.g.width(value).to_u32() { w.g.zero_extend(value, (bytes * 8).to_u16()) } else { value }
+    if offset > i64.MAX - bytes.to_i64() { w.failed = true; return }
+    let at = w.cleared(mut st, offset, offset + bytes.to_i64())
+    // at is within the list.
+    try { st.stack.insert(at, Held { offset, bytes, node: value })? } catch { _ => w.failed = true }
+    if w.is_exposed(offset, offset + bytes.to_i64()) { w.escape(value, .Frame) }
+}
+
+fn Walk.is_exposed(w: Walk, low: i64, high: i64) -> bool {
+    w.exposed.any { s => s.low < high && low < s.high }
+}
+
+fn Walk.expose(mut w: Walk, low: i64, high: i64) {
+    if w.exposed.any({ s => s.low <= low && high <= s.high }) { return }
+    w.grown = true
+    if w.exposed.len() >= MOST_SPANS {
+        w.exposed.clear()
+        w.exposed.push(Span { low: i64.MIN, high: i64.MAX })
+    } else {
+        w.exposed.push(Span { low, high })
+    }
+}
+
+fn Walk.note(mut w: Walk, move e: Event) { w.events.push(move e) }
+
+fn Walk.escape(mut w: Walk, value: u32, by: Out) {
+    w.note(.Escape { value, by })
+    if w.g.node(value) is .Stale { .. } { return }
+    if w.g.frame_base(value) is .Some(low) { w.expose(low, i64.MAX) }
+}
+
+/// Everything the frame holds from low on goes where nothing follows it.
+fn Walk.escape_held(mut w: Walk, st: State, low: i64, high: i64) {
+    let first = first_behind(st.stack, low)
+    for i in first..st.stack.len() {
+        if st.stack[i].offset >= high { break }
+        w.steps += 1
+        w.escape(st.stack[i].node, .Frame)
+    }
+}
+
+/// Someone else may have written these bytes of the frame: they hold what they held, or anything.
+fn Walk.weaken(mut w: Walk, mut st: State, low: i64, high: i64, from: u32) {
+    let first = first_behind(st.stack, low)
+    for i in first..st.stack.len() {
+        if st.stack[i].offset >= high { break }
+        w.steps += 1
+        let old = st.stack[i].node
+        if w.g.node(old) is .Select { when, .. } && w.g.node(when) is .Unknown { part: 1, .. } { continue }
+        let bits = w.g.width(old)
+        let when = w.g.unknown(from, 1, 1)
+        let other = w.g.unknown(from, 2 + i.to_u32(), bits)
+        st.stack[i].node = w.g.select(when, old, other)
+    }
+}
+
+fn Walk.weaken_exposed(mut w: Walk, mut st: State, from: u32) {
+    for k in 0..w.exposed.len() {
+        let s = w.exposed[k]
+        w.weaken(mut st, s.low, s.high, from)
+    }
+}
+
+fn Walk.arg_value(w: Walk, op: core.Op, n: u64) -> u32 { w.values[op.args[n].raw.to_u64()] }
+
+fn Walk.load(mut w: Walk, mut st: State, id: u32, space: u16, address: u32, bits: u16) -> u32 {
+    let bytes = (bits.to_u32() + 7) / 8
+    if space != core.MEMORY {
+        w.escape(address, .Other)
+        return w.g.unknown(id, 0, bits)
+    }
+    if w.g.node(address) is .Frame { offset } {
+        if offset > i64.MAX - bytes.to_i64() { w.failed = true; return w.g.unknown(id, 0, bits) }
+        let value = w.held(st, offset, bytes, id)
+        return w.fitted(value, bits)
+    }
+    w.note(.Access { address, width: bytes, count: NONE, backwards: NONE, read: true, write: false })
+    // It may be any part of the frame from the base on. Less than a whole address is taken to be data.
+    if w.g.frame_base(address) is .Some(low) && bytes >= 8 { w.escape_held(st, low, i64.MAX) }
+    w.g.load(id, address, bits)
+}
+
+fn Walk.store(mut w: Walk, mut st: State, id: u32, space: u16, address: u32, value: u32) {
+    if space != core.MEMORY {
+        w.escape(address, .Other)
+        w.escape(value, .Other)
+        return
+    }
+    if w.g.node(address) is .Frame { offset } {
+        w.keep(mut st, offset, value)
+        return
+    }
+    let bytes = (w.g.width(value).to_u32() + 7) / 8
+    w.note(.Access { address, width: bytes, count: NONE, backwards: NONE, read: false, write: true })
+    w.escape(value, .Stored)
+    if w.g.frame_base(address) is .Some(low) { w.weaken(mut st, low, i64.MAX, id) }
+    else { w.weaken_exposed(mut st, id) }
+}
+
+/// The stretch of the frame that count values of width bytes from address on can lie in.
+fn Walk.stretch(w: Walk, address: u32, width: u32, count: u32, backwards: u32) -> (i64, i64) {
+    let low = w.g.frame_base(address) ?? i64.MIN
+    if w.g.node(address) is .Frame { offset } && w.g.number(count) is .Some(n) && w.g.number(backwards) == .Some(0) {
+        if n <= 0x10_0000 { return (offset, offset.saturating_add((n * width.to_u64()).to_i64())) }
+    }
+    (if w.g.number(backwards) == .Some(0) { low } else { i64.MIN }, i64.MAX)
+}
+
+/// An access of many values, or of one that another thread may be at.
+fn Walk.bulk(mut w: Walk, mut st: State, id: u32, address: u32, width: u32, count: u32, backwards: u32,
+    read: bool, write: bool) {
+    if w.g.node(address) is .Frame { .. } {
+        let (low, high) = w.stretch(address, width, count, backwards)
+        if read { w.escape_held(st, low, high) }
+        if write { w.weaken(mut st, low, high, id) }
+        return
+    }
+    w.note(.Access { address, width, count, backwards, read, write })
+    if w.g.frame_base(address) is .Some(_) {
+        let (low, high) = w.stretch(address, width, count, backwards)
+        if read { w.escape_held(st, low, high) }
+        if write { w.weaken(mut st, low, high, id) }
+    } else if write {
+        w.weaken_exposed(mut st, id)
+    }
+}
+
+/// One operation that neither reads a register nor ends the walk in a special way.
+fn Walk.plain(mut w: Walk, mut st: State, im: core.Image, f: core.Func, id: u32) -> u32 {
+    let op = f.ops[id.to_u64()]
+    let bits = op.bits
+    match op.kind {
+        .Const { value } => w.g.constant(value, bits),
+        .Wide { .. } | .Undefined | .Entry { .. } => w.g.unknown(id, 0, bits),
+        .Global { at } => if at.space == core.MEMORY && bits == 64 { w.g.global(at.offset) }
+        else { w.g.unknown(id, 0, bits) },
+        .Frame { offset } => if bits == 64 { w.g.frame_at(offset) } else { w.g.unknown(id, 0, bits) },
+        .Param { index } => {
+            let whole = w.g.param(index)
+            w.fitted(whole, bits)
+        },
+        .Unary { op: what } => w.g.unary(what, w.arg_value(op, 0), bits),
+        .Binary { op: what } => w.g.binary(what, w.arg_value(op, 0), w.arg_value(op, 1)),
+        .Compare { op: what } => w.g.compare(what, w.arg_value(op, 0), w.arg_value(op, 1)),
+        .DivideWide { .. } => {
+            let both = w.g.concat(w.arg_value(op, 0), w.arg_value(op, 0))
+            w.g.mix(id, both, w.arg_value(op, 1), bits)
+        },
+        .ZeroExtend => w.g.zero_extend(w.arg_value(op, 0), bits),
+        .SignExtend => w.g.sign_extend(w.arg_value(op, 0), bits),
+        .Extract { from } => w.g.extract(w.arg_value(op, 0), from, bits),
+        .Concat => w.g.concat(w.arg_value(op, 0), w.arg_value(op, 1)),
+        .Select => w.g.select(w.arg_value(op, 0), w.arg_value(op, 1), w.arg_value(op, 2)),
+        .Load { space } => w.load(mut st, id, space, w.arg_value(op, 0), bits),
+        .Store { space } => {
+            w.store(mut st, id, space, w.arg_value(op, 0), w.arg_value(op, 1))
+            NONE
+        },
+        .FillMemory => {
+            let value = w.arg_value(op, 1)
+            let width = (w.g.width(value).to_u32() + 7) / 8
+            w.escape(value, .Stored)
+            w.bulk(mut st, id, w.arg_value(op, 0), width, w.arg_value(op, 2), w.arg_value(op, 3), false, true)
+            NONE
+        },
+        .CopyMemory { bits: each } => {
+            let width = each.to_u32() / 8
+            w.bulk(mut st, id, w.arg_value(op, 1), width, w.arg_value(op, 2), w.arg_value(op, 3), true, false)
+            w.bulk(mut st, id, w.arg_value(op, 0), width, w.arg_value(op, 2), w.arg_value(op, 3), false, true)
+            NONE
+        },
+        .CompareMemory { bits: each } => {
+            let width = each.to_u32() / 8
+            w.bulk(mut st, id, w.arg_value(op, 0), width, w.arg_value(op, 2), w.arg_value(op, 3), true, false)
+            w.bulk(mut st, id, w.arg_value(op, 1), width, w.arg_value(op, 2), w.arg_value(op, 3), true, false)
+            w.g.unknown(id, 0, bits)
+        },
+        .Atomic { space, .. } => {
+            let address = w.arg_value(op, 0)
+            w.escape(w.arg_value(op, 1), .Stored)
+            w.indivisible(mut st, id, space, address, bits)
+        },
+        .CompareExchange { space } => {
+            let address = w.arg_value(op, 0)
+            w.escape(w.arg_value(op, 2), .Stored)
+            w.indivisible(mut st, id, space, address, bits)
+        },
+        _ => NONE,
+    }
+}
+
+fn Walk.indivisible(mut w: Walk, mut st: State, id: u32, space: u16, address: u32, bits: u16) -> u32 {
+    if space != core.MEMORY {
+        w.escape(address, .Other)
+    } else {
+        let one = w.g.constant(1, 64)
+        let no = w.g.constant(0, 1)
+        w.bulk(mut st, id, address, bits.to_u32() / 8, one, no, true, true)
+    }
+    w.g.unknown(id, 0, bits)
+}

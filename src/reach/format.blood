@@ -1,0 +1,202 @@
+/// Functions that take a format as printf does: what they do with the arguments is read from the format, if that is
+/// a constant of the program.
+namespace reach
+
+const MOST_FORMAT: u64 = 4096
+
+/// The position of the format among the arguments.
+fn format_of(name: view str) -> Option<u32> {
+    match name {
+        "printf" | "warn" | "warnx" => .Some(0),
+        "fprintf" | "dprintf" | "sprintf" | "asprintf" | "__printf_chk" | "syslog" | "err" | "errx" => .Some(1),
+        "snprintf" | "__fprintf_chk" | "__dprintf_chk" | "__asprintf_chk" | "__syslog_chk" | "error" => .Some(2),
+        "__sprintf_chk" => .Some(3),
+        "__snprintf_chk" | "error_at_line" => .Some(4),
+        _ => .None,
+    }
+}
+
+/// One argument that the format asks for, and what is done through it if it is an address.
+enum Asked {
+    /// A value that is printed. An address among these gets out into the output.
+    Number
+    Float
+    /// The width or precision of what follows.
+    Star
+    Text
+    /// A text of which at most so much is read: as many bytes as the number, or as the argument before says.
+    TextUpTo { most: Option<i64> }
+    /// Where the count of what was written so far is stored.
+    Count { bytes: i64 }
+}
+
+/// The conversions of a format, or nothing if one of them is not understood.
+fn conversions(format: [u8]) -> Option<Vec<Asked>> {
+    let out: Vec<Asked> = []
+    let i: u64 = 0
+    let n = format.len()
+    while i < n {
+        if format[i] != '%' { i += 1; continue }
+        i += 1
+        if i < n && format[i] == '%' { i += 1; continue }
+        while i < n && (format[i] == '-' || format[i] == '+' || format[i] == ' ' || format[i] == '#'
+            || format[i] == '0' || format[i] == '\'' || format[i] == 'I') { i += 1 }
+        if i < n && format[i] == '*' { out.push(.Star); i += 1 }
+        else { while i < n && is_digit(format[i]) { i += 1 } }
+        // Arguments that are named by their position are not followed.
+        if i < n && format[i] == '$' { return .None }
+        let precision: Option<i64> = .None
+        let starred = false
+        if i < n && format[i] == '.' {
+            i += 1
+            if i < n && format[i] == '*' { out.push(.Star); starred = true; i += 1 }
+            else {
+                let value: i64 = 0
+                while i < n && is_digit(format[i]) {
+                    value = std.num.min(value * 10 + (format[i] - '0').to_i64(), 0x1000_0000)
+                    i += 1
+                }
+                precision = Option.Some(value)
+            }
+        }
+        let longs: u64 = 0
+        let shorts: u64 = 0
+        let wide_float = false
+        let sized = false
+        while i < n && (format[i] == 'h' || format[i] == 'l' || format[i] == 'j' || format[i] == 'z' || format[i] == 't'
+            || format[i] == 'q' || format[i] == 'L') {
+            if format[i] == 'h' { shorts += 1 } else if format[i] == 'l' { longs += 1 }
+            else if format[i] == 'L' { wide_float = true }
+            else { sized = true }
+            i += 1
+        }
+        if i >= n { return .None }
+        match format[i] {
+            'd' | 'i' | 'o' | 'u' | 'x' | 'X' | 'c' | 'C' | 'p' => out.push(.Number),
+            'f' | 'F' | 'e' | 'E' | 'g' | 'G' | 'a' | 'A' => if wide_float { return .None } else { out.push(.Float) },
+            's' => {
+                // A wide text is read in units that nothing here follows.
+                if longs > 0 { return .None }
+                if starred { out.push(.TextUpTo { most: .None }) }
+                else if precision is .Some(most) { out.push(.TextUpTo { most: .Some(most) }) }
+                else { out.push(.Text) }
+            },
+            'n' => {
+                let bytes: i64 = if sized || longs > 0 || wide_float { 8 } else if shorts >= 2 { 1 }
+                else if shorts == 1 { 2 } else { 4 }
+                out.push(.Count { bytes })
+            },
+            'm' => {},
+            _ => return .None,
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The bytes of a constant text of the program, without the zero.
+fn constant_text(im: core.Image, at: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    for i in 0..MOST_FORMAT {
+        if at > u64.MAX - i { return .None }
+        let offset = at + i
+        let Some(byte) = im.constant(core.Addr.at(offset), 1) else { return .None }
+        if byte == 0 { return .Some(out) }
+        out.push(byte.to_u8())
+    }
+    .None
+}
+
+/// What the arguments before the format are.
+fn Walk.before_format(mut w: Walk, h: Handover, lib: core.LibraryFunction, at: u32) {
+    let name: str = lib.name.clone()
+    for i in 0..at {
+        let v = argument_or_none(h, i)
+        if v == NONE { continue }
+        if i == 0 && (name == "sprintf" || name == "__sprintf_chk") {
+            w.hand(v, Demand.nothing(), Demand.unknown(false))
+        } else if i == 0 && (name == "snprintf" || name == "__snprintf_chk") {
+            let count = w.counted(argument_or_none(h, 1), 64, false)
+            w.hand(v, Demand.nothing(), Demand { kind: .Counted, count, scale: 1, extra: 0, before: false })
+        } else if i == 0 && (name == "asprintf" || name == "__asprintf_chk") {
+            w.hand(v, Demand.nothing(), Demand.bytes(8))
+        } else if !takes_a_number(lib, i.to_u64()) {
+            // A stream, which the library keeps and changes.
+            w.escape(v, .Library)
+        }
+    }
+}
+
+/// The integer registers and then the stack, in the order in which variadic arguments are taken.
+fn Walk.next_integer(mut w: Walk, st: State, im: core.Image, job: Job, h: Handover, used: u64) -> u32 {
+    let place = if used < im.abi.integer_args.len() {
+        core.Place.Register { loc: im.abi.integer_args[used] }
+    } else {
+        let beyond = (used - im.abi.integer_args.len()).to_u32()
+        core.Place.Stack { offset: im.abi.stack_args_at + beyond * im.abi.stack_arg_step }
+    }
+    w.found_at(st, job, h, place)
+}
+
+fn Walk.format_call(mut w: Walk, mut st: State, im: core.Image, job: Job, h: Handover, lib: core.LibraryFunction,
+    s: core.Signature, at: u32) {
+    if at.to_u64() >= h.values.len() { w.unknown_call(mut st, im, job, h); return }
+    let format = h.values[at.to_u64()]
+    w.before_format(h, lib, at)
+    w.hand(format, Demand.of(.Text), Demand.nothing())
+    // Only a list of arguments that follows the format can be read off it.
+    let asked: Option<Vec<Asked>> = if !s.variadic || at.to_u64() + 1 != s.params.len() { Option.None }
+    else {
+        let address: Option<u64> = match w.g.node(format) {
+            .Global { at } => .Some(at),
+            .Const { value } => .Some(value),
+            _ => .None,
+        }
+        match address {
+            .Some(a) => match constant_text(im, a) {
+                .Some(text) => conversions(text),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    }
+    let Some(list) = asked else {
+        for i in at + 1..h.values.len().to_u32() { w.escape(h.values[i.to_u64()], .Library) }
+        if s.variadic { w.escape_more(st, im, job, h) }
+        return
+    }
+    let used = h.places.count({ p => p is .Register { loc } && im.abi.integer_args.contains(loc) })
+    let floats: u64 = 0
+    let before: u32 = NONE
+    for a in list {
+        let value: u32 = if a is .Float {
+            floats += 1
+            // Beyond the registers they are on the stack, among the others.
+            if floats > im.abi.float_args.len() { w.escape_more(st, im, job, h); return }
+            NONE
+        } else if job.ssa {
+            let n = h.places.len() + used
+            if n < h.operands.len() { h.operands[n] } else { NONE }
+        } else {
+            w.next_integer(st, im, job, h, used)
+        }
+        if value == NONE { continue }
+        used += 1
+        match a {
+            .Text => w.hand(value, Demand.of(.Text), Demand.nothing()),
+            .TextUpTo { most } => match most {
+                .Some(n) => w.hand(value, Demand.bytes(n), Demand.nothing()),
+                .None => {
+                    // A negative precision counts as none.
+                    let count = w.counted(before, 32, true)
+                    w.hand(value, Demand { kind: .Counted, count, scale: 1, extra: 0, before: false }, Demand.nothing())
+                },
+            },
+            .Count { bytes } => w.hand(value, Demand.nothing(), Demand.bytes(bytes)),
+            .Number | .Float => w.escape(value, .Library),
+            .Star => before = value,
+        }
+    }
+}

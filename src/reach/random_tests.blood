@@ -1,0 +1,270 @@
+/// Random functions are run with each pointer parameter in a region of its own, far from everything else, and every
+/// access there has to lie within what analyse says of the parameter. Their callees are made up, with a reach of
+/// their own, and do all that they are said to do.
+namespace reach
+
+/// The regions of the parameters lie this far apart.
+const APART: u64 = 0x1_0000_0000
+const FIRST_REGION: u64 = 0x1000_0000_0000
+/// The furthest behind an address that the made-up claims and the runs reach.
+const ROOM: u64 = 0x2000
+
+fn plain_image() -> core.Image {
+    core.Image {
+        arch: core.x86_64(), abi: core.sysv_x86_64(), moved_by: 0, movable: false, entry: .None, segments: [],
+        sections: [], symbols: [], imports: [], relocations: [], listed_starts: [], notes: [],
+    }
+}
+
+fn made_up_touch(seed: u64, n: u64) -> core.Touch {
+    let pick = core.noise(seed, n, 31) % 6
+    let count = 1 + core.noise(seed, n, 32) % 24
+    if pick < 2 { core.Touch.nothing() }
+    else if pick < 5 { core.Touch { extent: .Bytes { count }, before: false } }
+    else { core.Touch { extent: .Bytes { count }, before: true } }
+}
+
+/// A claim for a parameter of a made-up callee. .None: it is not listed.
+fn made_up(seed: u64, place: core.Place) -> Option<core.Reach> {
+    if core.noise(seed, 0, 33) % 5 == 0 { return .None }
+    .Some(core.Reach { place, read: made_up_touch(seed, 1), write: made_up_touch(seed, 2) })
+}
+
+/// What is known of the functions that f calls.
+fn made_up_callees(f: core.Func, seed: u64) -> core.Known {
+    let out = core.Known.none()
+    for c in f.calls {
+        let .Function { at } = c.to else { continue }
+        let Some(s) = c.signature else { continue }
+        if out.find(at) is .Some(_) { continue }
+        let reach: Vec<core.Reach> = []
+        for i in 0..s.params.len() {
+            if s.params[i].bits != 64 { continue }
+            if made_up(core.noise(seed, at.offset, i), s.params[i].place) is .Some(r) { reach.push(r) }
+        }
+        reach.sort_by_key { r => r.place.rank() }
+        out.functions.push(core.KnownFunction { at, name: "", signature: .Some(s.clone()), reach })
+        out.functions.sort_by_key { k => k.at }
+    }
+    out
+}
+
+/// What may be accessed of one region in one direction: from front bytes before the address to behind behind it.
+@derive(Copy)
+struct Window { front: u64, behind: u64 }
+
+fn window(t: core.Touch, values: [u64], params: [core.Carrier]) -> Window {
+    let front: u64 = if t.before { ROOM } else { 0 }
+    let behind: u64 = match t.extent {
+        .Nothing => 0,
+        .Bytes { count } => std.num.min(count, ROOM),
+        .Text | .Unknown => ROOM,
+        .Times { argument, bits, sign_extended, scale, extra } => {
+            let value: u64 = 0
+            for i in 0..params.len() { if params[i].place == argument { value = values[i] } }
+            let low = value & core.low_mask(bits)
+            let wide = if sign_extended && low & (1u64 << (bits.to_u64() - 1)) != 0 { low | ~core.low_mask(bits) }
+            else { low }
+            if wide >= ROOM { ROOM } else {
+                let total = (wide * scale.to_u64()).to_i64().saturating_add(extra)
+                if total <= 0 { 0 } else { std.num.min(total.to_u64(), ROOM) }
+            }
+        },
+    }
+    Window { front, behind }
+}
+
+/// The parameter whose region a value points into or near.
+fn region_of(value: u64, bases: [u64]) -> Option<u64> {
+    for k in 0..bases.len() {
+        if bases[k] != 0 && value.wrapping_sub(bases[k]).wrapping_add(0x4000_0000) < 0x8000_0000 { return .Some(k) }
+    }
+    .None
+}
+
+/// What one run is held against: where the region of each parameter is, what may be accessed there, and the claim.
+struct Bounded { bases: Vec<u64>, reads: Vec<Window>, writes: Vec<Window>, claims: Vec<core.Reach> }
+
+fn Bounded.open(h: Bounded, k: u64) -> bool { h.claims[k].read.extent == .Unknown && h.claims[k].write.extent == .Unknown }
+
+/// A callee accesses count bytes from address on, and in front of it if before. Whether the claim of the caller allows.
+fn allows(w: Window, base: u64, address: u64, count: u64, before: bool) -> bool {
+    if count == 0 && !before { return true }
+    let low = if before { address.wrapping_sub(8) } else { address }
+    let high = address.wrapping_add(count)
+    low.wrapping_sub(base.wrapping_sub(w.front)) <= w.front + w.behind
+        && high.wrapping_sub(base.wrapping_sub(w.front)) <= w.front + w.behind
+}
+
+/// The callee does all that is claimed of it.
+fn take_call(h: Bounded, mut m: core.Machine, f: core.Func, known: core.Known, index: u32, target: Option<u64>,
+    args: [core.Bits]) -> str {
+    let call = f.calls[index.to_u64()]
+    if target is .Some(t) {
+        if region_of(t, h.bases) is .Some(k) { if !h.open(k) { return "calls through parameter $k" } }
+    }
+    let Some(s) = call.signature else { return "" }
+    let reach: Vec<core.Reach> = []
+    if call.to is .Function { at } {
+        if known.find(at) is .Some(k) { reach = k.reach.clone() }
+    }
+    for i in 0..args.len() {
+        if args[i].width != 64 { continue }
+        let value = args[i].low()
+        let Some(k) = region_of(value, h.bases) else { continue }
+        if i >= s.params.len() {
+            if !h.open(k) { return "hands parameter $k on beyond the signature" }
+            continue
+        }
+        let r = core.reach_at(reach, s.params[i].place)
+        for (t, mine, what) in [(r.read, h.reads[k], "read"), (r.write, h.writes[k], "written")] {
+            let fine = match t.extent {
+                .Nothing => allows(mine, h.bases[k], value, 0, t.before),
+                .Bytes { count } => allows(mine, h.bases[k], value, count, t.before),
+                _ => mine.behind == ROOM && mine.front == ROOM,
+            }
+            if !fine { return "a callee has parameter $k $what at ${value.wrapping_sub(h.bases[k]).to_i64()}" }
+        }
+    }
+    ""
+}
+
+/// Run f once with the parameters as values, and say what the run does that the claims do not allow.
+fn run_once(mut m: core.Machine, f: core.Func, signature: core.Signature, known: core.Known, h: Bounded, values: [u64],
+    seed: u64) -> str {
+    m.reset(seed)
+    let _ = m.map(core.MEMORY, core.RANDOM_DATA, core.RANDOM_DATA_SIZE, true, .Input)
+    let _ = m.map(core.MEMORY, core.RANDOM_CONSTANTS, core.RANDOM_DATA_SIZE, false, .Input)
+    for k in 0..h.bases.len() {
+        let base = h.bases[k]
+        if base == 0 { continue }
+        // Where both may be written, then where only one side may be, so that a fault shows the rest.
+        let (r, w) = (h.reads[k], h.writes[k])
+        let front = std.num.max(r.front, w.front)
+        let behind = std.num.max(r.behind, w.behind)
+        let written = w.behind
+        let _ = m.map(core.MEMORY, base - w.front, w.front + written, true, .Seeded)
+        if behind > written { let _ = m.map(core.MEMORY, base + written, behind - written, false, .Seeded) }
+        if front > w.front { let _ = m.map(core.MEMORY, base - front, front - w.front, false, .Seeded) }
+    }
+    for i in 0..signature.params.len() {
+        let bits = core.Bits.from_u64(values[i], signature.params[i].bits)
+        match signature.params[i].place {
+            .Register { loc } => m.set_register(loc, bits),
+            .Stack { offset } => { let _ = m.write(core.Addr.at(m.entry_stack() + offset.to_u64()), bits) },
+        }
+    }
+    let fuel: u64 = 4000
+    let calls: u64 = 0
+    while calls < 200 {
+        match m.step_until(f, fuel) {
+            .Call { index, target, args, .. } => {
+                calls += 1
+                let wrong = take_call(h, mut m, f, known, index, target, args)
+                if wrong != "" { return wrong }
+                m.clobber(f.calls[index.to_u64()].preserved)
+                if f.calls[index.to_u64()].signature is .Some(s) {
+                    if s.result is .Some(c) {
+                        if c.place is .Register { loc } {
+                            m.set_register(loc, core.Bits.from_u64(core.noise(seed, calls, 9), loc.bits))
+                        }
+                    }
+                }
+            },
+            .Intrinsic { .. } => {},
+            .Returned { value, second } => {
+                for v in [value, second] {
+                    if v is .Some(v) && v.width == 64 {
+                        if region_of(v.low(), h.bases) is .Some(k) { if !h.open(k) { return "returns parameter $k" } }
+                    }
+                }
+                break
+            },
+            .Fault { fault, .. } => {
+                let at: u64 = match fault { .Load { at } | .Store { at } => at.offset, _ => break }
+                if region_of(at, h.bases) is .Some(k) {
+                    let what: str = if fault is .Load { .. } { "read" } else { "written" }
+                    return "parameter $k is $what at ${at.wrapping_sub(h.bases[k]).to_i64()}"
+                }
+                break
+            },
+            _ => break,
+        }
+    }
+    // An address that was left somewhere has got out.
+    let changes = m.changes()
+    for i in 0..changes.len() {
+        if changes[i].0.offset < core.RANDOM_DATA || changes[i].0.offset >= core.RANDOM_DATA + core.RANDOM_DATA_SIZE {
+            continue
+        }
+        let word = m.read(changes[i].0, 8)
+        if word is .Some(word) {
+            if region_of(word.low(), h.bases) is .Some(k) { if !h.open(k) { return "stores parameter $k" } }
+        }
+    }
+    ""
+}
+
+/// How many parameters that are given regions have claims that say something, how many in all.
+struct Count { told: u64 = 0, all: u64 = 0, wrong: Vec<str> = [] }
+
+fn check_function(seed: u64, options: core.RandomOptions, mut count: Count) {
+    let f = core.random_func(seed, options)
+    let Some(signature) = f.signature else { return }
+    let im = plain_image()
+    let known = made_up_callees(f, seed)
+    let claims = analyse(im, f, signature, known, [])
+    if !core.verify_reach(claims, signature).is_empty() {
+        count.wrong.push("seed $seed: ${core.verify_reach(claims, signature)[0]}")
+        return
+    }
+    let m = core.Machine.new(f, core.x86_64())
+    for input in 0..6u64 {
+        let values: Vec<u64> = []
+        for i in 0..signature.params.len() {
+            let pick = core.noise(seed, input, i + 40)
+            let whole = signature.params[i].bits == 64
+            values.push(if whole && pick % 8 != 0 { FIRST_REGION + i * APART }
+                else if pick % 3 == 0 { pick % 16 } else { core.noise(seed, input, i + 80) })
+        }
+        let h = Bounded { bases: [], reads: [], writes: [], claims: [] }
+        for i in 0..signature.params.len() {
+            let c = signature.params[i]
+            let claim = core.reach_at(claims, c.place)
+            let pointed = c.bits == 64 && values[i] == FIRST_REGION + i * APART
+            h.bases.push(if pointed { values[i] } else { 0 })
+            h.reads.push(window(claim.read, values, signature.params))
+            h.writes.push(window(claim.write, values, signature.params))
+            h.claims.push(claim)
+            if pointed && input == 0 {
+                count.all += 1
+                if !h.open(i) { count.told += 1 }
+            }
+        }
+        let wrong = run_once(mut m, f, signature, known, h, values, core.noise(seed, input, 2))
+        if wrong != "" {
+            count.wrong.push("seed $seed input $input: $wrong; claimed ${core.show_reach(claims, core.x86_64())}")
+            return
+        }
+    }
+}
+
+/// Functions from first on.
+fn check_random(first: u64, functions: u64, options: core.RandomOptions) needs { std.test.Asserts } {
+    let count = Count {}
+    for seed in first..first + functions { check_function(seed, options, mut count) }
+    let text: str = ""
+    for i in 0..std.num.min(count.wrong.len(), 10) { text.push("${count.wrong[i]}\n") }
+    if text.len() > 0 { std.test.fail_msg(text) }
+    std.test.assert_eq("some claims say something", count.told * 20 >= count.all, true)
+}
+
+@timeout(ms: 600000)
+test "random functions access nothing through a parameter outside what is said of it" {
+    check_random(1, 400, core.RandomOptions { faults: true, intrinsics: false })
+}
+
+@timeout(ms: 600000)
+test "random functions without faults, switches and wide values" {
+    check_random(5000, 600, core.RandomOptions { faults: false, intrinsics: false, wide: false, switches: false, items: 5 })
+}
