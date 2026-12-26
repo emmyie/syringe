@@ -6,10 +6,12 @@ namespace cgen
 //
 // Handed on as an argument, both ways give the address: an array becomes a pointer, and ARM64 passes a large struct as the
 // address of a copy. So a function of which nothing is known gets &args as a void *, and what came in as a parameter is
-// the address of a list. __builtin_va_end does nothing on either processor and is left out.
+// the address of a list. What a function takes from such a list is gone for its caller too, so it takes it through the
+// address and never from a copy. __builtin_va_end does nothing on either processor and is left out.
 
 priv const LIST: str = "__builtin_va_list"
 priv const START: str = "__builtin_va_start"
+priv const FETCH: str = "__builtin_va_arg"
 /// On x86-64.
 priv const LIST_SIZE: u64 = 24
 
@@ -20,6 +22,57 @@ priv fn list_of(f: core.Func, i: u64) -> Option<Spot> {
     let .Frame { offset } = f.ops[f.ops[i].args[0].index()].kind else { return .None }
     let s = slot_at(f, offset.to_u64())?
     if s.start == offset.to_u64() && s.size == LIST_SIZE { .Some(s) } else { .None }
+}
+
+/// Whether an operation takes the next argument from a list. It is like a call: it changes the list and gives a value.
+priv fn is_fetch(f: core.Func, i: u64) -> bool {
+    let .Intrinsic { index } = f.ops[i].kind else { return false }
+    f.intrinsics[index.to_u64()].name == FETCH
+}
+
+/// How many bits a fetched argument has. Smaller ones than 32 do not exist: C makes them an int first.
+priv fn fetched_bits(f: core.Func, i: u64) -> u16 {
+    let .Intrinsic { index } = f.ops[i].kind else { return 0 }
+    let to = f.intrinsics[index.to_u64()].writes
+    if to.len() == 1 { to[0].bits } else { 0 }
+}
+
+/// A list is made here, or it is the caller's. Any other address may be that of a copy, which has the size and the look that
+/// the program's processor gives it.
+priv fn check_fetch(im: core.Image, f: core.Func, i: u64) fails { core.Refused } {
+    let .Intrinsic { index } = f.ops[i].kind else { return }
+    let at = place_text(f, f.ops[i].source)
+    let bits = fetched_bits(f, i)
+    let to = f.intrinsics[index.to_u64()].writes
+    if f.ops[i].args.len() != 1 || !(bits == 32 || bits == 64) { fail refuse("fault in Syringe: an argument from a list without a list or a size$at") }
+    if to[0].offset != im.abi.integer_results[0].offset { fail refuse("not supported yet: a floating-point argument from a list$at") }
+    let list = f.ops[i].args[0]
+    match f.ops[list.index()].kind {
+        .Frame { offset } => {
+            for n in 0..f.ops.len() { if list_of(f, n) is .Some(s) { if s.start == offset.to_u64() { return } } }
+            fail refuse("not supported yet: a list of arguments that is not started here$at")
+        }
+        .Param { .. } => {
+            for o in f.ops {
+                for a in o.args {
+                    if a != list || o.kind is .Intrinsic { .. } | .Call { .. } { continue }
+                    fail refuse("not supported yet: a list of arguments that the function looks into$at")
+                }
+            }
+        }
+        _ => fail refuse("not supported yet: a list of arguments from somewhere else$at")
+    }
+}
+
+/// __builtin_va_arg(args, uint32_t)
+priv fn fetch(mut m: Maker, i: u64) -> Ex fails { core.Refused } {
+    let given = value(mut m, m.f.ops[i].args[0])?
+    let list = as_list(mut m, given)
+    let ty = unsigned(fetched_bits(m.f, i))
+    let index = m.words.len().to_u32()
+    m.words.push("uint${ty_bits(ty)}_t")
+    let word = add(mut m, .Word { index }, [])
+    of_type(call_word(mut m, FETCH, [list.node, word]), ty)
 }
 
 /// Mark the pieces of the stack that are lists. Nothing may look into them.

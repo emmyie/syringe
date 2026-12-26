@@ -20,8 +20,9 @@ fn bytes_of(parts: Vec<str>) -> Vec<u8> {
     out
 }
 
-/// The C and its warnings. next: what the program refers to, counted from 0x610000.
-fn told(im: core.Image, text: str, next: Vec<u64>) -> str { told_with(im, text, next, "") }
+/// The C and its warnings. next: what the program refers to, counted from 0x610000. The function at 0x500000 reads from its
+/// first argument, nobody knows how far, and does nothing else with the address.
+fn told(im: core.Image, text: str, next: Vec<u64>) -> str { told_with(im, text, next, "rdi read any write none counts no") }
 
 /// reach: what the function at 0x500000 does with its arguments, in the form of core.show_reach.
 fn told_with(im: core.Image, text: str, next: Vec<u64>, reach: str) -> str {
@@ -76,16 +77,13 @@ test "a text that something else follows is a literal" {
 test "zeros behind a text may count" {
     // char key[16] = "hello", handed to something that reads 16 bytes.
     let key = handed(["hello|||||||||||"], [0, 16])
-    assert has(key, ["data_610000[16] = \"hello\";"]) == ""
-    assert lacks(key, ["(\"hello\")"]) == ""
-    // Or it is a structure of a name and a number, and the program refers to the number.
-    assert has(key, ["WARNING data_610000: nothing says how far"]) == ""
-    // A number that may be an address does not make it shorter, but it does say where the next text begins.
-    assert has(handed(["hello|||||||||||"], [0, 1008, 16]), ["data_610000[16] = \"hello\";"]) == ""
+    assert has(key, ["extern const uint8_t data_610000[]; /* \"hello\" */"]) == ""
+    assert lacks(key, ["(\"hello\")", "static", "WARNING"]) == ""
+    // Of a number that may be an address nobody knows whether it ends something, but a text may begin there.
+    assert lacks(handed(["hello|||||||||||"], [0, 1008, 16]), ["(\"hello\")"]) == ""
     assert has(handed(["hello|", "there|"], [1000, 1006, 1012]), ["(\"hello\");"]) == ""
     // int x = 65
-    let x = handed(["A|||"], [0, 4])
-    assert has(x, ["data_610000[4] = {65, 0, 0, 0};"]) == ""
+    assert has(handed(["A|||"], [0, 4]), ["extern const uint8_t data_610000[];\n"]) == ""
 }
 
 /// Print the constants at 0x610000 with a format at 0x610020: name is what the function is called.
@@ -110,37 +108,27 @@ test "behind the zero of a text nothing matters to a function that reads a text"
     assert lacks(c, ["WARNING", "static"]) == ""
     // Not if the argument is a number, or if it cannot be told which one it is.
     for format in ["%d%p", "%2$$s", "%f%s", "%d%ls", "%d%d%s"] {
-        assert has(printed_by("printf", format, [0, 16, 32]), ["WARNING data_610000: nothing says how far"]) == ""
+        assert has(printed_by("printf", format, [0, 16, 32]), ["extern const uint8_t data_610000[]; /* \"hello\" */"]) == ""
     }
     // Nor if the function is another one.
-    assert has(printed_by("print", "%d%s", [0, 16, 32]), ["WARNING data_610000: nothing says how far"]) == ""
+    assert has(printed_by("print", "%d%s", [0, 16, 32]), ["extern const uint8_t data_610000[]; /* \"hello\" */"]) == ""
 }
 
-test "texts one behind the other are taken together, and the reader is told" {
+test "a text that others follow is no literal" {
     let c = handed(["one|two|"], [0, 8])
-    assert has(c, ["data_610000[8] = ", "WARNING data_610000: more follows the text"]) == ""
-    assert lacks(c, ["(\"one\")"]) == ""
+    assert has(c, ["extern const uint8_t data_610000[]; /* \"one\" */"]) == ""
+    assert lacks(c, ["(\"one\")", "WARNING"]) == ""
 }
 
-test "what only looks like a text is a table" {
+test "what only looks like a text is none" {
     let short = constants([0x41, 0, 3, 9, 0, 0, 1, 2])
     let c = told(short, HANDED, [0, 8])
-    assert has(c, ["data_610000[8] = {65, 0, 3, 9, 0, 0, 1, 2};", "WARNING"]) == ""
+    assert has(c, ["extern const uint8_t data_610000[];\n"]) == ""
     // Not UTF-8, a character cut short, and a single control character.
     for bytes in [[0x61u8, 0x62, 0xff, 0x63, 0], [0x61, 0x62, 0x63, 0xc3, 0], [9, 0, 0, 0, 0]] {
         let d = told(constants([b for b in bytes]), HANDED, [0, 5])
-        assert has(d, ["data_610000[5] = {", "WARNING"]) == ""
+        assert has(d, ["extern const uint8_t data_610000[];\n"]) == ""
     }
-}
-
-test "without a place behind it a table goes to the end, up to a limit" {
-    let c = told(constants([1, 2, 3]), HANDED, [0])
-    assert has(c, ["static uint8_t data_610000[6003] = {"]) == ""
-    let im = constants([1, 2, 3])
-    for _ in 0..70000 { im.segments[3].bytes.push(9) }
-    im.segments[3].size = im.segments[3].bytes.len()
-    im.sections[0].range.size = im.segments[3].size
-    assert has(told(im, HANDED, [0]), ["refused: ", "more than 65536 bytes"]) == ""
 }
 
 test "an open text does not swallow a table whose size is known" {
@@ -159,13 +147,13 @@ b0:
   v8:32 = zext v7
   return v8
 ", [0, 8])
-    assert has(c, ["data_610000[8] = \"value\";", "data_610008[8] = {97, 98, 99, 100, 101, 102, 103, 104};"]) == ""
-    assert lacks(c, ["WARNING data_610008", "extern uint8_t"]) == ""
+    assert has(c, ["extern const uint8_t data_610000[]; /* \"value\" */", "static const uint8_t data_610008[8] = {97, 98, 99, 100, 101, 102, 103, 104};"]) == ""
+    assert lacks(c, ["WARNING"]) == ""
 }
 
 test "constants that lead into themselves are only declared" {
     let c = told(constants([0x10, 0, 0x61, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]), HANDED, [0, 16])
-    assert has(c, ["extern const uint8_t data_610000[];", "is only declared: it holds the address 0x610010, which is copied here too"]) == ""
+    assert has(c, ["extern const uint8_t data_610000[];"]) == ""
     assert lacks(c, ["static", "refused"]) == ""
 }
 
@@ -227,6 +215,26 @@ b0:
 /// A text whose address the callee compares, so that it is only declared.
 fn shown(text: str) -> str { told_with(constants(bytes_of(["$text|", "other|"])), COUNTED.replace("NUMBER", "2"), [0], "rdi read text write none counts yes") }
 
+test "constants are declared where somebody else gets their address" {
+    let text = constants(bytes_of(["yes|", "other|"]))
+    let head = "func 0x401000 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = global 0x610000\n"
+    let stored = "  store v0 v1\n  return v0\n"
+    let chosen = "  v2:1 = extract v0 0\n  v3:64 = select v2 v1 v0\n  return v3\n"
+    for rest in ["  return v1\n", stored.clone(), chosen] {
+        let c = told(text, "$head$rest", [0, 4])
+        assert has(c, ["extern const uint8_t data_610000[]; /* \"yes\" */"]) == ""
+        assert lacks(c, ["WARNING", "refused"]) == ""
+        // A table of numbers as well.
+        assert has(told(constants([1, 2, 3, 4, 5, 6, 7, 8]), "$head$rest", [0, 8]), ["extern const uint8_t data_610000[];"]) == ""
+    }
+    // Then every use of the text here is that one.
+    let twice = told(text, "$head  v2:64 = global 0x610000\n  v3 = call 0x500000 (rdi:64) [v2]\n$stored", [0, 4])
+    assert has(twice, ["fn_500000(data_610000);"]) == ""
+    // What only this function reads is copied.
+    let read = told(constants([1, 2, 3, 4, 5, 6, 7, 8]), "$head  v2:64 = const 7\n  v3:64 = and v0 v2\n  v4:64 = add v1 v3\n  v5:8 = load v4\n  v6:64 = zext v5\n  return v6\n", [0, 8])
+    assert has(read, ["static const uint8_t data_610000[8]"]) == ""
+}
+
 test "no text ends the comment that shows it" {
     assert has(shown("a */ b"), ["; /* \"a *\\057 b\" */\n"]) == ""
     assert has(shown("/* a /*/ b"), ["; /* \"/\\052 a /\\052\\057 b\" */\n"]) == ""
@@ -246,12 +254,13 @@ test "in a program that can move a number is not an address" {
     for s in im.segments { all.push(s.clone()) }
     im.segments = all
     // It may be one, and says so.
-    assert has(told(im, HANDED, [0, 16]), ["(uint64_t)data_0065", "WARNING data_0065 is only declared: "]) == ""
+    let read = PAIRS.replace("MASK", "1").replace("v3:64 = const 4", "v3:64 = const 3").replace("WHERE", "0x610000")
+    assert has(told(im, read, [0, 16]), ["(uint64_t)data_0065", "WARNING data_0065 is only declared: "]) == ""
     im.movable = true
-    assert has(told(im, HANDED, [0, 16]), ["static"]) == ""
+    assert has(told(im, read, [0, 16]), ["static const uint64_t data_610000[2] = {101, 1};"]) == ""
 }
 
-test "a pointer that walks up a table ends where the program compares it" {
+test "a pointer that walks up a table compares its own end" {
     let c = told(constants([3, 1, 4, 1, 5, 9, 2, 6]), "func 0x401000 ssa
   signature () -> eax:32
 b0:
@@ -272,8 +281,8 @@ b1: preds b0 b1
 b2:
   return v9
 ", [0, 8])
-    assert has(c, ["data_610000[8] = {3, 1, 4, 1, 5, 9, 2, 6};"]) == ""
-    assert lacks(c, ["extern"]) == ""
+    assert has(c, ["extern const uint8_t data_610000[];", "&data_610000[8]"]) == ""
+    assert lacks(c, ["data_610008", "WARNING"]) == ""
 }
 
 test "one of two texts is still a text" {
@@ -382,7 +391,7 @@ test "the empty text and short ones with a control character are texts" {
     assert has(c, ["(\"\\n\")"]) == ""
     assert lacks(c, ["WARNING", "static"]) == ""
     // A zero of which nobody knows how much belongs to it.
-    assert has(told(im, HANDED.replace("0x610000", "0x610001"), [0, 1, 4]), ["WARNING"]) == ""
+    assert has(told(im, HANDED.replace("0x610000", "0x610001"), [0, 1, 4]), ["extern const uint8_t data_610001[];"]) == ""
 }
 
 /// Hands the constants at 0x610000 to a function and compares what comes back with FROM.
@@ -399,10 +408,10 @@ b0:
 "
 
 test "constants are copied or declared and never both" {
-    let im = constants(bytes_of(["some text|"]))
+    let im = constants(bytes_of(["some text|", "more"]))
     let c = told(im, BACK.replace("FROM", "0x610000"), [0, 10])
     // As a text of its own it would never be what comes back.
-    assert has(c, ["\"some text\";", "fn_500000(data_610000) == (uint64_t)data_610000"]) == ""
+    assert has(c, ["extern const uint8_t data_610000[]; /* \"some text\" */", "fn_500000(data_610000) == (uint64_t)data_610000"]) == ""
     // Compared with something from elsewhere too, it cannot be a copy at all.
     let far = BACK.replace("FROM", "0x610000").replace("  v1:64 = after v5 rax\n", "  v6:64 = global 0x600000\n  v1:64 = load v6\n")
     let c = told(im, far, [0, 10])
@@ -443,9 +452,9 @@ test "a table of structures is printed with all its words" {
     let im = with_pairs()
     let c = told(im, PAIRS.replace("MASK", "1").replace("WHERE", "0x610020"), [0x20, 0x40, 0x44, 0x49])
     assert has(c, ["static const uint64_t ", "[3] = {(uint64_t)\"red\", 51, (uint64_t)\"blue\"};"]) == ""
-    // Nobody knows how far the index goes: not only to the first word that is no text.
+    // Nobody knows how far the index goes.
     let c = told(im, PAIRS.replace("  v1:64 = const MASK\n  v2:64 = and v0 v1\n", "").replace("shl v2", "shl v0").replace("WHERE", "0x610020"), [0x20, 0x40, 0x44, 0x49])
-    assert has(c, ["(uint64_t)\"red\", 51,", "(uint64_t)\"blue\", 52"]) == ""
+    assert has(c, ["extern const u64 data_610020[];", "data_610020[a1 * 2]"]) == ""
     // The numbers between the texts may be calculated with, the texts themselves may not.
     let sum = "  v8:64 = xor v7 v0\n  return v8\n"
     let c = told(im, PAIRS.replace("MASK", "1").replace("WHERE", "0x610028").replace("  return v7\n", sum), [0x20, 0x40, 0x44, 0x49])
@@ -520,14 +529,9 @@ b0:
   return v4
 "
     let c = told(im.clone(), read, [0])
-    assert has(c, ["[8] = ", "WARNING data_610000: an index into it may go further than"]) == ""
+    assert has(c, ["extern const uint8_t data_610000[];"]) == ""
     assert lacks(c, ["500010", "refused"]) == ""
-    // A function's start is one: then it is a table of a pointer, and the name is right.
-    im.listed_starts.push(core.Addr.at(0x50_0010))
-    im.listed_starts.push(core.Addr.at(0x50_0018))
-    assert has(told(im.clone(), read, [0]), ["fn_500010", "fn_500018"]) == ""
     // Who reads such a place itself gets the program's own table and no name.
-    im.listed_starts = [core.Addr.at(0x50_0000)]
     let direct = "func 0x401000 ssa
   signature () -> rax:64
 b0:
@@ -554,26 +558,91 @@ test "how far the callee reads settles where constants end" {
     // The 0 may be the end of the text, or the first of five.
     let im = constants(bytes_of(["yes|||||", "other|"]))
     let one = COUNTED.replace("NUMBER", "2")
-    let doubt = "WARNING data_610000: nothing says how far"
-    assert has(told_with(im, one, [0, 8], ""), [doubt.clone()]) == ""
-    assert has(told_with(im, one, [0, 8], "rdi read any write none counts no"), [doubt.clone()]) == ""
+    let whole = "extern const uint8_t data_610000[]; /* \"yes\" */"
+    assert has(told_with(im, one, [0, 8], "rdi read any write none counts no"), [whole.clone()]) == ""
     for enough in ["rdi read text write none counts no", "rdi read 4 write none counts no", "rdi read none write none counts no", "rdi read times rsi 32 zero 2 0 write none counts no"] {
         let c = told_with(im, one, [0, 8], enough)
         assert lacks(c, ["WARNING", "refused", "not a"]) == ""
         assert has(c, ["\"yes\""]) == ""
     }
     // Further than what is copied, in front of it, or written to.
-    for more in ["rdi read 40 write none counts no", "rdi read 4 before write none counts no", "rdi read 4 write 1 counts no", "rdi read times rsi 32 zero 20 0 write none counts no", "rsi read 4 write none counts no"] {
-        assert has(told_with(im, one, [0, 8], more), [doubt.clone()]) == ""
+    for more in ["rdi read 40 write none counts no", "rdi read 4 before write none counts no", "rdi read 4 write 1 counts no", "rdi read times rsi 32 zero 20 0 write none counts no"] {
+        assert has(told_with(im, one, [0, 8], more), [whole.clone()]) == ""
     }
     // Without a word about the address a copy may be something else for it.
-    for open in ["rdi read text write none", "rdi read 4 write none"] {
-        assert has(told_with(im, one, [0, 8], open), [doubt.clone()]) == ""
+    for open in ["", "rsi read 4 write none counts no", "rdi read text write none", "rdi read 4 write none"] {
+        let c = told_with(im, one, [0, 8], open)
+        assert has(c, ["extern const uint8_t data_610000[]; /* \"yes\" */"]) == ""
+        assert lacks(c, ["WARNING"]) == ""
     }
     // It compares the address: then it has to be this one.
     let same = told_with(im, one, [0, 8], "rdi read text write none counts yes")
     assert has(same, ["extern const uint8_t data_610000[]; /* \"yes\" */", "(data_610000, 2)"]) == ""
     assert lacks(same, ["WARNING"]) == ""
     // The number that it is told is negative.
-    assert has(told_with(im, COUNTED.replace("NUMBER", "0xffffffff"), [0, 8], "rdi read times rsi 32 sign 1 0 write none counts no"), [doubt.clone()]) == ""
+    assert has(told_with(im, COUNTED.replace("NUMBER", "0xffffffff"), [0, 8], "rdi read times rsi 32 sign 1 0 write none counts no"), [whole.clone()]) == ""
+}
+
+/// Reads a byte at 0x610000 + argument, of which FACT says how far it goes, and again at the same place in another block.
+const TWICE: str = "func 0x401000 ssa
+  signature (rdi:64) -> eax:32
+FACTb0:
+  v0:64 = param 0
+  v1:64 = global 0x610000
+  v2:64 = add v1 v0
+  v3:64 = const 5
+  v4:1 = lessu v0 v3
+  branch v4 b1 b2
+b1: preds b0
+  v5:8 = load v2
+  v6:32 = zext v5
+  return v6
+b2: preds b0
+  v7:8 = LAST
+  v8:32 = zext v7
+  return v8
+"
+
+test "a table goes as far as the index is known to go" {
+    let im = constants([3, 1, 4, 1, 5, 9, 2, 6])
+    let one = TWICE.replace("LAST", "const 7")
+    assert has(told(im, one.replace("FACT", "  bound v5 5\n"), [0]), ["static const uint8_t data_610000[5] = {3, 1, 4, 1, 5};"]) == ""
+    // tab[n - 1], where n is never 0, would be written with the place in front of tab.
+    let open = told(im, one.replace("FACT", ""), [0])
+    assert has(open, ["extern const uint8_t data_610000[];", "WARNING data_610000 nothing says that an index into it can be 0"]) == ""
+    // Another access at the same address may go further.
+    let two = TWICE.replace("LAST", "load v2").replace("FACT", "  bound v5 5\n")
+    assert has(told(im, two, [0]), ["extern const uint8_t data_610000[];"]) == ""
+}
+
+/// Adds up bytes from 0x610000 on, as long as the argument is larger.
+const ROUNDS: str = "func 0x401000 ssa
+  signature (rdi:64) -> eax:32
+b0:
+  v0:64 = param 0
+  v1:64 = global 0x610000
+  v2:64 = const FROM
+  v3:32 = const 0
+  v4:64 = const 1
+  jump b1
+b1: preds b0 b1
+  v5:64 = phi v2 v10
+  v6:32 = phi v3 v9
+  v11:64 = add v1 v5
+  v7:8 = load v11
+  v8:32 = zext v7
+  v9:32 = add v6 v8
+  v10:64 = add v5 v4
+  v12:1 = lessu v10 v0
+  branch v12 b1 b2
+b2:
+  return v9
+"
+
+test "an index that starts at 0 says where the constants begin" {
+    let im = constants([3, 1, 4, 1, 5, 9, 2, 6])
+    let c = told(im, ROUNDS.replace("FROM", "0"), [0])
+    assert has(c, ["extern const uint8_t data_610000[];"]) == ""
+    assert lacks(c, ["WARNING"]) == ""
+    assert has(told(im, ROUNDS.replace("FROM", "1"), [0]), ["WARNING data_610000 nothing says that an index"]) == ""
 }

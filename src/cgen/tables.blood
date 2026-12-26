@@ -49,6 +49,42 @@ priv fn is_counted(m: Maker, op: u32) -> bool {
     false
 }
 
+/// Whether somebody else gets hold of an address of this function, itself or as part of a sum or a choice: it is returned or
+/// stored, or goes to a function of which nobody knows that it only uses it. Whoever has it may compare it with the same
+/// address from elsewhere. The C library has it from nowhere else.
+///
+/// text: only where it is returned or stored outside of the stack. "red" in a call, or in a list of options that the
+/// function makes for a call, stays where it is read.
+priv fn gets_out(m: Maker, op: u32, text: bool) -> bool {
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [op]
+    while work.try_pop() is .Some(i) {
+        if !seen.insert(i) { continue }
+        if seen.len() > 200 { return true }
+        for u in users(m.k, i) {
+            if !m.p.needed[u.to_u64()] { continue }
+            let o = m.f.ops[u.to_u64()]
+            match o.kind {
+                .Return => return true
+                .Store { .. } => {
+                    if o.args[1].raw != i { continue }
+                    if !text { return true }
+                    let to = origins(m.f, o.args[0])
+                    if to.len() == 0 { return true }
+                    for x in to { if !(m.f.ops[x.to_u64()].kind is .Frame { .. }) { return true } }
+                }
+                .Call { index } => {
+                    if text || m.library[index.to_u64()] != NONE { continue }
+                    for n in 0..o.args.len() { if o.args[n].raw == i && !m.only_used.contains((u, n.to_u32())) { return true } }
+                }
+                .Phi | .Select | .Concat | .Binary { op: .Add } | .Binary { op: .Subtract } => work.push(u)
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// An address that is used by itself. Chosen between several, or asked whether it is 0, it is still only handed on.
 priv fn extent_of_address(f: core.Func, k: Facts, reads: Map<(u32, u32), u64>, op: u32) -> Extent {
     let passed = true
@@ -123,6 +159,7 @@ priv fn find_reads(im: core.Image, known: core.Known, mut m: Maker) {
                     if r.counts == .Yes { let _ = m.counted.insert((id.raw, n.to_u32())) }
                     // How much it reads is worth nothing if the copy is something else for it.
                     if r.counts != .No { continue }
+                    let _ = m.only_used.insert((id.raw, n.to_u32()))
                     if read_at_most(m.f, id.raw, s, r) is .Some(c) { let _ = m.reads.insert((id.raw, n.to_u32()), c) }
                 }
                 continue
@@ -259,31 +296,6 @@ priv fn texts_of_format(format: Vec<u8>) -> Vec<u32> {
     out
 }
 
-/// Whether the address goes to where the rest of the program may compare it with the one that it knows.
-priv fn leaves(f: core.Func, k: Facts, op: u32) -> bool {
-    let seen: Set<u32> = Set.new()
-    let work: Vec<u32> = [op]
-    while work.try_pop() is .Some(i) {
-        if !seen.insert(i) { continue }
-        if seen.len() > 200 { return true }
-        for u in users(k, i) {
-            let o = f.ops[u.to_u64()]
-            match o.kind {
-                .Return => return true
-                .Store { .. } => {
-                    if o.args[0].raw == i { continue }
-                    let to = origins(f, o.args[0])
-                    if to.len() == 0 { return true }
-                    for x in to { if !(f.ops[x.to_u64()].kind is .Frame { .. }) { return true } }
-                }
-                .Phi | .Concat | .Select => work.push(u)
-                _ => {}
-            }
-        }
-    }
-    false
-}
-
 /// Whether an index may be meant to be negative: it starts below 0 or counts down.
 priv fn goes_back(f: core.Func, index: u32) -> bool {
     let seen: Set<u32> = Set.new()
@@ -406,42 +418,8 @@ priv fn text_size(im: core.Image, at: u64) -> Option<u64> {
 /// A constant that no symbol names and that no address in it needs to be filled in for.
 priv fn is_nameless(im: core.Image, at: core.Addr) -> bool {
     if at.space != core.MEMORY || im.constant(at, 1).is_none() || im.executable(at) { return false }
-    let one: Vec<Touch> = [Touch { op: 0, at: at.offset, home: at.offset, stack: false, size: 0, moving: false, even: true, write: false, extent: .Passed, listed: false, step: 0 }]
+    let one: Vec<Touch> = [Touch { op: 0, at: at.offset, home: at.offset, stack: false, size: 0, moving: false, even: true, write: false, extent: .Passed, listed: false, step: 0, adrift: false }]
     spots_of(im, one)[0].symbol == NONE
-}
-
-/// The lowest address inside this stretch of constants that a word of it holds, up to there, if it is not a text.
-priv fn first_target(im: core.Image, known: core.Known, places: core.Places, start: u64, count: u64) -> u64 {
-    let far = start + count
-    let at = (start + 7) & 0xffff_ffff_ffff_fff8
-    let none: Set<u64> = Set.new()
-    while at + 8 <= far {
-        if address_at(im, at) is .Some(to) {
-            if is_inside_code(im, known, core.Addr.at(to)) { return at }
-            if to > at && to < far && own_text(im, places, to, none).is_none() { far = to }
-        }
-        at += 8
-    }
-    far
-}
-
-/// How many bytes the elements from here on take that are step bytes apart: whole ones, as far as nothing else begins and
-/// they can be copied.
-priv fn elements_from(im: core.Image, places: core.Places, x: Touch, step: u64, end: u64) -> u64 {
-    let far = next_foreign(places, x.home, step, end)
-    let to = x.home & 0xffff_ffff_ffff_fff8
-    while to + 8 <= far {
-        if im.pointer(core.Addr.at(to)) is .Some(p) {
-            // What a table leads to is another object, if it is not one of its elements.
-            if p.offset > x.home && p.offset < far && (p.offset - x.home) % step != 0 { far = p.offset }
-        } else if im.constant(core.Addr.at(to), 8).is_none() { break }
-        to += 8
-    }
-    let all = std.num.min(to, far)
-    // Of the last element only what is read here has to be there.
-    if all < x.home + x.size { return 0 }
-    let whole = all - x.home - x.size
-    whole / step * step + x.size
 }
 
 /// The next address behind at that the program refers to and that is not in one of the elements that it also refers to:
@@ -467,7 +445,7 @@ priv fn one_or_the_other(im: core.Image, mut groups: Vec<Group>, touches: Vec<To
             let both = false
             for t in groups[a].touches { both = both || has_copy(im, groups[b], touches[t.to_u64()].at) }
             if !both { continue }
-            only_declare(mut groups[b], "the program calculates with an address in it, and a copy would have another")
+            only_declare(mut groups[b], "")
             work.push(b)
         }
     }
@@ -504,7 +482,7 @@ priv fn text_note(im: core.Image, at: u64) -> str {
         bytes.push(c)
     }
     // One character may as well be a number.
-    if bytes.len() < 2 { return "" }
+    if bytes.len() < 2 || (ended && text_size(im, at) is .None) { return "" }
     let shown: Vec<u8> = []
     for n in 0..std.num.min(bytes.len(), MOST_NOTED) { shown.push(bytes[n]) }
     let left = bytes.len() - shown.len()
@@ -545,19 +523,61 @@ priv fn is_inside_code(im: core.Image, known: core.Known, at: core.Addr) -> bool
 
 /// Give g the bytes that stand for it in the text, if it is a constant without a name. Nobody could find it under a name
 /// made from its address, so what cannot stand in the text is refused.
-priv fn fill_table(im: core.Image, known: core.Known, places: core.Places, f: core.Func, k: Facts, p: Plan, mut g: Group, touches: Vec<Touch>) fails { core.Refused } {
+priv fn fill_table(im: core.Image, places: core.Places, mut g: Group, touches: Vec<Touch>) fails { core.Refused } {
     if g.stack || g.symbol != NONE { return }
     let start = core.Addr { space: core.MEMORY, offset: g.start }
     if !stays_same(im, g.start) || im.executable(start) { return }
-    let where = "constants without a name at 0x${hex(g.start)}"
     if g.write {
-        for t in g.touches { if touches[t.to_u64()].write { fail refuse("not supported yet: $where that are written to") } }
-        // Only the address counts: the program compares it or calculates with it, and a copy would have another. The
-        // declaration says all of that, as it does for a variable, so nothing is in doubt.
+        for t in g.touches { if touches[t.to_u64()].write { fail refuse("not supported yet: constants without a name at 0x${hex(g.start)} that are written to") } }
+        // The address counts, or may count for whoever gets it, and a copy would have another. The declaration says all of
+        // that, as it does for a variable, so nothing is in doubt but where they begin.
         only_declare(mut g, "")
+        g.why = where_it_begins(g, touches)
         return
     }
-    let Some(end) = section_end(im, start) else { return }
+    // A copy that ends too early is wrong, and so is one that begins too late. The program's own constants have the right
+    // length, whatever it is.
+    let Some(count) = known_count(im, places, g, touches) else { only_declare(mut g, ""); g.why = where_it_begins(g, touches); return }
+    if count == 0 { return }
+    if has_entries(im, g.start, count) {
+        let Some(e) = entries_of(im, places, g.start, count) else {
+            // Whole words, also where the first or the last use is in the middle of one.
+            let from = g.start & 0xffff_ffff_ffff_fff8
+            count = (count + (g.start - from) + 7) & 0xffff_ffff_ffff_fff8
+            if section_end(im, core.Addr.at(from)) != section_end(im, start) { only_declare(mut g, ""); return }
+            let Some(all) = table_words(im, from, count) else { only_declare(mut g, ""); return }
+            g.start = from
+            g.data = Vec.filled(count, 0)
+            g.words = all
+            return
+        }
+        g.data = Vec.filled(count, 0)
+        g.entries = e.texts.clone()
+        g.why = e.why.clone()
+        return
+    }
+    let out: Vec<u8> = []
+    for n in 0..count {
+        let Some(v) = im.constant(core.Addr { space: core.MEMORY, offset: g.start.wrapping_add(n) }, 1) else { only_declare(mut g, ""); return }
+        out.push(v.to_u8())
+    }
+    g.data = out
+}
+
+/// What to say about constants that the text only names: the name may be that of a neighbour.
+priv fn where_it_begins(g: Group, touches: Vec<Touch>) -> str {
+    let adrift = false
+    for t in g.touches {
+        let x = touches[t.to_u64()]
+        if x.size > 0 && !x.moving && x.at == g.start { return "" }
+        adrift = adrift || x.adrift
+    }
+    if adrift { "nothing says that an index into it can be 0, so it may be the constants behind it that are meant" } else { "" }
+}
+
+/// How many bytes from its start on all the uses of a table can meet, or nothing where that is not known.
+priv fn known_count(im: core.Image, places: core.Places, g: Group, touches: Vec<Touch>) -> Option<u64> {
+    let end = section_end(im, core.Addr { space: core.MEMORY, offset: g.start })?
     // A list of texts goes no further than its texts, if every word is met on the way.
     let run: u64 = 0
     let list = true
@@ -568,35 +588,23 @@ priv fn fill_table(im: core.Image, known: core.Known, places: core.Places, f: co
     let cut = run > 0 && g.start + run < end
     if cut { end = g.start + run }
     let count: u64 = 0
-    let why = ""
-    let step: u64 = 0
-    for t in g.touches { step = std.num.max(step, touches[t.to_u64()].step) }
     for t in g.touches {
         let x = touches[t.to_u64()]
         let from = x.at.wrapping_sub(g.start)
+        if is_before(x.at, g.start) || x.extent is .Forward { sure: false } | .Unknown { return .None }
         // How far something goes can only be asked in front of the end.
-        if !(x.extent is .Bytes { .. }) && (x.at >= end || x.home >= end) { fail refuse("not supported yet: $where that are used from behind their end") }
-        if is_before(x.at, g.start) || x.extent is .Forward { sure: false } { why = "no index may lead in front of the constants in it" }
+        if !(x.extent is .Bytes { .. }) && (x.at >= end || x.home >= end) { return .None }
         match x.extent {
             .Bytes { count: c } => count = std.num.max(count, from.wrapping_add(c))
             .Within { count: c } => {
                 let s = stretch_from(im, places, x.at, end)
+                if c > s.count && s.why.len > 0 { return .None }
                 count = std.num.max(count, from.wrapping_add(s.count))
-                if c > s.count && why.len == 0 { why = s.why.clone() }
             }
             .Forward { .. } => {
-                let all = end.wrapping_sub(g.start)
-                // In a list of texts an address that is referred to is one more element, and too many do no harm.
-                if all > MOST_BYTES {
-                    let s = stretch_from(im, places, x.home, end)
-                    if step > 8 { s.count = std.num.max(s.count, elements_from(im, places, x, step, end)) }
-                    all = x.home.wrapping_sub(g.start).wrapping_add(s.count)
-                    why = "an index into it may go further than the next address that the program refers to, where it ends here"
-                }
-                count = std.num.max(count, all)
-                if cut && next_place(places, x.home, end + 1) != end && why.len == 0 {
-                    why = "an index into it may go further than the texts in it"
-                }
+                // Only a list of texts says where it ends.
+                if !cut || next_place(places, x.home, end + 1) != end { return .None }
+                count = std.num.max(count, run)
             }
             .Passed => {
                 let s = stretch_from(im, places, x.at, end)
@@ -606,107 +614,12 @@ priv fn fill_table(im: core.Image, known: core.Known, places: core.Places, f: co
                 // Only if the program goes on right there: {"red", 0, 5} is a structure.
                 let whole = s.count >= 8 && x.at % 8 == 0 && entry_run(im, x.at, last) == s.count
                 let closed = whole && im.constant(core.Addr.at(last - 8), 8) is .Some(0)
-                if why.len == 0 && !closed { why = s.why.clone() }
-                if leaves(f, k, x.op) {
-                    let there = "its address goes to other parts of the program, which have it somewhere else"
-                    why = if why.len == 0 { there } else if std.text.contains(why, there) { why } else { "$why; and $there" }
-                }
+                if s.why.len > 0 && !closed { return .None }
             }
-            .Unknown => {
-                // Where it ends is known at best, not where it begins.
-                if x.size == 0 { fail refuse("not supported yet: $where that are walked backwards") }
-                let s = stretch_from(im, places, x.home, end)
-                count = std.num.max(count, x.home.wrapping_sub(g.start).wrapping_add(s.count))
-                why = "an index into it counts down and may lead in front of the constants in it"
-            }
+            .Unknown => return .None
         }
     }
-    if count == 0 { return }
-    if count > MOST_TABLE { fail refuse("not supported yet: $where, more than $MOST_TABLE bytes") }
-    // Without a known end it ends before the first object that it leads to itself.
-    let open = false
-    for t in g.touches { open = open || touches[t.to_u64()].extent is .Forward { .. } }
-    if open && has_entries(im, g.start, count) {
-        let far = first_target(im, known, places, g.start, count)
-        if far < g.start + count {
-            let most: u64 = 0
-            for t in g.touches {
-                let x = touches[t.to_u64()]
-                if x.at >= far || is_before(x.at, g.start) { most = 0; break }
-                let room = far - x.at
-                if x.size > room { most = 0; break }
-                let whole = if step > 8 { (room - x.size) / step * step + std.num.max(x.size, 8) } else { room }
-                most = std.num.max(most, x.at - g.start + std.num.min(whole, room))
-                if x.extent is .Bytes { count: c } { most = std.num.max(most, x.at - g.start + c) }
-            }
-            if most > 0 && most < count && g.start + most <= far {
-                count = most
-                why = "an index into it may go further than the first thing that it leads to, where it ends here"
-            }
-        }
-    }
-    if has_entries(im, g.start, count) {
-        let Some(e) = entries_of(im, places, g.start, count) else {
-            // Whole words, also where the first or the last use is in the middle of one.
-            let from = g.start & 0xffff_ffff_ffff_fff8
-            count = (count + (g.start - from) + 7) & 0xffff_ffff_ffff_fff8
-            if section_end(im, core.Addr.at(from)) != section_end(im, start) { fail refuse("not supported yet: $where with addresses in them") }
-            let Some(all) = table_words(im, from, count) else { fail refuse("not supported yet: $where that the loader changes") }
-            g.start = from
-            g.data = Vec.filled(count, 0)
-            g.words = all
-            g.why = why
-            return
-        }
-        g.data = Vec.filled(count, 0)
-        g.entries = e.texts.clone()
-        g.why = if why.len == 0 { e.why.clone() } else { why }
-        return
-    }
-    let out: Vec<u8> = []
-    for n in 0..count {
-        let Some(v) = im.constant(core.Addr { space: core.MEMORY, offset: g.start.wrapping_add(n) }, 1) else { fail refuse("not supported yet: $where that the loader changes") }
-        out.push(v.to_u8())
-    }
-    g.data = out
-    g.why = why
-}
-
-/// Two places in one section, read through an index of which nobody knows how far it goes, are one table: they may be
-/// members of the same structures. What has a known end, or is only passed on, stays by itself.
-priv fn join_tables(im: core.Image, groups: Vec<Group>, touches: Vec<Touch>) -> Vec<Group> {
-    let out: Vec<Group> = []
-    for g in groups {
-        let joined = false
-        if out.len() > 0 && !g.stack && g.symbol == NONE && !g.write && is_open(g, touches) {
-            let last = out.len() - 1
-            let o = out[last]
-            let open = !o.stack && o.symbol == NONE && !o.write && is_open(o, touches)
-            let same = open && section_end(im, core.Addr.at(o.start)) == section_end(im, core.Addr.at(g.start))
-            // Members of one structure lie near each other.
-            same = same && g.start - o.start < if is_walked(o, touches) || is_walked(g, touches) { 256 } else { MOST_BYTES }
-            if same && stays_same(im, g.start) && stays_same(im, o.start) && !im.executable(core.Addr.at(g.start)) {
-                for t in g.touches { out[last].touches.push(t) }
-                out[last].loose = true
-                out[last].handed = out[last].handed || g.handed
-                joined = true
-            }
-        }
-        if !joined { out.push(Group { start: g.start, stack: g.stack, size: g.size, symbol: g.symbol, touches: g.touches.clone(),
-            loose: g.loose, handed: g.handed, write: g.write, data: [], outside: false, entries: [], words: [], why: "", list: g.list }) }
-    }
-    out
-}
-
-/// Whether nothing says that there is an index, only that the address moves on.
-priv fn is_walked(g: Group, touches: Vec<Touch>) -> bool {
-    for t in g.touches { if touches[t.to_u64()].size != 0 { return false } }
-    true
-}
-
-priv fn is_open(g: Group, touches: Vec<Touch>) -> bool {
-    for t in g.touches { if touches[t.to_u64()].extent is .Forward { .. } { return true } }
-    false
+    if count > MOST_TABLE { .None } else { .Some(count) }
 }
 
 /// = {1, 2, 3}, or = "text" for bytes that read as one.
