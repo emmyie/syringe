@@ -149,6 +149,11 @@ class Build:
         local = [n for _, _, kind, n in symbols("program.o", self.folder) if kind.islower() and kind not in "wv"
                  and not n.startswith(".")]
         self.run(["objcopy", *[f"--globalize-symbol={n}" for n in local], "program.o", "linkable.o"])
+        # The runtime's variables lie beside the program's. C that takes one of those for a base should link, so that
+        # it is seen what it does when they lie elsewhere.
+        hidden = [n for _, _, kind, n in symbols("rt.o", self.folder) if kind in "dbr" and not n.startswith(".")]
+        if hidden:
+            self.run(["objcopy", *[f"--globalize-symbol={n}" for n in hidden], "rt.o", "rt.o"])
         shutil.copyfile(self.folder / "input", self.folder / "engine_input")
         if config.stripped:
             self.run(["strip", "--strip-all", "engine_input"])
