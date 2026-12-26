@@ -1,0 +1,239 @@
+namespace flow
+
+// Which texts are named in one place only. A program cannot compare such an address with a second copy of itself,
+// so whoever prints the program may write the text out there. Being wrong in that changes what the program does,
+// while saying nothing only makes it longer to read: every way of naming an address that can be seen adds a place,
+// and what cannot be ruled out counts as one.
+//
+// An address that is put together in several steps, none of which shows it, is not seen. Programs of 32 bits that
+// may lie anywhere do that, and nothing is said of them. Nothing is said at all where code that was followed leads
+// to bytes that cannot be decoded: they may name anything.
+
+/// A place that names an address: what is named, and where that stands.
+priv fn names_in(im: core.Image, insn: core.Insn, mut out: Vec<(u64, u64)>) {
+    for o in insn.operands {
+        let to = match o.value {
+            .Memory { address } => {
+                // A number in a program that may lie anywhere is not an address.
+                if address.space != core.MEMORY || (im.movable && !address.fixed) { continue }
+                address.displacement
+            }
+            .Immediate { value } => {
+                if im.movable { continue }
+                value
+            }
+            .Relative { to } => {
+                if to.space != core.MEMORY { continue }
+                to.offset
+            }
+            .Register { .. } | .Other { .. } => continue
+        }
+        if im.segment_of(core.Addr.at(to)) is .Some(_) { out.push((to, insn.at.offset)) }
+    }
+}
+
+/// Where the instructions of a program are, as (start, size) in address order.
+priv fn code_of(im: core.Image) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = [(s.range.start.offset, s.range.size) for s in im.sections
+        if s.access.execute && s.range.start.space == core.MEMORY]
+    if out.is_empty() {
+        for g in 0..im.segments.len() {
+            if im.segments[g].access.execute && im.segments[g].start.space == core.MEMORY {
+                out.push((im.segments[g].start.offset, im.segments[g].bytes.len()))
+            }
+        }
+    }
+    out.sort_unstable_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => a.0.cmp(b.0) }
+    out
+}
+
+/// Whether an address in code that was followed does not decode. read are the instructions that were.
+priv fn cannot_be_read(im: core.Image, move goes: Vec<u64>, read: Vec<(u64, u64)>) -> bool needs { core.Cpu } {
+    goes.sort_unstable()
+    goes.dedup()
+    let starts = read.clone()
+    starts.sort_unstable_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => a.0.cmp(b.0) }
+    for a in goes {
+        let i = pair_at(starts, a)
+        if i < starts.len() && starts[i].0 == a { continue }
+        if im.executable(core.Addr.at(a)) && fetch(im, a) is .None { return true }
+    }
+    false
+}
+
+/// What the code that no function was seen to cover may name: what handles exceptions, the cases of a jump that was
+/// not solved, functions that nothing leads to. It is decoded from every byte, so that no instruction there is
+/// missed. Much of what comes out is not there, which only adds places. walked are the instructions that were read.
+priv fn names_unseen(im: core.Image, move walked: Vec<(u64, u64)>, mut out: Vec<(u64, u64)>) needs { core.Cpu } {
+    let spans = merged(move walked)
+    let i: u64 = 0
+    for (start, size) in code_of(im) {
+        let end = start + size
+        let a = start
+        while a < end {
+            while i < spans.len() && spans[i].1 <= a { i += 1 }
+            if i < spans.len() && spans[i].0 <= a {
+                a = spans[i].1
+                continue
+            }
+            let bound = if i < spans.len() { std.num.min(spans[i].0, end) } else { end }
+            // None runs into one that was read.
+            if fetch(im, a) is .Some(insn) && insn.length.to_u64() <= bound - a { names_in(im, insn, mut out) }
+            a += 1
+        }
+    }
+}
+
+/// Whether what a segment holds stays as it is once the program runs.
+priv fn stays(im: core.Image, g: u64) -> bool { !im.segments[g].access.write || im.segments[g].settled }
+
+/// The words of the data that have the value of a place in the program, wherever they stand, in a program that cannot
+/// move.
+priv fn words_naming(im: core.Image, mut out: Vec<(u64, u64)>) {
+    if im.movable || im.arch.big_endian { return }
+    let wide = im.arch.pointer_bits.to_u64() / 8
+    for g in 0..im.segments.len() {
+        if im.segments[g].access.execute || im.segments[g].start.space != core.MEMORY { continue }
+        let start = im.segments[g].start.offset
+        let v: u64 = 0
+        let half: u64 = 0
+        // The last four and the last eight bytes, as numbers, moving on one byte at a time.
+        for k in 0..im.segments[g].bytes.len() {
+            let byte = im.segments[g].bytes[k].to_u64()
+            half = (half >> 8) | (byte << 24)
+            v = (v >> 8) | (byte << 56)
+            if k >= 3 && half != 0 && im.segment_of(core.Addr.at(half)) is .Some(_) { out.push((half, start + k - 3)) }
+            if wide == 8 && k >= 7 && v != 0 && v != half && im.segment_of(core.Addr.at(v)) is .Some(_) {
+                out.push((v, start + k - 7))
+            }
+        }
+    }
+}
+
+/// The four bytes at a as a number with a sign, stretched to 64 bits.
+priv fn distance_at(im: core.Image, a: u64) -> Option<u64> {
+    let word: u64 = 0
+    for k in 0..4u64 {
+        let Some(byte) = im.byte(core.Addr.at(a + k)) else { return .None }
+        word = word | (byte.to_u64() << (8 * k))
+    }
+    .Some(if word >> 31 == 1 { word | 0xFFFF_FFFF_0000_0000 } else { word })
+}
+
+/// What tables of distances from their own start may name, as some compilers put in place of tables of addresses.
+/// Such a table is taken to begin at any address that is made, or may be, and to end before the next one that is
+/// made. None of its words is 0: that would be the table itself. False if the tables are too many to read.
+priv fn names_from_tables(im: core.Image, list: Vec<core.Referred>, mut out: Vec<(u64, u64)>) -> bool {
+    let budget: u64 = 4096
+    for s in 0..im.segments.len() { budget += im.segments[s].bytes.len() }
+    let next: u64 = 0
+    for i in 0..list.len() {
+        let base = list[i].at.offset
+        if !(list[i].taken || list[i].maybe) || base % 4 != 0 { continue }
+        let Some(g) = im.segment_of(list[i].at) else { continue }
+        if im.segments[g].access.execute || !stays(im, g) { continue }
+        if next <= i { next = i + 1 }
+        while next < list.len() && !list[next].taken { next += 1 }
+        let end = if next < list.len() { list[next].at.offset } else { 0xFFFF_FFFF_FFFF_FFFF }
+        let a = base
+        while a < end && end - a >= 4 && im.segment_of(core.Addr.at(a)) == .Some(g) {
+            let Some(distance) = distance_at(im, a) else { break }
+            let to = base.wrapping_add(distance)
+            if distance == 0 || im.segment_of(core.Addr.at(to)) is .None { break }
+            if budget == 0 { return false }
+            budget -= 1
+            out.push((to, a))
+            a += 4
+        }
+    }
+    true
+}
+
+/// The stretches that symbols cover which other programs can see, sorted by start, each with the furthest end of
+/// itself and of those before it.
+priv fn seen_outside(im: core.Image) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = [(s.at.offset, s.at.offset.wrapping_add(std.num.max(s.size, 1))) for s in im.symbols
+        if s.global && s.at.space == core.MEMORY]
+    out.sort_unstable_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => a.0.cmp(b.0) }
+    for i in 1..out.len() {
+        if out[i - 1].1 > out[i].1 { out[i] = (out[i].0, out[i - 1].1) }
+    }
+    out
+}
+
+/// The position of the first pair whose first number is at least at.
+priv fn pair_at(pairs: Vec<(u64, u64)>, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = pairs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if pairs[mid].0 < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Whether one place, and no other, names anything from a up to and with end, and names a itself.
+priv fn one_place(names: Vec<(u64, u64)>, a: u64, end: u64) -> bool {
+    let first = pair_at(names, a)
+    if first >= names.len() || names[first].0 != a { return false }
+    let i = first + 1
+    while i < names.len() && names[i].0 <= end {
+        if names[i].1 != names[first].1 { return false }
+        i += 1
+    }
+    true
+}
+
+/// Whether the text that begins at from, in the segment g, runs on to a: then what is at a is its tail.
+priv fn runs_on(im: core.Image, g: u64, from: u64, a: u64) -> bool {
+    if im.segment_of(core.Addr.at(from)) != .Some(g) { return false }
+    let at = a
+    while at > from {
+        at -= 1
+        if im.byte(core.Addr.at(at)) == .Some(0u8) { return false }
+    }
+    true
+}
+
+/// Set `once` for the texts of list, which holds every address referred to. names are those that instructions name.
+/// A text runs from its address up to the first 0, and what may change is not one that stays.
+priv fn mark_once(im: core.Image, move names: Vec<(u64, u64)>, mut list: Vec<core.Referred>) {
+    // Such a program reaches its data by distances from a register, which no instruction shows as an address.
+    if im.movable && im.arch.pointer_bits < 64 { return }
+    let names = names
+    for r in im.relocations {
+        if r.value is .Inside { to } && to.space == core.MEMORY { names.push((to.offset, r.at.offset)) }
+    }
+    words_naming(im, mut names)
+    if !names_from_tables(im, list, mut names) { return }
+    names.sort_unstable_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+    }
+    let outside = seen_outside(im)
+    // The first 0 at or behind the last address asked about.
+    let zero: u64 = 0
+    let found = false
+    for i in 0..list.len() {
+        let a = list[i].at.offset
+        let Some(g) = im.segment_of(list[i].at) else { continue }
+        if !stays(im, g) { continue }
+        if !found || zero < a || im.segment_of(core.Addr.at(zero)) != .Some(g) {
+            found = false
+            zero = a
+            while im.byte(core.Addr.at(zero)) is .Some(b) && im.segment_of(core.Addr.at(zero)) == .Some(g) {
+                if b == 0 {
+                    found = true
+                    break
+                }
+                zero += 1
+            }
+        }
+        if !found { continue }
+        let n = pair_at(outside, zero + 1)
+        if n > 0 && outside[n - 1].1 > a { continue }
+        // The tail of a longer text that is named: a program can reach it from there.
+        let before = pair_at(names, a)
+        if before > 0 && runs_on(im, g, names[before - 1].0, a) { continue }
+        list[i].once = one_place(names, a, zero)
+    }
+}
