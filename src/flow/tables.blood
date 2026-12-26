@@ -24,8 +24,10 @@ enum Source_ {
 
 enum Solution {
     /// words: where in the data the table's entries were read.
-    /// guessed: how many entries it was taken to have, where nothing but what follows it says so.
-    Table { table: Table, source: Source_, words: Vec<u64>, guessed: Option<u64> }
+    /// guessed: how many entries it was taken to have and where in the data it was cut, where nothing but what
+    /// follows it says so.
+    /// never: where entries lead that are left out, since that is behind the function's end.
+    Table { table: Table, source: Source_, words: Vec<u64>, guessed: Option<(u64, u64)>, never: Option<u64> }
     Direct { to: u64 }
     Import { index: u32 }
     /// It cannot be carried out: it goes where nothing is, or no value gets this far.
@@ -56,8 +58,10 @@ struct Shown {
     checked: bool
     /// Where in memory the entries were read.
     words: Vec<u64>
-    /// How many there are, where nothing but the next thing in the data says so.
-    guessed: Option<u64> = .None
+    /// How many there are and where the next thing begins, where nothing else says how many.
+    guessed: Option<(u64, u64)> = .None
+    /// Where the entries lead that were left out for leading behind the function's end.
+    never: Vec<u64> = []
 }
 
 enum End {
@@ -412,6 +416,7 @@ fn Solver.walk(s: Solver, p: Program, im: core.Image, g: Graph, h: Heights, path
         take_halves(s.layout, k, bits, mut m)
         make_equal(s.layout, k, bits, mut m)
         m.own_frame = h.own
+        m.stores = h.stores.clone()
         fill_slots(s.layout, k, bits, mut m)
     }
     let constraints: Vec<Constraint> = []
@@ -674,6 +679,28 @@ priv fn work_out(p: Program, im: core.Image, v: Values, parts: Vec<u32>, x: u32,
     .Ok(())
 }
 
+/// Those of the list whose position is not in out.
+priv fn without(move list: Vec<u64>, out: std.Set<u64>) -> Vec<u64> {
+    if out.is_empty() { return list }
+    [list[i] for i in 0..list.len() if !out.contains(i)]
+}
+
+/// Whether to is behind the last instruction of the function at start: where its symbol says it ends, the next
+/// function the file lists, or padding that reaches that far.
+priv fn behind_the_end(p: Program, im: core.Image, start: u64, to: u64) -> bool needs { core.Cpu } {
+    // A piece that the compiler split off has code of the function, wherever it lies.
+    if to <= start || p.stub(to) is .Some(_) || p.in_fragment(to) { return false }
+    if p.sizes.get_view(start) is .Some(size) && to == start.wrapping_add(size.to_owned()) { return true }
+    if holds(p.listed, to) {
+        // A piece that only gives up is a case.
+        let next = first_from(p.listed, start + 1)
+        return next < p.listed.len() && p.listed[next] == to && (p.is_named(to) || !dead_end(p, im, to))
+    }
+    let Some(insn) = fetch(im, to) else { return false }
+    // A trap is a case like any other: only what does nothing says that nothing is meant to be here.
+    insn.flow != .Stop && pads(im, insn) && p.closes(im, to)
+}
+
 /// Whether a jump of the function at start can go there.
 priv fn plausible(p: Program, im: core.Image, c: Code, start: u64, to: u64) -> bool needs { core.Cpu } {
     if to % std.num.max(im.arch.code_align, 1).to_u64() != 0 { return false }
@@ -810,13 +837,15 @@ fn Solver.table(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, mut m:
             continue
         }
         let values = values
+        let guessed: Option<(u64, u64)> = .None
         if cut is .Some(n) {
+            guessed = .Some((n, words[n]))
             values.truncate(n)
             targets.truncate(n)
             words.truncate(n)
         }
         let above = s.worked_from(p, im, mut m, parts, at_hand, x, target, values)
-        return s.shown(p, im, g, c, mut m, constraints, x, checked, cut, move above, move values, move targets,
+        return s.shown(p, im, g, c, mut m, constraints, x, checked, guessed, move above, move values, move targets,
             move words)
     }
     .Err(failed)
@@ -847,17 +876,29 @@ priv fn Solver.worked_from(s: Solver, p: Program, im: core.Image, mut m: Run, pa
 
 /// The table that the values of x show, if every target is one. above has the choices above x.
 fn Solver.shown(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, mut m: Run, constraints: Vec<Constraint>, x: u32,
-    checked: bool, guessed: Option<u64>, move above: Vec<(u32, Vec<u64>)>, move values: Vec<u64>,
+    checked: bool, guessed: Option<(u64, u64)>, move above: Vec<(u32, Vec<u64>)>, move values: Vec<u64>,
     move targets: Vec<u64>, move words: Vec<u64>) -> Result<End, str>
     needs { core.Cpu } {
     if m.trusting && !(words.len() == values.len() && p.ends_there(im, words)) {
         return .Err("what is read after a store may not be what was checked before it")
     }
+    // A compiler may point the entries of values that cannot occur behind the function's last instruction. Such a
+    // value is taken never to occur, unless the number of entries is itself a guess.
+    let may_leave_out = guessed is .None && !m.trusting
+    let out: std.Set<u64> = std.Set.new()
+    let never: Vec<u64> = []
     for i in 0..targets.len() {
-        if !plausible(p, im, c, s.start, targets[i]) {
+        let behind = behind_the_end(p, im, s.start, targets[i])
+        if behind && may_leave_out {
+            let _ = out.insert(i)
+            never.push(targets[i])
+        } else if behind || !plausible(p, im, c, s.start, targets[i]) {
             return .Err("the index ${values[i]} leads to ${hex(targets[i])}, which is not code of this function")
         }
     }
+    let values = without(move values, out)
+    let targets = without(move targets, out)
+    if targets.is_empty() { return .Err("every entry of the table leads behind the function's end") }
     // The last branch on the way that says something about the index shows where the other values go. Where no
     // branch narrows it, the table has a place for all that its width and masks allow, and there are no others.
     let other: Option<u64> = .None
@@ -868,7 +909,7 @@ fn Solver.shown(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, mut m:
         if mentions && g.f.blocks[k.otherwise.to_u64()].start is .Some(a) { other = .Some(a.offset) }
     }
     let choices: Vec<Choice> = []
-    let levels = move above
+    let levels = [(a.0, without(a.1.clone(), out)) for a in above]
     let below = peeled(m.values, x, values)
     for k in 0..below.len() { levels.push((below[k].0, below[k].1.clone())) }
     for level in move levels {
@@ -880,7 +921,7 @@ fn Solver.shown(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, mut m:
     if !(choices.any { k => k.made is .Some(_) || !k.held.is_empty() || !k.early.is_empty() }) {
         return .Err("the table index is nowhere to be found at the jump")
     }
-    .Ok(.Table { shown: Shown { choices, targets, other, checked, words, guessed } })
+    .Ok(.Table { shown: Shown { choices, targets, other, checked, words, guessed, never } })
 }
 
 /// Whether the target is a pointer that the code takes as it is, rather than one it computes. The answer says whether
@@ -1099,14 +1140,21 @@ priv fn merge(tables: Vec<Shown>, shown: u64) -> Solution {
             targets.push(e.1)
         }
     }
-    if values.is_empty() { return .Direct { to: default } }
+    let never: Option<u64> = .None
+    for t in 0..tables.len() {
+        for to in tables[t].never { never = .Some(if never is .Some(n) { std.num.min(n, to) } else { to }) }
+    }
+    if values.is_empty() {
+        if never is .Some(_) { return .Unknown { why: "one place is all that is left of its table" } }
+        return .Direct { to: default }
+    }
     let words: Vec<u64> = []
-    let guessed: Option<u64> = .None
+    let guessed: Option<(u64, u64)> = .None
     for t in 0..tables.len() {
         for k in 0..tables[t].words.len() { words.push(tables[t].words[k]) }
-        if tables[t].guessed is .Some(n) { guessed = .Some(n) }
+        if tables[t].guessed is .Some(g) { guessed = .Some(g) }
     }
-    .Table { table: Table { values, targets, other: default }, source: agreed_on.0, words, guessed }
+    .Table { table: Table { values, targets, other: default }, source: agreed_on.0, words, guessed, never }
 }
 
 /// The number that occurs most often, the smallest of those.

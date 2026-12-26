@@ -2,8 +2,9 @@ namespace flow
 
 // Stack slots that only the function itself can reach, and what is known of the numbers in them. It has such slots
 // only if it gives no address in its frame to anybody: not to a call, not to memory, not into a calculation whose
-// result is used as an address. From one address the whole object around it can be reached, to either side, and
-// where that begins and ends is not to be seen.
+// result is used as an address that nothing bounds. From one address given away the whole object around it can be
+// reached, to either side, and where that begins and ends is not to be seen. What the function itself reaches by an
+// index with a bound, such as an array of its own, is known to the byte.
 
 /// A slot with something known about it. at is its distance from the stack pointer at entry.
 @derive(Copy, Eq)
@@ -62,16 +63,58 @@ fn joined(old: Vec<Slot>, new: Vec<Slot>) -> (Vec<Slot>, bool) {
     (out, less)
 }
 
-/// A value that comes from an address in the frame: the distance it was taken at, and whether it is that very
-/// address still or something worked out from it.
+/// A value that comes from an address in the frame. It is at most span bytes above the distance at: 0 for that very
+/// address, and nothing for something worked out from one that may be anywhere.
 @derive(Copy)
-struct From_ { at: i64, exact: bool }
+struct From_ { at: i64, span: Option<u64> }
+
+/// An index that may be larger than this counts as one without a bound.
+priv const MOST_REACH: u64 = 0x10_0000
+
+/// The constant that an operation is, if it is one.
+priv fn constant(f: core.Func, id: core.OpId) -> Option<u64> {
+    match f.ops[id.index()].kind { .Const { value } => .Some(value), _ => .None }
+}
+
+/// The most that a value can be that is added to an address: what is known of it, or else of what it was widened or
+/// scaled from.
+priv fn reach(f: core.Func, id: core.OpId, most: Map<u32, u64>, depth: u64) -> Option<u64> {
+    if known(most, id) is .Some(x) && x <= MOST_REACH { return .Some(x) }
+    if depth >= 4 { return .None }
+    let o = f.ops[id.index()]
+    let found: u64 = match o.kind {
+        .Const { value } => value
+        .ZeroExtend => reach(f, o.args[0], most, depth + 1)?
+        .SignExtend => {
+            let x = reach(f, o.args[0], most, depth + 1)?
+            // A number with its top bit set would become one far below zero.
+            let from = f.ops[o.args[0].index()].bits
+            if from < 1 || from > 64 || x >= (1u64 << (from.to_u64() - 1)) { return .None }
+            x
+        }
+        .Binary { op } => {
+            let Some(k) = constant(f, o.args[1]) else { return .None }
+            if k > MOST_REACH { return .None }
+            let x = reach(f, o.args[0], most, depth + 1)?
+            if op == .Add { x + k }
+            else if op == .Multiply { x * k }
+            else if op == .ShiftLeft && k < 20 { x << k }
+            else { return .None }
+        }
+        _ => return .None
+    }
+    if found <= MOST_REACH { .Some(found) } else { .None }
+}
 
 /// The registers and values of one block that come from addresses in the frame, and whether one was given away.
 struct Leaks {
     registers: Vec<(u32, From_)>
     values: Map<u32, From_>
     given: bool
+    /// The most that each value of the block can be.
+    most: Map<u32, u64>
+    /// Where each store into the frame may write: from a distance up to before another.
+    stores: Map<u32, (i64, i64)>
 }
 
 fn Leaks.give(mut l: Leaks) { l.given = true }
@@ -94,15 +137,15 @@ fn Leaks.step(mut l: Leaks, im: core.Image, f: core.Func, id: core.OpId) {
                 l.values.insert(id.raw, from)
             }
         }
-        .Frame { offset } => { l.values.insert(id.raw, From_ { at: offset, exact: true }) }
+        .Frame { offset } => { l.values.insert(id.raw, From_ { at: offset, span: .Some(0u64) }) }
         .Put { loc } => {
             l.registers.retain { e => !(e.0 >= loc.offset && e.0 < loc.offset + loc.bytes()) }
             if l.of(o.args[0]) is .Some(from) { l.registers.push((loc.offset, from)) }
         }
         // An address that was worked out from one in the frame may be anywhere from there on.
-        .Load { .. } => { if l.of(o.args[0]) is .Some(from) && !from.exact { l.give() } }
+        .Load { .. } => { if l.of(o.args[0]) is .Some(from) && from.span is .None { l.give() } }
         .Store { .. } => {
-            if l.of(o.args[0]) is .Some(from) && !from.exact { l.give() }
+            if l.of(o.args[0]) is .Some(from) { l.store(f, id, o.args[1], from) }
             if l.of(o.args[1]) is .Some(from) { l.give() }
         }
         // A register that a call is free to change may be what it was given, as an argument or otherwise: a
@@ -124,13 +167,9 @@ fn Leaks.step(mut l: Leaks, im: core.Image, f: core.Func, id: core.OpId) {
             for a in o.args { if l.of(a) is .Some(from) { l.give() } }
         }
         .Binary { op } => {
-            let by: Option<u64> = match f.ops[o.args[1].index()].kind { .Const { value } => .Some(value), _ => .None }
-            if (op == .Add || op == .Subtract) && by is .Some(n) && l.of(o.args[0]) is .Some(from) && from.exact {
-                let n = n.to_i64()
-                let at = if op == .Add { from.at.wrapping_add(n) } else { from.at.wrapping_sub(n) }
-                l.values.insert(id.raw, From_ { at, exact: true })
-            } else {
-                l.derived(im, o, id)
+            match l.moved(f, o, op) {
+                .Some(from) => { l.values.insert(id.raw, from) }
+                .None => { l.derived(im, o, id) }
             }
         }
         // Writes to memory what it was given, or takes addresses in ways that are not followed.
@@ -141,31 +180,62 @@ fn Leaks.step(mut l: Leaks, im: core.Image, f: core.Func, id: core.OpId) {
     }
 }
 
+/// An address in the frame with a number added or taken away, or an index with a bound: where the result may be.
+fn Leaks.moved(l: Leaks, f: core.Func, o: core.Op, op: core.Binary) -> Option<From_> {
+    if !(op == .Add || op == .Subtract) { return .None }
+    let (x, y) = (o.args[0], o.args[1])
+    let (from, by) = match (l.of(x), l.of(y)) {
+        (.Some(from), .None) => (from, y)
+        (.None, .Some(from)) if op == .Add => (from, x)
+        _ => return .None
+    }
+    let span = from.span?
+    if constant(f, by) is .Some(n) {
+        let n = n.to_i64()
+        let at = if op == .Add { from.at.wrapping_add(n) } else { from.at.wrapping_sub(n) }
+        return .Some(From_ { at, span: .Some(span) })
+    }
+    let index = reach(f, by, l.most, 0)?
+    if span + index > MOST_REACH { return .None }
+    let at = if op == .Add { from.at } else { from.at.wrapping_sub(index.to_i64()) }
+    .Some(From_ { at, span: .Some(span + index) })
+}
+
+fn Leaks.store(mut l: Leaks, f: core.Func, id: core.OpId, value: core.OpId, to: From_) {
+    let Some(span) = to.span else {
+        l.give()
+        return
+    }
+    let bytes = (f.ops[value.index()].bits.to_u64() + 7) / 8
+    l.stores.insert(id.raw, (to.at, to.at.saturating_add((span + bytes).to_i64())))
+}
+
 /// The result of any other operation on such a value is one too, unless it is too narrow to be an address.
 fn Leaks.derived(mut l: Leaks, im: core.Image, o: core.Op, id: core.OpId) {
     if o.bits < im.arch.pointer_bits { return }
     let comes = false
     for a in o.args { if l.of(a) is .Some(_) { comes = true } }
-    if comes { l.values.insert(id.raw, From_ { at: 0, exact: false }) }
+    if comes { l.values.insert(id.raw, From_ { at: 0, span: .None }) }
 }
 
 /// Whether an address in the frame gets out of sight anywhere, so that others may reach the frame. h is what is
-/// known without looking at slots.
-fn gives_away(im: core.Image, f: core.Func, h: Heights) -> bool {
-    let l = Leaks { registers: [], values: Map.new(), given: false }
+/// known without looking at slots. If none does, the answer says where the stores into the frame may write.
+fn kept_frame(im: core.Image, f: core.Func, h: Heights) -> Option<Map<u32, (i64, i64)>> {
+    let l = Leaks { registers: [], values: Map.new(), given: false, most: Map.new(), stores: Map.new() }
     for b in 0..f.blocks.len() {
         let Some(k) = h.at[b] else { continue }
-        l.registers = [(e.0, From_ { at: e.1, exact: true }) for e in k.regs]
+        l.registers = [(e.0, From_ { at: e.1, span: .Some(0u64) }) for e in k.regs]
         l.values.clear()
+        l.most = bounds_in(im, f, h, b)
         for id in f.blocks[b].ops { l.step(im, f, id) }
         // What a block after this one does not know to be an address is out of sight there.
         for s in f.blocks[b].succs {
             let Some(next) = h.at[s.index()] else { continue }
             for i in 0..l.registers.len() {
                 let (register, from) = l.registers[i]
-                if !from.exact || next.find(register) != .Some(from.at) { l.give() }
+                if from.span != .Some(0u64) || next.find(register) != .Some(from.at) { l.give() }
             }
         }
     }
-    l.given
+    if l.given { .None } else { .Some(std.mem.take(mut l.stores)) }
 }

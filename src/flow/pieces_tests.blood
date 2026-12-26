@@ -91,3 +91,37 @@ test "a listed place that only jumps reach and that no caller could call is no f
             true)
     }
 }
+
+// A label without a type names the function found by a call of it. The piece listed before it is dropped, which
+// must not move the name to another place or past the end.
+test "dropping a piece leaves every name where it was" {
+    provide { Toy } {
+        let a = Asm.new()
+        a.jump(JZ, [1u8], .None, 1)
+        let call = a.bytes.len()
+        a.with_number(CALL, [], 0)
+        a.byte(RET)
+        a.label(1)
+        a.op(ADD, [4u8])
+        a.number(1)
+        a.byte(RET)
+        a.label(2)
+        a.op(ADD, [1u8])
+        a.number(1)
+        a.byte(RET)
+        let code = a.finish()
+        // A call names its target itself.
+        for k in 0..4u64 { code[call + 1 + k] = (a.address(2) >> (8 * k)).to_u8() }
+        let im = toy_image(code, words([0u64]))
+        let label = function_symbol("written_by_hand", a.address(2), 0)
+        label.kind = .Other
+        label.global = true
+        im.symbols = [function_symbol("f", CODE, 0), label]
+        im.listed_starts = [core.Addr.at(a.address(1))]
+        let found = functions(im)
+        std.test.assert_eq("functions", found.len(), 2u64)
+        std.test.assert_eq("first", found[0].name == "f", true)
+        std.test.assert_eq("second", found[1].at.offset, a.address(2))
+        std.test.assert_eq("its name", found[1].name == "written_by_hand", true)
+    }
+}
