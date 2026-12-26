@@ -9,7 +9,7 @@ A frame is a 32-bit little-endian length and that many bytes.
 import struct
 
 LONGEST = 64 * 1024 * 1024
-VERSION = 4
+VERSION = 5
 
 
 class Bad(Exception):
@@ -180,7 +180,12 @@ Warning = record(("at", Addr), ("text", text))
 Code = record(("name", text), ("signature", Signature), ("tokens", vec(Token)), ("refs", vec(Ref)),
               ("warnings", vec(Warning)), ("sources", vec(vec(Addr))))
 Outcome = enum(("Code", ("code", Code)), ("Refused", ("reason", text)))
-KnownFunction = record(("at", Addr), ("name", text), ("signature", opt(Signature)), ("through", opt(vec(Place))))
+Extent = enum("Nothing", ("Bytes", ("count", u64)), "Text",
+              ("Times", ("argument", Place), ("bits", u16), ("sign_extended", boolean), ("scale", u32), ("extra", i64)),
+              "Unknown")
+Touch = record(("extent", Extent), ("before", boolean))
+Reach = record(("place", Place), ("read", Touch), ("write", Touch))
+KnownFunction = record(("at", Addr), ("name", text), ("signature", opt(Signature)), ("reach", vec(Reach)))
 Known = record(("functions", vec(KnownFunction)))
 
 # proto

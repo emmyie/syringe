@@ -86,8 +86,30 @@ fn Program.machine(p: Program, at: core.Addr, known: core.Known) -> core.Func ne
 pub fn Program.summarise(p: Program, at: core.Addr, known: core.Known) -> Option<core.Summary> needs { core.Cpu } {
     try {
         let f = p.machine(at, known)?
-        .Some(core.Summary { signature: ssa.summarise(p.im, f, p.told_about(f, known))? })
+        let told = p.told_about(f, known)
+        let signature = ssa.summarise(p.im, f, told)?
+        let reach = reach.analyse(p.im, f, signature, told, p.still_to_come(f, known))
+        .Some(core.Summary { signature: move signature, reach: move reach })
     } catch { core.Refused { .. } => .None }
+}
+
+/// The functions that f calls and that whoever asks will only tell about later, sorted: what p.uses holds as a callee
+/// of f that is a function, and known does not hold.
+fn Program.still_to_come(p: Program, f: core.Func, known: core.Known) -> Vec<core.Addr> {
+    let (lo, hi) = (0u64, p.uses.calls.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if p.uses.calls[mid].from < f.entry { lo = mid + 1 } else { hi = mid }
+    }
+    let later: Vec<core.Addr> = []
+    for n in lo..p.uses.calls.len() {
+        let c = p.uses.calls[n]
+        if c.from != f.entry { break }
+        if known.find(c.to).is_none() && p.is_found(c.to) { later.push(c.to) }
+    }
+    later.sort()
+    later.dedup()
+    later
 }
 
 /// The same as told, for a function whose callees may not all have been looked at. Whoever asks knows of the calls in

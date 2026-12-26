@@ -1,0 +1,278 @@
+/// How far a function reads and writes through an address that it is given. Every answer is an upper bound: it says
+/// what may be accessed, never that anything is. What nobody can tell is Unknown, and so is whatever is not listed.
+namespace core
+
+/// The bytes that may be accessed at an address and behind it.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Extent {
+    /// None.
+    Nothing
+    /// Only offsets 0 to count - 1. count is at least 1 and at most MOST_REACH.
+    Bytes { count: u64 }
+    /// A text, byte after byte: no byte is read before the one in front of it has been read and was not zero, so none
+    /// behind the first zero. A write of this sort changes only bytes that had been read that way and were not zero.
+    Text
+    /// Only offsets below m * scale + extra. m is the low bits bits of the argument that arrives in argument, widened
+    /// to 64 bits with its top bit if sign_extended and with zeros if not, and read without a sign. The sum does not
+    /// wrap: a negative one means no byte at all, and one of 2^64 or more means any.
+    Times { argument: Place, bits: u16, sign_extended: bool, scale: u32, extra: i64 }
+    /// Any.
+    Unknown
+}
+
+/// The reads of a parameter, or its writes.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Touch {
+    extent: Extent
+    /// Something in front of the address may be accessed as well.
+    before: bool
+}
+
+/// What a function does through one parameter. An address that is stored, returned or handed to something unknown is
+/// Unknown both ways, with before set.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Reach {
+    /// The parameter, by its place in the signature.
+    place: Place
+    read: Touch
+    write: Touch
+}
+
+/// A longer reach than this is not told: it is Unknown.
+pub const MOST_REACH: u64 = 0x1_0000_0000
+/// The largest step per count that is told.
+pub const MOST_SCALE: u32 = 0x10_0000
+
+pub fn Touch.nothing() -> Touch { Touch { extent: .Nothing, before: false } }
+
+pub fn Touch.unknown() -> Touch { Touch { extent: .Unknown, before: true } }
+
+pub fn Touch.is_nothing(a: Touch) -> bool { a.extent == .Nothing && !a.before }
+
+pub fn Reach.unknown(place: Place) -> Reach { Reach { place, read: Touch.unknown(), write: Touch.unknown() } }
+
+pub fn Reach.is_unknown(r: Reach) -> bool { r.read == Touch.unknown() && r.write == Touch.unknown() }
+
+/// What the list says about the parameter at this place.
+pub fn reach_at(list: [Reach], place: Place) -> Reach {
+    for r in list { if r.place == place { return r } }
+    Reach.unknown(place)
+}
+
+/// Everything that one of the two may access. Unknown where one answer cannot say both.
+pub fn Extent.union(a: Extent, b: Extent) -> Extent {
+    if a == b { return a }
+    match (a, b) {
+        (.Nothing, _) => b,
+        (_, .Nothing) => a,
+        (.Bytes { count: x }, .Bytes { count: y }) => .Bytes { count: std.num.max(x, y) },
+        // The first byte of a text is always part of it.
+        (.Text, .Bytes { count }) | (.Bytes { count }, .Text) => if count <= 1 { .Text } else { .Unknown },
+        (.Times { .. }, .Bytes { count }) => covering(a, count),
+        (.Bytes { count }, .Times { .. }) => covering(b, count),
+        (.Times { argument, bits, sign_extended, scale, extra },
+            .Times { argument: other, bits: wide, sign_extended: signed, scale: step, extra: more }) => {
+            if argument != other || bits != wide || sign_extended != signed { return .Unknown }
+            .Times {
+                argument, bits, sign_extended, scale: std.num.max(scale, step), extra: std.num.max(extra, more),
+            }
+        },
+        _ => .Unknown,
+    }
+}
+
+/// m * scale is not negative, so an extra of count covers count bytes whatever m is.
+fn covering(times: Extent, count: u64) -> Extent {
+    let .Times { argument, bits, sign_extended, scale, extra } = times else { return .Unknown }
+    if count > MOST_REACH { return .Unknown }
+    let at_least = count.to_i64()
+    .Times { argument, bits, sign_extended, scale, extra: std.num.max(extra, at_least) }
+}
+
+pub fn Touch.union(a: Touch, b: Touch) -> Touch {
+    Touch { extent: a.extent.union(b.extent), before: a.before || b.before }
+}
+
+/// An order of places: whole-number registers, then vector registers, then the stack from the bottom up.
+pub fn Place.rank(p: Place) -> u64 {
+    match p {
+        .Register { loc } => (loc.bits.to_u64() << 32) + loc.offset.to_u64(),
+        .Stack { offset } => (1u64 << 60) + offset.to_u64(),
+    }
+}
+
+/// What is wrong with a list for a function of this signature; empty if nothing. The list is in the order of
+/// Place.rank, one entry for a parameter, and leaves out those of which nothing is known.
+pub fn verify_reach(list: [Reach], s: Signature) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        let r = list[i]
+        if i > 0 && list[i - 1].place.rank() >= r.place.rank() { out.push("entry $i is out of order or twice") }
+        if !is_param(s, r.place) { out.push("entry $i is for no parameter") }
+        if r.is_unknown() { out.push("entry $i says nothing and should be left out") }
+        check_extent(r.read.extent, s, i, mut out)
+        check_extent(r.write.extent, s, i, mut out)
+    }
+    out
+}
+
+fn is_param(s: Signature, place: Place) -> bool {
+    for c in s.params { if c.place == place { return true } }
+    false
+}
+
+fn check_extent(e: Extent, s: Signature, i: u64, mut out: Vec<str>) {
+    match e {
+        .Bytes { count } => if count == 0 || count > MOST_REACH { out.push("entry $i counts $count bytes") },
+        .Times { argument, bits, scale, extra, .. } => {
+            if !is_param(s, argument) { out.push("entry $i counts by no parameter") }
+            if bits == 0 || bits > 64 { out.push("entry $i counts by $bits bits") }
+            if scale == 0 || scale > MOST_SCALE { out.push("entry $i has a step of $scale") }
+            let most = MOST_REACH.to_i64()
+            if extra > most || extra < 0 - most { out.push("entry $i adds $extra") }
+        },
+        .Nothing | .Text | .Unknown => {},
+    }
+}
+
+// The text form, one entry to a part:
+//
+//   REACH   [ENTRY (; ENTRY)...]
+//   ENTRY   PLACE read TOUCH write TOUCH
+//   TOUCH   EXTENT [before]
+//   EXTENT  none | text | any | NUMBER | times PLACE BITS zero|sign SCALE EXTRA
+//   PLACE   a register name of 64 bits or more, or stack+OFFSET
+
+pub fn show_reach(list: [Reach], arch: Arch) -> str {
+    let out = ""
+    for i in 0..list.len() {
+        if i > 0 { out.push("; ") }
+        push_place(mut out, list[i].place, arch)
+        out.push(" read")
+        push_touch(mut out, list[i].read, arch)
+        out.push(" write")
+        push_touch(mut out, list[i].write, arch)
+    }
+    out
+}
+
+fn push_place(mut out: str, p: Place, arch: Arch) {
+    match p {
+        .Register { loc } => match arch.register_name(loc) {
+            .Some(name) => out.push(name),
+            .None => out.push("loc${loc.offset}:${loc.bits}"),
+        },
+        .Stack { offset } => out.push("stack+$offset"),
+    }
+}
+
+fn push_touch(mut out: str, a: Touch, arch: Arch) {
+    match a.extent {
+        .Nothing => out.push(" none"),
+        .Text => out.push(" text"),
+        .Unknown => out.push(" any"),
+        .Bytes { count } => out.push(" $count"),
+        .Times { argument, bits, sign_extended, scale, extra } => {
+            out.push(" times ")
+            push_place(mut out, argument, arch)
+            let how = if sign_extended { "sign" } else { "zero" }
+            out.push(" $bits $how $scale $extra")
+        },
+    }
+    if a.before { out.push(" before") }
+}
+
+/// Read what show_reach writes. None if the text is not of that form.
+pub fn parse_reach(text: view str, arch: Arch) -> Option<Vec<Reach>> {
+    let words = words_of(text)
+    let out: Vec<Reach> = []
+    let at: u64 = 0
+    while at < words.len() {
+        if out.len() > 0 {
+            if words[at] != ";" { return .None }
+            at += 1
+        }
+        let place = read_place(word_at(words, mut at)?, arch)?
+        if word_at(words, mut at)? != "read" { return .None }
+        let read = read_touch(words, mut at, arch)?
+        if word_at(words, mut at)? != "write" { return .None }
+        let write = read_touch(words, mut at, arch)?
+        out.push(Reach { place, read, write })
+    }
+    .Some(out)
+}
+
+/// The words between blanks; a ";" is a word of its own.
+fn words_of(text: view str) -> Vec<str> {
+    let bytes: [u8] = text
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..=bytes.len() {
+        let end = i == bytes.len() || bytes[i] == 32u8 || bytes[i] == 59u8
+        if !end { continue }
+        if i > from { out.push(text[from..i].clone()) }
+        if i < bytes.len() && bytes[i] == 59u8 { out.push(";") }
+        from = i + 1
+    }
+    out
+}
+
+fn word_at(words: [str], mut at: u64) -> Option<str> {
+    if at >= words.len() { return .None }
+    at += 1
+    .Some(words[at - 1].clone())
+}
+
+fn read_place(word: str, arch: Arch) -> Option<Place> {
+    if std.text.starts_with(word, "stack+") {
+        let offset = read_number(word[6..word.len].clone())?
+        if offset > 0xffff_ffff { return .None }
+        return .Some(.Stack { offset: offset.to_u32() })
+    }
+    for r in arch.registers { if r.name == word && r.loc.bits >= 64 { return .Some(.Register { loc: r.loc }) } }
+    .None
+}
+
+fn read_number(word: str) -> Option<u64> {
+    try { Option.Some(std.text.parse_u64(word)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+fn read_signed(word: str) -> Option<i64> {
+    try { Option.Some(std.text.parse_i64(word)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+fn read_touch(words: [str], mut at: u64, arch: Arch) -> Option<Touch> {
+    let word = word_at(words, mut at)?
+    let extent: Extent = if word == "none" {
+        .Nothing
+    } else if word == "text" {
+        .Text
+    } else if word == "any" {
+        .Unknown
+    } else if word == "times" {
+        read_times(words, mut at, arch)?
+    } else {
+        .Bytes { count: read_number(word)? }
+    }
+    let before = at < words.len() && words[at] == "before"
+    if before { at += 1 }
+    .Some(Touch { extent, before })
+}
+
+fn read_times(words: [str], mut at: u64, arch: Arch) -> Option<Extent> {
+    let argument = read_place(word_at(words, mut at)?, arch)?
+    let bits = read_number(word_at(words, mut at)?)?
+    let how = word_at(words, mut at)?
+    let scale = read_number(word_at(words, mut at)?)?
+    let extra = read_signed(word_at(words, mut at)?)?
+    if bits > 64 || scale > MOST_SCALE.to_u64() || (how != "zero" && how != "sign") { return .None }
+    .Some(.Times {
+        argument, bits: bits.to_u16(), sign_extended: how == "sign", scale: scale.to_u32(), extra,
+    })
+}

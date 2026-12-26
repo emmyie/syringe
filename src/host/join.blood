@@ -4,18 +4,51 @@
 /// that swap their answers back and forth agree this way.
 namespace host
 
-/// The same for all that is known. Memory is used through a parameter if one answer says so, or if one cannot tell.
+/// The same for all that is known.
 fn joined_summary(old: core.Summary, new: core.Summary) -> Option<core.Summary> {
     let signature = joined(old.signature, new.signature)?
-    let through: Option<Vec<core.Place>> = .None
-    if old.through is .Some(a) && new.through is .Some(b) {
-        let all = a.clone()
-        for p in b { if !all.contains(p) { all.push(p) } }
-        // In one order, whichever answer came first.
-        all.sort_by_key { p => rank(p) }
-        through = .Some(move all)
+    let reach = joined_reach(old, new)
+    .Some(core.Summary { signature, reach })
+}
+
+/// How far the parameters are read and written, from both answers. A parameter that one of them had not heard of is as
+/// the other says; one that it took and says nothing of is unknown.
+fn joined_reach(old: core.Summary, new: core.Summary) -> Vec<core.Reach> {
+    let places = [r.place for r in old.reach]
+    for r in new.reach { if !places.contains(r.place) { places.push(r.place) } }
+    // In one order, whichever answer came first.
+    places.sort_by_key { p => p.rank() }
+    let out: Vec<core.Reach> = []
+    for place in places {
+        let one: Option<core.Reach> = said(old, place)
+        let two: Option<core.Reach> = said(new, place)
+        let joined = match (one, two) {
+            (.Some(a), .Some(b)) => core.Reach {
+                place, read: settled_touch(a.read, b.read), write: settled_touch(a.write, b.write),
+            },
+            (.Some(a), .None) => a,
+            (.None, .Some(b)) => b,
+            (.None, .None) => continue,
+        }
+        if !joined.is_unknown() { out.push(joined) }
     }
-    .Some(core.Summary { signature, through })
+    out
+}
+
+/// What an answer says of the parameter at this place. None if it does not take one there.
+fn said(s: core.Summary, place: core.Place) -> Option<core.Reach> {
+    for c in s.signature.params { if c.place == place { return .Some(core.reach_at(s.reach, place)) } }
+    .None
+}
+
+/// Two answers from two rounds of a circle. Not the union: a function that hands p + 8 to itself would be given a
+/// longer reach in every round, for ever. Two different reaches are Unknown, so an answer changes twice at most.
+fn settled_touch(a: core.Touch, b: core.Touch) -> core.Touch {
+    let extent = if a.extent == b.extent { a.extent }
+        else if a.extent == .Nothing { b.extent }
+        else if b.extent == .Nothing { a.extent }
+        else { core.Extent.Unknown }
+    core.Touch { extent, before: a.before || b.before }
 }
 
 /// None if the two together take more than any answer may.
@@ -74,7 +107,7 @@ fn joined_result(old: Option<core.Carrier>, new: Option<core.Carrier>) -> Option
     let Some(a) = old else { return new }
     let Some(b) = new else { return old }
     if a.place == b.place { return .Some(core.Carrier { place: a.place, bits: std.num.max(a.bits, b.bits) }) }
-    if rank(a.place) <= rank(b.place) { .Some(a) } else { .Some(b) }
+    if a.place.rank() <= b.place.rank() { .Some(a) } else { .Some(b) }
 }
 
 /// The second part goes with the first: not one that lies where the first is now.
@@ -82,11 +115,4 @@ fn joined_second(result: Option<core.Carrier>, old: Option<core.Carrier>, new: O
     let first = result?
     let second = joined_result(old, new)?
     if second.place == first.place { .None } else { .Some(second) }
-}
-
-fn rank(p: core.Place) -> u64 {
-    match p {
-        .Register { loc } => (loc.bits.to_u64() << 32) + loc.offset.to_u64(),
-        .Stack { offset } => (1u64 << 60) + offset.to_u64(),
-    }
 }

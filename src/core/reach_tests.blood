@@ -1,0 +1,102 @@
+/// Tests of the reach: what two accesses together may touch, the rules of a list and its text form.
+namespace core
+
+priv fn place(n: u64) -> Place {
+    .Register { loc: sysv_x86_64().integer_args[n] }
+}
+
+priv fn signature(n: u64) -> Signature {
+    Signature {
+        params: [Carrier { place: place(k), bits: 64 } for k in 0..n], result: .None, variadic: false, stops: false,
+        kept: [], origin: .Inferred,
+    }
+}
+
+priv fn times(argument: u64, scale: u32, extra: i64) -> Extent {
+    .Times { argument: place(argument), bits: 32, sign_extended: false, scale, extra }
+}
+
+/// Whether offset is one that e allows when the argument holds m and the first zero is at end.
+priv fn holds(e: Extent, offset: i64, m: i64, end: i64) -> bool {
+    match e {
+        .Nothing => false,
+        .Bytes { count } => offset >= 0 && offset < count.to_i64(),
+        .Text => offset >= 0 && offset <= end,
+        .Times { scale, extra, .. } => offset >= 0 && offset < m * scale.to_i64() + extra,
+        .Unknown => offset >= 0,
+    }
+}
+
+test "the union of two extents allows what either allows" {
+    let kinds: Vec<Extent> = [.Nothing, .Text, .Unknown]
+    for c in [1u64, 2, 7, 64] { kinds.push(.Bytes { count: c }) }
+    for scale in [1u32, 4] {
+        for extra in [-4i64, 0, 9] { kinds.push(times(1, scale, extra)) }
+    }
+    kinds.push(times(2, 4, 0))
+    for a in kinds {
+        for b in kinds {
+            let both = a.union(b)
+            assert both == b.union(a)
+            for offset in 0i64..80 {
+                for m in [0i64, 1, 5, 40] {
+                    for end in [0i64, 3, 70] {
+                        // Another argument holds another number: two of them have one answer only if both are Unknown.
+                        if holds(a, offset, m, end) || holds(b, offset, m, end) { assert holds(both, offset, m, end) }
+                    }
+                }
+            }
+        }
+    }
+    let bytes: Extent = .Bytes { count: 9 }
+    assert Extent.union(.Text, .Bytes { count: 1 }) == .Text
+    assert Extent.union(.Text, .Bytes { count: 2 }) == .Unknown
+    assert times(1, 4, 0).union(bytes) == times(1, 4, 9)
+    assert times(1, 4, 0).union(times(2, 4, 0)) == .Unknown
+}
+
+test "a list in order, for parameters, that says something" {
+    let s = signature(3)
+    let good = Reach { place: place(0), read: Touch { extent: times(1, 4, -4), before: false }, write: Touch.nothing() }
+    let text = Reach { place: place(2), read: Touch { extent: .Text, before: false }, write: Touch.unknown() }
+    let list: Vec<Reach> = [text, good]
+    list.sort_by_key { r => r.place.rank() }
+    assert verify_reach(list, s).is_empty()
+    assert verify_reach([], s).is_empty()
+    let twice: Vec<Reach> = [good, good]
+    assert !verify_reach(twice, s).is_empty()
+    assert !verify_reach([list[1], list[0]], s).is_empty()
+    assert !verify_reach([Reach { place: place(3), ..good }], s).is_empty()
+    assert !verify_reach([Reach.unknown(place(0))], s).is_empty()
+    let wrong: [Extent; 4] = [
+        .Bytes { count: 0 }, .Bytes { count: MOST_REACH + 1 }, times(3, 4, 0), times(1, 0, 0),
+    ]
+    for e in wrong {
+        assert !verify_reach([Reach { read: Touch { extent: e, before: false }, ..good }], s).is_empty()
+    }
+    // What is not listed is unknown, never nothing.
+    assert reach_at(list, place(1)) == Reach.unknown(place(1))
+    assert reach_at(list, place(0)) == good
+}
+
+test "the text of a list reads back as the list" {
+    let arch = x86_64()
+    let stack: Place = .Stack { offset: 16 }
+    let signed: Extent = .Times { argument: place(2), bits: 64, sign_extended: true, scale: 8, extra: 1 }
+    let list: Vec<Reach> = [
+        Reach { place: place(0), read: Touch { extent: .Text, before: false }, write: Touch.nothing() },
+        Reach { place: place(1), read: Touch { extent: times(2, 4, -4), before: true }, write: Touch.unknown() },
+        Reach {
+            place: place(2), read: Touch { extent: .Bytes { count: 24 }, before: false },
+            write: Touch { extent: signed, before: false },
+        },
+        Reach { place: stack, read: Touch.nothing(), write: Touch.nothing() },
+    ]
+    let text = show_reach(list, arch)
+    assert parse_reach(text, arch) == .Some(list.clone())
+    assert parse_reach("", arch) == .Some([])
+    assert show_reach([list[0]], arch) == "rdi read text write none"
+    for bad in ["rdi", "rdi read text", "eax read none write none", "rdi read none write none rsi", "rdi read x write none"] {
+        assert parse_reach(bad, arch) is .None
+    }
+}

@@ -6,6 +6,10 @@
 /// an answer replaces the one before, since one given while a callee was unknown is only a first one. After those it is
 /// joined with it, so that nothing goes back and forth. Rounds go on until nothing changes, or until the circle has had
 /// the work it may have: then nothing is assumed about the members that still change.
+///
+/// How far parameters are read and written is worked out in the same rounds, from what is assumed about the circle to
+/// what follows from it. Such an answer is only good once no member changes any more, so a circle that is left early
+/// tells no reach at all. The reach has work of its own to spend: what becomes of the signatures does not depend on it.
 namespace host
 
 pub enum Sig {
@@ -28,8 +32,14 @@ struct Circle {
     /// Someone is waiting for it: it goes before the rest.
     urgent: bool
     round: u64
-    /// Summaries of the rounds so far.
+    /// Summaries of the rounds so far that the signatures asked for.
     spent: u64
+    /// How many of this round are of that sort.
+    counted: u64
+    /// Summaries that only the reach asked for.
+    reach_spent: u64
+    /// The reach of this circle would not settle within its work: none is told.
+    no_reach: bool
     /// Summaries of this round that are not in yet.
     left: u64
     results: Vec<(u64, Option<core.Summary>)>
@@ -98,7 +108,8 @@ pub fn Analysis.new(x: Index) -> Analysis {
         for m in groups[c] { a.circle_of[m] = c }
         a.circles.push(Circle {
             members: groups[c].clone(), recursive: groups[c].len() > 1, waits: 0, users: [], done: false,
-            started: false, urgent: false, round: 0, spent: 0, left: 0, results: [],
+            started: false, urgent: false, round: 0, spent: 0, counted: 0, reach_spent: 0, no_reach: false, left: 0,
+            results: [],
         })
     }
     // Circles come callees first, so the callees of circle c have smaller numbers.
@@ -133,6 +144,7 @@ fn Analysis.start(mut a: Analysis, c: u64) {
     a.circles[c].started = true
     a.circles[c].round = 1
     a.circles[c].left = a.circles[c].members.len()
+    a.circles[c].counted = a.circles[c].members.len()
     let members = a.circles[c].members.clone()
     for m in members { a.put(m) }
 }
@@ -195,28 +207,41 @@ pub fn Analysis.result(mut a: Analysis, f: u64, move summary: Option<core.Summar
     if a.circles[c].left == 0 { a.end_round(c, x) }
 }
 
-/// Take a new answer: in place of the one before, or joined with it. True if what a caller would be told has changed.
-fn Analysis.take(mut a: Analysis, f: u64, summary: Option<core.Summary>, join: bool) -> bool {
+/// What a new answer changed for those who call the function.
+@derive(Copy, Eq, Show)
+priv enum News {
+    Same
+    /// Only how far the parameters are read and written.
+    Reach
+    Signature
+}
+
+/// Take a new answer: in place of the one before, or joined with it.
+fn Analysis.take(mut a: Analysis, f: u64, summary: Option<core.Summary>, join: bool) -> News {
     let next: Sig = match a.states[f] {
-        .Unknown => match summary { .Some(s) => .Value(s.clone()), .None => return false },
+        .Unknown => match summary { .Some(s) => .Value(s.clone()), .None => return .Same },
         .Value(old) => match summary {
             .Some(s) => if join {
                 match joined_summary(old, s) { .Some(j) => .Value(j.clone()), .None => .Conflict }
             } else {
                 .Value(s.clone())
             },
-            .None => if join { return false } else { .Unknown },
+            // The answer before stays, but not what it says of the reach: that rested on less than is known now.
+            .None => if join { .Value(core.Summary { signature: old.signature.clone() }) } else { .Unknown },
         },
-        .Conflict => return false,
+        .Conflict => return .Same,
     }
-    let same: bool = match a.states[f] {
-        .Value(old) => match next { .Value(s) => old == s, _ => false },
-        _ => false,
+    let news: News = match a.states[f] {
+        .Value(old) => match next {
+            .Value(s) => if old == s { .Same } else if old.signature == s.signature { .Reach } else { .Signature },
+            _ => .Signature,
+        },
+        _ => .Signature,
     }
-    if same { return false }
+    if news == .Same { return .Same }
     if next is .Conflict { a.unsettled += 1 }
     a.states[f] = move next
-    true
+    news
 }
 
 /// The members of circle c that call one of those that changed.
@@ -244,28 +269,72 @@ fn Analysis.give_up_on(mut a: Analysis, c: u64, changed: Set<u64>) {
     }
 }
 
+/// Tell nothing of the reach of any member from here on.
+fn Analysis.drop_reach(mut a: Analysis, c: u64) {
+    a.circles[c].no_reach = true
+    let members = a.circles[c].members.clone()
+    for m in members {
+        let bare: core.Summary = match a.states[m] {
+            .Value(s) => core.Summary { signature: s.signature.clone() },
+            _ => continue,
+        }
+        a.states[m] = .Value(move bare)
+    }
+}
+
 fn Analysis.end_round(mut a: Analysis, c: u64, x: Index) {
     let results = std.mem.take(mut a.circles[c].results)
-    a.circles[c].spent += results.len()
+    a.circles[c].spent += a.circles[c].counted
     let join = a.circles[c].round >= JOIN_FROM
     let changed: Set<u64> = Set.new()
+    let reached: Set<u64> = Set.new()
     let first = a.circles[c].round == 1
     for r in results {
-        // After the first round even a None is news: until then its callers had not heard of the function.
-        if a.take(r.0, r.1.clone(), join) || (first && r.1.is_none()) { let _ = changed.insert(r.0) }
-    }
-    if a.circles[c].recursive {
-        let next = a.affected(c, changed, x)
-        let allowed = MORE_WORK + WORK_EACH * a.circles[c].members.len()
-        if next.len() > 0 && a.circles[c].spent < allowed {
-            a.circles[c].round += 1
-            a.circles[c].left = next.len()
-            for m in next { a.put(m) }
-            return
+        let summary: Option<core.Summary> = match r.1 {
+            .Some(s) => if a.circles[c].no_reach {
+                .Some(core.Summary { signature: s.signature.clone() })
+            } else {
+                .Some(s.clone())
+            },
+            .None => .None,
         }
-        if next.len() > 0 { a.give_up_on(c, changed) }
+        let news = a.take(r.0, summary, join)
+        // After the first round even a None is news: until then its callers had not heard of the function.
+        if news == .Signature || (first && r.1.is_none()) { let _ = changed.insert(r.0) }
+        if news == .Reach { let _ = reached.insert(r.0) }
     }
+    if a.circles[c].recursive && a.next_round(c, changed, reached, x) { return }
     a.finish(c)
+}
+
+/// Ask again for the members that call one that changed. False if the circle is over.
+fn Analysis.next_round(mut a: Analysis, c: u64, changed: Set<u64>, reached: Set<u64>, x: Index) -> bool {
+    let needed = a.affected(c, changed, x)
+    let allowed = MORE_WORK + WORK_EACH * a.circles[c].members.len()
+    if needed.len() > 0 && a.circles[c].spent >= allowed {
+        a.give_up_on(c, changed)
+        a.drop_reach(c)
+        return false
+    }
+    let next = needed.clone()
+    if !a.circles[c].no_reach {
+        let all = changed.clone()
+        for m in a.circles[c].members { if reached.contains(m) { let _ = all.insert(m) } }
+        let wider = a.affected(c, all, x)
+        let extra = wider.len() - needed.len()
+        if a.circles[c].reach_spent + extra > allowed {
+            a.drop_reach(c)
+        } else {
+            a.circles[c].reach_spent += extra
+            next = move wider
+        }
+    }
+    if next.len() == 0 { return false }
+    a.circles[c].round += 1
+    a.circles[c].left = next.len()
+    a.circles[c].counted = needed.len()
+    for m in next { a.put(m) }
+    true
 }
 
 fn Analysis.finish(mut a: Analysis, c: u64) {
@@ -282,7 +351,7 @@ fn Analysis.finish(mut a: Analysis, c: u64) {
 fn Analysis.known_one(a: Analysis, f: u64, x: Index) -> core.KnownFunction {
     let (at, name) = (x.functions[f].at, x.functions[f].name.clone())
     match a.states[f] {
-        .Value(s) => core.KnownFunction { at, name, signature: .Some(s.signature.clone()), through: s.through.clone() },
+        .Value(s) => core.KnownFunction { at, name, signature: .Some(s.signature.clone()), reach: s.reach.clone() },
         _ => core.KnownFunction { at, name, signature: .None },
     }
 }
