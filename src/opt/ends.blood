@@ -1,0 +1,254 @@
+/// A number that is where one array ends and where something else begins can be meant as either. Where it is used
+/// as a place a pointer may stop at, and it is not known which array the pointer is in, that is said, whatever the
+/// number was named: the C is right with another layout only if the guess is.
+namespace opt
+
+/// So many bytes before an object a walk down through it may stop.
+const BEFORE_AT_MOST: u64 = 8
+/// How far back the start of an array of unknown size is looked for.
+const UNSIZED_AT_MOST: u64 = 0x1000
+
+/// Whether the number can be an address next to data: functions touch each other all the time and mean nothing
+/// by it.
+priv fn beside_data(im: core.Image, n: u64) -> bool {
+    if n == 0 || n >= 0xffff_ffff_ffff_0000 { return false }
+    for at in [n - 1, n, n + BEFORE_AT_MOST] {
+        if im.segment_of(core.Addr.at(at)) is .Some(s) { return !im.segments[s].access.execute }
+    }
+    false
+}
+
+/// The numbers that a walking pointer can start from: those that are stored, returned, given to a function of the
+/// program or taken into a phi, sorted.
+priv fn walk_starts(im: core.Image, f: core.Func, g: Graph) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..g.sources.len() {
+        let s = g.sources[i]
+        let takes = match f.ops[s.user.index()].kind {
+            .Store { .. } => s.k == 1
+            .Return | .Phi => true
+            .Call { .. } => !pointer_argument(im, f, s.user, s.k)
+            _ => false
+        }
+        if takes { out.push(s.at) }
+    }
+    out.sort_unstable()
+    out
+}
+
+/// The start of the array that ends at the number. Where the object in front has no size, the nearest lower
+/// number that a walk can start from stands for it.
+priv fn array_before(im: core.Image, order: Vec<u32>, from: Vec<u64>, n: u64) -> Option<u64> {
+    if object_at(im, order, n - 1) is .Some(o) && o.size > 0 {
+        return if o.start + o.size == n { .Some(o.start) } else { .None }
+    }
+    let lo: u64 = 0
+    let hi = from.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if from[mid] < n { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 || n - from[lo - 1] > UNSIZED_AT_MOST { return .None }
+    .Some(from[lo - 1])
+}
+
+/// Whether nothing but texts lies from front up to the number, where another text begins. Texts of a program
+/// touch each other all the time, and nothing walks from one into the next.
+@overflow(wrap)
+priv fn among_texts(im: core.Image, front: u64, n: u64) -> bool {
+    if n - front > UNSIZED_AT_MOST || !text_starts(im, front) || !text_starts(im, n) { return false }
+    if !(im.byte(core.Addr.at(n - 1)) is .Some(last) && last == 0) { return false }
+    for at in front..n {
+        let Some(byte) = im.byte(core.Addr.at(at)) else { return false }
+        if byte != 0 && !printable(byte) { return false }
+    }
+    true
+}
+
+priv fn holds_number(numbers: Vec<u64>, v: u64) -> bool {
+    for one in numbers { if one == v { return true } }
+    false
+}
+
+/// Whether something else than the array in front can be meant by the number: an object or a text begins there.
+/// Without the sizes of objects nothing tells.
+priv fn begins_here(im: core.Image, order: Vec<u32>, n: u64) -> bool {
+    if !(object_at(im, order, n - 1) is .Some(before) && before.size > 0) { return true }
+    (object_at(im, order, n) is .Some(o) && o.start == n) || text_starts(im, n)
+}
+
+/// The start of an object of known size that begins a few bytes behind the number.
+priv fn begins_behind(im: core.Image, order: Vec<u32>, n: u64) -> Option<u64> {
+    for d in 1..BEFORE_AT_MOST + 1 {
+        if object_at(im, order, n + d) is .Some(o) && o.start == n + d && o.size > 0 { return .Some(o.start) }
+    }
+    .None
+}
+
+/// Whether every way into the value is the number of a source as it stands.
+priv fn stands_still(p: Points) -> bool {
+    if p.looped { return false }
+    for one in p.into {
+        let exact = one.offset.lo is .Some(lo) && lo == 0 && one.offset.hi is .Some(hi) && hi == 0
+        if !exact { return false }
+    }
+    true
+}
+
+/// The one place that all of what a value points into was taken for.
+priv fn one_start(p: Points, starts: Vec<u64>) -> Option<u64> {
+    if p.into.len() == 0 || p.many { return .None }
+    let start = starts[p.into[0].source.to_u64()]
+    for one in p.into { if starts[one.source.to_u64()] != start { return .None } }
+    .Some(start)
+}
+
+/// Whether all that a value can be is known, and none of it can be the array at front: it is one of some fixed
+/// places, or a walk through other arrays.
+priv fn never_in(p: Points, starts: Vec<u64>, front: Option<u64>) -> bool {
+    if p.other || p.many || p.into.len() == 0 { return false }
+    if stands_still(p) { return true }
+    let Some(a) = front else { return true }
+    for one in p.into { if starts[one.source.to_u64()] == a { return false } }
+    true
+}
+
+/// A comparison or difference with such a number, where the other side is not known to be somewhere else.
+priv fn unanswered_comparison(im: core.Image, order: Vec<u32>, f: core.Func, g: Graph, of_source: Vec<u64>,
+    starts: Vec<u64>, from: Vec<u64>, id: core.OpId, k: u64, mut said: Vec<core.Warning>) {
+    let this = compared_points(f, g, id, k)
+    if !stands_still(this) { return }
+    let other = compared_points(f, g, id, 1 - k)
+    // A comparison with nothing, or with some other fixed number, is not where a walk ends.
+    if other.into.len() == 0 && const_of(f, f.ops[id.index()].args[1 - k]) is .Some(_) { return }
+    for one in this.into {
+        let i = one.source.to_u64()
+        let n = g.sources[i].at
+        if starts[i] != n || of_source[i] != 0 || !beside_data(im, n) { continue }
+        let front = array_before(im, order, from, n)
+        if front is .Some(a) && (among_texts(im, a, n) || !begins_here(im, order, n)) { continue }
+        let behind: Option<u64> = if front is .None { begins_behind(im, order, n) } else { .None }
+        if front is .None && behind is .None { continue }
+        // It walks what begins here, or cannot be where the array in front ends.
+        if one_start(other, starts) is .Some(t) && t == n { continue }
+        if never_in(other, starts, front) { continue }
+        let beside = front ?? (behind ?? n)
+        if said.len() < MOST_ADDRESS_WARNINGS {
+            let choice = Choice { start: n, guessed: true, other: beside, border: false }
+            said.push(warning_about(f, id, n, choice))
+        }
+    }
+}
+
+/// A number that is handed on as it stands: its source, and the value that hands it on. The sources that one
+/// value can be are one or the other of them, not two that go together.
+@derive(Copy)
+struct Handed {
+    source: u64
+    value: core.OpId
+}
+
+/// What an operation hands on as it stands: stored, returned, or an argument of a function that is not the
+/// library's.
+priv fn handed_on(im: core.Image, f: core.Func, g: Graph, id: core.OpId) -> Vec<Handed> {
+    let o = f.ops[id.index()]
+    let out: Vec<Handed> = []
+    for k in 0..o.args.len() {
+        let taken = match o.kind {
+            .Store { .. } => k == 1
+            .Return => true
+            .Call { .. } => !pointer_argument(im, f, id, k)
+            _ => false
+        }
+        if !taken { continue }
+        let p = contribution(f, g, id, k)
+        if !stands_still(p) { continue }
+        for one in p.into { out.push(Handed { source: one.source.to_u64(), value: o.args[k] }) }
+    }
+    out
+}
+
+/// The numbers that the function keeps in variables of its own frame, sorted: a start and an end of a walk lie
+/// there when nothing was optimised.
+priv fn kept_in_frame(f: core.Func, g: Graph, kept: Vec<Handed>, kept_at: Vec<core.OpId>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..kept.len() {
+        let o = f.ops[kept_at[k].index()]
+        if o.kind is .Store { .. } && kind(f, o.args[0]) is .Frame { .. } { out.push(g.sources[kept[k].source].at) }
+    }
+    out.sort_unstable()
+    out
+}
+
+/// The end of an array handed on together with a place in that array, as a start and an end are: whoever gets
+/// them can walk from one to the other. An array that is only handed on, though one in front of it ends there, is
+/// taken for itself. Without the size of an object only two variables of the frame show such a pair.
+priv fn unanswered_pairs(im: core.Image, order: Vec<u32>, f: core.Func, g: Graph, starts: Vec<u64>,
+    mut said: Vec<core.Warning>) {
+    let kept: Vec<Handed> = []
+    let kept_at: Vec<core.OpId> = []
+    let calls: Vec<Vec<Handed>> = []
+    let users: Vec<core.OpId> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let here = handed_on(im, f, g, id)
+            if here.len() == 0 { continue }
+            if f.ops[id.index()].kind is .Call { .. } {
+                calls.push(here)
+                users.push(id)
+            } else {
+                for h in here {
+                    if kept.len() >= MOST_NUMBERS { break }
+                    kept.push(h)
+                    kept_at.push(id)
+                }
+            }
+        }
+    }
+    let framed = kept_in_frame(f, g, kept, kept_at)
+    for k in 0..kept.len() {
+        let n = g.sources[kept[k].source].at
+        let from = if holds_number(framed, n) { framed.clone() } else { [] }
+        say_pair(im, order, f, g, starts, from, kept_at[k], kept[k], kept, mut said)
+    }
+    for c in 0..calls.len() {
+        // What the call gets, and what the function keeps anywhere.
+        let beside = kept.clone()
+        for h in calls[c] { beside.push(h) }
+        for h in calls[c] { say_pair(im, order, f, g, starts, [], users[c], h, beside, mut said) }
+    }
+}
+
+priv fn say_pair(im: core.Image, order: Vec<u32>, f: core.Func, g: Graph, starts: Vec<u64>, from: Vec<u64>,
+    user: core.OpId, one: Handed, beside: Vec<Handed>, mut said: Vec<core.Warning>) {
+    let i = one.source
+    let n = g.sources[i].at
+    if starts[i] != n || said.len() >= MOST_ADDRESS_WARNINGS || !beside_data(im, n) { return }
+    let Some(front) = array_before(im, order, from, n) else { return }
+    if among_texts(im, front, n) || !begins_here(im, order, n) { return }
+    for other in beside {
+        let at = g.sources[other.source].at
+        if other.value != one.value && at >= front && at < n {
+            let choice = Choice { start: n, guessed: true, other: front, border: false }
+            said.push(warning_about(f, user, n, choice))
+            return
+        }
+    }
+}
+
+/// Says so for every number that may be the end of a walk over the array in front of it and was not shown to be
+/// either that or the start of what follows.
+priv fn warn_unanswered(im: core.Image, order: Vec<u32>, f: core.Func, g: Graph, of_source: Vec<u64>,
+    starts: Vec<u64>, mut said: Vec<core.Warning>) {
+    let from = walk_starts(im, f, g)
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            // A difference as well: that is how far a walk still has to go.
+            let takes = f.ops[id.index()].kind is .Compare { .. }
+                || (binary(f, id) is .Some((op, _, _)) && op == .Subtract)
+            if !takes || width(f, f.ops[id.index()].args[0]) != 64 { continue }
+            for k in 0..2u64 { unanswered_comparison(im, order, f, g, of_source, starts, from, id, k, mut said) }
+        }
+    }
+    unanswered_pairs(im, order, f, g, starts, mut said)
+}

@@ -22,8 +22,10 @@ struct Shape {
     /// The loop runs over a number that is added to a place, and not over a pointer; it starts at from elements.
     by_index: bool
     from: i64
-    /// The pointer or the index is kept in the frame.
+    /// The pointer or the index is kept in the frame, with variables of 1, 2 and 4 bytes next to it, as compilers
+    /// lay them without optimising; and the number that stops the walk as well.
     in_frame: bool
+    stop_in_frame: bool
     /// Ways through the loop: 1, 2 or 4, and how they meet before the way back.
     ways: u64
     merge: u64
@@ -56,7 +58,7 @@ fn shape_of(seed: u64, symbols: bool) -> Shape {
     Shape {
         array: pick(seed, 7, ARRAYS), element, first, step: signed_step, times, off,
         indexed: indexed && !by_index, by_index, from,
-        in_frame: pick(seed, 8, 4) == 0, ways: 1u64 << pick(seed, 9, 3), merge: pick(seed, 10, 3),
+        in_frame: pick(seed, 8, 2) == 0, stop_in_frame: pick(seed, 14, 2) == 0, ways: 1u64 << pick(seed, 9, 3), merge: pick(seed, 10, 3),
     }
 }
 
@@ -122,7 +124,7 @@ fn split(mut b: Blocks, from: u64, ways: u64) -> Vec<u64> {
 }
 
 /// The text of the walk as a function that returns the sum of what it reads.
-fn walk_text(s: Shape) -> str {
+fn walk_text(s: Shape, unseen: bool) -> str {
     let b = Blocks { preds: [], lines: [], next: 1 }
     let entry = b.block()
     b.lines[entry].push("  v0:64 = param 0\n")
@@ -152,9 +154,19 @@ fn walk_text(s: Shape) -> str {
         stop = b.value(entry, 64, "add $index $stop")
     }
     let slot = ""
+    let stop_slot = ""
     if s.in_frame {
         slot = b.value(entry, 64, "frame -16")
         b.lines[entry].push("  store $slot $start\n")
+        for (at, bits) in [(-20i64, 32u64), (-23, 8), (-22, 16), (-17, 8), (-8, 32), (-36, 32)] {
+            let place = b.value(entry, 64, "frame $at")
+            let value = b.value(entry, bits, "const ${bits + 1}")
+            b.lines[entry].push("  store $place $value\n")
+        }
+        if s.stop_in_frame {
+            stop_slot = b.value(entry, 64, "frame -32")
+            b.lines[entry].push("  store $stop_slot $stop\n")
+        }
     }
     b.jump(entry, head)
     // The head: where the pointer is now, and the sum so far.
@@ -162,6 +174,24 @@ fn walk_text(s: Shape) -> str {
     b.next += 1
     let sum = "v${b.next}"
     b.next += 1
+    // The narrow variables are read and written in the loop, as a counter and flags are.
+    if s.in_frame {
+        for (offset, bits) in [("-20", 32u64), ("-23", 8), ("-22", 16), ("-17", 8), ("-36", 32)] {
+            let place = b.value(entry, 64, "frame $offset")
+            let value = b.value(head, bits, "load $place")
+            let changed = b.value(head, bits, "add $value $value")
+            b.lines[head].push("  store $place $changed\n")
+        }
+    }
+    // A variable of one byte inside the pointer is written back as it was read: whoever follows the pointer through
+    // the frame can then no longer tell what it is.
+    if s.in_frame && unseen {
+        for offset in ["-15", "-31"] {
+            let place = b.value(entry, 64, "frame $offset")
+            let byte = b.value(head, 8, "load $place")
+            b.lines[head].push("  store $place $byte\n")
+        }
+    }
     let at = if s.in_frame { b.value(head, 64, "load $slot") } else { p.clone() }
     let address = if s.by_index { b.value(head, 64, "add $base $at") } else { at.clone() }
     if s.off != 0 {
@@ -186,7 +216,8 @@ fn walk_text(s: Shape) -> str {
         let end = ends[n]
         let q = b.value(end, 64, "add $at $stride")
         if s.in_frame { b.lines[end].push("  store $slot $q\n") }
-        let on = b.value(end, 1, if n % 2 == 0 { "ne $q $stop" } else { "ne $stop $q" })
+        let until = if s.in_frame && s.stop_in_frame { b.value(end, 64, "load $stop_slot") } else { stop.clone() }
+        let on = b.value(end, 1, if n % 2 == 0 { "ne $q $until" } else { "ne $until $q" })
         let to = if meeting.len() == 0 { head } else if meeting.len() == 1 { meeting[0] } else { meeting[n / 2] }
         b.branch(end, on, to, out)
         moved.push(q)
@@ -276,9 +307,11 @@ fn placed_apart(mut f: core.Func, symbols: bool) -> core.Image {
         for k in 0..ARRAY_BYTES { bytes[n * 0x200 + k] = im.segments[1].bytes[n * ARRAY_BYTES + k] }
     }
     for i in 0..f.ops.len() {
-        if f.ops[i].kind is .Global { at } && at.offset >= GLOBALS && at.offset - GLOBALS < ARRAYS * ARRAY_BYTES {
+        if f.ops[i].kind is .Global { at } && at.offset >= GLOBALS && at.offset - GLOBALS <= ARRAYS * ARRAY_BYTES {
             let from = at.offset - GLOBALS
-            let to = APART + from / ARRAY_BYTES * 0x200 + from % ARRAY_BYTES
+            // Behind the last array nothing else begins: the number there is its end.
+            let n = std.num.min(from / ARRAY_BYTES, ARRAYS - 1)
+            let to = APART + n * 0x200 + (from - n * ARRAY_BYTES)
             f.ops[i].kind = .Global { at: core.Addr.at(to) }
         }
     }
@@ -296,9 +329,9 @@ struct Outcome {
     text: str
 }
 
-fn walked(seed: u64, symbols: bool) -> Outcome {
+fn walked(seed: u64, symbols: bool, unseen: bool) -> Outcome {
     let shape = shape_of(seed, symbols)
-    let text = walk_text(shape)
+    let text = walk_text(shape, unseen)
     let before = parsed(text.clone())
     let after = parsed(text.clone())
     let report = simplify_report(arrays_image(symbols), mut after, Rules.all(), false)
@@ -328,7 +361,7 @@ test "walks over neighbouring arrays stay right wherever the arrays lie, or say 
         let first = ""
         let wrong: u64 = 0
         for seed in 0..1500u64 {
-            let o = walked(seed, symbols)
+            let o = walked(seed, symbols, false)
             if o.came_to == 1 { said += 1 }
             if o.came_to == 2 {
                 wrong += 1
@@ -339,5 +372,31 @@ test "walks over neighbouring arrays stay right wherever the arrays lie, or say 
         // A warning on every one of them would say nothing. Without names of objects more stays open: a walk that
         // counts up to zero can begin at any element.
         assert said < if symbols { 75 } else { 375 }
+    }
+}
+
+/// A walk kept in the frame whose numbers are all starts and ends of arrays or places inside them. Without
+/// following the pointer nothing tells what a number before an array or behind the next start belongs to.
+priv fn on_boundaries(s: Shape) -> bool {
+    let count = (ARRAY_BYTES / s.element).to_i64()
+    let added: i64 = if s.indexed { 1 } else { 0 }
+    s.in_frame && s.off == 0 && s.step > 0 && s.first + s.step * s.times.to_i64() + added <= count
+        && (!s.by_index || s.from == 0)
+}
+
+@timeout(ms: 600000)
+test "a walk whose pointer in the frame cannot be followed is right wherever the arrays lie, or says so" {
+    for symbols in [true, false] {
+        let said: u64 = 0
+        let first = ""
+        for seed in 0..6000u64 {
+            if !on_boundaries(shape_of(seed, symbols)) { continue }
+            let o = walked(seed, symbols, true)
+            if o.came_to == 1 { said += 1 }
+            if o.came_to == 2 && first == "" { first = o.text.clone() }
+        }
+        assert first == ""
+        // Following it is no longer possible, so those that stop at the end of an array have something to say.
+        assert said > 20
     }
 }

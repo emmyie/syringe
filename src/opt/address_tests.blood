@@ -112,11 +112,12 @@ test "a comparison with a number that may be an address" {
     // A named place: a pointer that was handed in.
     let said = expect(address_function("  v1:64 = const $table\n$compare", "v3"), 1, "")
     assert said == ""
-    // v0 is loaded through, so what it is compared with is an address too; also just behind the data.
+    // v0 is loaded through, so what it is compared with is an address too; also just behind the data. That is
+    // certain, and nothing is said.
     let through = "  v4:32 = load v0\n  v5:64 = zext v4\n"
-    let said = expect(address_function("$through  v1:64 = const $weak\n$compare  v6:64 = add v3 v5\n", "v6"), 1, TAKEN)
+    let said = expect(address_function("$through  v1:64 = const $weak\n$compare  v6:64 = add v3 v5\n", "v6"), 1, "")
     assert said == ""
-    let said = expect(address_function("$through  v1:64 = const $end\n$compare  v6:64 = add v3 v5\n", "v6"), 1, TAKEN)
+    let said = expect(address_function("$through  v1:64 = const $end\n$compare  v6:64 = add v3 v5\n", "v6"), 1, "")
     assert said == ""
 }
 
@@ -607,7 +608,7 @@ test "only a number close behind an array is the end of the walk through it" {
 
 test "a step from an array is not added into its address" {
     let array = GLOBALS + 32
-    let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = global $array\n  v2:64 = const 2\n  v3:64 = add v0 v1\n  v4:64 = sub v3 v2\n  v5:8 = load v4\n  v6:64 = zext v5\n  return v6\n"
+    let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = const $array\n  v2:64 = const 2\n  v3:64 = add v0 v1\n  v4:64 = sub v3 v2\n  v5:1 = eq v4 v0\n  v6:64 = zext v5\n  return v6\n"
     let out = checked_with(text, Rules.all(), placed_image(false), 100)
     for o in out.f.ops {
         if o.kind is .Global { at } { assert at.offset == array }
@@ -634,4 +635,16 @@ test "a read that lies wholly in front of an object is not a read of it" {
     let text = address_function(below, "v4")
     let out = checked_with(text, Rules.all(), two_objects(true, [(number, 8), (GLOBALS + 40, 8)]), 20)
     assert warned(out.f, "may stand for")
+}
+
+test "what is read through a walking pointer settles that its stop value is an address" {
+    let start = GLOBALS
+    let stop = GLOBALS + 16
+    let text = "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = const $start\n  v3:64 = const 0\n  v6:64 = const $stop\n  v7:64 = const 1\n  jump b1\nb1: preds b0 b1\n  v8:64 = phi v1 v11\n  v9:64 = phi v3 v12\n  v10:8 = load v8\n  v13:64 = zext v10\n  v12:64 = add v9 v13\n  v11:64 = add v8 v7\n  v14:1 = ne v11 v6\n  branch v14 b1 b2\nb2: preds b1\n  return v12\n"
+    let walked = checked_with(text.clone(), Rules.all(), test_image(false), 2)
+    assert !warned(walked.f, "the number")
+    // Nothing is read: the numbers may be a count.
+    let counted = std.text.replace(text.clone(), "  v10:8 = load v8\n  v13:64 = zext v10\n  v12:64 = add v9 v13\n", "  v12:64 = add v9 v8\n")
+    let bare = checked_with(counted, Rules.all(), test_image(false), 2)
+    assert warned(bare.f, "it is compared")
 }

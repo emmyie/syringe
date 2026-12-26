@@ -111,32 +111,60 @@ priv fn already(seen: Vec<(core.OpId, i64)>, one: (core.OpId, i64)) -> bool {
 }
 
 /// For each phi of a loop that counts up to zero, its step; 0 for every other operation. Compilers walk an array
-/// from its end with a number that is below zero until the loop's own test says that it is done: the value
-/// that the loop ends on is one step short of zero, or the next one is zero. All that the counter holds is below zero.
+/// from its end with a number that is below zero until the loop's own test says that it is done. All that such a
+/// counter holds is below zero. That is only so where it starts below zero, steps onto zero exactly and every way
+/// round passes the test: a comparison that merely mentions the number one step short of zero shows nothing.
 fn counters_of(f: core.Func) -> Vec<i64> {
     let out: Vec<i64> = Vec.filled(f.ops.len(), 0i64)
     for b in 0..f.blocks.len() {
-        for id in f.blocks[b].ops {
-            let o = f.ops[id.index()]
-            let .Compare { op } = o.kind else { continue }
-            if op != .Equal && op != .NotEqual { continue }
-            let Some(end) = signed_of(f, o.args[1]) else { continue }
-            // The compared value is a phi, or a phi plus a number.
-            let v = o.args[0]
-            let added: i64 = 0
-            if binary(f, v) is .Some((inner, x, k)) && inner == .Add && signed_of(f, k) is .Some(more) {
-                v = x
-                added = more
-            }
-            if !(f.ops[v.index()].kind == core.Kind.Phi) { continue }
-            if leaves_of(f, v) is .Some(leaves) {
-                for step in leaves.steps {
-                    if step > 0 && end - added + step == 0 { out[v.index()] = step }
-                }
-            }
+        let n = f.blocks[b].ops.len()
+        if n == 0 || f.blocks[b].succs.len() != 2 { continue }
+        let last = f.ops[f.blocks[b].ops[n - 1].index()]
+        if !(last.kind is .Branch) { continue }
+        let o = f.ops[last.args[0].index()]
+        let .Compare { op } = o.kind else { continue }
+        if op != .Equal && op != .NotEqual { continue }
+        let Some(end) = signed_of(f, o.args[1]) else { continue }
+        // The compared value is a phi, or a phi plus a number.
+        let v = o.args[0]
+        let added: i64 = 0
+        if binary(f, v) is .Some((inner, x, k)) && inner == .Add && signed_of(f, k) is .Some(more) {
+            v = x
+            added = more
+        }
+        if !(f.ops[v.index()].kind == core.Kind.Phi) { continue }
+        let step = added - end
+        let done = f.blocks[b].succs[if op == .Equal { 0 } else { 1 }]
+        if step > 0 && done != f.ops[v.index()].block && counts_to_zero(f, v, step) && always_tested(f, v, b) {
+            out[v.index()] = step
         }
     }
     out
+}
+
+/// Whether the phi has this step only, and each start that is a number is one below zero that it leads from onto
+/// zero. A start that is computed is taken on the word of the loop's test.
+priv fn counts_to_zero(f: core.Func, v: core.OpId, step: i64) -> bool {
+    let Some(leaves) = leaves_of(f, v) else { return false }
+    for one in leaves.steps { if one != step { return false } }
+    for start in leaves.starts {
+        let Some(c) = signed_of(f, start.0) else { continue }
+        let Some(first) = bounded(c + start.1) else { return false }
+        if first >= 0 || (0 - first) % step != 0 { return false }
+    }
+    leaves.steps.len() > 0
+}
+
+/// Whether the test at the end of block b is passed on every way round: it stands at the top of the loop, or
+/// every way into the loop's head that brings more than a number comes from it.
+priv fn always_tested(f: core.Func, v: core.OpId, b: u64) -> bool {
+    let head = f.ops[v.index()].block.index()
+    if head == b { return true }
+    for k in 0..f.ops[v.index()].args.len() {
+        if signed_of(f, f.ops[v.index()].args[k]) is .Some(_) { continue }
+        if f.blocks[head].preds[k].index() != b { return false }
+    }
+    true
 }
 
 /// What is known about the whole function, and how many steps the question at hand may still take.
@@ -144,7 +172,61 @@ struct Indexes {
     counters: Vec<i64>
     /// What is stored into the frame: the offset and the store, sorted by offset.
     stores: Vec<(i64, core.OpId)>
+    /// Addresses in the frame that are used for more than loading and storing there, sorted.
+    taken: Vec<i64>
     steps: u64
+}
+
+fn taken_slots(f: core.Func) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let o = f.ops[id.index()]
+            for k in 0..o.args.len() {
+                if kind(f, o.args[k]) is .Frame { offset } && !(k == 0 && o.kind is .Load { .. } | .Store { .. }) {
+                    out.push(offset)
+                }
+            }
+        }
+    }
+    out.sort_unstable()
+    out
+}
+
+/// Whether an address inside the variable is one of those, so that others can write it.
+fn is_taken(taken: Vec<i64>, offset: i64, bytes: i64) -> bool {
+    let lo: u64 = 0
+    let hi = taken.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if taken[mid] < offset { lo = mid + 1 } else { hi = mid }
+    }
+    lo < taken.len() && taken[lo] < offset + bytes
+}
+
+/// The widest value there is, in bytes, and how many stores near a variable are looked at.
+const MOST_BYTES: i64 = 64
+const MOST_NEAR_STORES: u64 = 256
+
+/// What the frame's own stores do to the variable of so many bytes at offset: those that write it as a whole.
+/// .None if one writes a part of it, or there are more than are looked at.
+fn stores_to(f: core.Func, known: Indexes, offset: i64, bytes: i64) -> Option<Vec<core.OpId>> {
+    let out: Vec<core.OpId> = []
+    // A wide store that starts well below can reach into it.
+    let n = first_store(known.stores, offset - (MOST_BYTES - 1))
+    let looked: u64 = 0
+    while n < known.stores.len() && known.stores[n].0 < offset + bytes {
+        let (at, store) = known.stores[n]
+        n += 1
+        looked += 1
+        if looked > MOST_NEAR_STORES { return .None }
+        let wide = (width(f, f.ops[store.index()].args[1]).to_i64() + 7) / 8
+        // What ends before the variable begins has nothing to do with it.
+        if at + wide <= offset { continue }
+        if at != offset || wide != bytes || out.len() >= MOST_WALK.to_u64() { return .None }
+        out.push(store)
+    }
+    .Some(out)
 }
 
 /// The first of the stores at or after the offset.
@@ -192,14 +274,9 @@ fn slot_span(f: core.Func, mut known: Indexes, v: core.OpId, depth: u32) -> Span
     let joined: Option<Span> = .None
     let up = false
     let down = false
-    let n = first_store(known.stores, offset - 7)
-    let first = n
-    while n < known.stores.len() && known.stores[n].0 < offset + o.bits.to_i64() / 8 {
-        let (at, store) = known.stores[n]
+    let Some(stores) = stores_to(f, known, offset, o.bits.to_i64() / 8) else { return unknown_span() }
+    for store in stores {
         let value = f.ops[store.index()].args[1]
-        n += 1
-        // Something that writes a part of the slot, or so much that it is not a plain variable.
-        if at != offset || width(f, value) != o.bits || n - first > MOST_WALK.to_u64() { return unknown_span() }
         if slot_step(f, value, offset, o.bits) is .Some(step) {
             up = up || step > 0
             down = down || step < 0

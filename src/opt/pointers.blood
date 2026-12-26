@@ -1,0 +1,110 @@
+/// Which values are pointers for certain, from what the function does with them: something is read or written
+/// there, it is handed to the library as a pointer, or it is merged or compared with such a value. A number that is
+/// one of these is an address, and nothing is in doubt about it.
+namespace opt
+
+/// Rounds over the function. More of them only find more.
+const MOST_POINTER_ROUNDS: u64 = 8
+
+/// Whether a value is a number however it is used: it was multiplied, shifted or widened.
+priv fn plainly_number(f: core.Func, v: core.OpId) -> bool {
+    let o = f.ops[v.index()]
+    match o.kind {
+        .ZeroExtend | .SignExtend | .Unary { .. } => true
+        .Binary { op } => op == .Multiply || op == .ShiftLeft || op == .ShiftRight
+            || (op == .And && const_of(f, o.args[1]) is .Some(m) && m < 0x1000)
+        _ => false
+    }
+}
+
+priv fn take(mut known: Vec<bool>, v: core.OpId) -> bool {
+    if known[v.index()] { return false }
+    known[v.index()] = true
+    true
+}
+
+/// What follows for the operands and the result of one operation. True if something new is known.
+priv fn spread_pointers(f: core.Func, id: core.OpId, mut known: Vec<bool>) -> bool {
+    let o = f.ops[id.index()]
+    let more = false
+    match o.kind {
+        .Binary { op } => {
+            if o.bits != 64 || (op != .Add && op != .Subtract) { return false }
+            let a = o.args[0]
+            let b = o.args[1]
+            if const_of(f, b) is .Some(_) {
+                // A step from a pointer and back.
+                if known[a.index()] { more = take(mut known, id) }
+                if known[id.index()] { more = take(mut known, a) || more }
+            } else if op == .Add && known[id.index()] {
+                // A base and an index.
+                if plainly_number(f, a) { more = take(mut known, b) }
+                if plainly_number(f, b) { more = take(mut known, a) || more }
+            }
+        }
+        .Phi | .Select => {
+            if o.bits != 64 { return false }
+            let first: u64 = if o.kind is .Select { 1 } else { 0 }
+            let any = known[id.index()]
+            for k in first..o.args.len() { any = any || known[o.args[k].index()] }
+            if !any { return false }
+            more = take(mut known, id)
+            for k in first..o.args.len() { more = take(mut known, o.args[k]) || more }
+        }
+        .Compare { .. } => {
+            let a = o.args[0]
+            let b = o.args[1]
+            if width(f, a) != 64 { return false }
+            if known[a.index()] { more = take(mut known, b) }
+            if known[b.index()] { more = take(mut known, a) || more }
+        }
+        _ => {}
+    }
+    more
+}
+
+/// What is read or written through, and what the library takes as a pointer.
+priv fn used_as_pointers(im: core.Image, f: core.Func) -> Vec<bool> {
+    let known = Vec.filled(f.ops.len(), false)
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            let o = f.ops[id.index()]
+            for k in 0..address_operands(f, id) { let _ = take(mut known, o.args[k]) }
+            if o.kind is .Call { .. } {
+                for k in 0..o.args.len() {
+                    if pointer_argument(im, f, id, k) { let _ = take(mut known, o.args[k]) }
+                }
+            }
+        }
+    }
+    known
+}
+
+/// The addresses of the program that the function shows to be pointers.
+pub fn pointer_numbers(im: core.Image, f: core.Func) -> Vec<u64> {
+    let known = used_as_pointers(im, f)
+    for _ in 0..MOST_POINTER_ROUNDS {
+        let more = false
+        // Against the direction of the program first: most of what is known comes from a later use.
+        let b = f.blocks.len()
+        while b > 0 {
+            b -= 1
+            let k = f.blocks[b].ops.len()
+            while k > 0 {
+                k -= 1
+                more = spread_pointers(f, f.blocks[b].ops[k], mut known) || more
+            }
+        }
+        if !more { break }
+    }
+    let out: Vec<u64> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            if !known[id.index()] { continue }
+            if f.ops[id.index()].kind is .Global { at } { out.push(at.offset) }
+            // A number that was not named at its use, only because that use says nothing about it.
+            if const_of(f, id) is .Some(value) { out.push(value) }
+        }
+    }
+    out
+}

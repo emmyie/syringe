@@ -1,0 +1,38 @@
+/// Numbers that the function itself shows to be pointers are not doubted.
+namespace opt
+
+/// A number that lies in the data and is not covered by a name.
+const WEAK: u64 = GLOBALS + 24
+
+priv fn doubted(body: view str, result: view str) -> bool {
+    let text = address_function(body, result)
+    let out = checked_with(text, Rules.all(), placed_image(false), 20)
+    warned(out.f, "the number")
+}
+
+test "a number that is only kept is in doubt" {
+    assert doubted("  v1:64 = const $WEAK\n  v2:64 = add v0 v1\n", "v2")
+}
+
+test "a number compared with what is read through is a pointer" {
+    assert !doubted("  v1:64 = const $WEAK\n  v2:64 = load v0\n  v3:1 = eq v0 v1\n  v4:64 = zext v3\n  store v2 v1\n", "v4")
+    // Behind a step from the pointer as well.
+    assert !doubted("  v1:64 = const $WEAK\n  v2:64 = const 8\n  v3:64 = add v0 v2\n  v4:64 = load v3\n  v5:1 = eq v0 v1\n  v6:64 = zext v5\n  store v4 v1\n", "v6")
+}
+
+test "a number merged with what is read through is a pointer" {
+    let body = "  v1:64 = const $WEAK\n  v2:64 = const 0\n  v3:1 = eq v0 v2\n  v4:64 = select v3 v1 v0\n  v5:64 = load v0\n  store v5 v4\n"
+    assert !doubted(body, "v5")
+    // Merged with a count it stays a question.
+    let count = "  v1:64 = const $WEAK\n  v2:64 = const 0\n  v3:1 = eq v0 v2\n  v4:64 = select v3 v1 v0\n"
+    assert doubted(count, "v4")
+}
+
+test "a number that an index is added to and then read through is a pointer" {
+    // The number or nothing, and what is added to it was multiplied: the number is the base.
+    let head = "  v1:64 = const $WEAK\n  v2:64 = const 0\n  v3:1 = eq v0 v2\n  v4:64 = select v3 v1 v2\n"
+    let scaled = "  v6:64 = const 8\n  v8:64 = mul v0 v6\n  v7:64 = add v4 v8\n  v5:64 = load v7\n"
+    assert !doubted("$head$scaled", "v5")
+    // Added to what came in as it is: either of the two could be the base.
+    assert doubted("$head  v7:64 = add v0 v4\n  v5:64 = load v7\n", "v5")
+}

@@ -3,11 +3,12 @@
 /// differences with numbers, phis however they are nested, selects, extensions and variables kept in the frame.
 namespace opt
 
-/// So many sources in one value are not told apart.
-const MOST_SOURCES: u64 = 4
+/// More sources than this in one value are not told apart. One number that is used in several places is a source
+/// for each, so a pointer that is one of two tables soon has many.
+const MOST_SOURCES: u64 = 16
 /// An offset whose bound has moved this often is given up on that side: the value goes through a loop.
 const MOST_GROWTH: u32 = 3
-/// Loads and stores of one variable of the frame that are followed.
+/// Stores to one variable of the program, and loads of one of the frame, that are followed.
 const MOST_SLOT_USES: u64 = 64
 /// A smaller number is not the address of anything.
 const LEAST_PLACE: u64 = 0x1000
@@ -177,51 +178,63 @@ priv fn slot_read(f: core.Func, id: core.OpId) -> Option<i64> {
     .Some(offset)
 }
 
-/// Frame offsets whose address is used for more than loading and storing there, sorted.
-priv fn escaped_slots(f: core.Func) -> Vec<i64> {
-    let out: Vec<i64> = []
+/// The number of the variable of the program that a load of eight bytes reads, or a store of them writes, if it is
+/// one at a fixed place.
+priv fn global_slot(f: core.Func, id: core.OpId) -> Option<u64> {
+    let o = f.ops[id.index()]
+    let bits = match o.kind {
+        .Load { space } => if space == core.MEMORY { o.bits } else { return .None }
+        .Store { space } => if space == core.MEMORY { width(f, o.args[1]) } else { return .None }
+        _ => return .None
+    }
+    if bits != 64 { return .None }
+    let .Global { at } = kind(f, o.args[0]) else { return .None }
+    .Some(at.offset)
+}
+
+/// The stores to variables of the program: the place and the store, sorted by place.
+priv fn global_stores(f: core.Func) -> Vec<(u64, core.OpId)> {
+    let out: Vec<(u64, core.OpId)> = []
     for b in 0..f.blocks.len() {
         for id in f.blocks[b].ops {
-            let o = f.ops[id.index()]
-            for k in 0..o.args.len() {
-                if kind(f, o.args[k]) is .Frame { offset } && !(k == 0 && o.kind is .Load { .. } | .Store { .. }) {
-                    out.push(offset)
-                }
-            }
+            if f.ops[id.index()].kind is .Store { .. } && global_slot(f, id) is .Some(at) { out.push((at, id)) }
         }
     }
-    out.sort_unstable()
+    out.sort_unstable_by { a, b => a.0.cmp(b.0) }
     out
 }
 
-/// What is loaded from a variable of the frame: what the function stores there. Where its address is used
-/// otherwise, or something writes a part of it, it can also be anything.
-priv fn slot_points(f: core.Func, g: Graph, known: Indexes, escaped: Vec<i64>, offset: i64) -> Points {
-    let out = no_points()
-    let n = first_store(known.stores, offset - 7)
-    let stores: u64 = 0
-    while n < known.stores.len() && known.stores[n].0 < offset + 8 {
-        let (at, store) = known.stores[n]
-        n += 1
-        stores += 1
-        if at != offset || width(f, f.ops[store.index()].args[1]) != 64 || stores > MOST_SLOT_USES {
-            return unknown_points()
-        }
-        join_points(mut out, contribution(f, g, store, 1))
-    }
-    if stores == 0 || holds_offset(escaped, offset) { out.other = true }
-    out
-}
-
-priv fn holds_offset(sorted: Vec<i64>, v: i64) -> bool {
+priv fn first_global(stores: Vec<(u64, core.OpId)>, at: u64) -> u64 {
     let lo: u64 = 0
-    let hi = sorted.len()
+    let hi = stores.len()
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        if sorted[mid] == v { return true }
-        if sorted[mid] < v { lo = mid + 1 } else { hi = mid }
+        if stores[mid].0 < at { lo = mid + 1 } else { hi = mid }
     }
-    false
+    lo
+}
+
+/// What is loaded from a variable of the program: what this function stores there, and anything else, since
+/// other code writes it too.
+priv fn global_points(f: core.Func, g: Graph, stores: Vec<(u64, core.OpId)>, at: u64) -> Points {
+    let out = unknown_points()
+    let first = first_global(stores, at)
+    let n = first
+    while n < stores.len() && stores[n].0 == at && n - first < MOST_SLOT_USES {
+        join_points(mut out, contribution(f, g, stores[n].1, 1))
+        n += 1
+    }
+    out
+}
+
+/// What is loaded from a variable of the frame: what the function stores there. Where something writes a part of
+/// it, or others can write it, it can also be anything.
+priv fn slot_points(f: core.Func, g: Graph, known: Indexes, offset: i64) -> Points {
+    let Some(stores) = stores_to(f, known, offset, 8) else { return unknown_points() }
+    let out = no_points()
+    for store in stores { join_points(mut out, contribution(f, g, store, 1)) }
+    if stores.len() == 0 || is_taken(known.taken, offset, 8) { out.other = true }
+    out
 }
 
 /// A mask that only clears low bits, as for rounding a pointer down.
@@ -230,7 +243,8 @@ priv fn rounds_down(f: core.Func, mask: core.OpId) -> bool {
 }
 
 /// What the value of an operation can point into, from what its operands can.
-priv fn points_at(f: core.Func, g: Graph, mut known: Indexes, escaped: Vec<i64>, id: core.OpId) -> Points {
+priv fn points_at(f: core.Func, g: Graph, mut known: Indexes, stores: Vec<(u64, core.OpId)>, id: core.OpId)
+    -> Points {
     let o = f.ops[id.index()]
     match o.kind {
         .Binary { op } => {
@@ -252,8 +266,11 @@ priv fn points_at(f: core.Func, g: Graph, mut known: Indexes, escaped: Vec<i64>,
         .ZeroExtend | .SignExtend => contribution(f, g, id, 0)
         .Extract { from } => if from == 0 { contribution(f, g, id, 0) } else { no_points() }
         .Load { .. } => match slot_read(f, id) {
-            .Some(offset) => slot_points(f, g, known, escaped, offset)
-            .None => unknown_points()
+            .Some(offset) => slot_points(f, g, known, offset)
+            .None => match global_slot(f, id) {
+                .Some(at) => global_points(f, g, stores, at)
+                .None => unknown_points()
+            }
         }
         .Param { .. } | .Entry { .. } | .After { .. } | .Get { .. } | .Undefined => unknown_points()
         _ => no_points()
@@ -330,12 +347,20 @@ priv fn same_bound(a: Option<i64>, b: Option<i64>) -> bool {
 }
 
 /// For each value the operations whose own value comes from it: its users, and the loads of what is stored.
-priv fn followers(f: core.Func, known: Indexes) -> Vec<Vec<core.OpId>> {
+priv fn followers(f: core.Func, known: Indexes, stores: Vec<(u64, core.OpId)>) -> Vec<Vec<core.OpId>> {
     let out: Vec<Vec<core.OpId>> = [[] for _ in 0..f.ops.len()]
     let reads: u64 = 0
     for b in 0..f.blocks.len() {
         for id in f.blocks[b].ops {
             for a in f.ops[id.index()].args { out[a.index()].push(id) }
+            if f.ops[id.index()].kind is .Load { .. } && global_slot(f, id) is .Some(at) {
+                let n = first_global(stores, at)
+                while n < stores.len() && stores[n].0 == at && reads < MOST_SLOT_USES * MOST_SLOT_USES {
+                    out[f.ops[stores[n].1.index()].args[1].index()].push(id)
+                    n += 1
+                    reads += 1
+                }
+            }
             let Some(offset) = slot_read(f, id) else { continue }
             let n = first_store(known.stores, offset)
             while n < known.stores.len() && known.stores[n].0 == offset && reads < MOST_SLOT_USES * MOST_SLOT_USES {
@@ -353,8 +378,8 @@ fn points_of(im: core.Image, f: core.Func, mut known: Indexes) -> Graph {
     let g = Graph { sources: [], first: Vec.filled(f.ops.len(), 0u64), values: [no_points() for _ in 0..f.ops.len()] }
     sources_of(im, f, mut known, mut g)
     if g.sources.len() == 0 { return g }
-    let escaped = escaped_slots(f)
-    let after = followers(f, known)
+    let stores = global_stores(f)
+    let after = followers(f, known, stores)
     let queued = Vec.filled(f.ops.len(), false)
     let todo: Vec<core.OpId> = []
     for b in 0..f.blocks.len() {
@@ -369,7 +394,7 @@ fn points_of(im: core.Image, f: core.Func, mut known: Indexes) -> Graph {
     while todo.try_pop() is .Some(id) && fuel > 0 {
         fuel -= 1
         queued[id.index()] = false
-        let new = points_at(f, g, mut known, escaped, id)
+        let new = points_at(f, g, mut known, stores, id)
         if !grow(mut g, id, move new) { continue }
         for user in after[id.index()] {
             if !queued[user.index()] {
@@ -377,6 +402,10 @@ fn points_of(im: core.Image, f: core.Func, mut known: Indexes) -> Graph {
                 todo.push(user)
             }
         }
+    }
+    // Stopped before it was done: nothing is known to be all that a value can be.
+    if todo.len() > 0 {
+        for n in 0..g.values.len() { g.values[n].other = true }
     }
     g
 }
