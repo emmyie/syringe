@@ -89,7 +89,7 @@ pub fn explain(im: core.Image, f: core.Func, signature: core.Signature, known: c
     for i in params {
         let view: Option<View> = if work > MOST_WORK * 4 { Option.None } else { view_of(values.g, s, needed, i) }
         let finding = match view {
-            .Some(view) => answer(values, s, view, signature, i),
+            .Some(view) => answer(values, needed, s, view, signature, i),
             .None => unknown(signature, i, .Function),
         }
         out.push(finding)
@@ -112,8 +112,10 @@ fn asked(values: Values) -> Vec<u32> {
                 if read.count != NONE { open.push(read.count) }
                 if write.count != NONE { open.push(write.count) }
             },
+            .Number { value, .. } => open.push(value),
         }
     }
+    for d in values.decides { if d != NONE { open.push(d) } }
     let seen: Vec<bool> = Vec.filled(values.g.nodes.len(), false)
     let out: Vec<u32> = []
     while (try open.pop()) is .Ok(n) {
@@ -197,6 +199,93 @@ fn handed(mut total: Total, values: Values, s: Sums, view: View, signature: core
     total.add(!write, write, core.Touch { extent, before }, why)
 }
 
+/// Whether the function does anything with the parameter's address but access memory from it, compare it with 0 and
+/// compare it with addresses made from it. Yes where it is seen to; Unknown where the address is left to others.
+fn used_as_number(values: Values, needed: [u32], s: Sums, view: View) -> core.Counts {
+    let g = values.g
+    let out: core.Counts = .No
+    for e in values.events {
+        match e {
+            .Access { address, count, backwards, .. } => {
+                if count != NONE && (view.of(count).involved() || view.of(backwards).involved()) { out = .Yes }
+                let t = view.of(address)
+                if !t.involved() && !t.stale { continue }
+                // An index into something else, or an address that is not followed.
+                if t.piece || t.is_address() && !based(s, g, address) { out = .Yes }
+                else if !t.is_address() { out = out.union(.Unknown) }
+            },
+            // Whoever gets it may compare it.
+            .Escape { value, .. } => if view.of(value).involved() { out = out.union(.Unknown) },
+            .Number { value, how } => if view.of(value).involved() { out = out.union(how) },
+            .Handed { value, read, write } => {
+                for d in [read, write] { if d.count != NONE && view.of(d.count).involved() { out = .Yes } }
+                let t = view.of(value)
+                if t.piece { out = .Yes }
+                else if (t.involved() || t.stale) && !t.is_address() { out = out.union(.Unknown) }
+            },
+        }
+    }
+    for n in needed {
+        match g.node(n) {
+            .Compare { a, b, .. } => if compared_as_numbers(g, s, view, a, b) { out = .Yes },
+            .Binary { op, a, b } => if looks_at_bits(op) && (view.of(a).involved() || view.of(b).involved()) {
+                out = .Yes
+            },
+            .Unary { op, a } => if op != .Not && op != .Negate && view.of(a).involved() { out = .Yes },
+            .Select { when, .. } => if view.of(when).involved() { out = .Yes },
+            _ => {},
+        }
+    }
+    // A comparison says nothing by itself about who is compared; that is seen above.
+    for d in values.decides { if d != NONE && view.of(d).involved() { out = .Yes } }
+    out
+}
+
+/// Not what an address is moved or rounded with.
+fn looks_at_bits(op: core.Binary) -> bool {
+    match op {
+        .Add | .Subtract | .And | .Or => false,
+        .Multiply | .DivideUnsigned | .DivideSigned | .RemainderUnsigned | .RemainderSigned | .Xor | .ShiftLeft
+            | .ShiftRight | .ShiftRightSigned | .RotateLeft | .RotateRight => true,
+    }
+}
+
+fn compared_as_numbers(g: Graph, s: Sums, view: View, a: u32, b: u32) -> bool {
+    let (t, u) = (view.of(a), view.of(b))
+    if !t.involved() && !u.involved() { return false }
+    // Two addresses of the parameter's memory lie as far apart wherever it is.
+    if t.is_plain() && u.is_plain() { return false }
+    if g.number(b) == .Some(0) && bare(s, view, a) { return false }
+    if g.number(a) == .Some(0) && bare(s, view, b) { return false }
+    true
+}
+
+/// The parameter's address, a number further on at most. Compared with 0, such a value is never what it is compared
+/// with; one that something else was added to or taken from may be.
+fn bare(s: Sums, view: View, n: u32) -> bool {
+    let t = view.of(n)
+    if !t.is_address() || t.piece { return false }
+    let terms: u64 = 0
+    for (a, c) in s.of[n.to_u64()].terms {
+        if c == 0 { continue }
+        if c != 1 || view.of(a).times != 1 { return false }
+        terms += 1
+    }
+    terms == 1
+}
+
+/// An address that is made of nothing but parts of the parameter's: it may be that one, put together again.
+fn assembled(s: Sums, view: View, n: u32) -> bool {
+    if view.of(n).touches() { return false }
+    let parts: u64 = 0
+    for (a, c) in s.of[n.to_u64()].terms {
+        if c == 0 { continue }
+        if !view.of(a).piece { return false }
+        parts += 1
+    }
+    parts > 0
+}
+
 /// Whether an address is one of the parameter's memory, and not a number that happens to be in an address of
 /// something else, as an index into a table is.
 fn based(s: Sums, g: Graph, address: u32) -> bool {
@@ -206,7 +295,7 @@ fn based(s: Sums, g: Graph, address: u32) -> bool {
     s.of[address.to_u64()].add < 0x1000_0000 && s.of[address.to_u64()].add > -0x1000_0000
 }
 
-fn answer(values: Values, s: Sums, view: View, signature: core.Signature, param: u32) -> Finding {
+fn answer(values: Values, needed: [u32], s: Sums, view: View, signature: core.Signature, param: u32) -> Finding {
     let total = Total {
         read: core.Touch.nothing(), write: core.Touch.nothing(), used: false, why: .Told, out: Option.None,
     }
@@ -214,6 +303,7 @@ fn answer(values: Values, s: Sums, view: View, signature: core.Signature, param:
         match e {
             .Access { address, width, count, backwards, read, write } => {
                 let t = view.of(address)
+                if assembled(s, view, address) { total.lose(read, write, .Lost) }
                 if !t.reached || !t.touches() { continue }
                 if based(s, values.g, address) { total.used = true }
                 if !t.is_address() { total.lose(read, write, .Lost); continue }
@@ -221,20 +311,22 @@ fn answer(values: Values, s: Sums, view: View, signature: core.Signature, param:
             },
             .Escape { value, by } => {
                 let t = view.of(value)
-                if t.reached && t.depends() {
+                if t.reached && (t.depends() || t.piece) {
                     if total.why == .Told { total.out = Option.Some(by) }
                     total.lose(true, true, .GetsOut)
                 }
             },
             .Handed { value, read, write } => {
                 let t = view.of(value)
-                if !t.reached || !t.touches() { continue }
+                if !t.reached || !t.touches() && !assembled(s, view, value) { continue }
                 handed(mut total, values, s, view, signature, t, read, false)
                 handed(mut total, values, s, view, signature, t, write, true)
             },
+            .Number { .. } => {},
         }
     }
     let place = signature.params[param.to_u64()].place
-    let reach = core.Reach { place, read: total.read, write: total.write }
+    let counts = used_as_number(values, needed, s, view)
+    let reach = core.Reach { place, read: total.read, write: total.write, counts }
     Finding { reach, used: total.used, why: total.why, out: total.out }
 }

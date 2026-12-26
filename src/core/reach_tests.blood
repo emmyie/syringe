@@ -57,8 +57,12 @@ test "the union of two extents allows what either allows" {
 
 test "a list in order, for parameters, that says something" {
     let s = signature(3)
-    let good = Reach { place: place(0), read: Touch { extent: times(1, 4, -4), before: false }, write: Touch.nothing() }
-    let text = Reach { place: place(2), read: Touch { extent: .Text, before: false }, write: Touch.unknown() }
+    let good = Reach {
+        place: place(0), read: Touch { extent: times(1, 4, -4), before: false }, write: Touch.nothing(), counts: .No,
+    }
+    let text = Reach {
+        place: place(2), read: Touch { extent: .Text, before: false }, write: Touch.unknown(), counts: .Yes,
+    }
     let list: Vec<Reach> = [text, good]
     list.sort_by_key { r => r.place.rank() }
     assert verify_reach(list, s).is_empty()
@@ -68,6 +72,10 @@ test "a list in order, for parameters, that says something" {
     assert !verify_reach([list[1], list[0]], s).is_empty()
     assert !verify_reach([Reach { place: place(3), ..good }], s).is_empty()
     assert !verify_reach([Reach.unknown(place(0))], s).is_empty()
+    // That the address is no number is something, and so is that it is one.
+    for counts in [Counts.No, Counts.Yes] {
+        assert verify_reach([Reach { counts, ..Reach.unknown(place(0)) }], s).is_empty()
+    }
     let wrong: [Extent; 4] = [
         .Bytes { count: 0 }, .Bytes { count: MOST_REACH + 1 }, times(3, 4, 0), times(1, 0, 0),
     ]
@@ -84,19 +92,35 @@ test "the text of a list reads back as the list" {
     let stack: Place = .Stack { offset: 16 }
     let signed: Extent = .Times { argument: place(2), bits: 64, sign_extended: true, scale: 8, extra: 1 }
     let list: Vec<Reach> = [
-        Reach { place: place(0), read: Touch { extent: .Text, before: false }, write: Touch.nothing() },
-        Reach { place: place(1), read: Touch { extent: times(2, 4, -4), before: true }, write: Touch.unknown() },
+        Reach { place: place(0), read: Touch { extent: .Text, before: false }, write: Touch.nothing(), counts: .No },
+        Reach {
+            place: place(1), read: Touch { extent: times(2, 4, -4), before: true }, write: Touch.unknown(),
+            counts: .Yes,
+        },
         Reach {
             place: place(2), read: Touch { extent: .Bytes { count: 24 }, before: false },
             write: Touch { extent: signed, before: false },
         },
-        Reach { place: stack, read: Touch.nothing(), write: Touch.nothing() },
+        Reach { place: stack, read: Touch.nothing(), write: Touch.nothing(), counts: .No },
     ]
     let text = show_reach(list, arch)
     assert parse_reach(text, arch) == .Some(list.clone())
     assert parse_reach("", arch) == .Some([])
-    assert show_reach([list[0]], arch) == "rdi read text write none"
-    for bad in ["rdi", "rdi read text", "eax read none write none", "rdi read none write none rsi", "rdi read x write none"] {
+    assert show_reach([list[0]], arch) == "rdi read text write none counts no"
+    assert show_reach([Reach { counts: .Unknown, ..list[0] }], arch) == "rdi read text write none"
+    for bad in ["rdi", "rdi read text", "eax read none write none", "rdi read none write none rsi", "rdi read none write none counts", "rdi read none write none counts maybe", "rdi read x write none"] {
         assert parse_reach(bad, arch) is .None
+    }
+}
+
+test "of two answers about the number, the one that does wins, then the one that cannot tell" {
+    let all: [Counts; 3] = [.No, .Yes, .Unknown]
+    for a in all {
+        for b in all {
+            let both = a.union(b)
+            assert both == b.union(a)
+            assert both == (if a == .Yes || b == .Yes { Counts.Yes }
+                else if a == .No && b == .No { Counts.No } else { Counts.Unknown })
+        }
     }
 }

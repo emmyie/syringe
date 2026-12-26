@@ -89,7 +89,8 @@ fn said(reach: [core.Reach], loc: core.Loc, n: u64, m: u64) -> str {
     let (read_sort, read) = allowed(r.read.extent, n, m)
     let (write_sort, write) = allowed(r.write.extent, n, m)
     let before: u64 = if r.read.before || r.write.before { 1 } else { 0 }
-    "$read_sort $read $write_sort $write $before"
+    let counts: u64 = if r.counts == .No { 0 } else { 1 }
+    "$read_sort $read $write_sort $write $before $counts"
 }
 
 /// The cases for the functions of one program, and how many claims of them say something.
@@ -120,11 +121,11 @@ fn cases(claimed: [Claims], abi: core.Abi, seed: u64) -> (str, u64, u64) {
 }
 
 /// What one program built in one way shows: the faults, and how many claims say something.
-struct Judged { faults: Vec<str>, told: u64, all: u64, ran: u64, crashed: u64 }
+struct Judged { faults: Vec<str>, told: u64, all: u64, ran: u64, crashed: u64, moved: u64 }
 
 fn judged(seed: u64, compiler: str, level: str, dir: str)
     -> Judged needs { std.sys.Process, std.sys.Env, std.sys.Fs, core.Cpu } {
-    let out = Judged { faults: [], told: 0, all: 0, ran: 0, crashed: 0 }
+    let out = Judged { faults: [], told: 0, all: 0, ran: 0, crashed: 0, moved: 0 }
     let source = "$dir/p$seed.c"
     let binary = "$dir/p$seed$compiler$level"
     let list = "$dir/p$seed$compiler$level.cases"
@@ -148,7 +149,12 @@ fn judged(seed: u64, compiler: str, level: str, dir: str)
     let detail: str = ""
     for line in said_.lines() {
         if line.starts_with("param ") { detail = "$line" }
-        else if line.starts_with("FAULT ") {
+        else if line.starts_with("MOVED ") {
+            let words: Vec<str> = [w.clone() for w in line.split(" ")]
+            let reach = claimed.find_index({ c => c.name == words[1] })
+            let what: str = if reach is .Some(i) { core.show_reach(claimed[i].reach, core.x86_64()) } else { "" }
+            out.faults.push("$compiler $level seed $seed $line: another result elsewhere; claimed $what")
+        } else if line.starts_with("FAULT ") {
             let words: Vec<str> = [w.clone() for w in line.split(" ")]
             let name = words[1].clone()
             let reach = claimed.find_index({ c => c.name == name })
@@ -158,6 +164,7 @@ fn judged(seed: u64, compiler: str, level: str, dir: str)
             let words: Vec<str> = [w.clone() for w in line.split(" ")]
             out.ran = std.num.parse_u64(words[1]) ?? 0
             out.crashed = std.num.parse_u64(words[3]) ?? 0
+            out.moved = std.num.parse_u64(words[5]) ?? 0
         }
     }
     out
@@ -169,7 +176,8 @@ fn not_as_written(source: str, claimed: [Claims]) -> (Vec<str>, u64) {
     let looked_at: u64 = 0
     let arch = core.x86_64()
     for line in source.lines() {
-        if !line.starts_with("//! ") { continue }
+        let only_number = line.starts_with("//# ")
+        if !line.starts_with("//! ") && !only_number { continue }
         looked_at += 1
         let words: Vec<str> = [w.clone() for w in line.split(" ") if w.len() > 0]
         let (name, register) = (words[1].clone(), words[2].clone())
@@ -179,7 +187,9 @@ fn not_as_written(source: str, claimed: [Claims]) -> (Vec<str>, u64) {
         }
         let Some(loc) = arch.register(register) else { continue }
         let r = core.reach_at(claimed[i].reach, core.Place.Register { loc })
-        let said_: str = if r.is_unknown() { "$register unknown" } else { core.show_reach([r], core.x86_64()) }
+        let answer: str = match r.counts { .No => "no", .Yes => "yes", .Unknown => "unknown" }
+        let said_: str = if only_number { "$register $answer" }
+        else if r.is_unknown() { "$register unknown" } else { core.show_reach([r], core.x86_64()) }
         let wanted: str = line[4..line.len()].clone()
         if "$name $said_" != wanted { out.push("$name $said_, not: $wanted") }
     }
