@@ -6,6 +6,7 @@ import random
 import re
 import subprocess
 
+import library
 import shapes
 import walks
 from setup_tools import CSMITH, CLANG, HERE, STATE, pycparser
@@ -14,6 +15,16 @@ c_ast, c_parser, c_generator = pycparser.c_ast, pycparser.c_parser, pycparser.c_
 
 INCLUDE = HERE / "include"
 INTEGER = re.compile(r"u?int(8|16|32|64)_t$")
+
+# The parser cannot read va_arg, so a variadic function is written with calls of macros that only the compiler sees.
+VARIADIC = """typedef __builtin_va_list fz_va;
+#define fz_start(a, l) __builtin_va_start(a, l)
+#define fz_stop(a) __builtin_va_end(a)
+#define fz_int(a) __builtin_va_arg(a, int)
+#define fz_uint(a) __builtin_va_arg(a, unsigned)
+#define fz_long(a) __builtin_va_arg(a, long)
+#define fz_ulong(a) __builtin_va_arg(a, unsigned long)
+#define fz_text(a) __builtin_va_arg(a, const char *)"""
 
 
 def csmith_options(seed):
@@ -179,6 +190,8 @@ class Calls:
 
     def object(self, kind, count=3):
         values = [self.value(kind) for _ in range(count)]
+        if " ".join(getattr(getattr(kind, "type", None), "names", [])) == "char":       # a text, which has to end
+            values = [str(self.r.randint(32, 126)) for _ in range(count - 1)] + ["0"]
         name = f"fz_o{len(self.objects)}"
         length = c_ast.Constant("int", str(count))
         inner = copy.deepcopy(kind)
@@ -270,12 +283,12 @@ class Program:
 
     @classmethod
     def generate(cls, seed, kind=None):
-        """kind: csmith, shapes or walks; by default the odd seeds are shapes and the even seeds csmith."""
+        """kind: csmith, shapes, walks or library; by default the odd seeds are shapes and the even seeds csmith."""
         kind = kind or ("shapes" if seed % 2 else "csmith")
         if kind == "csmith":
             tree = prune(parse(csmith(seed)))
         else:
-            tree = parse(preprocess({"shapes": shapes, "walks": walks}[kind].source(seed)))
+            tree = parse(preprocess({"shapes": shapes, "walks": walks, "library": library}[kind].source(seed)))
         r = random.Random(f"choices {seed}")
         notes = r.random() < 0.6 and kind != "walks"      # they stay as small as they are written
         # A weak function is neither put into its callers nor looked into by them.
@@ -284,7 +297,7 @@ class Program:
             announce(tree)
         driver = Calls(tree, r, shapes.BUFFER if kind == "shapes" else 3)
         for name, function in functions(tree).items():
-            if name != "func_1":
+            if name != "func_1" and not name.startswith("fzx_"):
                 for _ in range(3):
                     driver.add(name, function)
         r.shuffle(driver.calls)
@@ -295,7 +308,8 @@ class Program:
 
     def source(self, wide=False):
         head = "".join(f"#pragma weak {name}\n" for name in self.weak if name in functions(self.tree))
-        return head + "void fz_note(unsigned long);\n" + write(widened(self.tree) if wide else self.tree)
+        text = head + "void fz_note(unsigned long);\n" + write(widened(self.tree) if wide else self.tree)
+        return text.replace("typedef int fz_va;", VARIADIC)
 
     def types(self):
         """The typedefs and the structures and unions, which main() needs too."""

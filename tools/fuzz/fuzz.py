@@ -207,7 +207,7 @@ def main():
     p.add_argument("--engine", default=str(ROOT / "build" / "bin" / "syringe"))
     p.add_argument("--name", default="run")
     p.add_argument("--list")
-    p.add_argument("--source", choices=("csmith", "shapes", "walks"))
+    p.add_argument("--source", choices=("csmith", "shapes", "walks", "library"))
     options = p.parse_args()
     out = STATE / options.name
     if options.command == "report":

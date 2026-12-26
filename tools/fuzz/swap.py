@@ -144,8 +144,10 @@ class Build:
         self.table = symbols("input", self.folder)
         # What every program that is run has too: the code under test and the runtime.
         self.own = {name for part in ("program.o", "rt.o") for *_, name in symbols(part, self.folder)}
-        self.known = self.own | {name for *_, name in symbols("input", self.folder, dynamic=True)} | {
-            name for _, _, kind, name in self.table if kind.isupper()}
+        # With the C library's functions, which the C calls by name: none of them is a place in the program.
+        imported = {line.split()[-1].split("@")[0]
+                    for line in self.run(["nm", "-D", "input"], check=False).stdout.decode().splitlines()}
+        self.known = self.own | imported | {name for _, _, kind, name in self.table if kind.isupper()}
         local = [n for _, _, kind, n in symbols("program.o", self.folder) if kind.islower() and kind not in "wv"
                  and not n.startswith(".")]
         self.run(["objcopy", *[f"--globalize-symbol={n}" for n in local], "program.o", "linkable.o"])
@@ -290,7 +292,12 @@ class Build:
         """Whether the original does the same when built this way, so that a replacement can be judged by it."""
         if way not in self.ways:
             other = {"reordered": self.prepare_reordered, "apart": self.prepare_apart, "arm64": self.prepare_arm}
-            self.ways[way] = way in JUDGES or other[way]()
+            try:
+                self.ways[way] = way in JUDGES or other[way]()
+            except Failed:
+                if way != "arm64":      # which has no C library, only what runtime.c brings
+                    raise
+                self.ways[way] = False
         return self.ways[way]
 
     def prepare_reordered(self):

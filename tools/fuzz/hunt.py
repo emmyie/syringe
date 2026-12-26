@@ -185,7 +185,7 @@ def main():
     p.add_argument("--engine", default=str(ROOT / "build" / "bin" / "syringe"))
     p.add_argument("--name", default="hunt")
     p.add_argument("--reduce", type=int, default=180, help="seconds to make one program small")
-    p.add_argument("--source", choices=("csmith", "shapes", "walks"), help="only programs of one kind")
+    p.add_argument("--source", choices=("csmith", "shapes", "walks", "library"), help="only programs of one kind")
     options = p.parse_args()
     if options.seconds is None and options.functions is None:
         options.seconds = 3600
