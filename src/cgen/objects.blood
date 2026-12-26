@@ -350,8 +350,10 @@ priv struct Group {
     list: bool
 }
 
-/// Find the globals and stack slots that the text names, and say how they are declared.
-priv fn find_objects(im: core.Image, known: core.Known, places: core.Places, mut m: Maker, mut n: Names) fails { core.Refused } {
+/// Find the globals and stack slots that the text names, and say how they are declared. The answer is the addresses that
+/// are ends of objects, each with an operation that names its object.
+priv fn find_objects(im: core.Image, known: core.Known, places: core.Places, mut m: Maker, mut n: Names) -> Vec<(u32, u32)>
+    fails { core.Refused } {
     check_addresses(im, m)?
     let touches = touches_of(m.f, m.g, m.k, m.p, m.text_of, m.reads)
     let ends = ends_of(m.f, m.g, m.p)
@@ -377,15 +379,66 @@ priv fn find_objects(im: core.Image, known: core.Known, places: core.Places, mut
     for g in mut groups { fill_table(im, places, m.f, m.k, m.p, mut g, touches)? }
     follow_tables(im, known, places, m, mut groups, touches)
     one_or_the_other(im, mut groups, touches)
+    let reach = reach_of(m)
     for i in 0..groups.len() {
         let kept = may_be_shared(groups, i)
-        let object = declare(im, known, m, groups[i], touches, kept, mut n)
+        let object = declare(im, known, m, groups[i], touches, kept, reach, mut n)
         for t in groups[i].touches { m.object[touches[t.to_u64()].op.to_u64()] = m.objects.len().to_u32() }
         m.objects.push(move object)
     }
     for (end, of) in ends { m.object[end.to_u64()] = m.object[of.to_u64()] }
     for o in mut m.objects { o.shape = .Words }
     for n in 0..m.objects.len() { m.objects[n].shape = shape_of(m.objects, m.objects[n].words) }
+    ends
+}
+
+/// How many bytes at once the function writes and reads through pointers of which nobody knows where they lead.
+@derive(Copy)
+priv struct Reach { write: u64, read: u64 }
+
+priv fn leads_anywhere(f: core.Func, address: core.OpId) -> bool { !is_from_here(f, address, u64.MAX) }
+
+/// Compilers hold that no access is larger than the object it touches: after *(uint32_t *)p = 0 an extern uint8_t x has the
+/// value it had before, even if p leads there. How much of a nameless variable is used here says nothing about its size, so
+/// where a wider access may meet it, it is declared as an array without a length.
+priv fn reach_of(m: Maker) -> Reach {
+    let r = Reach { write: 0, read: 0 }
+    for b in m.g.order {
+        for id in m.f.blocks[b.to_u64()].ops {
+            let o = m.f.ops[id.index()]
+            match o.kind {
+                .Load { .. } => if leads_anywhere(m.f, o.args[0]) { r.read = std.num.max(r.read, (o.bits / 8).to_u64()) }
+                .Store { .. } => if leads_anywhere(m.f, o.args[0]) { r.write = std.num.max(r.write, (m.f.ops[o.args[1].index()].bits / 8).to_u64()) }
+                .FillMemory => if leads_anywhere(m.f, o.args[0]) { r.write = u64.MAX }
+                .CopyMemory { .. } => {
+                    if leads_anywhere(m.f, o.args[0]) { r.write = u64.MAX }
+                    if leads_anywhere(m.f, o.args[1]) { r.read = u64.MAX }
+                }
+                .Call { index } => {
+                    let l = m.library[index.to_u64()]
+                    if l == NONE { continue }
+                    let Some(by) = length_argument(m.known[l.to_u64()].name) else { continue }
+                    let far = if by < o.args.len() { constant(m.f, o.args[by].raw) ?? u64.MAX } else { u64.MAX }
+                    for n in 0..std.num.min(by, 2) {
+                        if leads_anywhere(m.f, o.args[n]) { r = Reach { write: std.num.max(r.write, far), read: std.num.max(r.read, far) } }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    r
+}
+
+/// Which argument says how many bytes a function reads or writes, for those that compilers know. Any other function may
+/// touch every variable for all they know, whatever its size.
+priv fn length_argument(name: str) -> Option<u64> {
+    match name {
+        "memcpy" | "memmove" | "mempcpy" | "memset" | "memcmp" | "bcmp" | "bcopy" | "memchr" => .Some(2)
+        "strncpy" | "stpncpy" | "strncmp" | "strncat" => .Some(2)
+        "bzero" => .Some(1)
+        _ => .None
+    }
 }
 
 /// Whether the address goes on into something that is followed as a pointer here. A called function does not count: the
@@ -571,11 +624,45 @@ priv fn ends_of(f: core.Func, g: Graph, p: Plan) -> Vec<(u32, u32)> {
                 let from = origins(f, other)
                 let leads_there = false
                 for o in from { leads_there = leads_there || place_of(f.ops[o.to_u64()].kind) == at }
-                if from.len() > 0 && !leads_there && moves(f, other) { out.push((op.args[n].raw, from[0])) }
+                if from.len() > 0 && !leads_there && moves(f, other) { out.push((op.args[n].raw, nearest(f, from, at ?? 0))) }
             }
         }
     }
     out
+}
+
+/// Of several objects that a pointer can come from, the last one that begins in front of the place.
+priv fn nearest(f: core.Func, from: Vec<u32>, at: u64) -> u32 {
+    let best = from[0]
+    for o in from {
+        let (a, b) = (place_of(f.ops[o.to_u64()].kind) ?? 0, place_of(f.ops[best.to_u64()].kind) ?? 0)
+        if is_before(a, at) && (!is_before(b, at) || is_before(b, a)) { best = o }
+    }
+    best
+}
+
+/// An address that is taken for the end of an object is it for certain if the pointer beside it always comes from inside
+/// that object. Otherwise it may just as well be the start of what lies behind, and nothing in the program says which.
+priv fn doubt_ends(mut m: Maker, ends: Vec<(u32, u32)>) {
+    let doubts: Vec<(core.Addr, u32, u64)> = []
+    for (end, of) in ends {
+        let object = m.object[of.to_u64()]
+        let at = place_of(m.f.ops[end.to_u64()].kind) ?? 0
+        for u in users(m.k, end) {
+            let op = m.f.ops[u.to_u64()]
+            let other = if op.args[0].raw == end { op.args[1] } else { op.args[0] }
+            let sure = is_from_here(m.f, other, place_of(m.f.ops[of.to_u64()].kind) ?? 0)
+            for o in origins(m.f, other) { sure = sure && m.object[o.to_u64()] == object }
+            if sure { continue }
+            let s = m.f.sources[op.source.index()]
+            doubts.push((if s.len() > 0 { s[0] } else { m.f.entry }, object, at))
+        }
+    }
+    for (at, object, end) in doubts {
+        let what = m.names.list[m.objects[object.to_u64()].name.to_u64()].text.clone()
+        let where = if m.objects[object.to_u64()].stack { "a place on the stack" } else { "0x${hex(end)}" }
+        m.f.warnings.push(core.Warning { at, text: "takes $where for the end of $what; the pointer compared with it may come from elsewhere, and then it may be what lies behind" })
+    }
 }
 
 /// Whether something is added to an address on its way here.
@@ -696,7 +783,7 @@ priv fn bits_matter(f: core.Func, k: Facts, p: Plan, op: u32) -> bool {
 /// so. For what is defined elsewhere nobody knows: that the address in this program is such a multiple can be chance, as an
 /// array of bytes is often read in larger pieces. With the promise a compiler writes x | 1 for x + 1, and ARM64 has
 /// loads that cannot name an odd address. So such an object gets one of the types that may lie anywhere.
-priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: Vec<Touch>, kept: bool, mut n: Names) -> Object {
+priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: Vec<Touch>, kept: bool, reach: Reach, mut n: Names) -> Object {
     let size: u64 = 0
     let even = true
     let many = false
@@ -738,7 +825,8 @@ priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: 
     let elem = if code || g.list { VOID } else if plain {
         Elem { bits: (size * 8).to_u16(), signed: g.words.len() == 0 && element_sign(m, g, touches) > 0, loose: !own && size > 1, kept }
     } else { Elem { kept, ..BYTE } }
-    let array = !g.list && (g.data.len() > 0 || !plain || many || (g.size > size && g.size > 0) || (passed && size == 0))
+    let array = !g.list && (g.data.len() > 0 || !plain || many || (g.size > size && g.size > 0) || (passed && size == 0)
+        || (!own && g.size == 0 && known_word.len() == 0 && (reach.write > size || (write && reach.read > size))))
     let name = if g.list { list_name(mut n, m.f.entry, g.start.to_i64()) } else if g.stack { stack_name(mut n, m.f.entry, g.start.to_i64(), array) } else {
         if code { function_name(im, known, mut n, place) } else if g.data.len() > 0 { table_name(mut n, place) } else if m.outside.lookup(g.start) is .Some(o) { outside_name(mut n, o) } else { global_name(im, mut n, place, g.symbol) }
     }
