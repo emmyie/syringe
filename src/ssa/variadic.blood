@@ -34,7 +34,9 @@ priv fn fixed_arguments(im: core.Image, f: core.Func, counted: bool) -> Option<F
     // A list that says so is a better sign than where an argument is kept.
     if counted { if all_registers_fixed(im, f, saved, vectors) is .Some(all) { return .Some(all) } }
     let kept = addresses_kept(f)
-    let on_stack = kept.contains(im.abi.stack_args_at.to_i64())
+    // Mostly that of the first. It lies further up if fixed arguments of another kind are on the stack, such as the ninth
+    // floating-point number: such a function cannot be written with whole numbers alone, and its list is refused later on.
+    let on_stack = kept.items_view().any { p => is_stack_argument(im, p) }
     let found: Option<Fixed> = .None
     // Mostly all up to the last one are saved, else fewer. Any function that keeps two arguments in its frame looks like the
     // latter, so there the list has to be seen too.
@@ -83,7 +85,7 @@ priv fn all_registers_fixed(im: core.Image, f: core.Func, saved: Vec<Set<i64>>, 
                     .Number { value } => if value == 8 * count { let _ = used_up.insert(offset + w.at) }
                     .Place { offset: p } => {
                         // Whoever makes up a file can put anything here, and each of them becomes a parameter.
-                        if p >= first && p <= end_of_arguments(im) && (p - first) % step == 0 { above.insert(offset + w.at - LIST_STACK, p) }
+                        if is_stack_argument(im, p) { above.insert(offset + w.at - LIST_STACK, p) }
                         if p > -FAR && p < FAR && vectors[floats].contains(p + count.to_i64() * step + floats.to_i64() * 16) { areas.push((offset + w.at - LIST_AREA, p)) }
                     }
                     .Other => {}
@@ -104,8 +106,13 @@ priv fn all_registers_fixed(im: core.Image, f: core.Func, saved: Vec<Set<i64>>, 
     found
 }
 
-/// Whether the function writes the address of this area right behind that of the first argument on the stack, as a list has
-/// them.
+/// Whether an argument on the stack can begin at this offset.
+priv fn is_stack_argument(im: core.Image, p: i64) -> bool {
+    let first = im.abi.stack_args_at.to_i64()
+    p >= first && p <= end_of_arguments(im) && (p - first) % im.abi.stack_arg_step.to_i64() == 0
+}
+
+/// Whether the function writes the address of this area right behind that of an argument on the stack, as a list has them.
 priv fn prepares_list(im: core.Image, f: core.Func, area: i64) -> bool {
     let above = Set.new<i64>()
     let areas = Set.new<i64>()
@@ -115,7 +122,7 @@ priv fn prepares_list(im: core.Image, f: core.Func, area: i64) -> bool {
             if !(f.ops[id.index()].kind is .Store { .. }) { continue }
             for w in contents(f, f.ops[id.index()].args[1]) {
                 let .Place { offset: p } = w.content else { continue }
-                if p == im.abi.stack_args_at.to_i64() { let _ = above.insert(offset + w.at - LIST_STACK) }
+                if is_stack_argument(im, p) { let _ = above.insert(offset + w.at - LIST_STACK) }
                 if p == area { let _ = areas.insert(offset + w.at - LIST_AREA) }
             }
         }
