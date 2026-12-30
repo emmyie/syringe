@@ -259,6 +259,17 @@ class Deps(unittest.TestCase):
         self.assertEqual(notes, ["a.blood:3: s m"])
         self.assertEqual(deps.check_summary({"ok": True}), [])
 
+    def test_pins_in_folders_git_ignores_are_still_found(self):
+        extra = self.root / "private" / "deps.json"
+        extra.parent.mkdir()
+        extra.write_text("{}")
+        (self.root / ".gitignore").write_text("private/\n")
+        hidden = deps.TOOLS / "deps.json"
+        hidden.write_text("{}")
+        found = deps.pin_files()
+        self.assertIn(extra, found)
+        self.assertNotIn(hidden, found)
+
     def test_copy_back_writes_only_counterparts_and_keeps_the_old_bytes(self):
         workspace = self.root / "ws"
         (workspace / "pkg").mkdir(parents=True)

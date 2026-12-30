@@ -46,8 +46,6 @@ python3 tools/build.py test
 python3 tools/build.py test window            # opens windows of its own
 ```
 
-`gate/` holds the judge: it makes new C programs, compiles them with GCC and Clang, has Syringe decompile them, compiles the result and runs it against the original. Whoever works on the engine does not look at those programs.
-
 To look for newer versions of the pinned tools, and to update and test them:
 
 ```sh

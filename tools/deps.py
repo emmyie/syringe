@@ -7,7 +7,8 @@
                            otherwise the old version comes back.
 
 Pins live in files called deps.json: tools/deps.json for the toolchain, and one in any other folder that
-downloads something. Each entry has:
+downloads something. Folders that git ignores (the local-only judge, spikes and fuzzing) are walked too,
+so their pins are still checked. Each entry has:
   track    "github:owner/repo" (releases), "github-tags:owner/repo" (tags) or "sqlite" (sqlite.org)
   version  the exact tag or version number
   asset    regular expression for the release file's name (only for "github:")
@@ -159,9 +160,14 @@ def look(item):
 
 
 def pin_files():
-    listed = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "deps.json", "*/deps.json"],
-                            cwd=ROOT, capture_output=True, text=True, check=True).stdout
-    return [ROOT / p for p in sorted(filter(None, listed.split("\0"))) if (ROOT / p).exists()]
+    """Every deps.json in the project, including the local-only folders that git ignores."""
+    skip = {".git", ".tools", "build", "docs", "out", "__pycache__"}
+    found = []
+    for folder, dirs, files in os.walk(ROOT):
+        dirs[:] = [d for d in dirs if d not in skip]
+        if "deps.json" in files:
+            found.append(pathlib.Path(folder) / "deps.json")
+    return sorted(found)
 
 
 def look_safely(row):
