@@ -18,6 +18,15 @@ downloads something. Each entry has:
 
 src/package.lock pins Blood's own packages. They must be of the same commit as the compiler.
 
+An update of the Blood compiler (track github:anomalyco/blood) also runs Blood's own upgrade steps
+(blood guide upgrading) once the new compiler is installed, in a scratch copy of the workspace that
+tools/build.py assembles: blood pkg update moves src/package.lock to the new tag, and
+blood rewrite --to NEW --from OLD --apply applies the bundled migrations. The results are copied back
+into src/ only when every step has succeeded, and a rewrite that is blocked or stops at a bridge
+release refuses the update. Migration .Note entries and the UPGRADE.md files kept in .tools/notes/
+name changes that no tool applies or detects: read them. When the checks pass, .tools/blood-src is
+checked out at the new tag, if it is clean.
+
 After an update, the check.sh files that it can affect run with --quick. One that contains the line
 "# measures time" runs alone, the others run side by side.
 """
@@ -29,10 +38,12 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+import build
 import setup
 
 ROOT, TOOLS = setup.ROOT, setup.TOOLS
@@ -201,7 +212,7 @@ def look_at_lock(rows):
     return current, outdated, unknown
 
 
-def check(hook):
+def check():
     rows = survey()
     lines, outdated, unknown = look_at_lock(rows)
     for path, name, item, newest, _, remark, problem in rows:
@@ -214,31 +225,8 @@ def check(hook):
             lines.append(f"current   {where}")
         if remark:
             lines.append(f"held      {where}: {remark}")
-    if hook:
-        # The hook tells both the person and Claude, and never stops a session from starting.
-        text = []
-        if outdated:
-            text.append("Outdated dependencies: " + "; ".join(outdated) + ".")
-        if unknown:
-            text.append("Could not be checked: " + "; ".join(unknown) + ".")
-        out = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext":
-               " ".join(text) + " Follow the update-deps skill before other work on this project." if text
-               else "All pinned dependencies are at their newest allowed release."}}
-        if text:
-            out["systemMessage"] = "Syringe: " + " ".join(text)
-        print(json.dumps(out))
-        return 0
     print("\n".join(lines + [f"OUTDATED  {x}" for x in outdated] + [f"UNKNOWN   {x}" for x in unknown]))
     return 1 if outdated else 2 if unknown else 0
-
-
-def hook():
-    """Even a crash of the check itself must be visible, or an outdated tool would go unnoticed."""
-    try:
-        return check(hook=True)
-    except Exception as e:
-        print(json.dumps({"systemMessage": f"Syringe: the dependency check itself failed: {e!r}"}))
-        return 0
 
 
 def tools_in_use():
@@ -293,10 +281,161 @@ def save_notes(name, item, newest):
         print(f"  notes: {folder.relative_to(ROOT)}")
 
 
+def assemble_workspace(workspace):
+    """Put the workspace that tools/build.py assembles (with the window) into an empty folder and commit
+    it there, so that blood rewrite --apply accepts the tree: it refuses uncommitted changes."""
+    done = subprocess.run([sys.executable, str(ROOT / "tools" / "build.py"), "assemble", "--window"],
+                          cwd=ROOT, capture_output=True, text=True)
+    if done.returncode:
+        raise CannotCheck(f"tools/build.py assemble --window failed: {(done.stdout + done.stderr).strip()[-600:]}")
+    shutil.copytree(ROOT / "build" / "ws", workspace, ignore=shutil.ignore_patterns(".blood"))
+    for args in (["init", "-q"], ["add", "-A"],
+                 ["-c", "user.name=deps.py", "-c", "user.email=deps@localhost", "-c", "commit.gpgsign=false",
+                  "commit", "-q", "-m", "workspace"]):
+        done = subprocess.run(["git", "-C", str(workspace), *args], capture_output=True, text=True)
+        if done.returncode:
+            raise CannotCheck(f"git {args[0]} failed in the scratch workspace: {done.stderr.strip()[-600:]}")
+
+
+def blood_in(workspace, *args):
+    """Run blood in a workspace folder with the project's own tools, as tools/build.py does."""
+    command = '. "$1"; cd "$2"; shift 2; exec blood "$@"'
+    environment = dict(os.environ, BLOOD_PKG_CACHE=str(build.CACHE.parent / "blood-packages"))
+    if os.environ.get("SYRINGE_BLOOD_REPO"):
+        environment["BLOOD_PKG_OFFICIAL_REPO"] = os.environ["SYRINGE_BLOOD_REPO"]
+    return subprocess.run(["sh", "-c", command, "sh", str(TOOLS / "env.sh"), str(workspace), *args],
+                          env=environment, capture_output=True, text=True)
+
+
+def update_lockfile(workspace):
+    """Move the scratch workspace's package.lock to the new compiler's tag."""
+    done = blood_in(workspace, "pkg", "update")
+    if done.returncode:
+        raise CannotCheck(f"blood pkg update failed: {(done.stdout + done.stderr).strip()[-600:]}")
+
+
+def check_summary(summary):
+    """Refuse a rewrite summary that was blocked or stopped early; return its notes as report lines."""
+    blocked = summary.get("blocked") or []
+    if blocked:
+        why = "; ".join(f"{b.get('path')}: {b.get('message')}" for b in blocked[:3])
+        raise CannotCheck(f"blood rewrite is blocked, nothing was written: {why}")
+    if summary.get("requested_to"):
+        raise CannotCheck(f"blood rewrite stopped at {summary.get('to')} (asked for {summary['requested_to']}), "
+                          "a bridge or .Replace boundary: pin that release first, then run deps.py update again")
+    return [f"{n.get('path')}:{n.get('line')}: {n.get('symbol') or ''} {n.get('message')}".strip()
+            for n in summary.get("notes") or []]
+
+
+def rewrite_workspace(workspace, old, new):
+    """Apply Blood's bundled migrations for (old, new] in the scratch workspace. Returns (summary, notes).
+    Raises CannotCheck when the rewrite failed, was blocked, or stopped early; nothing has then been
+    copied back to src/."""
+    done = blood_in(workspace, "rewrite", "--to", new.removeprefix("v"), "--from", old.removeprefix("v"),
+                    "--apply", "--json")
+    try:
+        summary = json.loads(done.stdout)
+    except ValueError:
+        raise CannotCheck(f"blood rewrite gave no JSON summary (exit {done.returncode}): "
+                          f"{(done.stdout + done.stderr).strip()[-600:]}")
+    notes = check_summary(summary)
+    if done.returncode or not summary.get("ok"):
+        raise CannotCheck(f"blood rewrite failed (exit {done.returncode}): "
+                          f"{summary.get('message') or summary.get('error') or done.stdout.strip()[-600:]}")
+    return summary, notes
+
+
+def restore_sources(snapshot):
+    """Put back the old bytes of every file an update changed in src/."""
+    for path, old in snapshot.items():
+        path.write_bytes(old)
+
+
+def copy_back(workspace, rels):
+    """Copy rewritten files from the scratch workspace to their counterparts in src/, reading every file
+    before writing any, so a failure leaves src/ untouched. Returns ({src file: old bytes}, warnings)."""
+    plans, warnings = [], []
+    for rel in sorted(set(rels)):
+        if pathlib.PurePosixPath(rel).is_absolute() or ".." in pathlib.PurePosixPath(rel).parts:
+            warnings.append(f"refused path outside the workspace: {rel}")
+            continue
+        if rel == "workspace.blood":
+            continue                      # generated by tools/build.py, not a source
+        source, target = workspace / rel, ROOT / "src" / rel
+        if not source.is_file():
+            continue
+        if not target.is_file():
+            warnings.append(f"rewritten file has no counterpart in src/: {rel}")
+            continue
+        old, new = target.read_bytes(), source.read_bytes()
+        if old != new:
+            plans.append((target, old, new))
+    snapshot = {target: old for target, old, _ in plans}
+    try:
+        for target, _, new in plans:
+            target.write_bytes(new)
+    except BaseException:
+        restore_sources(snapshot)
+        raise
+    return snapshot, warnings
+
+
+def blood_steps(name, item, newest):
+    """Blood's own upgrade steps for a new compiler, once it is installed: the lockfile, then the bundled
+    migrations (blood guide upgrading). Runs in a scratch copy of the assembled workspace and copies the
+    results into src/ only when every step has succeeded. Returns ({src file: old bytes}, report lines);
+    raises CannotCheck, leaving src/ untouched, when a step fails."""
+    old = item["version"]
+    with tempfile.TemporaryDirectory(prefix="syringe-deps-") as temp:
+        workspace = pathlib.Path(temp) / "ws"
+        assemble_workspace(workspace)
+        rels = []
+        if (ROOT / "src" / "package.lock").is_file():
+            update_lockfile(workspace)
+            rels.append("package.lock")
+        summary, notes = rewrite_workspace(workspace, old, newest)
+        rels += [f["path"] for f in summary.get("files", [])]
+        # Everything that can fail runs before copy_back, which is the last step: after it only
+        # string building follows, so an exception can never lose the rollback snapshot.
+        dirty = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+        crossed = sorted(p.name for p in (TOOLS / "notes").glob(f"{name}-*")
+                         if number(p.name[len(name) + 1:]) and number(old) < number(p.name[len(name) + 1:]) <= number(newest))
+        snapshot, warnings = copy_back(workspace, rels)
+    report = [f"blood: migrations {old} -> {newest} run, {len(snapshot)} files changed in src/"
+              + (" (including src/package.lock)" if ROOT / "src" / "package.lock" in snapshot else "")]
+    report += [f"blood: note, a manual edit is needed: {line}" for line in notes]
+    report += [f"blood: {line}" for line in warnings]
+    if dirty:
+        report.append("blood: the working tree has uncommitted changes; the migrations were applied on top of them")
+    if crossed:
+        report.append("blood: read " + ", ".join(f".tools/notes/{folder}/UPGRADE.md" for folder in crossed)
+                      + "; silent behavior changes are not checked automatically")
+    return snapshot, report
+
+
+def checkout_blood_src(tag):
+    """Check .tools/blood-src out at the pinned tag, so reading Blood's source matches the compiler.
+    Only reports: a clone that is missing, dirty or unreachable does not fail the update."""
+    folder = TOOLS / "blood-src"
+    if not (folder / ".git").is_dir():
+        return "blood: no .tools/blood-src clone to check out"
+    if subprocess.run(["git", "-C", str(folder), "status", "--porcelain"],
+                      capture_output=True, text=True).stdout.strip():
+        return f"blood: .tools/blood-src has uncommitted changes; left as it is (wanted {tag})"
+    fetched = subprocess.run(["git", "-C", str(folder), "fetch", "-q", "origin", f"+refs/tags/{tag}:refs/tags/{tag}"],
+                             capture_output=True, text=True)
+    if fetched.returncode:
+        return f"blood: could not fetch {tag} in .tools/blood-src: {fetched.stderr.strip()[-300:]}"
+    done = subprocess.run(["git", "-C", str(folder), "checkout", "-q", tag], capture_output=True, text=True)
+    if done.returncode:
+        return f"blood: could not check out {tag} in .tools/blood-src: {done.stderr.strip()[-300:]}"
+    return f"blood: .tools/blood-src is now at {tag}"
+
+
 def run_checks(path):
     """Run the quick checks that this pin file can affect and return those that failed."""
     if path == setup.PINS:
-        scripts = sorted([*ROOT.glob("spikes/*/check.sh"), *ROOT.glob("gate/check.sh")])
+        scripts = sorted([*ROOT.glob("spikes/*/check.sh"), *ROOT.glob("tools/ui-patch/check.sh"), *ROOT.glob("gate/check.sh")])
     else:
         scripts = [path.parent / "check.sh"]
     if not scripts:
@@ -355,7 +494,7 @@ def update(names):
             print(f"  not updated: process {user} is using the tools in .tools/. Update when nothing is being built.")
             bad += 1
             continue
-        before = path.read_text()
+        before, snapshot = path.read_text(), {}
         try:
             save_notes(name, item, newest)
             pins = json.loads(before)
@@ -366,13 +505,29 @@ def update(names):
             continue
         try:
             path.write_text(json.dumps(pins, indent=2, ensure_ascii=False) + "\n")
-            failed = run_checks(path) if install(path) else ["the setup itself"]
+            if not install(path):
+                failed = ["the setup itself"]
+            else:
+                if item.get("track") == BLOOD:
+                    snapshot, report = blood_steps(name, item, newest)
+                    for line in report:
+                        print("  " + line)
+                failed = run_checks(path)
+        except CannotCheck as e:
+            path.write_text(before)
+            restore_sources(snapshot)
+            install(path)
+            print(f"  not updated: {e}")
+            bad += 1
+            continue
         except BaseException:
             path.write_text(before)
+            restore_sources(snapshot)
             install(path)
             raise
         if failed:
             path.write_text(before)
+            restore_sources(snapshot)
             install(path)
             print(f"  back on {item['version']}, because these failed: {', '.join(failed)}. Repeating them with the old version:")
             still = run_checks(path)
@@ -380,6 +535,8 @@ def update(names):
                   else "  they pass with the old version, so the update breaks them")
             bad += 1
             continue
+        if item.get("track") == BLOOD:
+            print("  " + checkout_blood_src(newest))
         if path == setup.PINS:
             prune(name, {setup.folder(name, pins[name]), setup.folder(name, item)})
         print("  updated, all checks passed")
@@ -388,8 +545,8 @@ def update(names):
 
 def main():
     args = sys.argv[1:]
-    if args[:1] == ["check"] and args[1:] in ([], ["--hook"]):
-        sys.exit(hook() if len(args) == 2 else check(hook=False))
+    if args == ["check"]:
+        sys.exit(check())
     if args[:1] == ["update"] and not any(a.startswith("-") for a in args[1:]):
         sys.exit(update(args[1:]))
     sys.exit(__doc__)

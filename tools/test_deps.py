@@ -72,20 +72,17 @@ class Deps(unittest.TestCase):
 
     def test_newer_version_is_found_by_number_not_by_text_or_order(self):
         self.releases = [release("v1.10.0"), release("v1.9.0"), release("v1.8.7")]
-        code, out = self.run_it(deps.check, False)
+        code, out = self.run_it(deps.check)
         self.assertEqual(code, 1)
         self.assertIn("v1.10.0 is out", out)
 
     def test_unfinished_releases_are_ignored(self):
         self.releases = [release("v1.9.0"), release("v2.0.0-rc1"), release("v2.0.0", prerelease=True), release("v3.0.0", draft=True)]
-        self.assertEqual(self.run_it(deps.check, False)[0], 0)
+        self.assertEqual(self.run_it(deps.check)[0], 0)
 
     def test_offline_is_never_reported_as_current(self):
         self.offline = True
-        self.assertEqual(self.run_it(deps.check, False)[0], 2)
-        code, out = self.run_it(deps.check, True)
-        self.assertEqual(code, 0)
-        self.assertIn("Could not be checked", json.loads(out)["systemMessage"])
+        self.assertEqual(self.run_it(deps.check)[0], 2)
 
     def lock(self, url, commit):
         (self.root / "src").mkdir(exist_ok=True)
@@ -98,54 +95,47 @@ class Deps(unittest.TestCase):
         blood = "https://github.com/anomalyco/blood.git"
         for url, commit, code in ((blood, "c1", 0), (blood, "c0", 1), ("https://x.invalid/other.git", "c1", 2)):
             self.lock(url, commit)
-            self.assertEqual(self.run_it(deps.check, False)[0], code, (url, commit))
-        self.assertIn("mcp (src/package.lock)", self.run_it(deps.check, True)[1])
+            self.assertEqual(self.run_it(deps.check)[0], code, (url, commit))
+        self.assertIn("mcp (src/package.lock)", self.run_it(deps.check)[1])
 
     def test_a_lock_without_a_pin_of_the_compiler_is_never_reported_as_current(self):
         self.releases = [release("v1.9.0")]
         self.lock("https://github.com/anomalyco/blood.git", "c1")
-        self.assertEqual(self.run_it(deps.check, False)[0], 2)
+        self.assertEqual(self.run_it(deps.check)[0], 2)
 
     def test_unknown_kinds_broken_files_and_no_pins_are_never_reported_as_current(self):
         self.write(track="container:debian")
-        self.assertEqual(self.run_it(deps.check, False)[0], 2)
+        self.assertEqual(self.run_it(deps.check)[0], 2)
         self.pin.write_text("{")
-        self.assertEqual(self.run_it(deps.check, False)[0], 2)
+        self.assertEqual(self.run_it(deps.check)[0], 2)
         self.pin.unlink()
-        self.assertEqual(self.run_it(deps.check, False)[0], 2)
-
-    def test_crash_of_the_check_is_visible_in_the_hook(self):
-        saved, deps.survey = deps.survey, lambda: 1 / 0
-        self.addCleanup(setattr, deps, "survey", saved)
-        code, out = self.run_it(deps.hook)
-        self.assertEqual(code, 0)
-        self.assertIn("check itself failed", json.loads(out)["systemMessage"])
+        self.assertEqual(self.run_it(deps.check)[0], 2)
 
     def test_replaced_release_file_is_reported(self):
         self.releases = [release("v1.9.0", digest="sha256:" + "1" * 64)]
-        code, out = self.run_it(deps.check, False)
+        code, out = self.run_it(deps.check)
         self.assertEqual(code, 2)
         self.assertIn("replaced upstream", out)
 
     def test_held_version_stays_in_its_line_and_says_so(self):
         self.write(hold={"prefix": "v1.", "why": "reasons"})
         self.releases = [release("v2.0.0"), release("v1.9.0")]
-        code, out = self.run_it(deps.check, False)
+        code, out = self.run_it(deps.check)
         self.assertEqual(code, 0)
         self.assertIn("v2.0.0 exists", out)
 
     def test_old_numbering_never_counts_as_newer(self):
         self.releases = [release("v1.9.0"), release("v1.14"), release("r132"), release("r131")]
-        self.assertEqual(self.run_it(deps.check, False)[0], 0)
+        self.assertEqual(self.run_it(deps.check)[0], 0)
         self.releases.insert(0, release("v1.10.0"))
-        code, out = self.run_it(deps.check, False)
+        code, out = self.run_it(deps.check)
         self.assertEqual(code, 1)
         self.assertIn("v1.10.0 is out", out)
 
     def test_pin_that_could_never_be_updated_is_reported_at_once(self):
         self.write(asset=r"source\.tar\.gz")
         self.releases = [release("v1.9.0")]
-        code, out = self.run_it(deps.check, False)
+        code, out = self.run_it(deps.check)
         self.assertEqual(code, 2)
         self.assertIn("github-tags", out)
 
@@ -206,6 +196,85 @@ class Deps(unittest.TestCase):
         code, out = self.run_it(deps.update, [])
         self.assertEqual((code, self.pinned()["version"]), (1, "v1.9.0"))
         self.assertIn("process 123", out)
+
+    def patch_steps(self, fake):
+        saved = deps.blood_steps
+        self.addCleanup(setattr, deps, "blood_steps", saved)
+        deps.blood_steps = fake
+
+    def blood_pin(self):
+        self.write(track="github:anomalyco/blood", commit="commit of v1.9.0")
+        self.releases = [release("v2.0.0"), release("v1.9.0")]
+
+    def test_a_blood_update_runs_the_migration_steps(self):
+        self.blood_pin()
+        seen = []
+        def fake(name, item, newest):
+            seen.append((name, item["version"], newest))
+            return {}, ["blood: fake report"]
+        self.patch_steps(fake)
+        code, out = self.run_it(deps.update, [])
+        self.assertEqual(code, 0)
+        self.assertEqual(seen, [("tool", "v1.9.0", "v2.0.0")])
+        self.assertIn("blood: fake report", out)
+        self.assertIn("no .tools/blood-src clone", out)
+
+    def test_a_failed_migration_step_rolls_the_update_back(self):
+        self.blood_pin()
+        def fake(name, item, newest):
+            raise deps.CannotCheck("blood rewrite is blocked, nothing was written")
+        self.patch_steps(fake)
+        code, out = self.run_it(deps.update, [])
+        self.assertEqual((code, self.pinned()["version"]), (1, "v1.9.0"))
+        self.assertIn("blood rewrite is blocked", out)
+
+    def test_a_plain_update_runs_no_migration_steps(self):
+        self.releases = [release("v2.0.0"), release("v1.9.0")]
+        self.patch_steps(lambda *args: self.fail("migration steps ran for a plain pin"))
+        self.assertEqual(self.run_it(deps.update, [])[0], 0)
+
+    def test_a_failed_check_restores_migrated_sources(self):
+        self.blood_pin()
+        source = self.root / "src" / "code.blood"
+        source.parent.mkdir()
+        source.write_text("old\n")
+        def fake(name, item, newest):
+            source.write_text("migrated\n")
+            return {source: b"old\n"}, []
+        self.patch_steps(fake)
+        self.checks("! grep -q migrated src/code.blood")
+        code, out = self.run_it(deps.update, [])
+        self.assertEqual(code, 1)
+        self.assertEqual(source.read_text(), "old\n")
+        self.assertEqual(self.pinned()["version"], "v1.9.0")
+        self.assertIn("the update breaks them", out)
+
+    def test_a_blocked_or_stopped_rewrite_is_refused(self):
+        with self.assertRaises(deps.CannotCheck):
+            deps.check_summary({"ok": False, "blocked": [{"path": "a.blood", "message": "no move"}]})
+        with self.assertRaises(deps.CannotCheck) as raised:
+            deps.check_summary({"ok": True, "to": "0.0.27", "requested_to": "0.0.28"})
+        self.assertIn("0.0.27", str(raised.exception))
+        notes = deps.check_summary({"ok": True, "notes": [{"path": "a.blood", "line": 3, "symbol": "s", "message": "m"}]})
+        self.assertEqual(notes, ["a.blood:3: s m"])
+        self.assertEqual(deps.check_summary({"ok": True}), [])
+
+    def test_copy_back_writes_only_counterparts_and_keeps_the_old_bytes(self):
+        workspace = self.root / "ws"
+        (workspace / "pkg").mkdir(parents=True)
+        (workspace / "pkg" / "a.blood").write_text("new")
+        (workspace / "pkg" / "b.blood").write_text("new b")
+        (workspace / "workspace.blood").write_text("generated")
+        target = self.root / "src" / "pkg" / "a.blood"
+        target.parent.mkdir(parents=True)
+        target.write_text("old")
+        snapshot, warnings = deps.copy_back(workspace, ["pkg/a.blood", "pkg/b.blood", "workspace.blood",
+                                                        "../escape", "missing.blood"])
+        self.assertEqual(target.read_text(), "new")
+        self.assertEqual(snapshot, {target: b"old"})
+        self.assertEqual(len(warnings), 2)
+        deps.restore_sources(snapshot)
+        self.assertEqual(target.read_text(), "old")
 
 
 if __name__ == "__main__":
