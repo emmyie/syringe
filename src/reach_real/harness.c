@@ -115,7 +115,7 @@ static int called(int swapped, unsigned long *sum, Under under, long n, long m, 
     pid_t child = fork();
     if (child < 0) return 0;
     if (child == 0) {
-        alarm(5);
+        ualarm(100000, 0);
         slot[0] = swapped;
         slot[1] = 1 - swapped;
         unsigned long made = outcome(under, n, m, length, seed, claim);
@@ -160,7 +160,7 @@ int main(int argc, char **argv) {
             pid_t child = fork();
             if (child < 0) return 2;
             if (child == 0) {
-                alarm(5);
+                ualarm(100000, 0);
                 call(under, mode, n, m, length, seed, claim);
             }
             int status;
