@@ -1,0 +1,100 @@
+namespace opt
+
+const COUNTED: str = "counts other than once"
+
+/// s += a[i] ^ a[n - 1 - i] over 16-bit elements, with one pointer p that walks up from `from`. The other element is
+/// read at 2 * (n + a) - p - 2, where twice stands for how the sum is doubled, of v12 = n + a. n is 1, 3, 5 or 7 and
+/// as wide as `wide` says.
+priv fn mirrored(a: u64, from: u64, twice: view str, wide: u64) -> str {
+    let n = if wide == 32 {
+        "  v0:32 = param 0\n  v1:32 = const 7\n  v2:32 = and v0 v1\n  v3:32 = const 1\n  v4:32 = or v2 v3\n  v20:64 = zext v4\n"
+    } else {
+        "  v0:64 = param 0\n  v1:64 = const 7\n  v2:64 = and v0 v1\n  v3:64 = const 1\n  v20:64 = or v2 v3\n"
+    }
+    "func 0x10 ssa\n  signature (rdi:$wide) -> rax:64\nb0:\n$n  v5:64 = const $a\n  v6:64 = const $from\n  v7:64 = const 0\n  v8:64 = add v20 v20\n  v9:64 = add v8 v6\n  v10:64 = const 2\n  v11:64 = const 1\n  jump b1\nb1: preds b0 b1\n  v30:64 = phi v6 v36\n  v31:64 = phi v7 v35\n  v12:64 = add v20 v5\n  v13:64 = $twice\n  v14:64 = sub v13 v30\n  v15:64 = sub v14 v10\n  v32:16 = load v15\n  v33:16 = load v30\n  v34:16 = xor v32 v33\n  v37:64 = zext v34\n  v35:64 = add v31 v37\n  v36:64 = add v30 v10\n  v38:1 = eq v36 v9\n  branch v38 b2 b1\nb2: preds b1\n  return v35\n"
+}
+
+/// Simplifies, checks that the function does what it did, and says whether it warns of a number counted other than
+/// once as expected, and how often it names the place.
+priv fn counted_once(text: view str, symbols: bool, warns: bool, place: u64, names: bool) -> str {
+    let out = simplified(text, neighbours(symbols), core.Places { list: [] })
+    if warned(out, COUNTED) == warns && (naming(out, place) > 0) == names { return "" }
+    let warnings = ""
+    for w in out.warnings { warnings.push("${w.text}\n") }
+    "expected warned=$warns named=$names: $warnings${shown(out)}"
+}
+
+@timeout(ms: 600000)
+test "a number that is doubled is the array that the other pointer walks, however it is doubled" {
+    for twice in ["mul v12 v10", "shl v12 v11", "add v12 v12", "add v12 v5"] {
+        for symbols in [true, false] {
+            let ok = counted_once(mirrored(GLOBALS, GLOBALS, twice, 32), symbols, false, GLOBALS, true)
+            assert ok == ""
+        }
+    }
+}
+
+@timeout(ms: 600000)
+test "a doubled number is said where the sum does not show that it is the other pointer's array" {
+    let inside = GLOBALS + 8
+    let behind = GLOBALS + 16
+    for symbols in [true, false] {
+        // 2 * a counts for another place than the one the pointer walks: two arrays.
+        let ok = counted_once(mirrored(inside, behind, "mul v12 v10", 32), symbols, true, inside, false)
+        assert ok == ""
+        // n of 64 bits could be a pointer into anything.
+        let ok = counted_once(mirrored(GLOBALS, GLOBALS, "mul v12 v10", 64), symbols, true, GLOBALS, true)
+        assert ok == ""
+        // Four times a and the pointer once counts no place once.
+        let ok = counted_once(mirrored(GLOBALS, GLOBALS, "shl v12 v10", 32), symbols, true, GLOBALS, true)
+        assert ok == ""
+    }
+}
+
+/// A function of one 64-bit parameter whose result is made by body from v0, the number a in v1 and b in v2.
+priv fn of_two(a: u64, b: u64, body: view str, result: view str) -> str {
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\n  slot -8 8\nb0:\n  v0:64 = param 0\n  v1:64 = const $a\n  v2:64 = const $b\n$body  return $result\n"
+}
+
+@timeout(ms: 600000)
+test "a number that counts other than once is said wherever it goes, and one that counts once is not" {
+    let a = GLOBALS
+    let b = GLOBALS + 16
+    let said = [
+        // Compared, when twice.
+        "  v3:64 = add v1 v1\n  v4:1 = lessu v0 v3\n  v5:64 = zext v4\n",
+        // Doubled through the sum with itself, and handed on.
+        "  v3:64 = add v0 v1\n  v5:64 = add v3 v3\n",
+        // Taken away.
+        "  v5:64 = sub v0 v1\n",
+        // Two numbers in one sum.
+        "  v3:64 = add v1 v2\n  v5:64 = add v3 v0\n",
+        // Through the stack, as code that is not optimised does it.
+        "  v6:64 = frame -8\n  store v6 v1\n  v4:64 = load v6\n  v5:64 = sub v0 v4\n",
+        // Times a constant.
+        "  v3:64 = add v0 v1\n  v4:64 = const 31\n  v5:64 = mul v3 v4\n",
+    ]
+    for i in 0..said.len() {
+        let out = simplified(of_two(a, b, said[i].clone(), "v5"), neighbours(false), core.Places { list: [] })
+        let which = if warned(out, COUNTED) { "" } else { "case $i: ${shown(out)}" }
+        assert which == ""
+    }
+    let silent = [
+        "  v3:64 = add v0 v1\n  v5:64 = load v3\n",
+        "  v3:64 = add v0 v1\n  v4:1 = lessu v3 v2\n  v5:64 = zext v4\n",
+        "  v3:64 = sub v0 v1\n  v4:64 = const 0\n  v6:1 = eq v3 v4\n  v5:64 = zext v6\n",
+        "  v3:64 = add v1 v0\n  v4:64 = add v3 v1\n  v5:64 = sub v4 v1\n",
+        "  v3:64 = mul v0 v1\n",
+    ]
+    for i in 0..silent.len() {
+        let result = if i == 4 { "v3" } else { "v5" }
+        let out = simplified(of_two(a, b, silent[i].clone(), result), neighbours(false), core.Places { list: [] })
+        let which = if !warned(out, COUNTED) { "" } else { "case $i: ${shown(out)}" }
+        assert which == ""
+    }
+    // In a program that may lie anywhere such a number is only a number.
+    let im = neighbours(false)
+    im.movable = true
+    let out = simplified(of_two(a, b, said[0].clone(), "v5"), im, core.Places { list: [] })
+    assert !warned(out, COUNTED)
+}

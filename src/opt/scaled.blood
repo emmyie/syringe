@@ -1,0 +1,350 @@
+/// A number that points into the program's data is a place, and moves when the data lies elsewhere. C that prints it
+/// as a number is right only if it is none. Counted once in a sum it can be named like any other. A compiler that
+/// keeps one pointer of two and computes the other from it counts the number twice: &a[n - 1 - i] is
+/// 2*a + n - 1 - p. So a number in the data that a sum counts other than once is named where the sum shows that it is
+/// the place the other pointer comes from, and said everywhere else.
+namespace opt
+
+/// How many steps a sum, or the ways into a pointer, are followed.
+const MOST_SUM_STEPS: u64 = 256
+
+/// How many different data numbers of one value are kept apart. A sum with two is said whatever the others are.
+const MOST_COUNTED: u64 = 4
+
+/// A data number in the value of an operation, and how often it counts, with wrapping around: all ones is -1.
+@derive(Copy, Eq)
+struct Counted {
+    number: u64
+    times: u64
+}
+
+/// An operation that takes one of the sums apart: operand k of user, and whether it is where memory is accessed.
+@derive(Copy)
+struct Sum {
+    user: core.OpId
+    value: core.OpId
+    address: bool
+}
+
+/// What a sum is made of.
+struct Parts {
+    /// The constants that are data numbers, where they stand.
+    numbers: Vec<(core.OpId, u64)>
+    /// Everything else that is not taken apart further.
+    others: Vec<(core.OpId, u64)>
+}
+
+/// Names what the sums of the function show and says the rest. To be run before anything is folded, for two numbers
+/// that are added up are one that lies nowhere, and again afterwards, when sums that went through the stack are whole.
+priv fn say_scaled(im: core.Image, mut f: core.Func) {
+    if im.movable || im.arch.pointer_bits != 64 { return }
+    // A data number may be a Const (before naming) or a Global (after): either keeps the pass alive.
+    if !f.ops.any({ o => (o.kind is .Const { value } && is_data_number(im, value))
+        || (o.kind is .Global { at } && at.space == core.MEMORY && is_data_number(im, at.offset)) }) { return }
+    let order = symbol_order(im)
+    let counted = counted_in(im, f)
+    let sums = sums_of(im, f)
+    let said: Vec<core.Warning> = []
+    for sum in sums {
+        let numbers = counted[sum.value.index()]
+        if !counts_other_than_once(numbers) { continue }
+        if sum.address && prove_sum(im, order, counted, mut f, sum.value) { continue }
+        for c in numbers {
+            if c.times == 0 || said.len() >= MOST_ADDRESS_WARNINGS { continue }
+            let number = core.Bits.from_u64(c.number, 64).hex()
+            // Only dedup against our own warnings from an earlier pass: another pass may warn about the
+            // same number for a different reason, and that must not silence this one.
+            if mentions(said, number) { continue }
+            let already = f.warnings.any({ w => std.text.contains(w.text.clone(), "counts other than once")
+                && std.text.contains(w.text.clone(), number.clone()) })
+            if already { continue }
+            let text = "the number $number may be an address that a sum counts other than once: nothing shows that it is a mere number"
+            said.push(core.Warning { at: place_in_code(f, sum.user), text })
+        }
+    }
+    for w in said { f.warnings.push(w.clone()) }
+}
+
+priv fn mentions(warnings: Vec<core.Warning>, number: str) -> bool {
+    warnings.any({ w => std.text.contains(w.text.clone(), number.clone()) })
+}
+
+/// Whether the number lies in data of the program, or right behind it, where arrays end.
+priv fn is_data_number(im: core.Image, v: u64) -> bool {
+    if v < 0x1000 { return false }
+    if im.sections.len() == 0 {
+        return im.segments.any({ s => !s.access.execute && v >= s.start.offset && v - s.start.offset <= s.size })
+    }
+    im.sections.any({ s => !s.access.execute && s.range.start.space == core.MEMORY && v >= s.range.start.offset
+        && v - s.range.start.offset <= s.range.size })
+}
+
+/// Whether the value of the operation is a sum of its operands, each taken a fixed number of times.
+priv fn is_sum(im: core.Image, f: core.Func, id: core.OpId) -> bool {
+    match f.ops[id.index()].kind {
+        .Binary { op } => {
+            match op {
+                .Add | .Subtract => true
+                .Multiply => factor_side(im, f, id) is .Some(_)
+                .ShiftLeft => const_of(f, f.ops[id.index()].args[1]) is .Some(n) && n < 64
+                _ => false
+            }
+        }
+        .Unary { op } => op == .Not || op == .Negate
+        .ZeroExtend | .SignExtend => true
+        .Extract { from } => from == 0
+        _ => false
+    }
+}
+
+/// (the operand that is multiplied, by what), where the other side is a constant that is no address.
+priv fn factor_side(im: core.Image, f: core.Func, id: core.OpId) -> Option<(core.OpId, u64)> {
+    let a = f.ops[id.index()].args[0]
+    let b = f.ops[id.index()].args[1]
+    if const_of(f, b) is .Some(m) && !is_data_number(im, m) { return .Some((a, m)) }
+    if const_of(f, a) is .Some(m) && !is_data_number(im, m) { return .Some((b, m)) }
+    .None
+}
+
+/// The operands of a sum, each with the number of times it counts.
+@overflow(wrap)
+priv fn summands(im: core.Image, f: core.Func, id: core.OpId) -> Vec<(core.OpId, u64)> {
+    let o = f.ops[id.index()]
+    let minus = 0u64 - 1
+    match o.kind {
+        .Binary { op } => {
+            match op {
+                .Add => [(o.args[0], 1u64), (o.args[1], 1u64)]
+                .Subtract => [(o.args[0], 1u64), (o.args[1], minus)]
+                .Multiply => match factor_side(im, f, id) {
+                    .Some((x, m)) => [(x, m)]
+                    .None => []
+                }
+                .ShiftLeft => [(o.args[0], 1u64 << (const_of(f, o.args[1]) ?? 0))]
+                _ => []
+            }
+        }
+        .Unary { .. } => [(o.args[0], minus)]
+        _ => [(o.args[0], 1u64)]
+    }
+}
+
+/// The data numbers in the value of every operation, worked out from the operands up.
+priv fn counted_in(im: core.Image, f: core.Func) -> Vec<Vec<Counted>> {
+    let counted: Vec<Vec<Counted>> = [[] for _ in 0..f.ops.len()]
+    // 0: not looked at, 1: waiting for its operands, 2: done.
+    let state: Vec<u8> = [0u8 for _ in 0..f.ops.len()]
+    let todo: Vec<core.OpId> = []
+    for i in 0..f.ops.len() {
+        todo.push(core.OpId.of(i))
+        while todo.try_pop() is .Some(id) {
+            let n = id.index()
+            if state[n] == 2 { continue }
+            if f.ops[n].kind is .Const { value } && is_data_number(im, value) {
+                counted[n] = [Counted { number: value, times: 1 }]
+                state[n] = 2
+                continue
+            }
+            // After naming, a data number is a Global, not a Const: the second pass must see it too.
+            if f.ops[n].kind is .Global { at } && at.space == core.MEMORY && is_data_number(im, at.offset) {
+                counted[n] = [Counted { number: at.offset, times: 1 }]
+                state[n] = 2
+                continue
+            }
+            if !is_sum(im, f, id) {
+                state[n] = 2
+                continue
+            }
+            let parts = summands(im, f, id)
+            if state[n] == 0 {
+                state[n] = 1
+                todo.push(id)
+                for (x, _) in parts { if state[x.index()] == 0 { todo.push(x) } }
+                continue
+            }
+            counted[n] = added_up(counted, parts)
+            state[n] = 2
+        }
+    }
+    counted
+}
+
+@overflow(wrap)
+priv fn added_up(counted: Vec<Vec<Counted>>, parts: Vec<(core.OpId, u64)>) -> Vec<Counted> {
+    let out: Vec<Counted> = []
+    for (x, times) in parts {
+        for c in counted[x.index()] {
+            let found = false
+            for i in 0..out.len() {
+                if out[i].number == c.number {
+                    out[i].times = out[i].times + c.times * times
+                    found = true
+                    break
+                }
+            }
+            if !found && out.len() < MOST_COUNTED { out.push(Counted { number: c.number, times: c.times * times }) }
+        }
+    }
+    out
+}
+
+/// One number counted once is an address like any other, and one that drops out of the sum is nothing.
+priv fn counts_other_than_once(numbers: Vec<Counted>) -> bool {
+    let kept: u64 = 0
+    let once = true
+    for c in numbers {
+        if c.times == 0 { continue }
+        kept += 1
+        once = once && c.times == 1
+    }
+    kept > 1 || !once
+}
+
+/// Every place where a sum is complete: the operands of operations that do something else than add up. A subtraction
+/// whose result is only tested is a comparison of its two sides.
+priv fn sums_of(im: core.Image, f: core.Func) -> Vec<Sum> {
+    let out: Vec<Sum> = []
+    for b in 0..f.blocks.len() {
+        for id in f.blocks[b].ops {
+            // The operands of a sum are not complete.
+            if is_sum(im, f, id) { continue }
+            let o = f.ops[id.index()]
+            let tests = o.kind is .Compare { .. } || (o.kind is .Extract { from } && from > 0)
+            for k in 0..o.args.len() {
+                let value = o.args[k]
+                let address = k == 0 && (o.kind is .Load { .. } || o.kind is .Store { .. })
+                if tests && binary(f, value) is .Some((op, x, y)) && op == .Subtract {
+                    out.push(Sum { user: id, value: x, address: false })
+                    out.push(Sum { user: id, value: y, address: false })
+                } else {
+                    out.push(Sum { user: id, value, address })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether the numbers in the address can be named: they are the place that the other pointer of the sum comes from,
+/// and with it the sum counts that place once. Names them if so.
+@overflow(wrap)
+priv fn prove_sum(im: core.Image, order: Vec<u32>, counted: Vec<Vec<Counted>>, mut f: core.Func,
+    address: core.OpId) -> bool {
+    let Some(parts) = parts_of(im, counted, f, address) else { return false }
+    let total: u64 = 0
+    let starts: Vec<u64> = []
+    for (value, times) in parts.others {
+        if f.ops[value.index()].kind is .Global { at } {
+            if at.space != core.MEMORY { return false }
+            starts.push(at.offset)
+            total += times
+        } else if comes_from(im, f, value) is .Some(from) {
+            for s in from { starts.push(s) }
+            total += times
+        } else if f.ops[value.index()].bits > 32 {
+            // It could be a pointer into anything.
+            return false
+        }
+    }
+    // Some other pointer has to say where the numbers belong.
+    if starts.len() == 0 { return false }
+    for (id, times) in parts.numbers {
+        if f.ops[id.index()].bits != 64 { return false }
+        total += times
+    }
+    if total != 1 { return false }
+    let Some(first) = data_number_value(f, parts.numbers[0].0) else { return false }
+    for (id, _) in parts.numbers { if data_number_value(f, id) != .Some(first) { return false } }
+    for s in starts { if !same_object(im, order, first, s) { return false } }
+    for (id, _) in parts.numbers { f.ops[id.index()].kind = .Global { at: core.Addr.at(first) } }
+    true
+}
+
+/// The value of a data number, whether it is still a Const or already named as a Global.
+priv fn data_number_value(f: core.Func, id: core.OpId) -> Option<u64> {
+    match f.ops[id.index()].kind {
+        .Const { value } => .Some(value),
+        .Global { at } => if at.space == core.MEMORY { .Some(at.offset) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Whether s lies in the object that starts at the number. Without a name nothing says how far that reaches.
+priv fn same_object(im: core.Image, order: Vec<u32>, number: u64, s: u64) -> bool {
+    if object_at(im, order, number) is .Some(o) && o.size > 0 {
+        return o.start == number && s >= number && s - number < o.size
+    }
+    s == number
+}
+
+/// The sum taken apart. None if it is too long to be followed, or holds no data number. A part of 32 bits or less
+/// with no data number in it is left out: it is a number.
+@overflow(wrap)
+priv fn parts_of(im: core.Image, counted: Vec<Vec<Counted>>, f: core.Func, value: core.OpId) -> Option<Parts> {
+    let out = Parts { numbers: [], others: [] }
+    let todo: Vec<(core.OpId, u64)> = [(value, 1u64)]
+    let steps: u64 = 0
+    while todo.try_pop() is .Some(at) {
+        let (x, times) = at
+        steps += 1
+        if steps > MOST_SUM_STEPS { return .None }
+        if f.ops[x.index()].kind is .Const { value } {
+            // A data number is named; any other constant is a mere offset and says nothing of pointers.
+            if is_data_number(im, value) { out.numbers.push((x, times)) }
+            continue
+        } else if f.ops[x.index()].kind is .Global { at } && at.space == core.MEMORY
+            && is_data_number(im, at.offset) {
+            // After naming the data number is a Global: the second pass must see it too. A pointer
+            // reached through a phi stays in others, where prove_sum follows it with comes_from.
+            out.numbers.push((x, times))
+            continue
+        } else if f.ops[x.index()].bits <= 32 && counted[x.index()].len() == 0 {
+            continue
+        } else if is_sum(im, f, x) {
+            for (y, m) in summands(im, f, x) { todo.push((y, times * m)) }
+        } else {
+            out.others.push((x, times))
+        }
+    }
+    if out.numbers.len() == 0 { return .None }
+    .Some(out)
+}
+
+/// The addresses that a pointer which moves by fixed steps starts from: every way into it is one, or the pointer
+/// itself and a constant.
+priv fn comes_from(im: core.Image, f: core.Func, value: core.OpId) -> Option<Vec<u64>> {
+    if !(f.ops[value.index()].kind is .Phi | .Select) { return .None }
+    let starts: Vec<u64> = []
+    let seen: Vec<core.OpId> = []
+    let todo: Vec<core.OpId> = [value]
+    while todo.try_pop() is .Some(x) {
+        if seen.contains(x) { continue }
+        if seen.len() >= MOST_SUM_STEPS { return .None }
+        seen.push(x)
+        let o = f.ops[x.index()]
+        match o.kind {
+            .Phi => { for a in o.args { todo.push(a) } }
+            .Select => {
+                todo.push(o.args[1])
+                todo.push(o.args[2])
+            }
+            .Global { at } => {
+                if at.space != core.MEMORY { return .None }
+                starts.push(at.offset)
+            }
+            .Const { value } => {
+                if !is_data_number(im, value) { return .None }
+                starts.push(value)
+            }
+            .Binary { op } => {
+                if !(op == .Add || op == .Subtract) || !(const_of(f, o.args[1]) is .Some(n) && !is_data_number(im, n)) {
+                    return .None
+                }
+                todo.push(o.args[0])
+            }
+            _ => return .None
+        }
+    }
+    if starts.len() == 0 { return .None }
+    .Some(starts)
+}
