@@ -1,0 +1,230 @@
+namespace cgen
+
+/// One text for these functions, and what it left in doubt.
+fn in_one(im: core.Image, parts: Vec<str>) -> str {
+    let codes: Vec<core.Code> = []
+    for text in parts {
+        let r: Result<core.Func, core.SyntaxError> = try { .Ok(core.parse(text, core.x86_64())?) } catch { e => .Err(e) }
+        let .Ok(f) = r else { return "not a function: ${r.err()}" }
+        let wrong = core.verify(f, core.x86_64())
+        if wrong.len() > 0 { return "not right: ${wrong[0]}" }
+        let c: Result<core.Code, core.Refused> = try { .Ok(write(im, f.clone(), core.Known.none(), core.Places.none())?) } catch { e => .Err(e) }
+        match c { .Ok(code) => codes.push(code), .Err(e) => return "refused: ${e.reason}" }
+    }
+    let file = join(im, codes)
+    let out = joined_text(file.head)
+    for c in file.codes { out.push("\n"); out.push(joined_text(c.tokens)) }
+    for (n, w) in file.doubts { out.push("\ndoubt $n: ${w.text}") }
+    out
+}
+
+fn function_named(mut im: core.Image, name: str, at: u64) {
+    im.symbols.push(core.Symbol { name: name.clone(), at: core.Addr.at(at), size: 16, kind: .Function, global: true })
+}
+
+/// How often c has this piece.
+fn times(c: str, piece: str) -> u64 { (c.len - c.replace(piece, "").len) / piece.len }
+
+/// Calls 0x500000 with one argument of this width, and gives its result back.
+fn caller(at: str, register: str, bits: str) -> str {
+    "func $at ssa
+  signature (rdi:64) -> rax:64
+b0:
+  v0:64 = param 0
+${if bits == "64" { "" } else { "  v1:$bits = extract v0 0\n" }}  v2 = call 0x500000 ($register:$bits) -> rax:64 [${if bits == "64" { "v0" } else { "v1" }}]
+  v3:64 = after v2 rax
+  return v3
+"
+}
+
+test "calls that agree share one declaration" {
+    let c = in_one(image(), [caller("0x401000", "rdi", "64"), caller("0x401100", "rdi", "64")])
+    assert has(c, ["extern uint64_t fn_500000(uint64_t);", "return fn_500000(a1);"]) == ""
+    assert times(c, "extern uint64_t fn_500000(") == 1
+    assert lacks(c, ["doubt"]) == ""
+}
+
+test "an argument is never cut off for a function that is not in the file" {
+    // Two of three hand over 32 bits, and so the declaration does.
+    let c = in_one(image(), [caller("0x401000", "edi", "32"), caller("0x401100", "edi", "32"), caller("0x401200", "rdi", "64")])
+    assert has(c, ["extern uint64_t fn_500000(uint32_t);", "((uint64_t (*)(uint64_t))(void *)fn_500000)(a1)",
+        "doubt 2: fn_500000: what it takes and gives back is not the same everywhere"]) == ""
+}
+
+/// Calls 0x500000 with its argument twice.
+fn caller_with_two(at: str) -> str { caller(at, "rdi", "64").replace("(rdi:64) -> rax:64 [v0]", "(rdi:64, rsi:64) -> rax:64 [v0 v0]") }
+
+test "nobody says how many arguments a function takes that is not in the file" {
+    let c = in_one(image(), [caller_with_two("0x401000"), caller_with_two("0x401100"), caller("0x401200", "rdi", "64")])
+    assert has(c, ["extern uint64_t fn_500000(uint64_t, uint64_t);", "return ((uint64_t (*)(uint64_t))(void *)fn_500000)(a1);",
+        "doubt 2: fn_500000: what it takes and gives back is not the same everywhere"]) == ""
+    let d = in_one(image(), [caller("0x401000", "rdi", "64"), caller("0x401100", "rdi", "64"), caller_with_two("0x401200")])
+    assert has(d, ["extern uint64_t fn_500000(uint64_t);", "return ((uint64_t (*)(uint64_t, uint64_t))(void *)fn_500000)(a1, a1);"]) == ""
+}
+
+test "a function that is in the file says itself what it takes, and a call that hands over less is in doubt" {
+    let two = "func 0x500000 ssa
+  signature (rdi:64, rsi:64) -> rax:64
+b0:
+  v0:64 = param 0
+  v1:64 = param 1
+  v2:64 = add v0 v1
+  return v2
+"
+    let c = in_one(image(), [caller("0x401000", "rdi", "64"), two])
+    assert has(c, ["extern uint64_t fn_500000(uint64_t, uint64_t);", "return fn_500000(a1, 0);",
+        "doubt 0: fn_500000: it takes 2 arguments, and here it gets 1; the others are 0"]) == ""
+}
+
+test "a call hands an open list as many arguments as it likes" {
+    let open = "func 0x500000 ssa
+  signature (rdi:64, esi:32, ...) -> rax:64
+  slot -40 24
+b0:
+  v0:64 = param 0
+  v1:64 = frame -40
+  intrinsic \"__builtin_va_start\" [v1] reads(rdi) writes_memory
+  v2:64 = const 0
+  return v2
+"
+    let with = caller("0x401000", "rdi", "64")
+    let two = with.replace("(rdi:64) -> rax:64 [v0]", "(rdi:64, esi:32) -> rax:64 [v0 v9]").replace("  v2 = call", "  v9:32 = const 7\n  v2 = call")
+    let three = with.replace("0x401000", "0x401100").replace("(rdi:64) -> rax:64 [v0]", "(rdi:64, esi:32, rdx:64) -> rax:64 [v0 v9 v0]").replace("  v2 = call", "  v9:32 = const 7\n  v2 = call")
+    let c = in_one(image(), [open.clone(), two, three])
+    assert has(c, ["extern uint64_t fn_500000(uint64_t, uint32_t, ...);", "return fn_500000(a1, 7);", "return fn_500000(a1, 7, (uint64_t)a1);"]) == ""
+    assert lacks(c, ["doubt"]) == ""
+    // Of the fixed ones none may be missing.
+    let c = in_one(image(), [open, with])
+    assert has(c, ["return fn_500000(a1, 0);", "it takes 2 arguments and more, and here it gets 1; the others are 0"]) == ""
+}
+
+/// Reads this many bits of the variable at 0x600010.
+fn reader(at: str, bits: str) -> str {
+    "func $at ssa
+  signature () -> rax:64
+b0:
+  v0:64 = global 0x600010
+  v1:$bits = load v0
+${if bits == "64" { "  return v1\n" } else { "  v2:64 = zext v1\n  return v2\n" }}"
+}
+
+test "two functions that read one variable as different types do it through types that may" {
+    let im = image()
+    named(mut im, "count", 0x60_0010, 8)
+    let c = in_one(im, [reader("0x401000", "64"), reader("0x401100", "32")])
+    assert has(c, ["extern uint8_t count[];", "return *(u64 *)count;", "return ((u32 *)count)[0];", "typedef uint64_t u64 __attribute__((aligned(1), may_alias));"]) == ""
+    // And one type stays what it is.
+    let d = in_one(im, [reader("0x401000", "64"), reader("0x401100", "64")])
+    assert has(d, ["extern u64 count;", "return count;"]) == ""
+}
+
+/// Reads the bytes from 0x600020 on.
+const INTO: str = "func 0x401000 ssa
+  signature (rdi:64) -> rax:64
+b0:
+  v0:64 = param 0
+  v1:64 = global 0x600020
+  v2:64 = add v1 v0
+  v3:8 = load v2
+  v4:64 = zext v3
+  return v4
+"
+
+test "an array without a known end is reached through a pointer, so that no function says where another's ends" {
+    let im = image()
+    let c = in_one(im, [INTO, INTO.replace("0x401000", "0x401100")])
+    assert has(c, ["extern uint8_t ", "volatile "]) == ""
+    named(mut im, "table", 0x60_0020, 64)
+    let d = in_one(im, [INTO, INTO.replace("0x401000", "0x401100")])
+    assert has(d, ["extern uint8_t table[];", "return table[(int64_t)a1];"]) == ""
+    assert lacks(d, ["volatile"]) == ""
+}
+
+test "variables of two functions that share bytes are not two variables for the compiler" {
+    let inside = reader("0x401100", "32").replace("0x600010", "0x600014")
+    let c = in_one(image(), [reader("0x401000", "64"), inside.clone()])
+    assert has(c, ["extern uint8_t at_600010[];", "static u64 *volatile data_600010 = (u64 *)at_600010;", "return data_600010[0];"]) == ""
+    // Next to each other they are.
+    let d = in_one(image(), [reader("0x401000", "64"), reader("0x401100", "32").replace("0x600010", "0x600018")])
+    assert has(d, ["extern u64 data_600010;", "extern u32 data_600018;"]) == ""
+}
+
+test "no name in the file is hidden by a variable of a function that uses it" {
+    // Two files of the program each had a variable a1 of their own.
+    let im = image()
+    named(mut im, "a1", 0x60_0010, 8)
+    named(mut im, "a1", 0x60_0020, 8)
+    let both = "func 0x401000 ssa
+  signature () -> rax:64
+b0:
+  v0:64 = global 0x600010
+  v1:64 = load v0
+  v2:64 = global 0x600020
+  v3:64 = load v2
+  v4:64 = sub v1 v3
+  return v4
+"
+    let one = "func 0x401200 ssa
+  signature (rdi:64) -> rax:64
+b0:
+  v0:64 = param 0
+  v1:64 = global 0x600020
+  v2:64 = load v1
+  v3:64 = sub v2 v0
+  return v3
+"
+    let c = in_one(im, [both, both.replace("0x401000", "0x401100"), one])
+    // Two of three call the second one a1_2, and the third calls its parameter that.
+    assert has(c, ["return a1 - a1_2_600020;", "(uint64_t a1_2) {", "return a1_2_600020 - a1_2;"]) == ""
+}
+
+test "a table that two functions copy is there once" {
+    let im = image()
+    let one = "func 0x401000 ssa
+  signature (rdi:64) -> rax:64
+b0:
+  v0:64 = param 0
+  v1:64 = global 0x610000
+  v2 = call import 1 (rdi:64) -> eax:32 [v1]
+  return v0
+"
+    let c = in_one(im, [one, one.replace("0x401000", "0x401100")])
+    assert has(c, ["puts("]) == ""
+    assert times(c, "extern int32_t puts(") == 1 || times(c, "extern int puts(") == 1
+}
+
+/// main with these parameters, and with the last one as an address that is read.
+fn start(params: str, body: str) -> str { "func 0x401000 ssa\n  signature ($params) -> eax:32\nb0:\n$body" }
+
+test "main has the parameters that C wants, and the function its own variables" {
+    let im = image()
+    function_named(mut im, "main", 0x40_1000)
+    let c = in_one(im, [start("edi:32, rsi:64", "  v0:32 = param 0
+  v1:64 = param 1
+  v2:64 = load v1
+  v3:32 = extract v2 0
+  v4:32 = add v3 v0
+  return v4
+")])
+    assert has(c, ["extern int32_t main(int32_t, char **);", "int32_t main(int32_t ", ", char **argv) {\n    ", "a2 = (", ")argv;\n"]) == ""
+    let none = in_one(im, [start("", "  v0:32 = const 3\n  return v0\n")])
+    assert has(none, ["extern int32_t main(void);", "int32_t main(void) {", "return 3;"]) == ""
+    let many = in_one(im, [start("edi:32, rsi:64, rdx:64, rcx:64", "  v0:64 = param 3\n  v1:32 = extract v0 0\n  return v1\n")])
+    assert has(many, ["extern int32_t main(int32_t, char **, char **);", " a4 = 0;\n", "doubt 0: main: it seems to take 4 arguments, and C gives it 3"]) == ""
+}
+
+test "what a call uses beyond the result of the function is 0 and in doubt" {
+    let im = image()
+    function_named(mut im, "main", 0x50_0000)
+    let c = in_one(im, [caller("0x401000", "rdi", "64").replace("(rdi:64) -> rax:64 [v0]", "() -> rax:64 []"),
+        start("", "  v0:32 = const 3\n  return v0\n").replace("0x401000", "0x500000")])
+    assert has(c, ["return (uint64_t)(uint32_t)main();", "doubt 0: main: it gives 32 bits, and here 64 are used; the others are 0"]) == ""
+}
+
+test "main is declared as C wants it where only its callers are in the file" {
+    let im = image()
+    function_named(mut im, "main", 0x50_0000)
+    let c = in_one(im, [caller("0x401000", "rdi", "64")])
+    assert has(c, ["main("]) == ""
+    assert lacks(c, ["extern uint64_t main(uint64_t);"]) == ""
+}

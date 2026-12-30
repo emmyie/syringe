@@ -11,7 +11,10 @@ pub struct Shapes {
     pointer: u16
 }
 
-priv fn shapes_of(im: core.Image, f: core.Func) -> Shapes {
+priv fn shapes_of(im: core.Image, f: core.Func) -> Shapes { shapes_with(im, f, Set.new<u32>(), ANYTHING) }
+
+/// The same if it is known from somewhere else that these phis are in a range.
+priv fn shapes_with(im: core.Image, f: core.Func, known: Set<u32>, range: Range) -> Shapes {
     let s = Shapes { of: Vec.filled(f.ops.len(), .Unseen), facts: Facts.of(f), tree: Tree.of(f), marks: [],
         changes: Vec.filled(f.ops.len(), 0), pointer: im.arch.pointer_bits }
     for x in s.facts.all {
@@ -42,6 +45,7 @@ priv fn shapes_of(im: core.Image, f: core.Func) -> Shapes {
             let old = s.of[id.index()]
             let new = join_shapes(old, s.compute(f, id))
             if f.ops[id.index()].kind == core.Kind.Phi { new = s.slow_down(id, old, new, f.ops[id.index()].bits) }
+            if known.contains(id.raw) { new = inside(new, range) }
             if new == old { continue }
             s.of[id.index()] = new
             for n in users.first[id.index()]..users.first[id.index() + 1] {
@@ -55,6 +59,18 @@ priv fn shapes_of(im: core.Image, f: core.Func) -> Shapes {
         work = move later
     }
     s
+}
+
+/// A shape of which it is known from somewhere else that it is a number in this range, and that range.step apart from its
+/// lowest one.
+priv fn inside(s: Shape, range: Range) -> Shape {
+    let .Number { range: r } = s else { return if s == Shape.Unseen { s } else { .Number { range } } }
+    let step = std.num.max(range.step, 1i64)
+    // How far the ends of the known range can move towards each other without leaving out a number of r.
+    let up = if r.low > range.low { (minus(r.low, range.low) ?? 0) / step * step } else { 0 }
+    let down = if r.high < range.high { (minus(range.high, r.high) ?? 0) / step * step } else { 0 }
+    if up + down > range.high - range.low { return .Number { range } }
+    .Number { range: between(range.low + up, range.high - down, range.step) }
 }
 
 /// Make sure that a phi stops growing: after a few changes its bounds move from mark to mark, after more to the end.

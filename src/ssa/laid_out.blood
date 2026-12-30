@@ -1,0 +1,111 @@
+namespace ssa
+
+// A list of variable arguments that comes from somebody else, as vprintf gets one. A function that takes arguments from it has
+// all of va_arg in it, and read as plain memory that is right on the machine it was compiled for and on no other: every
+// machine lays such a list out in its own way.
+
+/// Where a list begins: a value, or the frame, and the distance from there.
+@derive(Copy, Eq)
+priv struct Base { from: u32, at: i64 }
+
+/// What a value was made from without becoming something else than a count or an address with a little added to it. This many
+/// values are looked at.
+priv const MOST_MADE_FROM: u64 = 32
+
+/// A place in memory that a value was loaded from. more: something was added to it on the way.
+priv struct Origin { place: Base, more: bool }
+
+/// Where a value comes from. It can be a part of what was loaded: whoever copies a list takes 8 or 16 bytes at once.
+priv fn origins(f: core.Func, v: core.OpId) -> Vec<Origin> {
+    let out: Vec<Origin> = []
+    let seen = Set.new<u32>()
+    let work: Vec<(core.OpId, i64, bool)> = [(v, 0, false)]
+    while work.try_pop() is .Some((x, from, more)) {
+        if seen.len() >= MOST_MADE_FROM || !seen.insert(x.raw) { continue }
+        let args: [core.OpId] = f.ops[x.index()].args
+        match f.ops[x.index()].kind {
+            .Load { space: 0 } => out.push(Origin { place: base_of(f, args[0], -from), more })
+            .Phi => for a in args { work.push((a, from, more)) }
+            .ZeroExtend | .SignExtend => work.push((args[0], from, more))
+            .Extract { from: bit } if bit % 8 == 0 => work.push((args[0], from + (bit / 8).to_i64(), more))
+            .Binary { op: .Add } if from == 0 => if number_of(f, args[1]).is_some() { work.push((args[0], 0, true)) } else if number_of(f, args[0]).is_some() { work.push((args[1], 0, true)) }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Where a list begins if this is the address of a field of it.
+priv fn base_of(f: core.Func, address: core.OpId, field: i64) -> Base {
+    let s = sum_of(f, address)
+    Base { from: s.base, at: s.add.wrapping_sub(field) }
+}
+
+priv fn Base.back(b: Base, by: i64) -> Base { Base { from: b.from, at: b.at.wrapping_sub(by) } }
+
+/// The fields that hold how much is used up of the registers for whole numbers and of those for floating-point numbers, and
+/// how much there is of each. A comparison is with something that lies in the last register, whichever way it is written.
+priv fn asks_for_space(im: core.Image, f: core.Func, id: core.OpId) -> Vec<(Base, i64)> {
+    let out: Vec<(Base, i64)> = []
+    let .Compare { op: how } = f.ops[id.index()].kind else { return out }
+    if how != core.Compare.LessUnsigned && how != core.Compare.LessEqualUnsigned { return out }
+    let whole = im.abi.integer_args.len() * im.abi.stack_arg_step.to_u64()
+    let float = whole + im.abi.float_args.len() * 16
+    let args: [core.OpId] = f.ops[id.index()].args
+    for (count, limit) in [(args[0], args[1]), (args[1], args[0])] {
+        let Some(n) = number_of(f, limit) else { continue }
+        for (field, end, size) in [(0i64, whole, im.abi.stack_arg_step.to_u64()), (LIST_FLOATS, float, 16u64)] {
+            if n > end || n + size < end { continue }
+            for o in origins(f, count) { out.push((o.place.back(field), field)) }
+        }
+    }
+    out
+}
+
+/// The lists, each with the field of one of the counts, that an operation does another thing with that belongs to taking an
+/// argument: it counts up what is used of the registers, or moves on what lies on the stack, or adds the count to the address
+/// of the saved registers.
+priv fn takes_from(im: core.Image, f: core.Func, id: core.OpId) -> Vec<(Base, i64)> {
+    let out: Vec<(Base, i64)> = []
+    let args: [core.OpId] = f.ops[id.index()].args
+    match f.ops[id.index()].kind {
+        .Store { space: 0 } => for o in origins(f, args[1]) {
+            if !o.more || o.place != base_of(f, args[0], 0) { continue }
+            out.push((o.place, 0))
+            out.push((o.place.back(LIST_FLOATS), LIST_FLOATS))
+            for field in [0i64, LIST_FLOATS] { out.push((o.place.back(LIST_STACK), field)) }
+        }
+        .Binary { op: .Add } if f.ops[id.index()].bits == im.arch.pointer_bits => {
+            let sides = [origins(f, args[0]), origins(f, args[1])]
+            for n in 0..2u64 {
+                for area in sides[n] {
+                    let list = area.place.back(LIST_AREA)
+                    for count in sides[1 - n] {
+                        for field in [0i64, LIST_FLOATS] { if count.place.back(field) == list { out.push((list, field)) } }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Warn if the function takes arguments from a list that is not its own. The comparison alone can be anything, so one more
+/// sign on the same list has to be there. Once is enough: it is the whole function that is right on one machine only.
+priv fn warn_of_lists(im: core.Image, mut f: core.Func) {
+    if im.abi.variadic_count.is_none() { return }
+    let taken = Set.new<(u32, i64, i64)>()
+    for b in f.blocks { for id in b.ops { for (list, field) in takes_from(im, f, id) { let _ = taken.insert((list.from, list.at, field)) } } }
+    if taken.len() == 0 { return }
+    for b in f.blocks {
+        for id in b.ops {
+            if asks_for_space(im, f, id).any({ x => taken.contains((x.0.from, x.0.at, x.1)) }) {
+                warn(mut f, id, "takes from a list of variable arguments as this machine lays it out")
+                return
+            }
+        }
+    }
+}
+
+priv const LIST_FLOATS: i64 = 4

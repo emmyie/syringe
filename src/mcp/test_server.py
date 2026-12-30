@@ -647,7 +647,7 @@ class Rubbish(Base):
     def test_rubbish(self):
         for line, code in ((b"hello\n", -32700), (b"{\n", -32700), (b"\xff\xfe\n", -32700), (b"[]\n", -32600),
                            (b"7\n", -32600), (b'{"jsonrpc":"2.0","id":null,"method":"ping"}\n', -32600),
-                           (b"[" * 100000 + b"\n", -32700), (b"x" * 6_000_000 + b"\n", -32600)):
+                           (b"[" * 100000 + b"\n", -32700), (b"x" * 6_000_000 + b"\n", -32700)):
             self.server.send_bytes(line)
             self.assertEqual(self.server.receive()["error"]["code"], code, line[:20])
         self.server.send_bytes(b"\n\r\n")

@@ -102,3 +102,20 @@ test "whoever calls a function that may take more looks behind the places that a
     let filled = call_of_more("  v10:64 = const 8\n  v11:64 = add v3 v10\n  put rdi v11\n")
     assert places_given(filled) == 7 && guessed(filled)
 }
+
+/// Loads from, stores to and fills memory at the stack pointer plus this, and one with a number of the caller added as well.
+const FAR_AWAY: [str; 4] = ["  v5:64 = load v4\n  put rax v5\n", "  v5:64 = get rdi\n  store v4 v5\n",
+    "  v5:64 = const 64\n  v6:8 = get dil\n  v7:1 = const 0\n  fillmemory v4 v6 v5 v7\n",
+    "  v5:64 = get rdi\n  v6:64 = const 8\n  v7:64 = mul v5 v6\n  v8:64 = add v4 v7\n  v9:64 = load v8\n  put rax v9\n"]
+
+test "an address that no frame reaches ends no analysis" {
+    // Whoever makes up a file can add anything to the stack pointer. The sum of such an offset and a size fits no number.
+    for away in ["0x7ffffffffffffff8", "0x7ffffffffffffffc", "0x7fffffffffffff00", "0x8000000000000000", "0x8000000000000008", "0x3fffffff", "0x40000000"] {
+        for use_of in FAR_AWAY {
+            let text = "func 0x1000 machine\nb0:\n  v0:64 = const $away\n  put rcx v0\n  v2:64 = get rsp\n  v3:64 = get rcx\n  v4:64 = add v2 v3\n${use_of}  return\n"
+            if converted(test_image(), read_func(text), core.Known.none()) is .Ok(g) {
+                for op in g.ops { if op.kind is .Frame { offset } { assert offset > -FAR && offset < FAR } }
+            }
+        }
+    }
+}

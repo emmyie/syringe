@@ -148,7 +148,7 @@ priv fn warn_of_assumptions(mut p: Program, im: core.Image, c: Code, mut f: core
 /// then nothing is to be left out for it.
 priv fn shown_to_stop(p: Program, at: u64) -> bool fails { core.Refused } {
     let Some(found) = p.shown.get_view(at) else { return false }
-    let stops_ = found.to_owned()
+    let stops_ = found
     if !stops_ {
         refuse("the function at ${hex(at)} probably returns: several callers have code behind their call of it")?
     }
@@ -188,7 +188,7 @@ priv fn warn_of_losses(mut p: Program, im: core.Image, c: Code, mut f: core.Func
 priv fn record(mut facts: Facts, site: u64, s: Solution) -> bool {
     let found: Option<Table> = match s {
         .Table { table, .. } => .Some(table.duplicate())
-        .Direct { to } => .Some(Table { values: [], targets: [], other: to })
+        .Direct { to } => .Some(Table { values: [], targets: [], other: .Some(to) })
         .Import { .. } | .Nowhere | .Pointer | .Unknown { .. } => .None
     }
     match move found {
@@ -219,7 +219,7 @@ priv fn check_handovers(mut p: Program, im: core.Image, c: Code, g: Graph, h: He
     for site in sorted_items(c.closing) {
         let Some(b) = g.end_of.get_view(site) else { continue }
         let Some(i) = c.at(site) else { continue }
-        if h.end(im, g.f, b.to_owned().to_u64()).0 == .Some(0i64) || facts.ends.contains(site) { continue }
+        if h.end(im, g.f, b.to_u64()).0 == .Some(0i64) || facts.ends.contains(site) { continue }
         let callee = callee_of(p, im, c.insns[i])
         if p.known_to_return(im, callee) { continue }
         let _ = facts.ends.insert(site)
@@ -232,14 +232,14 @@ priv fn check_handovers(mut p: Program, im: core.Image, c: Code, g: Graph, h: He
     for site in sites {
         let Some(i) = c.at(site) else { continue }
         let Some(b) = g.end_of.get_view(site) else { continue }
-        let level = h.end(im, g.f, b.to_owned().to_u64()).0 == .Some(0i64)
+        let level = h.end(im, g.f, b.to_u64()).0 == .Some(0i64)
         let targets: Vec<u64> = []
         if c.falls.contains(site) { targets.push(site.wrapping_add(c.insns[i].length.to_u64())) }
         if c.tails.contains(site) {
             if c.insns[i].target is .Some(t) {
                 targets.push(t.offset)
             } else if facts.tables.get_view(site) is .Some(t) {
-                targets.push(t.other)
+                if t.other is .Some(to) { targets.push(to) }
             }
         }
         for to in targets {
@@ -442,11 +442,16 @@ priv fn finish_jump(p: Program, im: core.Image, c: Code, mut g: Graph, h: Height
                     text: "the table of the jump at ${hex(site)} has entries that lead $why"
                 })
             }
-            if guessed is .Some((n, cut)) {
-                let why = "it is taken to end after $n entries, at ${hex(cut)}, where something else in the data begins"
+            if guessed is .Some(end) {
+                let after = "it is taken to end after ${end.entries} entries"
+                let there = "in front of the first one that is no start of an instruction here"
+                let why = match end.data {
+                    .Some(a) => ": $after, at ${hex(a)}, where something else in the data begins"
+                    .None => ", and nothing says where it ends: $after, $there"
+                }
                 g.f.warnings.push(core.Warning {
                     at: core.Addr.at(site)
-                    text: "the table of the jump at ${hex(site)} is read with an index that nothing checks: $why"
+                    text: "the table of the jump at ${hex(site)} is read with an index that nothing checks$why"
                 })
             }
             let value: core.OpId = match from {

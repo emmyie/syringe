@@ -14,6 +14,11 @@ priv const MOST_DEPENDENT: u64 = 64
 priv const MOST_VALUES: u64 = 65_536
 priv const MOST_CANDIDATES: u64 = 8
 
+/// The end of a table that no check bounds: how many entries it is taken to have, and where in the data something
+/// else begins. Nothing for that where only the code says it: the entry behind the last one begins no instruction.
+@derive(Copy)
+struct Guess { entries: u64, data: Option<u64> }
+
 /// Where the switch finds its value: an operation made on the way to the jump, a register at the jump, or a register
 /// as the block of the jump begins, where that block uses it up.
 enum Source_ {
@@ -24,10 +29,9 @@ enum Source_ {
 
 enum Solution {
     /// words: where in the data the table's entries were read.
-    /// guessed: how many entries it was taken to have and where in the data it was cut, where nothing but what
-    /// follows it says so.
+    /// guessed: where it was taken to end, where nothing but what follows it says so.
     /// never: where entries lead that are left out, since that is behind the function's end.
-    Table { table: Table, source: Source_, words: Vec<u64>, guessed: Option<(u64, u64)>, never: Option<u64> }
+    Table { table: Table, source: Source_, words: Vec<u64>, guessed: Option<Guess>, never: Option<u64> }
     Direct { to: u64 }
     Import { index: u32 }
     /// It cannot be carried out: it goes where nothing is, or no value gets this far.
@@ -58,8 +62,8 @@ struct Shown {
     checked: bool
     /// Where in memory the entries were read.
     words: Vec<u64>
-    /// How many there are and where the next thing begins, where nothing else says how many.
-    guessed: Option<(u64, u64)> = .None
+    /// Where it ends, where nothing else says how many there are.
+    guessed: Option<Guess> = .None
     /// Where the entries lead that were left out for leading behind the function's end.
     never: Vec<u64> = []
 }
@@ -84,6 +88,8 @@ struct Solver {
     known: Map<Vec<u64>, Worked>
     /// How many numbers are kept there.
     kept: u64 = 0
+    /// Where the instructions of the function begin, read straight through, once that has been asked. Sorted.
+    begun: Vec<u64> = []
 }
 
 fn Solver.new(move layout: Layout, start: u64) -> Solver { Solver { layout, start, known: Map.new() } }
@@ -443,7 +449,7 @@ priv fn fill_slots(layout: Layout, k: Level, bits: u16, mut m: Run) {
         let width = (slot.bytes * 8).to_u16()
         let place = slot_place(slot.at, slot.bytes)
         let shared: Option<u32> = match first.get_view(place) {
-            .Some(of) => match numbers.get_view(of.to_owned()) { .Some(n) => .Some(n.to_owned()), .None => .None },
+            .Some(of) => match numbers.get_view(of) { .Some(n) => .Some(n), .None => .None },
             .None => .None
         }
         let node = if shared is .Some(n) {
@@ -578,7 +584,7 @@ fn Solver.numbers_at_hand(s: Solver, im: core.Image, g: Graph, path: Vec<u64>, m
         c -= 1
         for id in g.f.blocks[chain[c]].ops {
             let Some(node) = m.of_op.get_view(id.raw) else { continue }
-            let Some(number) = m.values.number(node.to_owned()) else { continue }
+            let Some(number) = m.values.number(node) else { continue }
             out.push(Choice { values: [number], made: .Some(id.raw), held: [], early: [] })
         }
     }
@@ -692,7 +698,7 @@ priv fn candidates(v: Values, parts: Vec<u32>, constraints: Vec<Constraint>, tar
         if n == target || v.number(n) is .Some(_) || v.width(n) > 64 || v.width(n) < 2 { continue }
         let size = match bound.get_view(n) { .Some(set) => set.size(), .None => continue }
         if size > MOST_VALUES { continue }
-        let near: u8 = if at_hand.get_view(n) is .Some(rank) { rank.to_owned() } else { 0 }
+        let near: u8 = if at_hand.get_view(n) is .Some(rank) { rank } else { 0 }
         let made = match own.get_view(n) { .Some(set) => set.size(), .None => continue }
         order.push((size, made, 2 - near, v.width(n), n))
     }
@@ -720,7 +726,7 @@ priv fn candidates(v: Values, parts: Vec<u32>, constraints: Vec<Constraint>, tar
 
 priv fn part_value(v: Values, now: Map<u32, u64>, n: u32) -> Option<u64> {
     if n == NONE { return .None }
-    if now.get_view(n) is .Some(value) { return .Some(value.to_owned()) }
+    if now.get_view(n) is .Some(value) { return .Some(value) }
     v.number(n)
 }
 
@@ -779,7 +785,7 @@ priv fn without(move list: Vec<u64>, out: std.Set<u64>) -> Vec<u64> {
 priv fn behind_the_end(p: Program, im: core.Image, start: u64, to: u64) -> bool needs { core.Cpu } {
     // A piece that the compiler split off has code of the function, wherever it lies.
     if to <= start || p.stub(to) is .Some(_) || p.in_fragment(to) { return false }
-    if p.sizes.get_view(start) is .Some(size) && to == start.wrapping_add(size.to_owned()) { return true }
+    if p.sizes.get_view(start) is .Some(size) && to == start.wrapping_add(size) { return true }
     if holds(p.listed, to) {
         // A piece that only gives up is a case.
         let next = first_from(p.listed, start + 1)
@@ -799,7 +805,7 @@ priv fn plausible(p: Program, im: core.Image, c: Code, start: u64, to: u64) -> b
     // as when it is jumped to: nothing comes back from it.
     if p.is_start(to) && (p.is_named(to) || !dead_end(p, im, to)) { return false }
     if p.sizes.get_view(start) is .Some(size) {
-        let inside = to >= start && to - start < size.to_owned()
+        let inside = to >= start && to - start < size
         if !inside && !inside_fragment(p.fragments, to, false) { return false }
     }
     if c.covered(to, im.arch.longest.to_u64()) { return false }
@@ -877,12 +883,35 @@ priv fn early_holders(s: Solver, im: core.Image, mut m: Run, node: u32) -> Vec<c
     out
 }
 
+/// Put in held the values that registers of these widths hold.
+priv fn note_held(s: Solver, im: core.Image, mut m: Run, widths: std.Set<u16>, mut held: std.Set<u32>) {
+    for r in im.arch.registers {
+        if r.loc == im.arch.stack || !widths.contains(r.loc.bits) { continue }
+        let node = m.get(s.layout, r.loc)
+        if m.values.width(node) == r.loc.bits { let _ = held.insert(node) }
+    }
+}
+
+/// The values that a register holds now or held as the block of the jump began: of those as wide as one of parts.
+priv fn at_registers(s: Solver, im: core.Image, mut m: Run, parts: Vec<u32>) -> std.Set<u32> {
+    let widths: std.Set<u16> = std.Set.new()
+    for n in parts { let _ = widths.insert(m.values.width(n)) }
+    let held: std.Set<u32> = std.Set.new()
+    note_held(s, im, mut m, widths, mut held)
+    let after = m.regs.clone()
+    m.regs = m.before.clone()
+    note_held(s, im, mut m, widths, mut held)
+    m.regs = move after
+    held
+}
+
 fn Solver.table(mut s: Solver, p: Program, im: core.Image, g: Graph, c: Code, mut m: Run,
     constraints: Vec<Constraint>, target: u32) -> Result<End, str> needs { core.Cpu } {
     let Some(parts) = parts_of(m.values, target) else { return .Err("its target is too long a calculation") }
     let at_hand: Map<u32, u8> = Map.new()
+    let held = at_registers(s, im, mut m, parts)
     for n in parts {
-        if !holders(s, im, mut m, n).is_empty() || !early_holders(s, im, mut m, n).is_empty() {
+        if held.contains(n) {
             at_hand.insert(n, 2)
         } else if m.origin.contains(n) {
             at_hand.insert(n, 1)
@@ -922,17 +951,20 @@ fn Solver.table(mut s: Solver, p: Program, im: core.Image, g: Graph, c: Code, mu
                 mut targets)
         }
         // A byte with no check at all, and not every byte has an entry: the compiler knows more of the value than can
-        // be seen here, and the table ends where the next thing begins that the program refers to. So with a wider
-        // index that nothing bounds.
+        // be seen here, and the table ends where the next thing begins that the program refers to, or in front of an
+        // entry that cannot be a case. So with a wider index that nothing bounds. A byte and a number of 16 bits say
+        // by their width how many values they have, not where a table ends.
         let all = targets.len() == size && targets.all { t => plausible(p, im, c, s.start, t) }
-        // A byte and a number of 16 bits say by their width how many values they have, not where a table ends.
-        let cut: Option<u64> = if !checked && (size == 256 || size == 65536 || open) && !all {
-            match p.entries_before_the_next(words) {
-                .Some(n) => if n <= targets.len() && (!open || n >= 2) { .Some(n) } else { .None },
-                .None => .None
-            }
+        // A cut is one in the order of the numbers. Where that is not the order of the entries, as with a number that
+        // the index is worked out from by adding to it, entries in front of the cut are numbers behind it.
+        let cut: Option<Guess> = if !checked && (size == 256 || size == 65536 || open) && !all {
+            table_end(p, im, c, s.start, words, targets, open, done is .Ok(_), mut s.begun)
         } else {
             .None
+        }
+        if cut is .Some(end) && leaves_out(p, im, s.start, m.values, parts, x, target, words, targets, end.entries, mut s.begun) {
+            if failed.is_empty() { failed = "no bound on the table index was found" }
+            continue
         }
         if open && cut is .None {
             failed = "no bound on the table index was found"
@@ -943,18 +975,146 @@ fn Solver.table(mut s: Solver, p: Program, im: core.Image, g: Graph, c: Code, mu
             continue
         }
         let values = values
-        let guessed: Option<(u64, u64)> = .None
-        if cut is .Some(n) {
-            guessed = .Some((n, words[n]))
-            values.truncate(n)
-            targets.truncate(n)
-            words.truncate(n)
+        if cut is .Some(end) {
+            values.truncate(end.entries)
+            targets.truncate(end.entries)
+            words.truncate(end.entries)
         }
         let above = s.worked_from(p, im, mut m, parts, at_hand, x, target, values)
-        return s.shown(p, im, g, c, mut m, constraints, x, checked, guessed, move above, move values, move targets,
+        return s.shown(p, im, g, c, mut m, constraints, x, checked, cut, move above, move values, move targets,
             move words)
     }
     .Err(failed)
+}
+
+/// Where a table that no check bounds ends, if that can be told. read says that all the targets asked for could be
+/// read. By the data, where something else that the program refers to begins and every entry up to there can be a
+/// case. Else by the code, but only for a table that would be refused as it is: in front of the first entry that
+/// cannot be a case.
+priv fn table_end(p: Program, im: core.Image, c: Code, start: u64, words: Vec<u64>, targets: Vec<u64>, open: bool,
+    read: bool, mut own: Vec<u64>) -> Option<Guess> needs { core.Cpu } {
+    let data: Option<Guess> = match p.entries_before_the_next(words) {
+        .Some(n) => if n <= targets.len() && (!open || n >= 2) {
+            .Some(Guess { entries: n, data: .Some(words[n]) })
+        } else {
+            .None
+        },
+        .None => .None
+    }
+    let holds_up = data is .Some(_)
+    if data is .Some(d) {
+        for i in 0..d.entries {
+            if !plausible(p, im, c, start, targets[i]) || behind_the_end(p, im, start, targets[i]) { holds_up = false }
+        }
+    }
+    // Entries that lead behind the function's end are left out of a whole table, which is no guess.
+    let whole = !open && read && targets.all { t =>
+        behind_the_end(p, im, start, t) || plausible(p, im, c, start, t)
+    }
+    if holds_up || whole { return data }
+    let n = cases_that_begin(p, im, c, start, targets, mut own)
+    if n >= 2 && n < targets.len() { .Some(Guess { entries: n, data: .None }) } else { data }
+}
+
+/// Whether the lowest of the entries is the first of a table as the calculation has it: every address in the lowest
+/// one's section that it holds, of the table and of what its entries count from, is that one.
+priv fn enters_at(im: core.Image, v: Values, parts: Vec<u32>, lowest: u64) -> bool {
+    let home: Option<core.Range> = .None
+    for s in im.sections { if s.range.holds(core.Addr.at(lowest)) { home = .Some(s.range) } }
+    let Some(home) = home else { return false }
+    let found = false
+    for n in parts {
+        if v.width(n) != im.arch.pointer_bits { continue }
+        let Some(c) = v.number(n) else { continue }
+        if !home.holds(core.Addr.at(c)) { continue }
+        if c != lowest { return false }
+        found = true
+    }
+    found
+}
+
+/// Whether cases of the table are lost by taking the first n numbers of x for it: the entries do not begin where the
+/// calculation does, none leads into the function, a later number leads to a case by an entry in front of the cut, or the number in front of 0, all
+/// ones, does by the entry in front of the first. Then x is not the index of the table.
+priv fn leaves_out(p: Program, im: core.Image, start: u64, v: Values, parts: Vec<u32>, x: u32, target: u32,
+    words: Vec<u64>, targets: Vec<u64>, n: u64, mut own: Vec<u64>) -> bool needs { core.Cpu } {
+    let lowest = std.u64.MAX
+    let top: u64 = 0
+    let stride: u64 = 0
+    for i in 0..n {
+        lowest = std.num.min(lowest, words[i])
+        top = std.num.max(top, words[i])
+        if i > 0 && words[i] > words[i - 1] && (stride == 0 || words[i] - words[i - 1] < stride) {
+            stride = words[i] - words[i - 1]
+        }
+    }
+    if !enters_at(im, v, parts, lowest) { return true }
+    // Where no entry leads into the function, also where the file gives it no size, this is another one's table.
+    let end = p.surely_ends(start)
+    let any_here = end == std.u64.MAX
+    for i in 0..n {
+        let to = targets[i]
+        if (to >= start && to < end) || p.piece_at(to) is .Some(_) { any_here = true }
+    }
+    if !any_here { return true }
+    for i in n..std.num.min(words.len(), targets.len()) {
+        if words[i] <= top && begins_here(p, im, start, targets[i], mut own) { return true }
+    }
+    // Entries that count from the table's own start show by that where it begins. The ones in front are another's.
+    if !(v.term(target).kind is .Memory { .. }) { return false }
+    let read: Vec<u64> = []
+    let numbers: Vec<u64> = []
+    let last: Vec<u64> = [mask(v.width(x))]
+    if stride == 0 || work_out(p, im, v, parts, x, target, last, mut read, mut numbers) is .Err(_) { return false }
+    read.len() == 1 && numbers.len() == 1 && read[0] == lowest.wrapping_sub(stride)
+        && begins_here(p, im, start, numbers[0], mut own)
+}
+
+/// Whether an instruction of the function at start, or of a piece split off one, begins at to, read straight through.
+/// Where the function's end is not known, none does. own is Solver.begun.
+priv fn begins_here(p: Program, im: core.Image, start: u64, to: u64, mut own: Vec<u64>) -> bool needs { core.Cpu } {
+    let end = p.surely_ends(start)
+    if end == std.u64.MAX || end.saturating_sub(start) > MOST_READ { return false }
+    if to >= start && to < end {
+        if own.is_empty() { own = read_straight(im, start, end) }
+        return holds(own, to)
+    }
+    let Some(piece) = p.piece_at(to) else { return false }
+    holds(read_straight(im, piece, to.saturating_add(1)), to)
+}
+
+/// A straight reading of a function goes no further than this.
+priv const MOST_READ: u64 = 0x10_0000
+
+/// How many of the targets, from the first on, can be cases by the code alone: they are code of the function at
+/// start, and begin an instruction of it.
+priv fn cases_that_begin(p: Program, im: core.Image, c: Code, start: u64, targets: Vec<u64>, mut own: Vec<u64>) -> u64
+    needs { core.Cpu } {
+    let n: u64 = 0
+    while n < targets.len() {
+        let to = targets[n]
+        if !plausible(p, im, c, start, to) || behind_the_end(p, im, start, to) { break }
+        if !begins_here(p, im, start, to, mut own) { break }
+        n += 1
+    }
+    n
+}
+
+/// Where the instructions begin when the code from a address up to end is read one after the other. Sorted.
+priv fn read_straight(im: core.Image, from: u64, end: u64) -> Vec<u64> needs { core.Cpu } {
+    let out: Vec<u64> = []
+    let step = std.num.max(im.arch.code_align, 1).to_u64()
+    let a = from
+    while a < end && a - from <= MOST_READ {
+        match fetch(im, a) {
+            .Some(insn) => {
+                out.push(a)
+                a = a.saturating_add(std.num.max(insn.length.to_u64(), 1))
+            }
+            .None => a = a.saturating_add(step)
+        }
+    }
+    out
 }
 
 /// More such numbers than this are not looked at.
@@ -970,7 +1130,7 @@ priv fn Solver.worked_from(s: Solver, p: Program, im: core.Image, mut m: Run, pa
         i -= 1
         let n = parts[i]
         if n == x || n == target || m.values.width(n) > 64 { continue }
-        if !(at_hand.get_view(n) is .Some(rank) && rank.to_owned() == 2) || !only_through(m.values, n, x) { continue }
+        if !(at_hand.get_view(n) is .Some(rank) && rank == 2) || !only_through(m.values, n, x) { continue }
         let read: Vec<u64> = []
         let numbers: Vec<u64> = []
         if work_out(p, im, m.values, parts, x, n, values.clone(), mut read, mut numbers) is .Ok(_) {
@@ -982,7 +1142,7 @@ priv fn Solver.worked_from(s: Solver, p: Program, im: core.Image, mut m: Run, pa
 
 /// The table that the values of x show, if every target is one. above has the choices above x.
 fn Solver.shown(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, mut m: Run, constraints: Vec<Constraint>, x: u32,
-    checked: bool, guessed: Option<(u64, u64)>, move above: Vec<(u32, Vec<u64>)>, move values: Vec<u64>,
+    checked: bool, guessed: Option<Guess>, move above: Vec<(u32, Vec<u64>)>, move values: Vec<u64>,
     move targets: Vec<u64>, move words: Vec<u64>) -> Result<End, str>
     needs { core.Cpu } {
     if m.trusting && !(words.len() == values.len() && p.ends_there(im, words)) {
@@ -1019,7 +1179,7 @@ fn Solver.shown(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, mut m:
     let below = peeled(m.values, x, values)
     for k in 0..below.len() { levels.push((below[k].0, below[k].1.clone())) }
     for level in move levels {
-        let made: Option<u32> = match m.origin.get_view(level.0) { .Some(o) => .Some(o.to_owned()), .None => .None }
+        let made: Option<u32> = match m.origin.get_view(level.0) { .Some(o) => .Some(o), .None => .None }
         let held = holders(s, im, mut m, level.0)
         let early = early_holders(s, im, mut m, level.0)
         choices.push(Choice { values: level.1.clone(), made, held, early })
@@ -1231,17 +1391,21 @@ priv fn merge(tables: Vec<Shown>, shown: u64) -> Solution {
             return .Unknown { why: "one value of the index leads to two places" }
         }
     }
+    let guessed: Option<Guess> = .None
+    for t in 0..tables.len() { if tables[t].guessed is .Some(g) { guessed = .Some(g) } }
     let other = tables[0].other
     let same = true
     for t in 0..shown { if tables[t].other != other { same = false } }
-    let default = match (same, other) {
-        (true, .Some(a)) => a
-        _ => most_common([e.1 for e in entries])
+    // Where the end of the table is a guess, what lies behind it must not go the way of an entry: it traps.
+    let default: Option<u64> = match (same, other) {
+        _ if guessed is .Some(_) => .None,
+        (true, .Some(a)) => .Some(a),
+        _ => .Some(most_common([e.1 for e in entries]))
     }
     let values: Vec<u64> = []
     let targets: Vec<u64> = []
     for e in entries {
-        if e.1 != default {
+        if default != .Some(e.1) {
             values.push(e.0)
             targets.push(e.1)
         }
@@ -1250,15 +1414,13 @@ priv fn merge(tables: Vec<Shown>, shown: u64) -> Solution {
     for t in 0..tables.len() {
         for to in tables[t].never { never = .Some(if never is .Some(n) { std.num.min(n, to) } else { to }) }
     }
-    if values.is_empty() {
+    if values.is_empty() && default is .Some(to) {
         if never is .Some(_) { return .Unknown { why: "one place is all that is left of its table" } }
-        return .Direct { to: default }
+        return .Direct { to }
     }
     let words: Vec<u64> = []
-    let guessed: Option<(u64, u64)> = .None
     for t in 0..tables.len() {
         for k in 0..tables[t].words.len() { words.push(tables[t].words[k]) }
-        if tables[t].guessed is .Some(g) { guessed = .Some(g) }
     }
     .Table { table: Table { values, targets, other: default }, source: agreed_on.0, words, guessed, never }
 }

@@ -84,7 +84,7 @@ priv fn decompile(path: str, wanted: [str]) -> u8 needs { std.sys.Fs, std.sys.St
             for i in found { picked.push(i) }
         }
     }
-    let printed = 0u64
+    let codes: Vec<core.Code> = []
     for i in picked {
         let label = "${mcp_server.clean(all[i].name, 200)} at ${mcp_server.show_addr(all[i].at)}"
         let outcome: core.Outcome = if all[i].import {
@@ -94,18 +94,31 @@ priv fn decompile(path: str, wanted: [str]) -> u8 needs { std.sys.Fs, std.sys.St
         }
         match move outcome {
             .Code { code } => {
+                // In one-file output the join fixes where every variable lies, so a warning that two
+                // variables' relative places are undecided no longer applies; drop it here.
+                let kept: Vec<core.Warning> = []
                 for w in code.warnings {
+                    if w.text.contains("lie to each other") { continue }
                     note("warning: ${label}: at ${mcp_server.show_addr(w.at)}: ${mcp_server.clean(w.text)}")
+                    kept.push(w.clone())
                 }
-                if printed > 0 { out("\n")? }
-                out(code.text())?
-                printed += 1
+                code.warnings = move kept
+                codes.push(move code)
             }
             .Refused { reason } => {
                 note("refused: ${label}: ${mcp_server.clean(reason)}")
                 if status == 0 { status = 1 }
             }
         }
+    }
+    let file = cgen.join(program.program.im, move codes)
+    for (n, w) in file.doubts { note("warning: ${mcp_server.clean(file.codes[n].name, 200)}: at ${mcp_server.show_addr(w.at)}: ${mcp_server.clean(w.text)}") }
+    let head = ""
+    for t in file.head { head.push(t.text) }
+    out(head)?
+    for i in 0..file.codes.len() {
+        if i > 0 || head.len() > 0 { out("\n")? }
+        out(file.codes[i].text())?
     }
     status
 }

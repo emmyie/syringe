@@ -79,6 +79,16 @@ priv fn object_at(im: core.Image, order: Vec<u32>, v: u64) -> Option<Object> {
     .Some(Object { start: im.symbols[i].at.offset, size: im.symbols[i].size })
 }
 
+/// Whether a name may move from the number in the instruction up to the lowest byte that the index leads to. That
+/// the index is never 0 only says that the byte at the number is not used here. So where no symbol shows an object
+/// at the number, the number stays, unless the program names the other place too and does not read or write the
+/// number itself.
+priv fn may_move_up(im: core.Image, order: Vec<u32>, places: core.Places, at: u64, to: u64) -> bool {
+    if object_at(im, order, at) is .Some(_) { return true }
+    if places.find(core.Addr.at(at)) is .Some(one) && (one.read > 0 || one.write > 0) { return false }
+    (object_at(im, order, to) is .Some(o) && o.start == to) || places.find(core.Addr.at(to)) is .Some(_)
+}
+
 /// So many elements of an array may lie before the place that its number stands for: a[i - 4].
 const MOST_BEFORE: u64 = 4
 /// The same in bytes where the elements are small.
@@ -931,14 +941,22 @@ priv fn rests_on_assumption(im: core.Image, order: Vec<u32>, places: core.Places
     true
 }
 
-priv fn say_guess(f: core.Func, op: core.OpId, at: u64, start: u64, mut said: Vec<core.Warning>) {
+/// say_guess where it is also said which other place could be meant.
+priv fn say_either(f: core.Func, op: core.OpId, at: u64, start: u64, other: u64, mut said: Vec<core.Warning>) {
     if said.len() >= MOST_ADDRESS_WARNINGS { return }
     let number = core.Bits.from_u64(at, 64).hex()
     for w in said { if std.text.contains(w.text.clone(), number.clone()) { return } }
+    said.push(warning_about(f, op, at, Choice { start, guessed: true, other, border: false }))
+}
+
+priv fn say_guess(f: core.Func, op: core.OpId, at: u64, start: u64, mut said: Vec<core.Warning>) {
     if start != at {
-        said.push(warning_about(f, op, at, Choice { start, guessed: true, other: at, border: false }))
+        say_either(f, op, at, start, at, mut said)
         return
     }
+    if said.len() >= MOST_ADDRESS_WARNINGS { return }
+    let number = core.Bits.from_u64(at, 64).hex()
+    for w in said { if std.text.contains(w.text.clone(), number.clone()) { return } }
     let text = "the number $number may stand for itself or for what lies near it: nothing shows where what is read with it begins"
     said.push(core.Warning { at: place_in_code(f, op), text })
 }
@@ -1164,8 +1182,8 @@ priv fn say_unproven(im: core.Image, order: Vec<u32>, places: core.Places, f: co
             }
             // Not where a choice has already been made and told.
             if proof.lowest is .Some(low) && !choices[n].guessed {
-                starts[r.source] = low
-                say_guess(f, r.via, r.at, low, mut said)
+                if may_move_up(im, order, places, r.at, low) { starts[r.source] = low }
+                say_either(f, r.via, r.at, starts[r.source], low, mut said)
                 continue
             }
             // What is read there is what the number stands for.

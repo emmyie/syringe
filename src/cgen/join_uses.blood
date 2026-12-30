@@ -1,0 +1,375 @@
+namespace cgen
+
+// The uses of what several functions declare, where the declaration for the whole file is not the one that a function was
+// written for.
+
+/// Changes to a text, by the numbers of its tokens. Nothing moves before all of them are known.
+priv struct Edits {
+    before: Map<u64, Vec<core.Token>>
+    after: Map<u64, Vec<core.Token>>
+    instead: Map<u64, Vec<core.Token>>
+    gone: Set<u64>
+}
+
+priv struct Rewritten {
+    body: Vec<core.Token>
+    /// The name of each table in the function's own text, and its line.
+    tables: Vec<(str, Vec<core.Token>)>
+    warnings: Vec<core.Warning>
+}
+
+priv fn put_before(mut e: Edits, at: u64, t: Vec<core.Token>) {
+    let all = e.before.lookup(at) ?? []
+    for x in t { all.push(x.clone()) }
+    let _ = e.before.insert(at, all)
+}
+
+/// Behind a token. What encloses more is asked for first, and so it has to come last.
+priv fn put_after(mut e: Edits, at: u64, t: Vec<core.Token>) {
+    let all: Vec<core.Token> = [x.clone() for x in t]
+    for x in e.after.lookup(at) ?? [] { all.push(x.clone()) }
+    let _ = e.after.insert(at, all)
+}
+
+priv fn page_of(text: view str, source: u32) -> Vec<core.Token> {
+    let p = Page { tokens: [], source }
+    word_text(mut p, text)
+    move p.tokens
+}
+
+/// Which bracket closes each one that opens, by the last token that opens one and is still open.
+priv fn matching(t: Vec<core.Token>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(t.len(), NONE)
+    let open: Vec<u32> = []
+    for n in 0..t.len() {
+        if t[n].kind != .Punctuation { continue }
+        let bytes: [u8] = t[n].text
+        for c in bytes {
+            if c == 0x28 || c == 0x5b || c == 0x7b { open.push(n.to_u32()) }
+            if c == 0x29 || c == 0x5d || c == 0x7d { if open.try_pop() is .Some(o) { out[o.to_u64()] = n.to_u32() } }
+        }
+    }
+    out
+}
+
+/// The text of one function, with the names and types of the file.
+priv fn rewrite(j: Joined, n: u64) -> Rewritten {
+    let t = j.codes[n].tokens
+    let close = matching(t)
+    let e = Edits { before: Map.new(), after: Map.new(), instead: Map.new(), gone: Set.new() }
+    let warnings: Vec<core.Warning> = []
+    let sites: Map<str, u64> = Map.new()
+    let ranges: Vec<(u64, u64)> = []
+    let own: Set<u64> = Set.new()
+    let _ = own.insert(own_place(j.codes[n], j.starts[n]))
+    for d in 0..j.declared[n].len() {
+        let x = j.declared[n][d]
+        if x.role == .Table { ranges.push((x.from, x.to)); let _ = own.insert(x.at) } else { let _ = sites.insert(t[x.at].text.clone(), d) }
+    }
+    ranges.push((j.starts[n], t.len()))
+    let told: Set<str> = Set.new()
+    for (from, to) in ranges {
+        for i in from..to {
+            if own.contains(i) || !is_name(t[i]) { continue }
+            let Some(d) = sites.lookup(t[i].text) else { continue }
+            let site = j.declared[n][d]
+            let Some(group) = j.groups[n].lookup(t[i].text) else { continue }
+            let g = group.to_u64()
+            match site.role {
+                .Function => if i + 1 < to && t[i + 1].text == "(" && t[i + 1].kind == .Punctuation {
+                    let doubt = call_edits(t, close, mut e, i, site, j.all[g])
+                    if doubt.len() > 0 && told.insert("${j.all[g].name} $doubt") {
+                        warnings.push(core.Warning { at: place_in(j.codes[n], t[i].source), text: "${j.all[g].name}: $doubt" })
+                    }
+                } else { address_edits(t, mut e, i, site, j.all[g].is) }
+                .Variable if site.through != NONE => through_edits(j, t, mut e, i, site, g, from < j.starts[n])
+                .Variable => variable_edits(j, t, mut e, i, site, g)
+                .Pointer => if site.ty != j.all[g].is.ty { pointer_edits(t, mut e, i, site.ty) }
+                .Table => {}
+            }
+        }
+    }
+    let tables: Vec<(str, Vec<core.Token>)> = []
+    for d in j.declared[n] { if d.role == .Table { tables.push((t[d.at].text.clone(), apply(j, n, e, d.from, d.to))) } }
+    Rewritten { body: apply(j, n, e, j.starts[n], t.len()), tables, warnings }
+}
+
+priv fn place_in(c: core.Code, source: u32) -> core.Addr {
+    if source.to_u64() < c.sources.len() { if c.sources[source.to_u64()].len() > 0 { return c.sources[source.to_u64()][0] } }
+    for r in c.refs { if r.name == c.name { return r.at } }
+    core.Addr.at(0)
+}
+
+priv fn apply(j: Joined, n: u64, e: Edits, from: u64, to: u64) -> Vec<core.Token> {
+    let t = j.codes[n].tokens
+    let out: Vec<core.Token> = []
+    for i in from..to {
+        if e.before.lookup(i) is .Some(all) { for x in all { out.push(x.clone()) } }
+        if e.instead.lookup(i) is .Some(all) { for x in all { out.push(x.clone()) } }
+        else if !e.gone.contains(i) {
+            let x = t[i].clone()
+            if is_name(x) { if j.groups[n].lookup(x.text) is .Some(g) { x.text = j.all[g.to_u64()].name.clone() } }
+            out.push(x)
+        }
+        if e.after.lookup(i) is .Some(all) { for x in all { out.push(x.clone()) } }
+    }
+    out
+}
+
+// Types, as their text says them.
+
+/// Bits and sign of the types that the text uses for numbers.
+priv fn number_type(ty: str) -> Option<(u16, bool)> {
+    match ty {
+        "bool" => .Some((1, false))
+        "uint8_t" => .Some((8, false))
+        "int8_t" => .Some((8, true))
+        "uint16_t" => .Some((16, false))
+        "int16_t" => .Some((16, true))
+        "uint32_t" => .Some((32, false))
+        "int32_t" | "int" => .Some((32, true))
+        "uint64_t" => .Some((64, false))
+        "int64_t" => .Some((64, true))
+        _ => .None
+    }
+}
+
+priv fn is_pointer_text(ty: str) -> bool { ty.ends_with("*") }
+
+/// What has to stand in front of a value that was written for the type `from` where `to` is wanted, or nothing if no cast
+/// says it.
+priv fn casts(from: str, to: str) -> Option<str> {
+    if from == to { return .Some("") }
+    let (a, b) = (number_type(from), number_type(to))
+    if a is .Some(x) {
+        // To fewer bits, or as many: C does that by itself, and the same. To more: from says what fills them.
+        if b is .Some(y) { return .Some(if y.0 <= x.0 && y.0 > 1 { "" } else { "($from)" }) }
+        if is_pointer_text(to) { return .Some(if x.0 == 64 { "($to)" } else { "($to)($from)" }) }
+        return .None
+    }
+    if !is_pointer_text(from) { return .None }
+    if b is .Some(y) { return if y.0 == 64 { .Some("($to)") } else if y.0 > 1 { .Some("($to)(uint64_t)") } else { .None } }
+    if !is_pointer_text(to) { return .None }
+    .Some(if to == "void *" || to == "const void *" { "" } else { "($to)" })
+}
+
+/// What has to stand in front of a call that gives an `is` where the text goes on with a `site`.
+priv fn result_casts(is: str, site: str) -> Option<str> {
+    let (a, b) = (number_type(is), number_type(site))
+    if a is .Some(x) {
+        if b is .Some(y) {
+            if y.0 == 1 { return .None }
+            // More than the function gives: zeros, as the processor leaves them behind most operations with 32 bits.
+            return .Some(if wider(is, site) && x.1 { "($site)(uint${x.0}_t)" } else { "($site)" })
+        }
+        if !is_pointer_text(site) { return .None }
+        return .Some(if x.0 == 64 { "($site)" } else { "($site)(uint64_t)" })
+    }
+    if !is_pointer_text(is) { return .None }
+    if b is .Some(y) { return if y.0 == 1 { .None } else if y.0 == 64 { .Some("($site)") } else { .Some("($site)(uint64_t)") } }
+    if is_pointer_text(site) { .Some("($site)") } else { .None }
+}
+
+/// In bits. A pointer has 64, and so does everything that is no number: such types are only ever the same or not.
+priv fn size_of(ty: str) -> u16 { match number_type(ty) { .Some(n) => n.0, .None => 64 } }
+
+/// Whether a result is used further than the function says that it goes.
+priv fn wider(is: str, site: str) -> bool { number_type(is).is_some() && size_of(site) > size_of(is) }
+
+// Functions.
+
+priv struct CallPlan {
+    /// The casts in front of the call and of each argument that stays.
+    result: str
+    args: Vec<str>
+    missing: u64
+}
+
+/// Changes one call, so that it hands over and takes back what the function was written for. Says what is in doubt.
+priv fn call_edits(t: Vec<core.Token>, close: Vec<u32>, mut e: Edits, i: u64, site: Declared, g: OneName) -> str {
+    let is = g.is
+    if site.open && is.open && site.ty == is.ty { return "" }
+    if shape_text(site) == shape_text(is) || close[i + 1] == NONE { return "" }
+    let last = close[i + 1].to_u64()
+    let args = arguments(t, close, i + 1, last)
+    let source = t[i].source
+    let Some(plan) = fits(t, args, site, is, g.own != NONE, is_statement(t, i)) else {
+        // With a type of its own the call does what it did in a file of its own.
+        let types = ""
+        for k in 0..site.params.len() { types.push(if k > 0 { ", ${site.params[k]}" } else { site.params[k].clone() }) }
+        if site.variadic { types.push(", ...") } else if !site.open && site.params.len() == 0 { types.push("void") }
+        let result = if is_pointer_text(site.ty) { site.ty.clone() } else { "${site.ty} " }
+        put_before(mut e, i, page_of("(($result(*)($types))(void *)", source))
+        put_after(mut e, i, page_of(")", source))
+        return "what it takes and gives back is not the same everywhere; here it is called as $result($types)"
+    }
+    if plan.result.len() > 0 {
+        let next = if last + 1 < t.len() { t[last + 1].text.clone() } else { "" }
+        let tight = next == "[" || next == "."
+        put_before(mut e, i, page_of("${if tight { "(" } else { "" }}${plan.result}", source))
+        if tight { put_after(mut e, last, page_of(")", source)) }
+    }
+    for k in 0..args.len() {
+        let (from, to) = args[k]
+        if k >= plan.args.len() {
+            // The function has no such parameter. The comma in front of it goes too.
+            for x in (if k == 0 { from } else { args[k - 1].1 })..to { let _ = e.gone.insert(x) }
+            continue
+        }
+        if plan.args[k].len() == 0 { continue }
+        let loose = has_space(t, close, from, to)
+        put_before(mut e, from, page_of("${plan.args[k]}${if loose { "(" } else { "" }}", source))
+        if loose { put_after(mut e, to - 1, page_of(")", source)) }
+    }
+    let short = if !(site.ty == "void") && wider(is.ty, site.ty) && !is_statement(t, i) {
+        "it gives ${size_of(is.ty)} bits, and here ${size_of(site.ty)} are used; the others are 0"
+    } else { "" }
+    if plan.missing == 0 { return short }
+    let zeros = ""
+    for k in 0..plan.missing { zeros.push(if k == 0 && args.len() == 0 { "0" } else { ", 0" }) }
+    put_before(mut e, last, page_of(zeros, source))
+    "it takes ${is.params.len()} arguments${if is.variadic { " and more" } else { "" }}, and here it gets ${args.len()}; the others are 0${if short.len() > 0 { "; $short" } else { "" }}"
+}
+
+/// How a call becomes one for the declaration `is`, or nothing if casts of its parts cannot say it. sure: the function
+/// itself is in the file, and does not only look like this from outside.
+priv fn fits(t: Vec<core.Token>, args: Vec<(u64, u64)>, site: Declared, is: Declared, sure: bool, statement: bool) -> Option<CallPlan> {
+    let plan = CallPlan { result: "", args: [], missing: 0 }
+    if is.open || site.open { return .None }
+    // What a function that is not here looks at, only its callers tell: nothing that one of them hands over or takes back may
+    // be cut off, whatever the others do.
+    if !sure && site.variadic != is.variadic { return .None }
+    if !statement && site.ty != is.ty {
+        if !sure && size_of(is.ty) < size_of(site.ty) { return .None }
+        plan.result = result_casts(is.ty, site.ty)?
+    }
+    if args.len() > is.params.len() && !is.variadic {
+        // Only the function itself tells that it does not look at them, and only a value can be left out.
+        if !sure { return .None }
+        for k in is.params.len()..args.len() { if !is_harmless(t, args[k]) { return .None } }
+    }
+    if args.len() < is.params.len() {
+        if !sure { return .None }
+        plan.missing = is.params.len() - args.len()
+    }
+    for k in 0..args.len() {
+        if k >= is.params.len() && !is.variadic { break }
+        let from = if k < site.params.len() { site.params[k].clone() } else { "" }
+        // Behind the fixed ones an argument goes as what it is, and here a parameter's type decided that.
+        if k >= is.params.len() { plan.args.push(if from.len() == 0 { "" } else { "($from)" }); continue }
+        if from.len() == 0 || (!sure && size_of(is.params[k]) < size_of(from)) { return .None }
+        plan.args.push(casts(from, is.params[k])?)
+    }
+    .Some(plan)
+}
+
+/// The arguments between two brackets, each from its first token up to the comma or bracket.
+priv fn arguments(t: Vec<core.Token>, close: Vec<u32>, open: u64, last: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from = open + 1
+    let i = from
+    while i <= last {
+        if i == last || (t[i].text == "," && t[i].kind == .Punctuation) {
+            while from < i && (t[from].kind == .Space || t[from].kind == .NewLine) { from += 1 }
+            if from < i { out.push((from, i)) }
+            from = i + 1
+            i += 1
+        } else { i = behind(close, i) }
+    }
+    out
+}
+
+/// The token behind this one, or behind everything that it opens. "){" closes one bracket and opens another.
+priv fn behind(close: Vec<u32>, i: u64) -> u64 {
+    let at = i
+    while close[at] != NONE && close[at].to_u64() > at { at = close[at].to_u64() }
+    at + 1
+}
+
+/// Whether a cast in front needs brackets around it: operators with two sides have a space around them.
+priv fn has_space(t: Vec<core.Token>, close: Vec<u32>, from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        if t[i].kind == .Space { return true }
+        i = behind(close, i)
+    }
+    false
+}
+
+/// An argument that can be left out: it calls nothing, changes nothing and reads no memory.
+priv fn is_harmless(t: Vec<core.Token>, a: (u64, u64)) -> bool {
+    for i in a.0..a.1 {
+        if t[i].kind == .Function { return false }
+        if t[i].kind != .Punctuation { continue }
+        let w = t[i].text.clone()
+        if w == "[" || w == "++" || w == "--" { return false }
+        if w.ends_with("=") && w != "==" && w != "!=" && w != "<=" && w != ">=" { return false }
+        // *p, but not a * b, nor the one in a type.
+        if w == "*" && i + 1 < a.1 && t[i + 1].kind != .Space && t[i + 1].text != ")" { return false }
+    }
+    true
+}
+
+/// A call that stands for itself: nobody wants what it gives back.
+priv fn is_statement(t: Vec<core.Token>, i: u64) -> bool {
+    if i == 0 || t[i - 1].kind == .NewLine { return true }
+    t[i - 1].kind == .Space && i >= 2 && t[i - 2].kind == .NewLine
+}
+
+/// The address of a function, where the text counted on another type.
+priv fn address_edits(t: Vec<core.Token>, mut e: Edits, i: u64, site: Declared, is: Declared) {
+    if shape_text(site) == shape_text(is) && site.open == is.open { return }
+    let k = i
+    while k > 0 && (t[k - 1].kind == .Space || t[k - 1].kind == .NewLine) { k -= 1 }
+    // A cast stands there already.
+    if k > 0 && t[k - 1].text == ")" { return }
+    put_before(mut e, i, page_of(if site.open { "(void (*)())" } else { "(void *)" }, t[i].source))
+}
+
+// Variables.
+
+/// A variable that the file declares with another type, or as an array.
+priv fn variable_edits(j: Joined, t: Vec<core.Token>, mut e: Edits, i: u64, site: Declared, g: u64) {
+    let is = j.all[g].is
+    if site.ty == is.ty && site.array == is.array { return }
+    let name = core.Token { text: j.all[g].name.clone(), ..t[i].clone() }
+    let source = t[i].source
+    let next = if i + 1 < t.len() { t[i + 1].text.clone() } else { "" }
+    let addressed = i > 0 && t[i - 1].text == "&" && t[i - 1].kind == .Punctuation
+    // An address stays one, and a value is the first element.
+    let value = !site.array && !addressed
+    if addressed && !site.array { let _ = e.gone.insert(i - 1) }
+    // Such a type says to the compiler that other functions may read the same bytes as something else.
+    let ty = site.ty.clone()
+    let front = if site.ty == is.ty { "" } else { "${if value { "*" } else { "" }}($ty *)" }
+    let tight = front.len() > 0 && (if value { next == "++" || next == "--" } else { next == "[" })
+    let new = page_of("${if tight { "(" } else { "" }}$front", source)
+    new.push(name)
+    for x in page_of(if tight { ")" } else if value && front.len() == 0 { "[0]" } else { "" }, source) { new.push(x.clone()) }
+    let _ = e.instead.insert(i, new)
+}
+
+/// A variable that this function named itself, and that the file reaches through a pointer. fixed: in a table, where only the
+/// variable's own address can stand.
+priv fn through_edits(j: Joined, t: Vec<core.Token>, mut e: Edits, i: u64, site: Declared, g: u64, fixed: bool) {
+    let name = core.Token { text: j.all[if fixed { site.through.to_u64() } else { g }].name.clone(), ..t[i].clone() }
+    let source = t[i].source
+    let addressed = i > 0 && t[i - 1].text == "&" && t[i - 1].kind == .Punctuation && !site.array
+    if addressed { let _ = e.gone.insert(i - 1) }
+    if fixed { let _ = e.instead.insert(i, [name]); return }
+    let ty = site.ty.clone()
+    let value = !site.array && !addressed
+    let cast = ty != j.all[g].is.ty
+    let tight = cast && (value || (i + 1 < t.len() && t[i + 1].text == "["))
+    let new = page_of("${if tight { "(" } else { "" }}${if cast { "($ty *)" } else { "" }}", source)
+    new.push(name)
+    for x in page_of("${if tight { ")" } else { "" }}${if value { "[0]" } else { "" }}", source) { new.push(x.clone()) }
+    let _ = e.instead.insert(i, new)
+}
+
+/// A pointer that leads to something of another size.
+priv fn pointer_edits(t: Vec<core.Token>, mut e: Edits, i: u64, ty: str) {
+    let tight = i + 1 < t.len() && t[i + 1].text == "["
+    put_before(mut e, i, page_of("${if tight { "(" } else { "" }}($ty *)", t[i].source))
+    if tight { put_after(mut e, i, page_of(")", t[i].source)) }
+}

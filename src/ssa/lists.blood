@@ -78,6 +78,9 @@ priv fn starts_of(im: core.Image, f: core.Func, fixed: Fixed) -> Vec<Start> fail
         }
     }
     if lists.len() > 0 && !handed_on(f, lists) { return quiet_starts(f, fixed, lists)? }
+    if read_back(f, lists) is .Some(id) { fail strange(f, id) }
+    // Whoever gets the list can fetch as many as it likes.
+    if fixed.saved != im.abi.integer_args.len() { fail core.Refused { reason: "the function takes a variable number of arguments, and does not save all of them" } }
     let out: Vec<Start> = []
     for b in 0..f.blocks.len() {
         let begun: Vec<Begun> = []
@@ -106,7 +109,7 @@ priv fn starts_of(im: core.Image, f: core.Func, fixed: Fixed) -> Vec<Start> fail
                         begun[n].floats = .Some((value - 48) / 16)
                         true
                     } else { false }
-                    .Place { offset: p } => if at == LIST_STACK && p == im.abi.stack_args_at.to_i64() {
+                    .Place { offset: p } => if at == LIST_STACK && p == fixed.above {
                         begun[n].stack = true
                         true
                     } else if at == LIST_AREA && p == fixed.area {
@@ -129,26 +132,102 @@ priv fn starts_of(im: core.Image, f: core.Func, fixed: Fixed) -> Vec<Start> fail
     out
 }
 
-/// Whether the address of a list goes anywhere. If not, the list is no more than four variables.
+/// Whether the address of a list goes anywhere. If not, the list is no more than four variables. Without optimisation the
+/// address is put into a variable first and fetched from there for each field, which is not going anywhere.
 priv fn handed_on(f: core.Func, lists: Set<i64>) -> bool {
     let kept = addresses_kept(f)
-    lists.items_view().any { l => kept.items_view().any({ k => k >= l && k < l + LIST_SIZE }) }
+    if !lists.items_view().any({ l => kept.items_view().any({ k => k >= l && k < l + LIST_SIZE }) }) { return false }
+    let users = Users.of(f)
+    let seen = Set.new<u32>()
+    let work: Vec<core.OpId> = []
+    let loads: Vec<(i64, core.OpId)> = []
+    for b in f.blocks {
+        for id in b.ops {
+            if f.ops[id.index()].kind is .Frame { offset } { if lists.items_view().any({ l => offset >= l && offset < l + LIST_SIZE }) { work.push(id) } }
+            if f.ops[id.index()].kind is .Load { .. } { if direct(f, id) is .Some((at, _)) { loads.push((at, id)) } }
+        }
+    }
+    let places = Set.new<i64>()
+    while work.try_pop() is .Some(v) {
+        if !seen.insert(v.raw) { continue }
+        for n in users.first[v.index()]..users.first[v.index() + 1] {
+            let u = core.OpId { raw: users.list[n.to_u64()] }
+            let args = f.ops[u.index()].args.clone()
+            match f.ops[u.index()].kind {
+                .Load { .. } => {}
+                .Store { .. } => {
+                    if args[1] != v { continue }
+                    let Some((at, _)) = direct(f, u) else { return true }
+                    if kept.contains(at) { return true }
+                    if !places.insert(at) { continue }
+                    let back = false
+                    for l in loads {
+                        if l.0 != at { continue }
+                        back = true
+                        work.push(l.1)
+                    }
+                    // Nobody here fetches it again. So it is a part of something that somebody else reads.
+                    if !back { return true }
+                }
+                .Binary { op: .Add } if number_of(f, args[0]).is_some() || number_of(f, args[1]).is_some() => work.push(u)
+                _ => return true
+            }
+        }
+    }
+    false
+}
+
+/// A load or store through the address of a list that the function has put into a variable and fetched again. What it finds
+/// there is laid out as on this machine, and a list in C is not, so nobody may look into it.
+priv fn read_back(f: core.Func, lists: Set<i64>) -> Option<core.OpId> {
+    let users = Users.of(f)
+    let seen = Set.new<u32>()
+    let work: Vec<core.OpId> = []
+    let loads: Vec<(i64, core.OpId)> = []
+    for b in f.blocks {
+        for id in b.ops {
+            if f.ops[id.index()].kind is .Load { .. } { if direct(f, id) is .Some((at, _)) { loads.push((at, id)) } }
+            if !(f.ops[id.index()].kind is .Store { .. }) || direct(f, id).is_none() { continue }
+            let .Frame { offset } = f.ops[f.ops[id.index()].args[1].index()].kind else { continue }
+            if lists.items_view().any({ l => offset >= l && offset < l + LIST_SIZE }) { work.push(id) }
+        }
+    }
+    while work.try_pop() is .Some(v) {
+        if !seen.insert(v.raw) { continue }
+        if f.ops[v.index()].kind is .Store { .. } {
+            // It is in the frame now, and whoever loads it from there has it.
+            if direct(f, v) is .Some((at, _)) { for l in loads { if l.0 == at { work.push(l.1) } } }
+            continue
+        }
+        for n in users.first[v.index()]..users.first[v.index() + 1] {
+            let u = core.OpId { raw: users.list[n.to_u64()] }
+            match f.ops[u.index()].kind {
+                .Load { .. } => return .Some(u)
+                .Store { .. } => if f.ops[u.index()].args[0] == v { return .Some(u) } else { work.push(u) }
+                .Phi | .Select | .Binary { .. } => work.push(u)
+                _ => {}
+            }
+        }
+    }
+    .None
 }
 
 /// The same for lists that stay in the function. Compilers leave out the fields that nobody reads, and what is stored need
-/// not be together. Only the first count has to be there, and it has to fit the registers that are saved.
+/// not be together. Only the first count has to be there, and it has to fit the registers that are saved. If nobody reads
+/// the count, only the last one can be left of all that were stored: then it is one that comes later.
 priv fn quiet_starts(f: core.Func, fixed: Fixed, lists: Set<i64>) -> Vec<Start> fails { core.Refused } {
     let out: Vec<Start> = []
     for list in lists.items_view() {
         let floats: Option<u64> = .None
         let good = false
+        let most = if count_is_read(f, list) { fixed.integers } else { fixed.saved }
         for b in f.blocks {
             for id in b.ops {
                 let Some((offset, _)) = direct(f, id) else { continue }
                 if !(f.ops[id.index()].kind is .Store { .. }) || offset < list || offset >= list + 8 { continue }
                 for w in contents(f, f.ops[id.index()].args[1]) {
                     let .Number { value } = w.content else { continue }
-                    if offset + w.at == list && value == 8 * fixed.integers { good = true }
+                    if offset + w.at == list && value % 8 == 0 && value / 8 >= fixed.integers && value / 8 <= most { good = true }
                     if offset + w.at == list + 4 && value >= 48 && value % 16 == 0 && floats.is_none() { floats = .Some((value - 48) / 16) }
                 }
             }
@@ -157,6 +236,15 @@ priv fn quiet_starts(f: core.Func, fixed: Fixed, lists: Set<i64>) -> Vec<Start> 
         out.push(Start { block: 0, list, stores: [], integers: fixed.integers, floats: floats ?? fixed.floats ?? 0 })
     }
     out
+}
+
+/// Whether something can read how many registers a list has used up.
+priv fn count_is_read(f: core.Func, list: i64) -> bool {
+    if addresses_kept(f).items_view().any({ k => k >= list && k < list + 4 }) { return true }
+    f.blocks.any { b => b.ops.any { id => {
+        if !(f.ops[id.index()].kind is .Load { .. }) { return false }
+        if direct(f, id) is .Some((offset, size)) { offset < list + 4 && offset + size > list } else { false }
+    } } }
 }
 
 /// Whether an operation can touch memory of the frame, or hands an address in it to somebody.
@@ -199,6 +287,11 @@ priv fn all_fixed(im: core.Image, f: core.Func, move found: Vec<core.Carrier>, f
             out.push(core.Carrier { place: .Register { loc: places[k] }, bits })
         }
     }
+    for k in 0..((fixed.above - im.abi.stack_args_at.to_i64()) / im.abi.stack_arg_step.to_i64()).to_u32() {
+        let place: core.Place = .Stack { offset: im.abi.stack_args_at + k * im.abi.stack_arg_step }
+        let had = found.find({ c => c.place == place })
+        out.push(core.Carrier { place, bits: if had is .Some(c) { c.bits } else { (im.abi.stack_arg_step * 8).to_u16() } })
+    }
     // What is read beyond that is no fixed argument, or the count is wrong.
     for c in found { if !out.any({ o => o.place == c.place }) { fail core.Refused { reason: "the function takes a variable number of arguments, and which are fixed is not clear" } } }
     out
@@ -213,7 +306,8 @@ pub const FETCH: str = "__builtin_va_arg"
 /// A function that never lets its list out of sight uses the registers that its caller filled like more parameters. In C
 /// they have to be fetched from a list, all of them up to the last one it uses, at the start. That is what the machine
 /// does too: it saves the registers whether or not the caller has set them. Arguments on the stack come after those.
-priv fn fetch_registers(im: core.Image, mut f: core.Func, signature: core.Signature, need: Vec<u16>, mut slots: Vec<core.Slot>) -> () fails { core.Refused } {
+priv fn fetch_registers(im: core.Image, mut f: core.Func, q: Quiet, signature: core.Signature, need: Vec<u16>, mut slots: Vec<core.Slot>) -> () fails { core.Refused } {
+    check_gone(im, f, q)?
     let first: Vec<u64> = [0, 0]
     for c in signature.params {
         let .Register { loc } = c.place else { continue }
@@ -223,7 +317,7 @@ priv fn fetch_registers(im: core.Image, mut f: core.Func, signature: core.Signat
     let places = [im.abi.integer_args.clone(), im.abi.float_args.clone()]
     // Whole numbers go on where the arguments on the stack are.
     for k in 0..MOST_FETCHED {
-        places[0].push(core.Loc { offset: ON_STACK + im.abi.stack_args_at + k * im.abi.stack_arg_step, bits: (im.abi.stack_arg_step * 8).to_u16() })
+        places[0].push(core.Loc { offset: ON_STACK + q.fixed.above.to_u32() + k * im.abi.stack_arg_step, bits: (im.abi.stack_arg_step * 8).to_u16() })
     }
     let used: Vec<Vec<u16>> = [Vec.filled(places[0].len(), 0u16), Vec.filled(places[1].len(), 0u16)]
     let last: Vec<u64> = [0, 0]
@@ -331,7 +425,7 @@ priv fn start_lists(im: core.Image, mut f: core.Func, fixed: Fixed, starts: Vec<
         for id in b.ops {
             for a in f.ops[id.index()].args {
                 let .Frame { offset } = f.ops[a.index()].kind else { continue }
-                if (offset >= fixed.area && offset < end) || offset >= im.abi.stack_args_at.to_i64() { fail strange(f, id) }
+                if (offset >= fixed.area && offset < end) || offset >= fixed.above { fail strange(f, id) }
             }
         }
     }
@@ -389,6 +483,21 @@ priv fn lists_in(f: core.Func) -> Set<i64> {
         }
     }
     out
+}
+
+/// If a function keeps its lists to itself, all that it fetches is known by now. An address in a list or in the area of the
+/// saved registers that is still used would lead to something that nobody writes any more.
+priv fn check_gone(im: core.Image, f: core.Func, q: Quiet) -> () fails { core.Refused } {
+    let end = q.fixed.area + im.abi.integer_args.len().to_i64() * im.abi.stack_arg_step.to_i64()
+    for b in f.blocks {
+        for id in b.ops {
+            for a in f.ops[id.index()].args {
+                let .Frame { offset } = f.ops[a.index()].kind else { continue }
+                let left = (offset >= q.fixed.area && offset < end) || offset >= q.fixed.above
+                if left || q.lists.any({ l => offset >= l && offset < l + LIST_SIZE }) { fail strange(f, id) }
+            }
+        }
+    }
 }
 
 /// At the end a list has to be a variable of its own, and nothing may have looked into it.

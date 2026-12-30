@@ -28,10 +28,10 @@ fn told(im: core.Image, text: str, next: Vec<u64>) -> str { told_with(im, text, 
 fn told_with(im: core.Image, text: str, next: Vec<u64>, reach: str) -> str {
     let r: Result<core.Func, core.SyntaxError> = try { .Ok(core.parse(text, core.x86_64())?) } catch { e => .Err(e) }
     let .Ok(f) = r else { return "not a function: ${r.err()}" }
-    // From 1000 on: a number that may be an address. From 2000 on: the only place that names this text.
+    // From 1000 on: a number that may be an address. From 2000 on: the only place that names this text. From 4000 on: 4 bytes are read there.
     let list: Vec<core.Referred> = []
     for n in next {
-        list.push(core.Referred { at: core.Addr.at(0x61_0000 + n % 1000), read: 0, write: 0, taken: n / 1000 != 1, maybe: n / 1000 == 1, once: n >= 2000 })
+        list.push(core.Referred { at: core.Addr.at(0x61_0000 + n % 1000), read: if n >= 4000 { 4 } else { 0 }, write: 0, taken: n / 1000 != 1, maybe: n / 1000 == 1, once: n >= 2000 && n < 4000 })
     }
     let known = core.Known.none()
     if reach.len() > 0 {
@@ -62,16 +62,16 @@ b0:
 fn handed(parts: Vec<str>, next: Vec<u64>) -> str { told(constants(bytes_of(parts)), HANDED, next) }
 
 test "a text that something else follows is a literal" {
-    assert has(handed(["value|"], [0, 6]), ["(\"value\");"]) == ""
-    assert lacks(handed(["value|"], [0, 6]), ["WARNING", "static"]) == ""
+    assert has(handed(["value|", "next|"], [0, 6]), ["(\"value\");"]) == ""
+    assert lacks(handed(["value|", "next|"], [0, 6]), ["WARNING", "static"]) == ""
     // In the middle of it begins another one: compilers let texts share their ends.
-    assert has(handed(["value|"], [0, 3, 6]), ["(\"value\");"]) == ""
+    assert has(handed(["value|", "next|"], [0, 3, 6]), ["(\"value\");"]) == ""
     // gcc aligns what comes behind a long one, from 30 characters on.
     let shortest = "--: assignment requires lvalue"
-    assert has(handed([shortest.clone(), "||more"], [0, 32]), ["(\"$shortest\");"]) == ""
+    assert has(handed([shortest.clone(), "||more|"], [0, 32]), ["(\"$shortest\");"]) == ""
     let long = "a text that is long enough to be aligned"
-    assert has(handed([long.clone(), "||||||||"], [0, 48]), ["(\"$long\");"]) == ""
-    assert lacks(handed([long.clone(), "||||||||"], [0, 48]), ["WARNING"]) == ""
+    assert has(handed([long.clone(), "||||||||", "next|"], [0, 48]), ["(\"$long\");"]) == ""
+    assert lacks(handed([long.clone(), "||||||||", "next|"], [0, 48]), ["WARNING"]) == ""
 }
 
 test "zeros behind a text may count" {
@@ -341,11 +341,12 @@ b0:
 $what"
 }
 
-/// The image with two texts at 0x610020 and 0x610024, and their addresses at 0x610040 as numbers or for the loader.
+/// The image with three texts at 0x610020, 0x610024 and 0x610029, and at 0x610040 the addresses of the first two, as
+/// numbers or for the loader.
 fn with_texts(movable: bool) -> core.Image {
     let im = image()
     im.movable = movable
-    let texts: [u8] = "red\0blue\0"
+    let texts: [u8] = "red\0blue\0next\0"
     for n in 0..texts.len() { im.segments[3].bytes[0x20 + n] = texts[n] }
     for n in 0..16u64 {
         let to: u64 = 0x61_0020 + 4 * (n / 8)
@@ -362,9 +363,11 @@ test "a table of texts is printed with its texts" {
         let im = with_texts(movable)
         let c = told(im, picks("  return v7\n"), [2032, 2036, 0x29, 0x40])
         assert has(c, ["static const char *const ", "[2] = {\"red\", \"blue\"};", "return (uint64_t)"]) == ""
-        assert has(c, ["WARNING ", "zeros follow one of its texts"]) == ""
-        im.segments[3].bytes[0x29] = 7
-        assert lacks(told(im, picks("  return v7\n"), [2032, 2036, 0x29, 0x40]), ["zeros follow"]) == ""
+        assert lacks(c, ["WARNING"]) == ""
+        // Something else that follows the second one at once may belong to it.
+        im.segments[3].bytes[0x29] = 5
+        assert has(told(im, picks("  return v7\n"), [2032, 2036, 0x29, 0x40]), ["(uint64_t)data_610024};"]) == ""
+        im.segments[3].bytes[0x29] = 0x6e
         // Whoever gets the address may compare it with that of the same text from elsewhere.
         assert has(told(im, picks("  return v7\n"), [0x20, 2036, 0x29, 0x40]), ["[2] = {(uint64_t)data_610020, (uint64_t)data_610024};"]) == ""
         // Read here, it needs no address of its own.
@@ -379,23 +382,50 @@ test "a table of texts is printed with its texts" {
         // The second one is no text.
         im.segments[3].bytes[0x24] = 1
         let c = told(im, picks("  return v7\n"), [2032, 0x24, 0x29, 0x40])
-        assert has(c, ["[2] = {(uint64_t)\"red\", (uint64_t)data_610024};"]) == ""
+        assert has(c, ["[2] = {(uint64_t)data_610020, (uint64_t)data_610024};"]) == ""
     }
 }
 
 test "the empty text and short ones with a control character are texts" {
     let im = image()
     // "a", whose end is the empty text, "\\n", and something else.
-    let bytes: [u8] = [0x61, 0, 0x0a, 0, 9]
-    for n in 0..bytes.len() { im.segments[3].bytes[n] = bytes[n] }
-    let c = told(im, HANDED.replace("0x610000", "0x610001"), [0, 1, 2, 4])
-    assert has(c, ["(\"\")"]) == ""
-    assert lacks(c, ["WARNING", "static"]) == ""
+    let bytes: [u8] = "a\0\nXnext\0"
+    for n in 0..bytes.len() { im.segments[3].bytes[n] = if bytes[n] == 0x58 { 0 } else { bytes[n] } }
     let c = told(im, HANDED.replace("0x610000", "0x610002"), [0, 1, 2, 4])
     assert has(c, ["(\"\\n\")"]) == ""
     assert lacks(c, ["WARNING", "static"]) == ""
-    // A zero of which nobody knows how much belongs to it.
-    assert has(told(im, HANDED.replace("0x610000", "0x610001"), [0, 1, 4]), ["extern const uint8_t data_610001[];"]) == ""
+    // A zero of which nobody knows how much belongs to it, and one that may be a field in front of another.
+    let lists: Vec<Vec<u64>> = [[0, 1, 4], [0, 1, 2, 4]]
+    for next in lists {
+        let c = told(im, HANDED.replace("0x610000", "0x610001"), next.clone())
+        assert has(c, ["extern const uint8_t data_610001[];"]) == ""
+    }
+    // In front of another text it is one.
+    let c = told(constants(bytes_of(["|green|", "more"])), HANDED, [0, 1, 7])
+    assert has(c, ["(\"\")"]) == ""
+    assert lacks(c, ["WARNING", "static"]) == ""
+}
+
+test "a text that is handed on is one only if what follows at once is a text too" {
+    // struct { char name[4]; int number; } and a list of texts look the same, up to what the second one holds.
+    let field = told(constants(bytes_of(["abc|", "\x05|||", "more"])), HANDED, [0, 4])
+    assert has(field, ["extern const uint8_t data_610000[]; /* \"abc\" */"]) == ""
+    assert lacks(field, ["(\"abc\")", "static"]) == ""
+    let next = told(constants(bytes_of(["abc|", "green|", "more"])), HANDED, [0, 4, 10])
+    assert has(next, ["(\"abc\")"]) == ""
+    // Nobody reads 4 letters at once, and a number may look like letters.
+    assert lacks(told(constants(bytes_of(["abc|", "green|", "more"])), HANDED, [0, 4004, 10]), ["(\"abc\")"]) == ""
+    // 'A' and 'B' as numbers look like short texts.
+    for short in ["A|||", "AB||"] {
+        let c = told(constants(bytes_of(["abc|", short.clone(), "more"])), HANDED, [0, 4, 8])
+        assert lacks(c, ["(\"abc\")"]) == ""
+    }
+    // Of more than 30 letters too, where a gap may follow.
+    let long = "123456789012345678901234567890123|"
+    let far = told(constants(bytes_of([long.clone(), "||||||", "\x05|||", "more"])), HANDED, [0, 40])
+    assert lacks(far, ["(\"1234"]) == ""
+    let near = told(constants(bytes_of([long, "||||||", "green|", "more"])), HANDED, [0, 40])
+    assert has(near, ["(\"1234"]) == ""
 }
 
 /// Hands the constants at 0x610000 to a function and compares what comes back with FROM.
@@ -428,7 +458,7 @@ test "constants are copied or declared and never both" {
 
 /// Two structures at 0x610020: an address of a text, a number; the texts "red" and "blue" and 40 bytes of 7 behind them.
 fn with_pairs() -> core.Image {
-    let im = constants(bytes_of(["12345678901234567890123456789012", "xxxxxxxx", "3|||||||", "xxxxxxxx", "4|||||||", "red|blue|"]))
+    let im = constants(bytes_of(["12345678901234567890123456789012", "xxxxxxxx", "3|||||||", "xxxxxxxx", "4|||||||", "red|blue|next|"]))
     for n in 0..2u64 {
         for k in 0..8u64 { im.segments[3].bytes[0x20 + 16 * n + k] = 0 }
         im.relocations.push(core.Relocation { at: core.Addr.at(0x61_0020 + 16 * n), bytes: 8, value: .Inside { to: core.Addr.at(0x61_0040 + 4 * n) } })

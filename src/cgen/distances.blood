@@ -1,0 +1,90 @@
+namespace cgen
+
+// How far two variables lie from each other, and which of them comes first, is decided anew when the C is compiled. So it is
+// in doubt whatever is computed from the addresses of two of them: not only a difference or a comparison, but also a
+// quotient, or what is left after the lowest bits are cut off. A sum too: with -b it is a difference.
+
+/// The variables whose addresses are in a number: none, one, or two. More than two say nothing new.
+@derive(Copy, Eq)
+priv struct Mixed { one: u32 = NONE, two: u32 = NONE }
+
+priv fn Mixed.both(a: Mixed, b: Mixed) -> Mixed {
+    let out = a
+    for x in [b.one, b.two] {
+        if x == NONE || x == out.one || x == out.two { continue }
+        if out.one == NONE { out.one = x } else if out.two == NONE { out.two = x }
+    }
+    out
+}
+
+/// What is in the result of an operation, by what is in its operands.
+priv fn mixed_by(m: Maker, all: Vec<Mixed>, i: u32) -> Mixed {
+    let op = m.f.ops[i.to_u64()]
+    if place_of(op.kind) is .Some(_) { return Mixed { one: m.object[i.to_u64()] } }
+    match op.kind {
+        // Of two addresses in one variable the distance has nothing of where it lies.
+        .Binary { op: .Subtract } => {
+            let (a, b) = (all[op.args[0].index()], all[op.args[1].index()])
+            if a == b && a.two == NONE { Mixed {} } else { a.both(b) }
+        }
+        .Binary { .. } | .Unary { .. } | .Phi | .ZeroExtend | .SignExtend | .Extract { .. } | .Concat | .DivideWide { .. } => {
+            let out = Mixed {}
+            for a in op.args { out = out.both(all[a.index()]) }
+            out
+        }
+        .Select => all[op.args[1].index()].both(all[op.args[2].index()])
+        _ => Mixed {}
+    }
+}
+
+priv fn mixed_addresses(m: Maker) -> Vec<Mixed> {
+    let all: Vec<Mixed> = Vec.filled(m.f.ops.len(), Mixed {})
+    let work: Vec<u32> = []
+    for b in m.g.order { for id in m.f.blocks[b.to_u64()].ops { if place_of(m.f.ops[id.index()].kind) is .Some(_) { work.push(id.raw) } } }
+    // A value changes twice at most.
+    while work.try_pop() is .Some(i) {
+        let new = all[i.to_u64()].both(mixed_by(m, all, i))
+        if new == all[i.to_u64()] { continue }
+        all[i.to_u64()] = new
+        for u in users(m.k, i) { work.push(u) }
+    }
+    all
+}
+
+/// Two variables whose places decide the result, if there are such.
+priv fn decided_by(m: Maker, all: Vec<Mixed>, i: u64) -> Option<(u32, u32)> {
+    let op = m.f.ops[i]
+    match op.kind {
+        .Binary { .. } | .DivideWide { .. } => {}
+        // Two variables are never in the same place, whatever a compiler does with them.
+        .Compare { op: .Equal | .NotEqual } => if is_place(m, op.args[0]) && is_place(m, op.args[1]) { return .None }
+        .Compare { .. } => {}
+        _ => { return .None }
+    }
+    let (a, b) = (all[op.args[0].index()], all[op.args[1].index()])
+    for x in [a.one, a.two] {
+        for y in [b.one, b.two] { if x != NONE && y != NONE && x != y { return .Some((x, y)) } }
+    }
+    .None
+}
+
+/// An address as it is, and not something made of one.
+priv fn is_place(m: Maker, op: core.OpId) -> bool { origins(m.f, op).len() > 0 }
+
+priv fn doubt_distances(mut m: Maker) {
+    let all = mixed_addresses(m)
+    let doubts: Vec<(core.Addr, u32, u32)> = []
+    for b in m.g.order {
+        for id in m.f.blocks[b.to_u64()].ops {
+            if !m.p.needed[id.index()] { continue }
+            let Some((one, two)) = decided_by(m, all, id.index()) else { continue }
+            let s = m.f.sources[m.f.ops[id.index()].source.index()]
+            doubts.push((if s.len() > 0 { s[0] } else { m.f.entry }, one, two))
+        }
+    }
+    for (at, one, two) in doubts {
+        let first = shown_name(m, m.objects[one.to_u64()])
+        let second = shown_name(m, m.objects[two.to_u64()])
+        m.f.warnings.push(core.Warning { at, text: "how $first and $second lie to each other counts here, and may be otherwise in the C" })
+    }
+}

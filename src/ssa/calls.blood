@@ -229,6 +229,8 @@ pub struct Offered {
     /// The registers for whole numbers from this one on hold the variable arguments of this function, if it has some. C can
     /// hand those on only as a list.
     variable_from: u64
+    /// And where it keeps those that came in registers.
+    variable_area: Option<i64>
     /// About the second register for results, at the returns.
     second: Second
     /// As in Renamer.
@@ -239,7 +241,7 @@ pub struct Offered {
 
 priv fn offered_of(im: core.Image, f: core.Func, r: Renamer, plans: Vec<Plan>, ends: Ends) -> Offered {
     let all = traits_of(im, f, r, plans)
-    let out = Offered { first: Map.new<u32, u64>(), traits: [], variable_from: im.abi.integer_args.len(), second: second_of(im, f, r, ends, all), jumps: r.jumps.clone(), widened: widened_entries(im, f) }
+    let out = Offered { first: Map.new<u32, u64>(), traits: [], variable_from: im.abi.integer_args.len(), variable_area: .None, second: second_of(im, f, r, ends, all), jumps: r.jumps.clone(), widened: widened_entries(im, f) }
     for o in r.offers {
         if !out.first.contains(o.op.raw) { out.first.insert(o.op.raw, out.traits.len()) }
         out.traits.push(all[o.definition.to_u64()])
@@ -281,7 +283,8 @@ priv fn offer(o: Offered, op: core.OpId, n: u64) -> Traits {
 /// counted as long as nothing in front of them was destroyed: handing over too much changes nothing for the callee, too
 /// little does.
 ///
-/// The address of a function that is called through a register was put there for the call, not for the callee.
+/// The address of a function that is called through a register was put there for the call, not for the callee. That of the
+/// registers that a function with variable arguments saves was put there for the list: in C it has no name.
 ///
 /// Vector registers also copy and clear memory, many bytes at a time, and what they moved stays in them. So a value there
 /// that something else looks at has done its work. copies says that this is about such places.
@@ -296,6 +299,7 @@ priv fn guess_count(f: core.Func, o: Offered, op: core.OpId, from: u64, places: 
         destroyed = destroyed || t.lost || t.result
         if destroyed && t != (Traits { only_here: true }) { continue }
         if front == 1 && same(f, args[0], args[front + from + n]) { continue }
+        if o.variable_area is .Some(area) { if f.ops[args[front + from + n].index()].kind == (core.Kind.Frame { offset: area }) { continue } }
         if t.only_here || ((t.beside || t.used) && !copies) { count = n + 1 }
     }
     count
@@ -351,7 +355,10 @@ priv fn in_register(loc: core.Loc) -> core.Carrier { core.Carrier { place: .Regi
 
 /// Decide what every call takes. sp[index] is the stack pointer at the call.
 priv fn decide_arguments(im: core.Image, mut f: core.Func, mut plans: Vec<Plan>, mut offered: Offered, sp: Vec<i64>) {
-    if fixed_arguments(im, f, calculates_count(im, f)) is .Some(fixed) { offered.variable_from = fixed.integers }
+    if fixed_arguments(im, f, calculates_count(im, f)) is .Some(fixed) {
+        offered.variable_from = fixed.integers
+        offered.variable_area = .Some(fixed.area)
+    }
     let calls: Vec<core.OpId> = []
     for b in f.blocks { for id in b.ops { if f.ops[id.index()].kind is .Call { .. } { calls.push(id) } } }
     let stored = Stored { stored: stored_offsets(im, f), room: room_only(im, f), handed: handed_out(f) }
@@ -585,13 +592,18 @@ priv fn waits_over_call(f: core.Func, call: core.OpId, offset: i64) -> bool {
 /// How many arguments on the stack are looked for if nobody knows how many there are.
 priv const MOST_GUESSED: u32 = 64
 
-/// Arguments beyond the registers, as far as something was stored where they would be.
+/// Arguments beyond the registers, as far as something was stored where they would be. The place of an argument belongs to
+/// the callee, so nobody hands over its address too: what lies there then is a variable, and what lies behind it as well.
 priv fn guess_stack(im: core.Image, f: core.Func, call: core.OpId, mut takes: Vec<core.Carrier>, from: u32, sp: i64, stored: Stored) {
+    // In front of the arguments a call has the function, if that is a value, and the stack pointer.
+    let front: u64 = if f.ops[call.index()].kind is .Call { index } { if f.calls[index.to_u64()].to is .Value { 2 } else { 1 } } else { return }
+    let args = f.ops[call.index()].args.slice(front, f.ops[call.index()].args.len())
     for k in 0..MOST_GUESSED {
         let offset = from + k * im.abi.stack_arg_step
         let at = sp - im.arch.call_pushes.to_i64() + offset.to_i64()
         let Some(size) = stored.stored.lookup(at) else { break }
         if stored.room.contains(at) && waits_over_call(f, call, at) { break }
+        if args.any({ a => f.ops[a.index()].kind == (core.Kind.Frame { offset: at }) }) { break }
         takes.push(core.Carrier { place: .Stack { offset }, bits: (size * 8).to_u16() })
     }
 }

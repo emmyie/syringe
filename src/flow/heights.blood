@@ -65,7 +65,7 @@ fn Level.duplicate(k: Level) -> Level {
 }
 
 priv fn known(map: Map<u32, u64>, id: core.OpId) -> Option<u64> {
-    match map.get_view(id.raw) { .Some(v) => .Some(v.to_owned()), .None => .None }
+    match map.get_view(id.raw) { .Some(v) => .Some(v), .None => .None }
 }
 
 /// The most that the result of an operation can be, from its own shape and what is known of its arguments: each
@@ -160,7 +160,7 @@ fn Copies.twin(c: Copies, mut k: Level, value: core.OpId, register: u32) {
 }
 
 fn Copies.now(c: Copies, offset: u32) -> (u32, u32) {
-    let times: u32 = match c.written.get_view(offset) { .Some(n) => n.to_owned(), .None => 0 }
+    let times: u32 = match c.written.get_view(offset) { .Some(n) => n, .None => 0 }
     (offset, times)
 }
 
@@ -227,7 +227,7 @@ priv fn through(im: core.Image, f: core.Func, block: u64, own: bool, stores: Map
             .Binary { op } => { moved(f, id, o, op, mut values) }
             .Store { space } => {
                 if values.get_view(o.args[0].raw) is .Some(v) {
-                    w.store(im, f, id, v.to_owned(), space == core.MEMORY, mut k)
+                    w.store(im, f, id, v, space == core.MEMORY, mut k)
                 } else if own && space == core.MEMORY && stores.get_view(id.raw) is .Some(r) {
                     let (from, to) = r.to_owned()
                     k.slots.retain { s => !(s.at < to && from < s.at.saturating_add(s.bytes.to_i64())) }
@@ -235,7 +235,7 @@ priv fn through(im: core.Image, f: core.Func, block: u64, own: bool, stores: Map
             }
             .Atomic { .. } | .CompareExchange { .. } | .FillMemory | .CopyMemory { .. } => {
                 if values.get_view(o.args[0].raw) is .Some(v)
-                    && reaches_return(im, f, id, v.to_owned(), w.numbers) {
+                    && reaches_return(im, f, id, v, w.numbers) {
                     w.overwrites = true
                 }
             }
@@ -321,21 +321,21 @@ fn Walk.put(mut w: Walk, im: core.Image, f: core.Func, value: core.OpId, loc: co
     if !whole { return }
     k.defs.push((loc.offset, w.block.to_u32()))
     w.copies.twin(mut k, value, loc.offset)
-    if values.get_view(value.raw) is .Some(v) { k.regs.push((loc.offset, v.to_owned())) }
-    if w.numbers.get_view(value.raw) is .Some(v) { k.fixed.push((loc.offset, v.to_owned())) }
+    if values.get_view(value.raw) is .Some(v) { k.regs.push((loc.offset, v)) }
+    if w.numbers.get_view(value.raw) is .Some(v) { k.fixed.push((loc.offset, v)) }
     if known(w.most, value) is .Some(x) { k.bounds.push((loc.offset, x)) }
 }
 
 fn Walk.zero_extend(mut w: Walk, id: core.OpId, from: core.OpId, whole: bool) {
     if whole && w.lows.get_view(from.raw) is .Some(v) { w.copies.halves.insert(id.raw, v.to_owned()) }
-    if w.numbers.get_view(from.raw) is .Some(v) { w.numbers.insert(id.raw, v.to_owned()) }
+    if w.numbers.get_view(from.raw) is .Some(v) { w.numbers.insert(id.raw, v) }
 }
 
 /// What is read from a slot is what was put there.
 fn Walk.load(mut w: Walk, id: core.OpId, o: core.Op, k: Level, values: Map<u32, i64>) {
     let bytes = (o.bits.to_u32() + 7) / 8
     let Some(v) = values.get_view(o.args[0].raw) else { return }
-    let Some(slot) = slot_at(k.slots, v.to_owned(), bytes) else { return }
+    let Some(slot) = slot_at(k.slots, v, bytes) else { return }
     if o.bits.to_u32() == bytes * 8 {
         let name = w.numbering.slot(slot.at, bytes)
         w.numbering.is(id, name)
@@ -354,7 +354,7 @@ priv fn moved(f: core.Func, id: core.OpId, o: core.Op, op: core.Binary, mut valu
     }
     if values.get_view(from.raw) is .Some(v) {
         let by = by.to_i64()
-        let v = v.to_owned()
+        let v = v
         values.insert(id.raw, if op == .Add { v.wrapping_add(by) } else { v.wrapping_sub(by) })
     }
 }
@@ -405,7 +405,7 @@ priv fn reaches_return(im: core.Image, f: core.Func, id: core.OpId, v: i64, numb
     if !(o.kind is .FillMemory || o.kind is .CopyMemory { .. }) { return v < pushes && v > 0 - size }
     // (to, value or from, count, backwards)
     let backwards: Option<u64> = match numbers.get_view(o.args[3].raw) {
-        .Some(b) => .Some(b.to_owned()),
+        .Some(b) => .Some(b),
         .None => .None
     }
     let Some(n) = numbers.get_view(o.args[2].raw) else {
@@ -413,7 +413,7 @@ priv fn reaches_return(im: core.Image, f: core.Func, id: core.OpId, v: i64, numb
         // compiler does not let reach the return address. What begins in it, or may run down to it, does.
         return v > 0 - size && (v < pushes || backwards != .Some(0u64))
     }
-    let n = n.to_owned()
+    let n = n
     if n == 0 { return false }
     if n > 0x1000_0000 { return true }
     let length = n.to_i64() * size

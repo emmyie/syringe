@@ -8,7 +8,8 @@ fn written_out(im: core.Image, g: core.Func, area: i64) -> core.Func {
     let Some(s) = g.signature else { return f }
     if f.intrinsics.len() == 0 { return f }
     let integers = s.params.filter({ p => im.abi.integer_args.any({ l => p.place == (core.Place.Register { loc: l }) }) }).len()
-    let floats = s.params.len() - integers
+    let on_stack = s.params.filter({ p => p.place is .Stack { .. } }).len()
+    let floats = s.params.len() - integers - on_stack
     let fetched: Map<u32, core.OpId> = Map.new<u32, core.OpId>()
     for b in 0..f.blocks.len() {
         let old = f.blocks[b].ops.clone()
@@ -38,7 +39,7 @@ fn written_out(im: core.Image, g: core.Func, area: i64) -> core.Func {
             if f.intrinsics[n].name == START_LIST {
                 out.set(mut f, list, 0, .Const { value: 8 * integers }, 32)
                 out.set(mut f, list, 4, .Const { value: 48 + 16 * floats }, 32)
-                out.set(mut f, list, 8, .Frame { offset: 8 }, 64)
+                out.set(mut f, list, 8, .Frame { offset: 8 + 8 * on_stack.to_i64() }, 64)
                 out.set(mut f, list, 16, .Frame { offset: area }, 64)
             } else {
                 let float = f.intrinsics[n].writes[0].offset == im.abi.float_results[0].offset
@@ -229,6 +230,31 @@ test "a function that looks into its list is refused" {
         assert good.contains(old)
         let why = reason_of(good.replace(old, new))
         if !why.contains("variable") { std.test.fail_msg("$new: \"$why\"") }
+    }
+}
+
+/// The same with all registers for whole numbers fixed, so that none of them is saved. The list begins behind so many bytes.
+priv fn all_fixed_but(behind: str) -> str {
+    let text = HANDS_ON.replace("FIELDS", APART).replace("v36:32 = const 16", "v36:32 = const 48").replace("v43 v34", "v43 v99").replace("  v36:32", "  v98:64 = const $behind\n  v99:64 = add v0 v98\n  v36:32")
+    for line in ["  store v5 v6\n", "  store v9 v10\n", "  store v13 v14\n", "  store v17 v18\n"] { text = text.replace(line, "") }
+    text
+}
+
+test "a list that begins behind the registers tells how many arguments are fixed" {
+    let im = test_image()
+    for (behind, on_stack) in [("8", 0u64), ("16", 1), ("40", 4)] {
+        let f = read_func(all_fixed_but(behind))
+        let g = must_convert(im, f, takes_three())
+        let Some(s) = g.signature else { std.test.fail_msg("no signature"); return }
+        assert s.variadic && g.warnings.len() == 0
+        std.test.assert_eq("fixed with $behind", s.params.len(), 6 + on_stack)
+        for k in 0..on_stack { assert s.params[6 + k].place == (core.Place.Stack { offset: 8 + 8 * k.to_u32() }) }
+        assert trouble_between(im, f, written_out(im, g, -184), [(-208, 24)], 30, 25) == ""
+    }
+    // Before the first argument, between two of them, and so far away that nobody has that many.
+    for behind in ["0", "12", "8208", "800000000", "0x7ffffffffffffff8"] {
+        let why = reason_of(all_fixed_but(behind))
+        if why == "" { std.test.fail_msg("behind $behind: not refused") }
     }
 }
 

@@ -414,12 +414,17 @@ priv fn memory_to_values(im: core.Image, mut f: core.Func, mut frame: Frame, end
     let first = touches_of(im, f)?
     let (apart, saves) = find_apart(im, f, first, arguments)
     frame.apart = move apart
+    // Which arguments a function fetches is told by the loads from where they lie, so those stay until that is known.
+    let area: Vec<(i64, i64)> = []
     // A list of variable arguments is a variable of its own too.
     for l in lists_in(f).items_view() { frame.apart.push((l, l + LIST_SIZE)) }
     if quiet is .Some(q) {
         for l in q.lists { frame.apart.push((l, l + LIST_SIZE)) }
         let step = im.abi.stack_arg_step.to_i64()
-        frame.apart.push((q.fixed.area + q.fixed.integers.to_i64() * step, q.fixed.area + im.abi.integer_args.len().to_i64() * step))
+        area.push((q.fixed.area + q.fixed.integers.to_i64() * step, q.fixed.area + q.fixed.saved.to_i64() * step))
+        // Empty if all of them are fixed.
+        if area[0].0 < area[0].1 { frame.apart.push(area[0]) } else { area.clear() }
+        area.push((q.fixed.above, FAR))
     }
     if first.len() > 0 { frame.bottom = std.num.min(frame.bottom, first[0].low) }
     let kept = real_saves(im, mut f, frame, ends, saves, frame.apart)
@@ -431,38 +436,14 @@ priv fn memory_to_values(im: core.Image, mut f: core.Func, mut frame: Frame, end
         if attempt == ATTEMPTS - 2 { doubts.never = outside(frame.apart) }
         if attempt == ATTEMPTS - 1 { doubts.never = [(-FAR, FAR)] }
         let g = f.clone()
-        let done: Vec<(i64, i64)> = []
-        let unwritten: Vec<core.OpId> = []
-        let lost: Vec<core.OpId> = []
-        for round in 0..ROUNDS {
-            let pieces = choose(im, g, doubts, round, done, touches_of(im, g)?)
-            // Cutting makes more stores of the same bytes, at places that do not change, so this ends.
-            while pieces.cuts.len() > 0 {
-                cut_stores(im, mut g, pieces.cuts, edges_of(pieces.cells))
-                pieces = choose(im, g, doubts, round, done, touches_of(im, g)?)
-            }
-            if pieces.cells.len() == 0 {
-                if pieces.waiting { continue }
-                break
-            }
-            let r = pieces_to_values(im, mut g, frame, mut pieces)
-            for p in pieces.whole { done.push(p) }
-            done = united(move done)
-            for id in r.unwritten { unwritten.push(id) }
-            for id in r.lost { lost.push(id) }
-            let tree = Tree.of(g)
-            settle(mut g, tree)
-            tidy(im, mut g, tree)
-            narrow(im, mut g, tree)
-        }
+        let gone = Gone {}
+        pieces_away(im, mut g, frame, doubts, area, mut gone)?
         if quiet is .Some(q) {
-            if follow_list(im, mut g, q.fixed, (std.num.min(frame.bottom, q.fixed.area) / 16 - 8) * 16) {
-                let tree = Tree.of(g)
-                settle(mut g, tree)
-                tidy(im, mut g, tree)
-                narrow(im, mut g, tree)
-            }
+            if follow_list(im, mut g, q.fixed, (std.num.min(frame.bottom, q.fixed.area) / 16 - 8) * 16) { settle_all(im, mut g) }
+            // What is fetched otherwise.
+            pieces_away(im, mut g, frame, doubts, [], mut gone)?
         }
+        let done = gone.done
         // Other addresses can have become constant by now. What was a load or store at one of them is a value.
         for x in done { frame.touched = highest_touched(im, frame.touched, x.0, x.1 - x.0) }
         let found = [as_told(im, g, known, r) for r in reaches(im, g)]
@@ -475,12 +456,47 @@ priv fn memory_to_values(im: core.Image, mut f: core.Func, mut frame: Frame, end
             warn(mut g, r.op, "the argument on the stack whose address is used here may be larger")
         }
         store_arguments(im, mut g, mut frame, found)?
-        for id in unwritten { frame.unwritten.push(id) }
-        frame.lost = move lost
+        for id in gone.unwritten { frame.unwritten.push(id) }
+        frame.lost = move gone.lost
         f = move g
         return
     }
     fail core.Refused { reason: "the use of stack memory is too tangled" }
+}
+
+/// What was memory and is values now: where, and the values that nothing had set or that a call may have changed.
+priv struct Gone { done: Vec<(i64, i64)> = [], unwritten: Vec<core.OpId> = [], lost: Vec<core.OpId> = [] }
+
+priv fn settle_all(im: core.Image, mut g: core.Func) {
+    let tree = Tree.of(g)
+    settle(mut g, tree)
+    tidy(im, mut g, tree)
+    narrow(im, mut g, tree)
+}
+
+/// Turn one piece of the stack after the other into values, but none in these places.
+priv fn pieces_away(im: core.Image, mut g: core.Func, frame: Frame, doubts: Doubts, stays: Vec<(i64, i64)>, mut gone: Gone) -> () fails { core.Refused } {
+    let not_now = doubts.never.clone()
+    for a in stays { not_now.push(a) }
+    let now = Doubts { never: united(move not_now), later: doubts.later.clone() }
+    for round in 0..ROUNDS {
+        let pieces = choose(im, g, now, round, gone.done, touches_of(im, g)?)
+        // Cutting makes more stores of the same bytes, at places that do not change, so this ends.
+        while pieces.cuts.len() > 0 {
+            cut_stores(im, mut g, pieces.cuts, edges_of(pieces.cells))
+            pieces = choose(im, g, now, round, gone.done, touches_of(im, g)?)
+        }
+        if pieces.cells.len() == 0 {
+            if pieces.waiting { continue }
+            break
+        }
+        let r = pieces_to_values(im, mut g, frame, mut pieces)
+        for p in pieces.whole { gone.done.push(p) }
+        gone.done = united(std.mem.take(mut gone.done))
+        for id in r.unwritten { gone.unwritten.push(id) }
+        for id in r.lost { gone.lost.push(id) }
+        settle_all(im, mut g)
+    }
 }
 
 /// Everything but these pieces.
@@ -789,7 +805,7 @@ priv fn pieces_to_values(im: core.Image, mut f: core.Func, frame: Frame, mut pie
         first.push(accesses.len())
     }
     let r = Renamer.new(im, true, pieces.cells.clone(), move accesses, move first)
-    let done = r.place(mut f, tree, MOST_STEPS)
+    let _ = r.place(mut f, tree, MOST_STEPS)
     r.run(mut f, tree)
     r
 }

@@ -1,0 +1,109 @@
+namespace cgen
+
+// main is the one function whose parameters C fixes: compilers refuse a file in which they are anything but int and char **.
+// The machine code shows only how it uses them. So in a file it is declared as C wants it, and what it was written for
+// becomes variables that are set at its start.
+
+priv const MAIN: str = "main"
+
+/// What C lets main take. The third is the environment, which the systems that have it hand over.
+priv fn main_types() -> Vec<str> { ["int32_t", "char **", "char **"] }
+
+/// The declaration of a function called main, made from what was seen of it. Open lists are left as they are.
+priv fn as_main(move d: Declared) -> Declared {
+    if d.variadic || d.open { return move d }
+    let types = main_types()
+    let count = std.num.min(d.params.len(), types.len())
+    d.params = [types[k].clone() for k in 0..count]
+    d.ty = main_result(d.ty)
+    move d
+}
+
+/// int is what everybody writes. Another width stays: the bits above are the function's own.
+priv fn main_result(ty: str) -> str { if ty == "uint32_t" { "int32_t" } else { ty.clone() } }
+
+/// extern int32_t main(int32_t, char **);
+priv fn main_line(x: OneName) -> Vec<core.Token> {
+    let p = Page { tokens: [], source: 0 }
+    keyword(mut p, "extern")
+    space(mut p)
+    word_text(mut p, x.is.ty)
+    if !is_pointer_text(x.is.ty) { space(mut p) }
+    p.tokens.push(core.Token { text: x.name.clone(), kind: .Function, what: .Function { at: core.Addr.at(x.key.at) }, source: 0 })
+    mark(mut p, "(")
+    for k in 0..x.is.params.len() {
+        if k > 0 { mark(mut p, ","); space(mut p) }
+        word_text(mut p, x.is.params[k])
+    }
+    if x.is.params.len() == 0 { say(mut p, "void", .Type) }
+    mark(mut p, ")")
+    if x.is.stops { space(mut p); say(mut p, STOPS, .Keyword) }
+    semicolon(mut p)
+    new_line(mut p, 0)
+    move p.tokens
+}
+
+/// The definition with the parameters that C wants. at: the token with its name. Says what is in doubt.
+priv fn main_body(t: Vec<core.Token>, at: u64) -> (Vec<core.Token>, str) {
+    let close = matching(t)
+    if at + 1 >= t.len() || close[at + 1] == NONE { return (t.clone(), "") }
+    let end = close[at + 1].to_u64()
+    let line = end
+    while line < t.len() && t[line].kind != .NewLine { line += 1 }
+    let seen: Map<str, u64> = Map.new()
+    for x in t { if x.kind != .Space { let _ = seen.insert(x.text.clone(), (seen.lookup(x.text) ?? 0) + 1) } }
+    let types = main_types()
+    let (list, start) = (Page { tokens: [], source: t[at].source }, Page { tokens: [], source: t[at].source })
+    let parts = arguments(t, close, at + 1, end)
+    for k in 0..parts.len() {
+        let (from, to) = parts[k]
+        // main(void)
+        if t[to - 1].kind != .Local { list.tokens = piece(t, from, to); break }
+        let ty = text_of(t, from, to - 1)
+        let used = (seen.lookup(t[to - 1].text) ?? 0) > 1
+        let own = k < types.len() && (ty == types[k] || !used)
+        if k < types.len() {
+            if k > 0 { mark(mut list, ","); space(mut list) }
+            word_text(mut list, types[k])
+            if !is_pointer_text(types[k]) { space(mut list) }
+            if own { list.tokens.push(t[to - 1].clone()) } else { say(mut list, main_name(seen, k), .Local) }
+        }
+        if own || !used { continue }
+        new_line(mut start, 1)
+        word_text(mut start, ty)
+        if !is_pointer_text(ty) { space(mut start) }
+        start.tokens.push(t[to - 1].clone())
+        space(mut start)
+        mark(mut start, "=")
+        space(mut start)
+        if k < types.len() {
+            // A cast to the type of the variable changes nothing, and between pointers and numbers C wants it.
+            word_text(mut start, casts(types[k], ty) ?? "($ty)")
+            say(mut start, main_name(seen, k), .Local)
+        } else { say(mut start, "0", .Number) }
+        semicolon(mut start)
+    }
+    let out: Vec<core.Token> = []
+    let result = Page { tokens: [], source: t[at].source }
+    let ty = text_of(t, 0, at)
+    word_text(mut result, main_result(ty))
+    if !is_pointer_text(ty) { space(mut result) }
+    for x in result.tokens { out.push(x.clone()) }
+    out.push(t[at].clone())
+    out.push(t[at + 1].clone())
+    for x in list.tokens { out.push(x.clone()) }
+    for i in end..line { out.push(t[i].clone()) }
+    for x in start.tokens { out.push(x.clone()) }
+    for i in line..t.len() { out.push(t[i].clone()) }
+    let more = parts.len() > types.len()
+    (out, if more { "it seems to take ${parts.len()} arguments, and C gives it ${types.len()}; the others are 0" } else { "" })
+}
+
+/// The names that everybody uses, or what is free.
+priv fn main_name(seen: Map<str, u64>, k: u64) -> str {
+    let name = match k { 0 => "argc", 1 => "argv", _ => "envp" }
+    let free = name.clone()
+    let count: u64 = 2
+    while seen.contains(free) { free = "${name}_$count"; count += 1 }
+    free
+}

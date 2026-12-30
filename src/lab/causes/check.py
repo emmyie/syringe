@@ -16,11 +16,14 @@ where signed numbers overflow. list.json says for every function what is expecte
 
 A build ending in "-strip" is decompiled without its symbols. The default is "right". "expect" maps patterns over
 "FUNCTION BUILD" to these; the last one that fits counts.
+With "arm64": true the program and the C are compiled for ARM64 too, and must print the same there: what is laid out
+otherwise on another machine, as a list of variable arguments is, may not be in the C. The program can only use printf
+(arm64/runtime.c), and none of the data of the program may be named in the C.
 Where "arguments" gives a function's number of parameters, another number counts as a warning "takes N arguments,
 not M".
 Anything else than what is expected fails the run, also if it is better.
 """
-import argparse, concurrent.futures, fnmatch, json, os, pathlib, re, shutil, subprocess, sys, tempfile
+import argparse, concurrent.futures, fnmatch, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tarfile, tempfile, threading
 
 here = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(here.parents[1] / 'ssa_real'))
@@ -125,6 +128,73 @@ def labels(obj):
     return found
 
 
+def emulator():
+    """The ARM64 emulator, unpacked from what gate/fetch.py or tools/fuzz/setup_tools.py has downloaded. Nothing is
+    downloaded here."""
+    root = here.parents[2]
+    kept = root / 'build/fuzz/qemu'
+    with UNPACKING:
+        if not any(kept.rglob('qemu-aarch64')):
+            pin = json.loads((root / 'gate/deps.json').read_text())['qemu']
+            file = pin['url'].rsplit('/', 1)[1]
+            trees = (root, (root / '.tools').resolve().parent)
+            archive = next((a for a in [root / 'build/fuzz/dl' / file, *(t / 'gate/out/deps' / pin['sha256'][:16] / file for t in trees)]
+                            if a.is_file()), None)
+            if archive is None or hashlib.sha256(archive.read_bytes()).hexdigest() != pin['sha256']:
+                raise Broken('no emulator for ARM64: run tools/fuzz/setup_tools.py once')
+            with tarfile.open(archive) as inside:
+                inside.extractall(kept, filter='data')
+        return next(kept.rglob('qemu-aarch64'))
+
+
+UNPACKING = threading.Lock()
+
+
+class Arm64:
+    """The program compiled for ARM64, to link the C into. Nothing of the decompiler's machine is in it."""
+
+    def __init__(self, name, sources, work, wanted):
+        self.emulator, self.work, self.wanted = emulator(), work, wanted
+        self.bin = next((here.parents[2] / '.tools/llvm/usr/lib/llvm').glob('*/bin'))
+        if any(s.suffix != '.c' for s in sources):
+            raise Broken(f'{name}: "arm64" is for programs that are all C')
+        self.objects = []
+        for source in [*sources, here / 'arm64/runtime.c']:
+            self.objects.append(work / f'arm64_{source.stem}.o')
+            must(*self.compiler(), '-c', source, '-o', self.objects[-1])
+        self.link(self.objects, work / 'arm64')
+        if self.outcome(work / 'arm64') != wanted:
+            raise Broken(f'{name}: the original itself behaves differently on ARM64: {self.outcome(work / "arm64")}')
+
+    def compiler(self):
+        return [*COMPILERS['clang'], '--target=aarch64-linux-gnu', '-O2', '-w', '-ffreestanding', '-fno-builtin', '-fsigned-char',
+                '-nostdlibinc', '-fno-pie', '-I', here / 'arm64', '-I', here.parents[2] / 'tools/fuzz/include']
+
+    def link(self, objects, out):
+        return run(*COMPILERS['clang'], '--target=aarch64-linux-gnu', '-nostdlib', '-static', f'--ld-path={self.bin}/ld.lld', *objects, '-o', out)
+
+    def outcome(self, program):
+        try:
+            done = run(self.emulator, program, timeout=20)
+        except subprocess.TimeoutExpired:
+            return 'does not end'
+        return (done.returncode, done.stdout)
+
+    def check(self, function, source):
+        """Nothing if the C does the same there, else (kind, what is the matter)."""
+        new, out = self.work / f'arm64_new_{function}.o', self.work / f'arm64_with_{function}'
+        built = run(*self.compiler(), '-c', source, '-o', new)
+        weak = []
+        for obj in self.objects:
+            weak.append(self.work / f'arm64_weak_{function}_{obj.name}')
+            must(self.bin / 'llvm-objcopy', f'--weaken-symbol={function}', obj, weak[-1])
+        linked = self.link([new, *weak], out) if built.returncode == 0 else built
+        if linked.returncode != 0:
+            return 'no build', 'arm64: ' + ' '.join(linked.stderr.split())[-200:]
+        said = self.outcome(out)
+        return None if said == self.wanted else ('wrong', f'arm64: {str(said)[:80]} instead of {str(self.wanted)[:80]}')
+
+
 class Build:
     """One program, built one way."""
 
@@ -162,6 +232,7 @@ class Build:
         if self.wanted == 'does not end':
             raise Broken(f'{name} {build}: the original does not end')
         self.name, self.checked = f'{name} {build}', set()
+        self.arm64 = Arm64(name, sources, work, self.wanted) if entry.get('arm64') else None
         lines = [line.split() for line in must('nm', self.program).splitlines()]
         at = {words[2]: int(words[0], 16) for words in lines if len(words) == 3}
         found = sorted(variables(self.objects), key=lambda v: at.get(v[2], 0), reverse=True)
@@ -304,6 +375,9 @@ class Build:
                     self.sound(layout)
                     kind = 'wrong' if kind == 'right' else kind
                     detail.append(f'{compiler} {level}{" with traps" if traps else ""}, {layout}: {str(said)[:80]} instead of {str(self.wanted)[:80]}')
+        if self.arm64 and kind == 'right' and (matter := self.arm64.check(function, source)):
+            kind = matter[0]
+            detail.append(matter[1])
         return kind, '', warnings, '; '.join(detail[:3])
 
 

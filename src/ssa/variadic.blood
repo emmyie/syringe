@@ -6,8 +6,11 @@ namespace ssa
 // fetches one argument after the other.
 
 /// How many of the registers for whole numbers and for floating-point numbers hold fixed arguments. For the second kind
-/// only if the function saves those registers at all. area is the offset of the place for the first register.
-priv struct Fixed { integers: u64, floats: Option<u64>, area: i64 }
+/// only if the function saves those registers at all. area is the offset of the place for the first register. saved counts
+/// the registers for whole numbers up to the last that has its place filled: a compiler that sees how many arguments are
+/// fetched at most leaves out the others. above is where the first variable argument on the stack lies, behind the fixed
+/// ones there.
+priv struct Fixed { integers: u64, floats: Option<u64>, area: i64, saved: u64, above: i64 }
 
 /// Recognise the area. counted says that the function looks at the number of vector registers in use, which nobody else
 /// gets. Without that both addresses have to be there: no structure is made of arguments and then addressed by the
@@ -28,25 +31,96 @@ priv fn fixed_arguments(im: core.Image, f: core.Func, counted: bool) -> Option<F
             for k in 0..vectors.len() { if im.abi.float_args[k].offset == loc.offset { let _ = vectors[k].insert(offset) } }
         }
     }
+    // A list that says so is a better sign than where an argument is kept.
+    if counted { if all_registers_fixed(im, f, saved, vectors) is .Some(all) { return .Some(all) } }
     let kept = addresses_kept(f)
     let on_stack = kept.contains(im.abi.stack_args_at.to_i64())
     let found: Option<Fixed> = .None
-    for last in saved[count - 1].items_view() {
-        let area = last - (count - 1).to_i64() * step
-        let first = count - 1
-        while first > 0 && saved[first - 1].contains(area + (first - 1).to_i64() * step) { first -= 1 }
-        // C wants at least one fixed argument.
-        if first == 0 { continue }
-        if !(kept.contains(area) && on_stack) && !(counted && (kept.contains(area) || on_stack)) { continue }
-        if found.is_some() { return .None }
-        let floats: Option<u64> = .None
-        for k in 0..vectors.len() {
-            let at = area + count.to_i64() * step + k.to_i64() * (im.abi.float_args[k].bits / 8).to_i64()
-            if floats.is_none() && vectors[k].contains(at) { floats = .Some(k) }
+    // Mostly all up to the last one are saved, else fewer. Any function that keeps two arguments in its frame looks like the
+    // latter, so there the list has to be seen too.
+    for end in 0..count - 1 {
+        let top = count - 1 - end
+        if found.is_some() { break }
+        for last in saved[top].items_view() {
+            let area = last - top.to_i64() * step
+            let first = top
+            while first > 0 && saved[first - 1].contains(area + (first - 1).to_i64() * step) { first -= 1 }
+            // C wants at least one fixed argument.
+            if first == 0 { continue }
+            let both = kept.contains(area) && on_stack
+            if !both && !(end == 0 && counted && (kept.contains(area) || on_stack)) { continue }
+            if end > 0 && !prepares_list(im, f, area) { continue }
+            if found.is_some() { return .None }
+            let floats: Option<u64> = .None
+            for k in 0..vectors.len() {
+                let at = area + count.to_i64() * step + k.to_i64() * (im.abi.float_args[k].bits / 8).to_i64()
+                if floats.is_none() && vectors[k].contains(at) { floats = .Some(k) }
+            }
+            found = .Some(Fixed { integers: first, floats, area, saved: top + 1, above: im.abi.stack_args_at.to_i64() })
         }
-        found = .Some(Fixed { integers: first, floats, area })
     }
     found
+}
+
+/// The same for a function whose fixed arguments use up the registers for whole numbers, so that it saves none of those. The
+/// place for them is there all the same, in front of the vector registers. The lists tell how many more are on the stack.
+priv fn all_registers_fixed(im: core.Image, f: core.Func, saved: Vec<Set<i64>>, vectors: Vec<Set<i64>>) -> Option<Fixed> {
+    let step = im.abi.stack_arg_step.to_i64()
+    let count = im.abi.integer_args.len()
+    let first = im.abi.stack_args_at.to_i64()
+    let floats = vectors.find_index { v => v.len() > 0 }?
+    let found: Option<Fixed> = .None
+    // The addresses of an area and of what lies on the stack, by the list that they are written to.
+    let above = Map.new<i64, i64>()
+    let areas: Vec<(i64, i64)> = []
+    let used_up = Set.new<i64>()
+    for b in f.blocks {
+        for id in b.ops {
+            let Some((offset, _)) = direct(f, id) else { continue }
+            if !(f.ops[id.index()].kind is .Store { .. }) { continue }
+            for w in contents(f, f.ops[id.index()].args[1]) {
+                match w.content {
+                    .Number { value } => if value == 8 * count { let _ = used_up.insert(offset + w.at) }
+                    .Place { offset: p } => {
+                        // Whoever makes up a file can put anything here, and each of them becomes a parameter.
+                        if p >= first && p <= end_of_arguments(im) && (p - first) % step == 0 { above.insert(offset + w.at - LIST_STACK, p) }
+                        if p > -FAR && p < FAR && vectors[floats].contains(p + count.to_i64() * step + floats.to_i64() * 16) { areas.push((offset + w.at - LIST_AREA, p)) }
+                    }
+                    .Other => {}
+                }
+            }
+        }
+    }
+    for (list, area) in areas {
+        let Some(p) = above.lookup(list) else { continue }
+        if !used_up.contains(list) { continue }
+        // With one of them in its place there, the number is what the list has used up later on.
+        let any = false
+        for k in 0..count { if saved[k].contains(area + k.to_i64() * step) { any = true } }
+        if any { continue }
+        if found is .Some(had) { if had.area != area || had.above != p { return .None } }
+        found = .Some(Fixed { integers: count, floats: .Some(floats), area, saved: count, above: p })
+    }
+    found
+}
+
+/// Whether the function writes the address of this area right behind that of the first argument on the stack, as a list has
+/// them.
+priv fn prepares_list(im: core.Image, f: core.Func, area: i64) -> bool {
+    let above = Set.new<i64>()
+    let areas = Set.new<i64>()
+    for b in f.blocks {
+        for id in b.ops {
+            let Some((offset, _)) = direct(f, id) else { continue }
+            if !(f.ops[id.index()].kind is .Store { .. }) { continue }
+            for w in contents(f, f.ops[id.index()].args[1]) {
+                let .Place { offset: p } = w.content else { continue }
+                if p == im.abi.stack_args_at.to_i64() { let _ = above.insert(offset + w.at - LIST_STACK) }
+                if p == area { let _ = areas.insert(offset + w.at - LIST_AREA) }
+            }
+        }
+    }
+    above.items_view().any { l => areas.contains(l) }
 }
 
 /// Offsets in the frame whose address is used for more than loading or storing right there.
@@ -68,7 +142,10 @@ priv fn addresses_kept(f: core.Func) -> Set<i64> {
 priv fn only_fixed(im: core.Image, move all: Vec<core.Carrier>, fixed: Fixed) -> Vec<core.Carrier> {
     let out: Vec<core.Carrier> = []
     for c in all {
-        let .Register { loc } = c.place else { continue }
+        let .Register { loc } = c.place else {
+            if c.place is .Stack { offset } { if offset.to_i64() < fixed.above { out.push(c) } }
+            continue
+        }
         let integer = im.abi.integer_args.find_index { l => l.offset == loc.offset }
         let float = im.abi.float_args.find_index { l => l.offset == loc.offset }
         if integer is .Some(k) { if k < fixed.integers { out.push(c) } }

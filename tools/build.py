@@ -140,7 +140,7 @@ def assemble(window=False):
             wanted |= {pathlib.Path(package.name, n): t.encode() for n, t in json.loads(done.stdout).items()}
     if window:
         ui = BUILD / "ui"
-        done = subprocess.run(["sh", ROOT / "spikes" / "s2b-ui-patch" / "make-ui.sh", ui], capture_output=True, text=True)
+        done = subprocess.run(["sh", ROOT / "tools" / "ui-patch" / "make-ui.sh", ui], capture_output=True, text=True)
         if done.returncode:
             sys.exit(f"build: make-ui.sh failed:\n{done.stdout}{done.stderr}")
         wanted |= files_of(ui / "pkg", pathlib.Path("pkg"))

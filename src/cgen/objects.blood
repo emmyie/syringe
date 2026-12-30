@@ -752,32 +752,6 @@ priv fn doubt_ends(mut m: Maker, ends: Vec<(u32, u32)>) {
     }
 }
 
-/// How far two variables lie from each other, and which of them comes first, is decided anew when the C is compiled.
-priv fn doubt_distances(mut m: Maker) {
-    let doubts: Vec<(core.Addr, u32, u32)> = []
-    for b in m.g.order {
-        for id in m.f.blocks[b.to_u64()].ops {
-            let op = m.f.ops[id.index()]
-            if !m.p.needed[id.index()] || !(op.kind is .Compare { op: .LessUnsigned | .LessEqualUnsigned | .LessSigned | .LessEqualSigned } | .Binary { op: .Subtract }) { continue }
-            let found = false
-            for x in origins(m.f, op.args[0]) {
-                for y in origins(m.f, op.args[1]) {
-                    let (one, two) = (m.object[x.to_u64()], m.object[y.to_u64()])
-                    if found || one == NONE || two == NONE || one == two { continue }
-                    let s = m.f.sources[op.source.index()]
-                    doubts.push((if s.len() > 0 { s[0] } else { m.f.entry }, one, two))
-                    found = true
-                }
-            }
-        }
-    }
-    for (at, one, two) in doubts {
-        let first = shown_name(m, m.objects[one.to_u64()])
-        let second = shown_name(m, m.objects[two.to_u64()])
-        m.f.warnings.push(core.Warning { at, text: "how $first and $second lie to each other counts here, and may be otherwise in the C" })
-    }
-}
-
 /// Whether something is added to an address on its way here.
 priv fn moves(f: core.Func, op: core.OpId) -> bool {
     let seen: Vec<core.OpId> = [op]
@@ -860,6 +834,9 @@ priv fn holds_end(im: core.Image, f: core.Func, t: Touch, ends: Vec<(u32, u32)>)
             let .Some(s) = slot_at(f, at) else { return false }
             return t.at.wrapping_sub(s.start) <= s.size
         }
+        // Nobody walks over code to where data begins, nor out of one section into the next.
+        let start = core.Addr.at(at)
+        if im.executable(start) || t.at > (section_end(im, start) ?? u64.MAX) { return false }
         let one: Vec<Touch> = [Touch { at, home: at, stack: false, ..t }]
         let s = spots_of(im, one)[0]
         if s.symbol == NONE || s.size == 0 { return t.at > at }
@@ -901,7 +878,6 @@ priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: 
     let size: u64 = 0
     let even = true
     let many = false
-    let sign: i64 = 0
     let write = false
     let read = false
     let passed = false

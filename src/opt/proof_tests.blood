@@ -76,12 +76,16 @@ test "a range that tests leave proves an object, or with no names where the use 
     // One case more than the object holds.
     let out = simplified(switched(start - 16, 4, 9), neighbours(true), both())
     assert warned(out, GUESS)
-    // No names: the number moves to the lowest byte that the range leads to, and the anchor says so. That the byte
-    // is ever used nothing shows, so it is warned.
-    let out = simplified(switched(start - 16, 4, 8), neighbours(false), core.Places { list: [] })
+    // No names, and the program names the lowest byte that the range leads to: the number moves there, and the anchor
+    // says so. That the byte is ever used nothing shows, so it is warned.
+    let out = simplified(switched(start - 16, 4, 8), neighbours(false), referring([], [start]))
     let ok = said(out, start, 1, true)
     assert ok == ""
     assert anchored(out, false) == 1
+    // Nothing names that byte: the number of the instruction stays, warned.
+    let out = simplified(switched(start - 16, 4, 8), neighbours(false), core.Places { list: [] })
+    let ok = said(out, start - 16, 1, true)
+    assert ok == ""
     // An index from 4 on never reaches the number itself: it is no lowest byte.
     let out = simplified(switched(start, 4, 4), neighbours(false), core.Places { list: [] })
     assert out.anchors.len() == 0
@@ -167,4 +171,36 @@ test "where a walk over an unknown array ends is not named without a word" {
     // The start of "front" ends nothing: it is that object.
     let out = simplified(walk_from_kept(GLOBALS), neighbours(true), both())
     assert !warned(out, GUESS)
+}
+
+/// The addresses that a program names: some it reads a byte of, and behind those in memory some are only numbers in
+/// it that may be addresses.
+priv fn referring(read: Vec<u64>, numbers: Vec<u64>) -> core.Places {
+    let list: Vec<core.Referred> = []
+    for at in read { list.push(core.Referred { at: core.Addr.at(at), read: 1, write: 0, taken: false, maybe: false }) }
+    for at in numbers { list.push(core.Referred { at: core.Addr.at(at), read: 0, write: 0, taken: false, maybe: true }) }
+    core.Places { list }
+}
+
+/// The number plus x & mask, loaded only where that is not 0: table[c] after `if (c)`, and a[i - 1] for i of 1 and more
+/// with the number one byte in front of a.
+priv fn after_a_test(number: u64, mask: u64) -> str {
+    "func 0x10 ssa\n  signature (rdi:64) -> rax:64\nb0:\n  v0:64 = param 0\n  v1:64 = const $mask\n  v2:64 = and v0 v1\n  v3:64 = const 0\n  v4:1 = eq v2 v3\n  branch v4 b2 b1\nb1: preds b0\n  v5:64 = const $number\n  v6:64 = add v5 v2\n  v7:8 = load v6\n  v8:64 = zext v7\n  return v8\nb2: preds b0\n  return v3\n"
+}
+
+@timeout(ms: 600000)
+test "with no symbol an index that is never 0 does not move the number, unless something else names that place" {
+    let apart = neighbours(false)
+    let table = GLOBALS + 32
+    // Nothing names a place one byte behind the table: the table of 256 stays the table.
+    let out = simplified(after_a_test(table, 255), apart, referring([], []))
+    assert naming(out, table) == 1 && naming(out, table + 1) == 0 && warned(out, GUESS)
+    // The same compiled from a[i - 1]: the program has the number of a elsewhere too, so a is meant.
+    let out = simplified(after_a_test(table, 15), apart, referring([], [table + 1]))
+    assert naming(out, table + 1) == 1 && naming(out, table) == 0 && warned(out, GUESS)
+    let out = simplified(after_a_test(table, 15), apart, referring([], []))
+    assert naming(out, table) == 1 && naming(out, table + 1) == 0 && warned(out, GUESS)
+    // The byte at the number is read itself: it is a variable of its own, and stays the name.
+    let out = simplified(after_a_test(table, 15), apart, referring([table], [table + 1]))
+    assert naming(out, table) == 1 && naming(out, table + 1) == 0 && warned(out, GUESS)
 }

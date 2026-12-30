@@ -59,6 +59,14 @@ PLANTS = {
     "a table of structures ends at its first text": ("tables.blood", "list = list && touches[t.to_u64()].listed", "list = list || touches[t.to_u64()].listed"),
     "the end of one list taken for the end of the next": ("tables.blood", "&& (x.at >= end || x.home >= end)", "&& false"),
     "a reference into a list of texts taken for its end": ("tables.blood", "if !cut || !begins_here(im, end) { return .None }", "if !cut || next_place(places, x.home, end + 1) != end { return .None }"),
+    "a zero with something else behind it taken for the empty text": ("tables.blood", "at + 1 < end && (text_size(im, at + 1) ?? 0) >= 4", "true"),
+    "a variable taken for the end of a function": ("objects.blood", "if im.executable(start) || t.at > (section_end(im, start) ?? u64.MAX) { return false }", "",
+        "address.blood", "if m.objects[o.to_u64()].code && at != m.objects[o.to_u64()].start { fail", "if false { fail"),
+    "a quotient of two addresses is not in doubt": ("distances.blood", ".Binary { .. } | .DivideWide { .. } => {}", ".Binary { op: .Subtract } => {}"),
+    "a sum of two addresses is not in doubt": ("distances.blood", ".Binary { .. } | .DivideWide { .. } => {}", ".Binary { op: .Add } => { return .None }\n        .Binary { .. } | .DivideWide { .. } => {}"),
+    "a text though a short one follows it that may be a number": ("tables.blood", "(text_size(im, at) ?? 0) >= 4 || is_empty_text(im, at, end)\n}", "text_size(im, at) is .Some(_) || is_empty_text(im, at, end)\n}"),
+    "a text though what follows it is read as a number": ("tables.blood", "if r.read > 1 { return false }", ""),
+    "a text though a number follows it at once": ("tables.blood", "if gap == 0 && !apart {", "if false {", "tables.blood", "let literal = ends && apart && (", "let literal = ends && ("),
     "a list of texts ends at the first word that is none": ("tables.blood", "if !cut || !begins_here(im, end) { return .None }", "if !cut { return .None }"),
     "a table with texts of its own though their address counts": ("cells.blood", "let free = !address_counts(m, of, groups, n, texts)", "let free = true"),
     "copied and declared at once": ("tables.blood", "if at.wrapping_sub(g.start) <= g.data.len() { return true }", "if at.wrapping_sub(g.start) <= g.data.len() { return false }"),
@@ -130,6 +138,24 @@ PLANTS = {
 }
 
 
+# Mistakes in putting many functions into one text. They are run with --joined, and only if cgen can do that.
+JOIN_PLANTS = {
+    "joined: an argument is cut off for a function that is not there": ("join_uses.blood", "(!sure && size_of(is.params[k]) < size_of(from))", "false"),
+    "joined: a result is cut off by the declaration": ("join_uses.blood", "if !sure && size_of(is.ty) < size_of(site.ty) { return .None }", ""),
+    "joined: one caller says that a function never returns": ("join.blood", "stops = stops && x.stops", "stops = stops || x.stops"),
+    "joined: arguments left out for a function that is not there": ("join_uses.blood", "if !sure { return .None }\n        for k in", "for k in"),
+    "joined: zeros for a function that is not there": ("join_uses.blood", "if !sure { return .None }\n        plan.missing", "plan.missing"),
+    "joined: a text says where another function's array ends": ("join.blood", "if constant || !open { continue }", "continue"),
+    "joined: overlapping variables taken for two": ("join.blood", "open = open || x.array || overlaps(starts, at, (size_of(x.ty) / 8).to_u64())", "open = open || x.array"),
+    "joined: a local variable hides what the file calls the same": ("join.blood", "while taken.contains(name) || is_hidden(local, users, name) {", "while taken.contains(name) {"),
+    "joined: two tables of one name": ("join.blood", 'while all.taken.contains(free) { free = "${name}_$count"; count += 1 }', "if all.taken.contains(free) { continue }"),
+    "joined: a result fills the register with its sign": ("join_uses.blood", "if y.0 > x.0 && x.1 {", "if false {"),
+}
+CAN_JOIN = (HERE.parent / "join.blood").exists() and (HERE / "joined.blood.txt").exists()
+if CAN_JOIN:
+    PLANTS.update(JOIN_PLANTS)
+
+
 def put_in(plant, folder):
     """Put a mistake into the cgen there."""
     for name, old, new in zip(*[iter(PLANTS[plant])] * 3):
@@ -156,7 +182,6 @@ def package_test_that_notices(plant):
 
 
 # Whether cgen can put many functions into one text yet, and has the program that tries it.
-CAN_JOIN = (HERE.parent / "join.blood").exists() and (HERE / "joined.blood.txt").exists()
 NO_JOIN = "fn all_together(mut out: str, first: u64, count: u64, inputs: u64) needs { std.sys.Stdio } {}\n"
 
 
@@ -387,9 +412,10 @@ def main():
     if o.plant:
         share, of = map(int, o.share.split("/"))
         names, missed, by_package = list(PLANTS)[share - 1::of] if o.plant == ["all"] else o.plant, [], 0
-        few = min(500, o.count)
+        few = min(480, o.count)
+        clean, plain = set(), build()
         for name in names:
-            command = build(name)
+            command, how = build(name), "joined" if name in JOIN_PLANTS else "run"
             # Most are noticed after a few functions.
             tries = [(o.first, few, o.ways), (o.first + few, o.count - few, o.ways)]
             if o.then is not None:
@@ -397,9 +423,16 @@ def main():
             for first, count, ways in tries:
                 if not count:
                     continue
+                # What goes wrong without the mistake too shows nothing.
+                before = io.StringIO()
+                with contextlib.redirect_stdout(before):
+                    wrong = (how, first, count, ways) not in clean and batch([plain, how, first, count, o.inputs], ways.split(","), collections.Counter(), OUT / "plant")
+                if wrong:
+                    sys.exit(before.getvalue()[:1000] + f"without any mistake put in, functions {first} to {first + count} are not clean with {ways}: no plant can be judged by them")
+                clean.add((how, first, count, ways))
                 totals, seen = collections.Counter(), io.StringIO()
                 with contextlib.redirect_stdout(seen):
-                    noticed = batch([command, "run", first, count, o.inputs], ways.split(","), totals, OUT / "plant")
+                    noticed = batch([command, how, first, count, o.inputs], ways.split(","), totals, OUT / "plant")
                 if noticed:
                     break
             lines = [l for l in seen.getvalue().splitlines() if " input " in l or "are wrong" in l or "fault in" in l or "compile" in l]
@@ -426,6 +459,11 @@ def main():
             print(f"// {way[1]}\n{c}")
         return 0
     totals, bad, ways = collections.Counter(), 0, o.ways.split(",")
+    if o.joined and (o.first % JOINED or o.count % JOINED or o.batch % JOINED):
+        sys.exit(f"--joined puts {JOINED} functions into each text: --first, --count and --batch have to be multiples of that")
+    if o.joined:
+        # Calls that differ from the declaration go through a cast on purpose. The functions called are none of the C's.
+        WAYS["clang-ubsan"] = [*WAYS["clang-ubsan"], "-fno-sanitize=function"]
     if o.file:
         command = [generate, "text", pathlib.Path(o.file).read_text(), "plain", o.inputs, o.first]
         text = subprocess.run([str(c) for c in command], check=True, capture_output=True, text=True).stdout

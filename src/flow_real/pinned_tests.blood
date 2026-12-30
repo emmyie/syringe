@@ -10,13 +10,70 @@ test "upper bytes, a slot written in part, a number that moved on and an endless
         std.test.assert_eq("compiles", compile("gcc", "flow_real/programs/pinned.s", out, ["-no-pie"]), true)
         let im = elf.load(std.sys.Fs.read(out)?)?
         std.test.assert_eq("cleared before the loop", switch_of(im, "cleared"), "3")
-        std.test.assert_eq("a slot written in part", switch_of(im, "patched"), "open")
+        std.test.assert_eq("a slot written in part", switch_of(im, "patched"), "3 warned")
         // Two are named, and the lowest is the way that all other values would go.
         std.test.assert_eq("only what was worked out is left", switch_of(im, "moved_on"), "2")
         std.test.assert_eq("more entries than are looked for", switch_of(im, "endless"), "open")
-        std.test.assert_eq("a number of 16 bits", switch_of(im, "narrow"), "2 warned")
+        std.test.assert_eq("a number of 16 bits", switch_of(im, "narrow"), "3 warned")
         std.test.assert_eq("known across a loop", switch_of(im, "held"), "7")
-        for name in ["rewritten", "swapped", "halved"] { std.test.assert_eq(name, switch_of(im, name), "open") }
+        for name in ["rewritten", "swapped"] { std.test.assert_eq(name, switch_of(im, name), "open") }
+        // The check says nothing of the upper half, and the table ends where the code shows it.
+        std.test.assert_eq("halved", switch_of(im, "halved"), "7 warned")
         let _ = run("rm", ["-rf", dir.clone()])
     }
+}
+
+test "a table that no check bounds is taken to end only where that loses no case of it" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, x86.Zx,
+        x86.Cpu } {
+        let dir = std.r#test.TempDir.with_prefix("flow_real-")?.keep()
+        let out = "$dir/nothing_ends"
+        std.test.assert_eq("compiles", compile("gcc", "flow_real/programs/nothing_ends.s", out, ["-no-pie"]), true)
+        let im = elf.load(std.sys.Fs.read(out)?)?
+        std.test.assert_eq("in front of a number that is no code", switch_of(im, "far"), "3 warned")
+        std.test.assert_eq("in front of an address inside an instruction", switch_of(im, "middle"), "3 warned")
+        std.test.assert_eq("entries in another order than the numbers", switch_of(im, "paired"), "20 warned")
+        std.test.assert_eq("a table that needs no guess", switch_of(im, "whole"), "1 warned")
+        std.test.assert_eq("entries that count from the table", switch_of(im, "relative"), "3 warned")
+        for name in ["behind", "offset", "shuffled", "foreign"] { std.test.assert_eq(name, switch_of(im, name), "open") }
+        // What lies behind a table whose end is a guess goes the way of no entry.
+        for name in ["far", "paired"] { std.test.assert_eq(name, traps_behind(im, name), true) }
+        std.test.assert_eq("says what ends it", warned(im, "far", "no start of an instruction here"), true)
+        let _ = run("rm", ["-rf", dir.clone()])
+    }
+}
+
+// With one entry left, every entry leads to one place. A plain jump there would answer for every number as for 0, and
+// say nothing.
+test "a table cut to one entry stays a switch that only stops for every other number" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.Unsafe, x86.Zx,
+        x86.Cpu } {
+        let dir = std.r#test.TempDir.with_prefix("flow_real-")?.keep()
+        let out = "$dir/nothing_ends"
+        std.test.assert_eq("compiles", compile("gcc", "flow_real/programs/nothing_ends.s", out, ["-no-pie"]), true)
+        let im = elf.load(std.sys.Fs.read(out)?)?
+        std.test.assert_eq("one case", switch_of(im, "single"), "1 warned")
+        std.test.assert_eq("the others stop", traps_behind(im, "single"), true)
+        std.test.assert_eq("says what ends it", warned(im, "single", "where something else in the data begins"), true)
+        let _ = run("rm", ["-rf", dir.clone()])
+    }
+}
+
+/// Whether the first warning of the function has the text in it.
+fn warned(im: core.Image, name: str, text: str) -> bool needs { core.Cpu } {
+    let Some(at) = address_of(im, name) else { return false }
+    let f = match try flow.build(im, at, core.Known.none()) { .Ok(f) => f, .Err(_) => return false }
+    !f.warnings.is_empty() && f.warnings[0].text.contains(text)
+}
+
+/// Whether the values that the switch of the function does not name only stop.
+fn traps_behind(im: core.Image, name: str) -> bool needs { core.Cpu } {
+    let Some(at) = address_of(im, name) else { return false }
+    let f = match try flow.build(im, at, core.Known.none()) { .Ok(f) => f, .Err(_) => return false }
+    for block in f.blocks {
+        if block.ops.is_empty() || !(f.ops[block.ops[block.ops.len() - 1].index()].kind is .Switch { .. }) { continue }
+        let other = f.blocks[block.succs[block.succs.len() - 1].index()]
+        return other.ops.len() == 1 && f.ops[other.ops[0].index()].kind is .Stop
+    }
+    false
 }

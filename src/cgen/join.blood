@@ -1,0 +1,647 @@
+namespace cgen
+
+// Many functions in one text. Each was written by itself, so each brings its own declarations, and two of them may see the
+// same function or variable differently. In one file C wants one declaration for each name: the definition's own if it is
+// there, or else the one that most functions use. A use that saw something else gets a cast, so that it still does what it
+// did in a file of its own. If the casts of the single parts are not enough, the whole call goes through a cast function.
+//
+// Everything here works on the finished text, which has a fixed form: one declaration per line, then the function.
+
+pub struct File {
+    /// The types and declarations for all functions.
+    head: Vec<core.Token>
+    /// The functions, in the order in which they were given, without declarations of their own.
+    codes: Vec<core.Code>
+    /// What putting them together left in doubt, by the numbers of the functions. The same is in their own warnings.
+    doubts: Vec<(u64, core.Warning)>
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Role {
+    Function
+    /// extern uint32_t counter;
+    Variable
+    /// static u32 *volatile data_404028 = (u32 *)at_404028;
+    Pointer
+    /// static const uint8_t data_402010[3] = {1, 2, 3};
+    Table
+}
+
+/// One declaration in the text of a function.
+priv struct Declared {
+    role: Role
+    /// Its tokens, up to and with the end of the line.
+    from: u64
+    to: u64
+    /// The token with the name.
+    at: u64
+    /// Of the result, or of an element.
+    ty: str
+    params: Vec<str>
+    variadic: bool
+    /// f(): only the address is used, or one function calls it in several ways.
+    open: bool
+    /// It never returns.
+    stops: bool
+    array: bool
+    constant: bool
+    /// The variable's own name, if this function has to use the pointer that leads to it instead.
+    through: u32
+}
+
+/// What a name stands for. An address can have several: a variable and the pointer that leads to it.
+@derive(Eq, Hash)
+priv struct Key { role: Role, at: u64, name: str }
+
+/// Everything that goes by one name in the file.
+priv struct OneName {
+    key: Key
+    name: str
+    /// Which function declares it, and the how manieth of its declarations that is.
+    from: Vec<(u32, u32)>
+    /// The function that is it.
+    own: u32
+    /// The declaration for the file, and whose tokens show it.
+    is: Declared
+    shown: u32
+}
+
+priv struct Joined {
+    codes: Vec<core.Code>
+    /// By code: its declarations, and where the function itself begins.
+    declared: Vec<Vec<Declared>>
+    starts: Vec<u64>
+    /// By code: the lines that declare types.
+    types: Vec<Vec<(u64, u64)>>
+    /// By code: what its names stand for.
+    groups: Vec<Map<str, u32>>
+    all: Vec<OneName>
+}
+
+/// Put functions of the program im into one text.
+pub fn join(im: core.Image, move codes: Vec<core.Code>) -> File {
+    let j = Joined { codes, declared: [], starts: [], types: [], groups: [], all: [] }
+    for c in j.codes {
+        let (list, types, start) = read_declarations(c.tokens)
+        j.declared.push(list)
+        j.types.push(types)
+        j.starts.push(start)
+    }
+    find_groups(im, mut j)
+    lead_to_arrays(im, mut j)
+    choose_names(mut j)
+    choose_declarations(mut j)
+    let of: Map<u64, str> = Map.new()
+    for g in j.all { if g.key.role == .Variable { let _ = of.insert(g.key.at, g.name.clone()) } }
+    let lines = head_lines(j, of)
+    let types: Map<str, Vec<core.Token>> = Map.new()
+    let doubts: Vec<(u64, core.Warning)> = []
+    let tables = Tables { names: Map.new(), taken: Set.new(), lines: [] }
+    for g in j.all { let _ = tables.taken.insert(g.name.clone()) }
+    for n in 0..j.codes.len() {
+        for (from, to) in j.types[n] {
+            let line = piece(j.codes[n].tokens, from, to)
+            let _ = types.insert(type_order(joined_text(line)), line)
+        }
+        let done = rewrite(j, n)
+        let new = place_tables(mut tables, done.tables)
+        let refs = renamed_refs(j, n)
+        let name = match own_group(j, n) { .Some(g) => j.all[g].name.clone(), .None => j.codes[n].name.clone() }
+        j.codes[n].tokens = renamed_tokens(done.body, new)
+        j.codes[n].refs = refs
+        j.codes[n].name = name.clone()
+        if name == MAIN && !variadic_main(j, n) {
+            let (body, doubt) = main_body(j.codes[n].tokens, own_place(j.codes[n], 0))
+            j.codes[n].tokens = move body
+            if doubt.len() > 0 { done.warnings.push(core.Warning { at: place_in(j.codes[n], 0), text: "$name: $doubt" }) }
+        }
+        for w in done.warnings { j.codes[n].warnings.push(w.clone()); doubts.push((n, w.clone())) }
+    }
+    let head: Vec<core.Token> = []
+    let order: Vec<str> = [k.clone() for (k, _) in types.entries()]
+    order.sort()
+    for k in order { for x in types.lookup(k) ?? [] { head.push(x.clone()) } }
+    for l in lines { for x in l { head.push(x.clone()) } }
+    for l in tables.lines { for x in l { head.push(x.clone()) } }
+    File { head, codes: move j.codes, doubts }
+}
+
+priv struct Tables {
+    /// The name in the file, by the words of the whole line.
+    names: Map<str, str>
+    taken: Set<str>
+    lines: Vec<Vec<core.Token>>
+}
+
+/// Tables are the only declarations that name something else, and the text of each function brings its own. The same one
+/// twice is one, and another one that goes by the same name gets a new name.
+priv fn place_tables(mut all: Tables, tables: Vec<(str, Vec<core.Token>)>) -> Map<str, str> {
+    let new: Map<str, str> = Map.new()
+    for (name, line) in tables {
+        let words = joined_text(line)
+        if all.names.lookup(words) is .Some(old) { let _ = new.insert(name.clone(), old.clone()); continue }
+        let free = name.clone()
+        let count: u64 = 2
+        while all.taken.contains(free) { free = "${name}_$count"; count += 1 }
+        let _ = all.taken.insert(free.clone())
+        let _ = all.names.insert(words, free.clone())
+        let _ = new.insert(name.clone(), free)
+        all.lines.push(renamed_tokens(line, new))
+    }
+    new
+}
+
+priv fn piece(t: Vec<core.Token>, from: u64, to: u64) -> Vec<core.Token> { [t[n].clone() for n in from..to] }
+
+priv fn renamed_tokens(t: Vec<core.Token>, new: Map<str, str>) -> Vec<core.Token> {
+    let out: Vec<core.Token> = []
+    for x in t {
+        let y = x.clone()
+        if x.kind == .Global { if new.lookup(x.text) is .Some(name) { y.text = name.clone() } }
+        out.push(y)
+    }
+    out
+}
+
+/// The names under which a function finds its places, as they are in the file.
+priv fn renamed_refs(j: Joined, n: u64) -> Vec<core.Ref> {
+    let out: Vec<core.Ref> = []
+    // A pointer is no name for the linker.
+    let through: Map<str, u32> = Map.new()
+    for d in j.declared[n] { if d.through != NONE { let _ = through.insert(j.codes[n].tokens[d.at].text.clone(), d.through) } }
+    for r in j.codes[n].refs {
+        let name = match j.groups[n].lookup(r.name) { .Some(g) => j.all[g.to_u64()].name.clone(), .None => r.name.clone() }
+        if through.lookup(r.name) is .Some(g) { name = j.all[g.to_u64()].name.clone() }
+        out.push(core.Ref { name, at: r.at })
+    }
+    out
+}
+
+priv fn joined_text(tokens: Vec<core.Token>) -> str {
+    let out = ""
+    for t in tokens { out.push(t.text) }
+    out
+}
+
+/// What sorts the types: those for memory first and by their size, then the pair, then those of the library.
+priv fn type_order(text: str) -> str {
+    if text.starts_with("typedef") && std.text.contains(text, "may_alias") { return "0${if std.text.contains(text, "128") { "9" } else { "1" }}$text" }
+    if text.starts_with(PAIR) { "1$text" } else { "2$text" }
+}
+
+/// The declarations at the start of a text, the lines with types, and where the function begins.
+priv fn read_declarations(t: Vec<core.Token>) -> (Vec<Declared>, Vec<(u64, u64)>, u64) {
+    let out: Vec<Declared> = []
+    let types: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i].kind == .NewLine { i += 1; continue }
+        let first = t[i].text.clone()
+        let pair = first == PAIR && i + 1 < t.len() && t[i + 1].text == " { "
+        if !(first == "typedef" || first == "extern" || first == "static" || first == "struct" || pair) { break }
+        let from = i
+        while i < t.len() && !(t[i].kind == .Punctuation && t[i].text.ends_with(";")) { i += 1 }
+        while i < t.len() && t[i].kind != .NewLine { i += 1 }
+        i = std.num.min(i + 1, t.len())
+        if first == "extern" || first == "static" {
+            if read_one(t, from, i) is .Some(d) { out.push(d) }
+        } else { types.push((from, i)) }
+    }
+    (out, types, i)
+}
+
+priv fn is_name(t: core.Token) -> bool { t.kind == .Function || t.kind == .Global }
+
+/// The text of some tokens without spaces at its ends.
+priv fn text_of(t: Vec<core.Token>, from: u64, to: u64) -> str {
+    let out = ""
+    for n in from..to { if t[n].kind != .NewLine { out.push(t[n].text) } }
+    out.trim()
+}
+
+priv fn nothing(role: Role) -> Declared {
+    Declared { role, from: 0, to: 0, at: 0, ty: "", params: [], variadic: false, open: false, stops: false, array: false, constant: false, through: NONE }
+}
+
+/// Reads "extern TYPE NAME(TYPES);", "extern TYPE NAME[];", "static TYPE *volatile NAME = ..." or a table.
+priv fn read_one(t: Vec<core.Token>, from: u64, to: u64) -> Option<Declared> {
+    let at = from
+    while at < to && !is_name(t[at]) { at += 1 }
+    if at >= to { return .None }
+    let d = nothing(.Variable)
+    d.from = from
+    d.to = to
+    d.at = at
+    let first = from + 2
+    let after = if at + 1 < to { t[at + 1].text.clone() } else { "" }
+    if t[from].text == "static" {
+        d.role = if at >= 4 && t[at - 1].text == " " && t[at - 2].text == "volatile" && t[at - 3].text == "*" { .Pointer } else { .Table }
+        if d.role == .Pointer { d.ty = text_of(t, first, at - 3) }
+        return .Some(d)
+    }
+    if t[first].text == "const" && after == "[]" { d.constant = true; first += 2 }
+    d.ty = text_of(t, first, at)
+    d.array = after == "[]"
+    if after == "()" { d.role = .Function; d.open = true }
+    if after == "(" { d.role = .Function; read_parameters(t, at + 1, mut d) }
+    if d.role == .Function { for n in at..to { d.stops = d.stops || t[n].text == STOPS } }
+    .Some(d)
+}
+
+/// The types between two brackets, also where names follow them.
+priv fn read_parameters(t: Vec<core.Token>, open: u64, mut d: Declared) {
+    let from = open + 1
+    let i = from
+    while i < t.len() {
+        let end = t[i].text == ")"
+        if end || t[i].text == "," {
+            let to = i
+            if to > from && t[to - 1].kind == .Local { to -= 1 }
+            let word = text_of(t, from, to)
+            if word == "..." { d.variadic = true } else if word.len > 0 && !(word == "void") { d.params.push(word) }
+            from = i + 1
+        }
+        // f() says nothing about what it takes, and f(void) that it takes nothing.
+        if end { d.open = i == open + 1; return }
+        i += 1
+    }
+}
+
+priv fn own_group(j: Joined, n: u64) -> Option<u64> { j.groups[n].lookup(j.codes[n].name).map { move g => g.to_u64() } }
+
+/// What each name in each text stands for: the same address in the same role is the same thing.
+priv fn find_groups(im: core.Image, mut j: Joined) {
+    let supplied: Map<u64, str> = Map.new()
+    for x in im.imports {
+        for s in x.stubs { let _ = supplied.insert(s.offset, x.name.clone()) }
+        if x.slot is .Some(s) { let _ = supplied.insert(s.offset, x.name.clone()) }
+    }
+    let of: Map<Key, u32> = Map.new()
+    for n in 0..j.codes.len() {
+        let names: Map<str, u32> = Map.new()
+        let own = own_place(j.codes[n], j.starts[n])
+        let own_key = key_of(supplied, .Function, j.codes[n].tokens[own])
+        let g = group_for(mut j.all, mut of, own_key)
+        j.all[g].own = n.to_u32()
+        let _ = names.insert(j.codes[n].name.clone(), g.to_u32())
+        for d in 0..j.declared[n].len() {
+            let x = j.declared[n][d]
+            if x.role == .Table { continue }
+            let token = j.codes[n].tokens[x.at]
+            let key = key_of(supplied, x.role, token)
+            let g = group_for(mut j.all, mut of, key)
+            j.all[g].from.push((n.to_u32(), d.to_u32()))
+            let _ = names.insert(token.text.clone(), g.to_u32())
+        }
+        j.groups.push(names)
+    }
+}
+
+/// A function that is compiled alone says only for itself that an array and what lies behind it are two objects. In one file
+/// that would hold for all functions: compilers look at what each of them writes. Without a symbol nobody knows where the
+/// array ends. So then every function goes through a pointer, about which they know nothing. The same where two variables
+/// overlap.
+priv fn lead_to_arrays(im: core.Image, mut j: Joined) {
+    let sized: Set<u64> = Set.new()
+    for s in im.symbols { if s.kind == .Object && s.size > 0 && s.at.space == core.MEMORY { let _ = sized.insert(s.at.offset) } }
+    let pointers: Map<u64, u64> = Map.new()
+    let has: Set<(u64, u32)> = Set.new()
+    let starts: Vec<u64> = []
+    for g in 0..j.all.len() {
+        let x = j.all[g]
+        if x.key.role == .Variable && x.key.at != 0 { starts.push(x.key.at) }
+        if x.key.role != .Pointer { continue }
+        let _ = pointers.insert(x.key.at, g)
+        for (n, _) in x.from { let _ = has.insert((x.key.at, n)) }
+    }
+    starts.sort()
+    for g in 0..j.all.len() {
+        let at = j.all[g].key.at
+        if j.all[g].key.role != .Variable || at == 0 || sized.contains(at) { continue }
+        let (open, constant) = (false, true)
+        for (n, d) in j.all[g].from {
+            let x = j.declared[n.to_u64()][d.to_u64()]
+            constant = constant && x.constant
+            if has.contains((at, n)) { continue }
+            open = open || x.array || overlaps(starts, at, (size_of(x.ty) / 8).to_u64())
+        }
+        if constant || !open { continue }
+        let p = pointers.lookup(at) ?? j.all.len()
+        if p == j.all.len() { j.all.push(OneName { key: Key { role: .Pointer, at, name: "" }, name: "", from: [], own: NONE, is: nothing(.Pointer), shown: NONE }) }
+        let stay: Vec<(u32, u32)> = []
+        for (n, d) in j.all[g].from.clone() {
+            if has.contains((at, n)) { stay.push((n, d)); continue }
+            let (code, site) = (n.to_u64(), d.to_u64())
+            j.declared[code][site].through = g.to_u32()
+            let _ = j.groups[code].insert(j.codes[code].tokens[j.declared[code][site].at].text.clone(), p.to_u32())
+            j.all[p].from.push((n, d))
+        }
+        j.all[g].from = move stay
+    }
+}
+
+/// Whether another variable begins inside of the one with this start and size.
+priv fn overlaps(starts: Vec<u64>, at: u64, size: u64) -> bool {
+    let (low, high) = (0u64, starts.len())
+    while low < high { let mid = (low + high) / 2; if starts[mid] <= at { low = mid + 1 } else { high = mid } }
+    low < starts.len() && starts[low] - at < size
+}
+
+/// The token with the function's own name in its definition.
+priv fn own_place(c: core.Code, start: u64) -> u64 {
+    for i in start..c.tokens.len() { if c.tokens[i].kind == .Function && c.tokens[i].text == c.name { return i } }
+    start
+}
+
+priv fn key_of(imports: Map<u64, str>, role: Role, t: core.Token) -> Key {
+    let at = match t.what { .Function { at } | .Global { at } => at.offset, _ => 0 }
+    // An import may have several places that jump to it, and all of them are the same function.
+    if at == 0 { return Key { role, at: 0, name: t.text.clone() } }
+    if imports.lookup(at) is .Some(name) { return Key { role, at: 0, name: legal(name) } }
+    Key { role, at, name: "" }
+}
+
+priv fn group_for(mut all: Vec<OneName>, mut of: Map<Key, u32>, key: Key) -> u64 {
+    if of.lookup(key) is .Some(g) { return g.to_u64() }
+    let g = all.len()
+    let _ = of.insert(key.clone(), g.to_u32())
+    all.push(OneName { key: key.clone(), name: "", from: [], own: NONE, is: nothing(key.role), shown: NONE })
+    g
+}
+
+/// The name that most functions use, except that two different things cannot have the same one.
+priv fn choose_names(mut j: Joined) {
+    let order: Vec<(u64, str, u64)> = [(j.all[g].key.at, "${role_order(j.all[g].key.role)}${j.all[g].key.name}", g) for g in 0..j.all.len()]
+    order.sort()
+    let taken: Set<str> = Set.new()
+    let local = local_names(j)
+    // Where a pointer leads, and the functions that have it.
+    let led: Set<u64> = Set.new()
+    let has: Set<(u64, u32)> = Set.new()
+    for g in j.all {
+        if g.key.role != .Pointer { continue }
+        let _ = led.insert(g.key.at)
+        for (n, _) in g.from { let _ = has.insert((g.key.at, n)) }
+    }
+    for (at, _, g) in order {
+        let votes: Map<str, u64> = Map.new()
+        for (n, d) in j.all[g].from {
+            let code = n.to_u64()
+            let name = j.codes[code].tokens[j.declared[code][d.to_u64()].at].text.clone()
+            // Behind a pointer the variable itself has another name, and only the functions with the pointer know it.
+            if j.all[g].key.role == .Variable && led.contains(at) && !has.contains((at, n)) { continue }
+            let _ = votes.insert(name.clone(), (votes.lookup(name) ?? 0) + 1)
+        }
+        let best = if j.all[g].own != NONE { j.codes[j.all[g].own.to_u64()].name.clone() } else if votes.len() == 0 { "at_${hex(at)}" } else { most(votes) }
+        let name = best.clone()
+        let users: Set<u32> = Set.new()
+        for (n, _) in j.all[g].from { let _ = users.insert(n) }
+        if j.all[g].own != NONE { let _ = users.insert(j.all[g].own) }
+        let count: u64 = 1
+        while taken.contains(name) || is_hidden(local, users, name) {
+            name = if count == 1 { "${best}_${hex(at)}" } else { "${best}_$count" }
+            count += 1
+        }
+        let _ = taken.insert(name.clone())
+        j.all[g].name = name
+    }
+}
+
+/// The names of the variables that functions have for themselves. In the whole file they would hide what goes by the same name.
+priv struct Locals { numbers: Map<str, u32>, has: Set<(u32, u32)> }
+
+priv fn local_names(j: Joined) -> Locals {
+    let out = Locals { numbers: Map.new(), has: Set.new() }
+    for n in 0..j.codes.len() {
+        for t in j.codes[n].tokens {
+            if t.kind != .Local { continue }
+            let k = out.numbers.lookup(t.text) ?? NONE
+            if k == NONE {
+                k = out.numbers.len().to_u32()
+                let _ = out.numbers.insert(t.text.clone(), k)
+            }
+            let _ = out.has.insert((k, n.to_u32()))
+        }
+    }
+    move out
+}
+
+/// Whether one of the functions has a local variable of this name.
+priv fn is_hidden(local: Locals, users: Set<u32>, name: str) -> bool {
+    let Some(k) = local.numbers.lookup(name) else { return false }
+    for n in users.items_view() { if local.has.contains((k, n)) { return true } }
+    false
+}
+
+priv const BYTES: str = "uint8_t"
+priv const STOPS: str = "__attribute__((noreturn))"
+
+priv fn role_order(r: Role) -> str { match r { .Function => "0", .Variable => "1", .Pointer => "2", .Table => "3" } }
+
+/// What has the most votes, and of several the first in the alphabet.
+priv fn most(votes: Map<str, u64>) -> str {
+    let best = ""
+    let count: u64 = 0
+    for (name, n) in votes.entries() { if n > count || (n == count && name < best) { best = name.clone(); count = n } }
+    best
+}
+
+priv fn shape_text(d: Declared) -> str {
+    let out = d.ty.clone()
+    if d.role == .Function {
+        out.push("(")
+        for p in d.params { out.push("$p,") }
+        out.push(if d.variadic { "...)" } else if d.open { "?)" } else { ")" })
+    }
+    out
+}
+
+/// One declaration for everything that has a name.
+priv fn choose_declarations(mut j: Joined) {
+    let led: Set<u64> = Set.new()
+    for g in j.all { if g.key.role == .Pointer { let _ = led.insert(g.key.at) } }
+    for g in 0..j.all.len() {
+        if j.all[g].own != NONE {
+            own_declaration(mut j, g)
+            for (n, d) in j.all[g].from.clone() { if !j.declared[n.to_u64()][d.to_u64()].stops { j.all[g].is.stops = false } }
+            continue
+        }
+        if j.all[g].key.role == .Pointer { pointer_declaration(mut j, g); continue }
+        if j.all[g].from.len() == 0 {
+            // Only pointers lead here, and these are the file's.
+            let bytes = nothing(.Variable)
+            bytes.ty = BYTES
+            bytes.array = true
+            j.all[g].is = bytes
+            continue
+        }
+        let (open, same, array, constant, stops) = (true, true, false, true, true)
+        let first = ""
+        for (n, d) in j.all[g].from {
+            let x = j.declared[n.to_u64()][d.to_u64()]
+            array = array || x.array
+            constant = constant && x.constant
+            stops = stops && x.stops
+            let shape = shape_text(x)
+            if first.len() == 0 { first = shape.clone() }
+            same = same && shape == first
+            open = open && x.open
+        }
+        let votes: Map<str, u64> = Map.new()
+        for (n, d) in j.all[g].from {
+            let x = j.declared[n.to_u64()][d.to_u64()]
+            if x.open && !open { continue }
+            let shape = shape_text(x)
+            let _ = votes.insert(shape.clone(), (votes.lookup(shape) ?? 0) + 1)
+        }
+        let best = most(votes)
+        for (n, d) in j.all[g].from.clone() {
+            let x = j.declared[n.to_u64()][d.to_u64()]
+            if shape_text(x) != best || (x.open && !open) { continue }
+            let one = x.clone()
+            one.array = array
+            one.constant = constant
+            // Compilers leave out what comes behind such a call, also where it goes through a cast.
+            one.stops = stops
+            // Two types for one variable, or a pointer that leads to it: then the declaration claims no more than that there
+            // are bytes, and each function reads them with its own type.
+            if one.role == .Variable && (!same || led.contains(j.all[g].key.at)) { one.ty = BYTES; one.array = true }
+            j.all[g].is = if one.role == .Function && j.all[g].name == MAIN { as_main(move one) } else { move one }
+            j.all[g].shown = n
+            break
+        }
+    }
+}
+
+/// The type that most functions reach it with.
+priv fn pointer_declaration(mut j: Joined, g: u64) {
+    let votes: Map<str, u64> = Map.new()
+    for (n, d) in j.all[g].from {
+        let ty = j.declared[n.to_u64()][d.to_u64()].ty.clone()
+        let _ = votes.insert(ty.clone(), (votes.lookup(ty) ?? 0) + 1)
+    }
+    let one = nothing(.Pointer)
+    one.ty = most(votes)
+    j.all[g].is = one
+}
+
+/// A function that is in the file says itself what it takes.
+priv fn own_declaration(mut j: Joined, g: u64) {
+    let n = j.all[g].own.to_u64()
+    let d = nothing(.Function)
+    d.from = j.starts[n]
+    d.at = own_place(j.codes[n], j.starts[n])
+    d.ty = text_of(j.codes[n].tokens, d.from, d.at)
+    read_parameters(j.codes[n].tokens, d.at + 1, mut d)
+    d.stops = j.codes[n].signature.stops
+    j.all[g].is = if j.all[g].name == MAIN { as_main(move d) } else { move d }
+    j.all[g].shown = n.to_u32()
+}
+
+priv fn is_main(x: OneName) -> bool { x.key.role == .Function && x.name == MAIN && !x.is.variadic && !x.is.open }
+
+priv fn variadic_main(j: Joined, n: u64) -> bool {
+    match own_group(j, n) { .Some(g) => !is_main(j.all[g]), .None => true }
+}
+
+/// The declarations of everything outside of the functions, by their addresses.
+priv fn head_lines(j: Joined, of: Map<u64, str>) -> Vec<Vec<core.Token>> {
+    let order: Vec<(str, u64, str, u64)> = []
+    for g in 0..j.all.len() {
+        let x = j.all[g]
+        order.push((match x.key.role { .Variable => "0", .Function => "1", _ => "2" }, x.key.at, x.name.clone(), g))
+    }
+    order.sort()
+    [if is_main(j.all[g]) { main_line(j.all[g]) } else if j.all[g].own != NONE { own_line(j, g) } else if j.all[g].key.role == .Pointer { pointer_line(j.all[g], of.lookup(j.all[g].key.at) ?? "") } else if j.all[g].shown == NONE { bytes_line(j.all[g]) } else { chosen_line(j, g) } for (_, _, _, g) in order]
+}
+
+/// extern uint8_t at_404028[];
+priv fn bytes_line(x: OneName) -> Vec<core.Token> {
+    let p = Page { tokens: [], source: 0 }
+    keyword(mut p, "extern")
+    space(mut p)
+    word_text(mut p, x.is.ty)
+    space(mut p)
+    place_name(mut p, x.name, x.key.at)
+    mark(mut p, "[]")
+    semicolon(mut p)
+    new_line(mut p, 0)
+    move p.tokens
+}
+
+/// static u32 *volatile data_404028 = (u32 *)at_404028;
+priv fn pointer_line(x: OneName, to: str) -> Vec<core.Token> {
+    let p = Page { tokens: [], source: 0 }
+    keyword(mut p, "static")
+    space(mut p)
+    word_text(mut p, x.is.ty)
+    space(mut p)
+    mark(mut p, "*")
+    keyword(mut p, "volatile")
+    space(mut p)
+    place_name(mut p, x.name, x.key.at)
+    space(mut p)
+    mark(mut p, "=")
+    space(mut p)
+    if x.is.ty != BYTES { mark(mut p, "("); word_text(mut p, x.is.ty); space(mut p); mark(mut p, "*)") }
+    place_name(mut p, to, x.key.at)
+    semicolon(mut p)
+    new_line(mut p, 0)
+    move p.tokens
+}
+
+priv fn place_name(mut p: Page, name: str, at: u64) {
+    p.tokens.push(core.Token { text: name.clone(), kind: .Global, what: .Global { at: core.Addr.at(at) }, source: 0 })
+}
+
+/// extern uint32_t name(uint64_t);
+priv fn own_line(j: Joined, g: u64) -> Vec<core.Token> {
+    let x = j.all[g]
+    let n = x.shown.to_u64()
+    let t = j.codes[n].tokens
+    let p = Page { tokens: [], source: 0 }
+    keyword(mut p, "extern")
+    space(mut p)
+    for i in x.is.from..x.is.at { p.tokens.push(core.Token { source: 0, ..t[i].clone() }) }
+    p.tokens.push(core.Token { text: x.name.clone(), source: 0, ..t[x.is.at].clone() })
+    mark(mut p, "(")
+    for k in 0..x.is.params.len() {
+        if k > 0 { mark(mut p, ","); space(mut p) }
+        word_text(mut p, x.is.params[k])
+    }
+    if x.is.variadic { mark(mut p, ","); space(mut p); mark(mut p, "...") } else if x.is.params.len() == 0 { say(mut p, "void", .Type) }
+    mark(mut p, ")")
+    if x.is.stops { space(mut p); say(mut p, STOPS, .Keyword) }
+    semicolon(mut p)
+    new_line(mut p, 0)
+    move p.tokens
+}
+
+/// The line of one of the functions, with the names of the file. An array gets its brackets, and const goes if not all have it.
+priv fn chosen_line(j: Joined, g: u64) -> Vec<core.Token> {
+    let x = j.all[g]
+    let n = x.shown.to_u64()
+    let t = j.codes[n].tokens
+    let p = Page { tokens: [], source: 0 }
+    let variable = x.is.role == .Variable
+    let i = x.is.from
+    if variable {
+        // extern const, the type, the name
+        keyword(mut p, "extern")
+        space(mut p)
+        if x.is.constant { keyword(mut p, "const"); space(mut p) }
+        word_text(mut p, x.is.ty)
+        if !is_pointer_text(x.is.ty) { space(mut p) }
+        i = x.is.at
+    }
+    while i < x.is.to {
+        if variable && i == x.is.at + 1 && t[i].text == "[]" { i += 1; continue }
+        if !x.is.stops && t[i].kind == .Space && i + 1 < x.is.to && t[i + 1].text == STOPS { i += 2; continue }
+        let y = core.Token { source: 0, ..t[i].clone() }
+        if is_name(y) { if j.groups[n].lookup(y.text) is .Some(k) { y.text = j.all[k.to_u64()].name.clone() } }
+        p.tokens.push(y)
+        if variable && i == x.is.at && x.is.array { mark(mut p, "[]") }
+        i += 1
+    }
+    move p.tokens
+}
