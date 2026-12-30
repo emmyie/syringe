@@ -246,7 +246,7 @@ static int run(void *function, const char *widen, char *start, const char *way, 
     }
     problem[0] = 0;
     caught = 0;
-    alarm(2);
+    ualarm(200000, 0);
     int how = sigsetjmp(out, 1);
     if (!how) {
         inside = 1;
