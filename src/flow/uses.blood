@@ -125,6 +125,28 @@ pub fn uses(im: core.Image, found: Vec<Found>) -> Uses needs { core.Cpu } {
             let to = callee_address(p, im, all[i].to.offset)
             if to is .Some(t) { calls.push(CallEdge { from: f.at, to: core.Addr.at(t) }) }
         }
+        // A direct call in code that no way of the walk reaches, as a case body behind a jump table whose
+        // targets are not known yet: the extent is decoded linearly for call edges only. An edge to a place
+        // that is not really called is inert, since what a callee keeps and whether it returns is asked only
+        // of the calls that are actually there; an edge that is missed can only end in a refusal.
+        if f.size > 0 {
+            let a = start
+            let end = start.wrapping_add(f.size)
+            let scanned: u64 = 0
+            while a < end && scanned < 200_000 && !elsewhere(p, start, a) {
+                let Some(insn) = fetch(im, a) else { break }
+                scanned += 1
+                if insn.flow == .Call {
+                    if insn.target is .Some(t) && t.space == core.MEMORY {
+                        let to = callee_address(p, im, t.offset)
+                        if to is .Some(x) { calls.push(CallEdge { from: f.at, to: core.Addr.at(x) }) }
+                    }
+                }
+                let next = a.wrapping_add(insn.length.to_u64())
+                if next <= a { break }
+                a = next
+            }
+        }
     }
     let unread = cannot_be_read(im, move goes, read) || has_unknown_code(im, read.clone(), direct)
     let seen = named.len()
