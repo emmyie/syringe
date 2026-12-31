@@ -425,7 +425,7 @@ priv fn find_objects(im: core.Image, known: core.Known, places: core.Places, mut
     let reach = reach_of(m)
     for i in 0..groups.len() {
         let shared = may_be_shared(groups, i) || lies_open(groups[i], touches, reach)
-        let object = declare(im, known, m, groups[i], touches, shared, mut n)
+        let object = declare(im, known, m, groups[i], touches, shared, mut n)?
         for t in groups[i].touches { m.object[touches[t.to_u64()].op.to_u64()] = m.objects.len().to_u32() }
         m.objects.push(move object)
     }
@@ -874,7 +874,8 @@ priv fn bits_matter(f: core.Func, k: Facts, p: Plan, op: u32) -> bool {
 /// so. For what is defined elsewhere nobody knows: that the address in this program is such a multiple can be chance, as an
 /// array of bytes is often read in larger pieces. With the promise a compiler writes x | 1 for x + 1, and ARM64 has
 /// loads that cannot name an odd address. So such an object gets one of the types that may lie anywhere.
-priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: Vec<Touch>, shared: bool, mut n: Names) -> Object {
+priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: Vec<Touch>, shared: bool, mut n: Names) -> Object
+    fails { core.Refused } {
     let size: u64 = 0
     let even = true
     let many = false
@@ -918,6 +919,18 @@ priv fn declare(im: core.Image, known: core.Known, m: Maker, g: Group, touches: 
     } else { BYTE }
     let array = !g.list && (shared || g.data.len() > 0 || !plain || many || (g.size > size && g.size > 0) || (passed && size == 0)
         || (!own && g.size == 0 && known_word.len() == 0 && g.handed))
+    // A jump table is no object that C can name: an answer that refers to an address in one does not build. Where a
+    // reference would be emitted for an address without a symbol, refuse instead.
+    if g.symbol == NONE && !g.stack && !g.list && m.outside.lookup(g.start) is .None {
+        let referred = shared || (!code && g.data.len() == 0)
+        if referred {
+            for range in m.f.jump_tables {
+                if range.0 <= g.start && g.start < range.1 {
+                    fail refuse("the address 0x${hex(g.start)} lies in the table of a jump, which no C can name")
+                }
+            }
+        }
+    }
     let name = if g.list { list_name(mut n, m.f.entry, g.start.to_i64()) } else if g.stack { stack_name(mut n, m.f.entry, g.start.to_i64(), array) } else {
         if m.outside.lookup(g.start) is .Some(o) { outside_name(im, mut n, o) } else if code { function_name(im, known, mut n, place) } else if g.data.len() > 0 { table_name(mut n, place) } else if shared { NONE } else { global_name(im, mut n, place, g.symbol) }
     }

@@ -434,7 +434,22 @@ priv fn finish_jump(p: Program, im: core.Image, c: Code, mut g: Graph, h: Height
     let block = core.BlockId { raw: b.to_u32() }
     let level = h.end(im, g.f, b).0 == .Some(0i64)
     match s {
-        .Table { table, source: from, guessed, never, .. } => {
+        .Table { table, source: from, words, guessed, never } => {
+            // Remember where the table lies: no C can name it, so an answer must not refer into it. The slack of one
+            // entry on each side covers a base that counts from one, which is compiled to add the index to an address
+            // in front of the table.
+            if words.len() > 0 {
+                let lo = words[0]
+                let hi = words[0]
+                for w in words {
+                    if w < lo { lo = w }
+                    if w > hi { hi = w }
+                }
+                let width = if words.len() > 1 && hi > lo { (hi - lo) / (words.len() - 1) } else { 8 }
+                if width == 0 { width = 8 }
+                let low = if lo > width { lo - width } else { 0 }
+                g.f.jump_tables.push((low, hi + width))
+            }
             if never is .Some(to) {
                 let why = "behind the function's end, to ${hex(to)}: the index is taken never to have their values"
                 g.f.warnings.push(core.Warning {
