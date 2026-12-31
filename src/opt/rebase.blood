@@ -923,25 +923,35 @@ priv fn unused_beside(im: core.Image, order: Vec<u32>, places: core.Places, obje
     false
 }
 
-/// The one thing that is taken for granted, silently: the number is exactly where an object with a name and a size
-/// begins, the index is scaled by the width of its elements, and nothing that is known speaks against it. That is
-/// not proven: A[i] and B[i - k] with B - k elements == A are the same machine code.
+/// The one thing that is taken for granted, silently: the number is where an object with a name and a size
+/// begins, or lies inside one with an index scaled to its elements that provably never goes below the number,
+/// and nothing that is known speaks against it. That is not proven: A[i] and B[i - k] with B - k elements == A
+/// are the same machine code.
 priv fn rests_on_assumption(im: core.Image, order: Vec<u32>, places: core.Places, f: core.Func, loops: Order, found: Vec<Reach>,
     proofs: Vec<Proof>, indexes: Vec<Vec<core.OpId>>, choices: Vec<Choice>, n: u64) -> bool {
     let r = found[n]
     let choice = choices[n]
+    let nonneg = r.offset.lo is .Some(lo) && lo >= 0
     if r.looped || choice.guessed || choice.border || choice.start != r.at { return false }
     let Some(object) = object_at(im, order, r.at) else { return false }
-    if object.start != r.at || object.size == 0 { return false }
+    if object.size == 0 { return false }
+    if object.start != r.at {
+        // A number inside a named object, with an index scaled to its elements and provably never below
+        // the number, means that object as much as a number at its start does.
+        let step = if r.stride != 0 { r.stride } else { r.bytes }
+        let aligned = step > 0 && (r.at - object.start) % step == 0
+        if !(object.start < r.at && aligned && nonneg) { return false }
+    }
     if symbol_around(im, order, r.at, false) is .Some(i) && made_from_switch(im.symbols[i].name.clone()) { return false }
     if unused_beside(im, order, places, object) { return false }
     let (s, w) = (r.stride, r.bytes)
     if !(s == w || (s == 0 && w <= 1) || (s > 0 && object.size % s == 0 && (w == 0 || s % w == 0))) { return false }
     // A range that is known has to hold 0: a number that the index always adds to is no start.
     if (r.offset.lo is .Some(lo) && lo > 0) || (r.offset.hi is .Some(hi) && hi < 0) { return false }
-    // A loop's counter is judged by what it touches first, not by this.
+    // A loop's counter is judged by what it touches first, not by this; where the offset span shows the
+    // accesses never go below the number, the counter cannot reach in front of the object either.
     for a in f.ops[r.via.index()].args {
-        if a != r.base && counted_index(f, loops, a) { return false }
+        if a != r.base && counted_index(f, loops, a) && !nonneg { return false }
     }
     for m in 0..choices.len() {
         if m != n && shares(indexes[n], indexes[m]) && proofs[found[m].source].object is .Some(x) && x != r.at {
