@@ -952,7 +952,11 @@ priv fn rests_on_assumption(im: core.Image, order: Vec<u32>, places: core.Places
         if !inside { return false }
     }
     // A range that is known has to hold 0: a number that the index always adds to is no start.
-    if (r.offset.lo is .Some(lo) && lo > 0) || (r.offset.hi is .Some(hi) && hi < 0) { return false }
+    // Unless every access is proven to stay inside the object at the number: then what is read
+    // with it begins there whatever the index adds, and the number means that object.
+    if (r.offset.lo is .Some(lo) && lo > 0) || (r.offset.hi is .Some(hi) && hi < 0) {
+        if !accesses_inside(r, object) { return false }
+    }
     // A loop's counter is judged by what it touches first, not by this; where the offset span shows the
     // accesses never go below the number, the counter cannot reach in front of the object either.
     for a in f.ops[r.via.index()].args {
@@ -960,10 +964,21 @@ priv fn rests_on_assumption(im: core.Image, order: Vec<u32>, places: core.Places
     }
     for m in 0..choices.len() {
         if m != n && shares(indexes[n], indexes[m]) && proofs[found[m].source].object is .Some(x) && x != r.at {
-            return false
+            // A shared index proven to walk another object vetoes the assumption, unless every
+            // access here is proven to stay inside the object at the number.
+            if !accesses_inside(r, object) { return false }
         }
     }
     true
+}
+
+/// Whether every access made with the number is proven to stay inside the object at it: the
+/// joined offset span is known at both ends, the access width is known, and the lowest and
+/// highest byte touched lie within the object.
+priv fn accesses_inside(r: Reach, object: Object) -> bool {
+    r.offset.lo is .Some(lo) && r.offset.hi is .Some(hi) && r.bytes > 0
+        && r.at.to_i64() + lo >= object.start.to_i64()
+        && r.at.to_i64() + hi + r.bytes.to_i64() <= (object.start + object.size).to_i64()
 }
 
 /// say_guess where it is also said which other place could be meant.
