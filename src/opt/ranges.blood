@@ -196,7 +196,7 @@ struct Indexes {
     counters: Vec<i64>
     /// What is stored into the frame: the offset and the store, sorted by offset.
     stores: Vec<(i64, core.OpId)>
-    reached: Reached
+    reached: ReachedAt
     steps: u64
     /// Set when a range was read from a variable of the frame that others may write as well.
     unfollowed: bool
@@ -210,30 +210,59 @@ struct Reached {
     everything: bool
 }
 
-/// Whoever is given an address in the frame reaches the whole object around it, to either side, as one that has the
-/// address of a member of a structure does. Where the frame's slots keep two things apart, they are two objects.
-fn reached_by_others(f: core.Func) -> Reached {
-    let out = Reached { parts: [], everything: false }
-    let given = Vec.filled(f.slots.len(), false)
+/// What others can have written before each block runs: by block. Whoever is given an address in the frame reaches
+/// the whole object around it, to either side, as one that has the address of a member of a structure does. Where the
+/// frame's slots keep two things apart, they are two objects. A give-away works from the operation that makes it
+/// on: it reaches the blocks that its own block leads to, its own among them, and what is read in a block it does
+/// not reach is not changed by it.
+struct ReachedAt {
+    by_block: Vec<Reached>
+}
+
+fn reached_by_others(f: core.Func) -> ReachedAt {
+    // What each operation gives away, by the block it stands in.
+    let gives: Vec<(u64, Reached)> = []
     for b in 0..f.blocks.len() {
         for id in f.blocks[b].ops {
             let o = f.ops[id.index()]
             // Comparing an address does not give it to anybody.
             if o.kind is .Compare { .. } { continue }
+            let one = Reached { parts: [], everything: false }
+            let given = Vec.filled(f.slots.len(), false)
             for k in 0..o.args.len() {
                 let .Frame { offset } = kind(f, o.args[k]) else { continue }
                 if k == 0 && o.kind is .Load { .. } | .Store { .. } { continue }
                 let Some(n) = slot_around(f.slots, offset) else {
-                    out.everything = true
+                    one.everything = true
                     continue
                 }
                 if !given[n] {
                     given[n] = true
-                    out.parts.push((f.slots[n].offset, f.slots[n].offset + f.slots[n].size.to_i64()))
+                    one.parts.push((f.slots[n].offset, f.slots[n].offset + f.slots[n].size.to_i64()))
                 }
             }
+            if one.everything || one.parts.len() > 0 { gives.push((b, one)) }
         }
     }
+    // Each give-away reaches the blocks that its own block leads to.
+    let out = ReachedAt { by_block: Vec.from_fn(f.blocks.len()) { _ => Reached { parts: [], everything: false } } }
+    for g in gives {
+        let seen = Vec.filled(f.blocks.len(), false)
+        let stack: Vec<u64> = [g.0]
+        while stack.try_pop() is .Some(x) {
+            if seen[x] { continue }
+            seen[x] = true
+            out.by_block[x] = reached_unioned(out.by_block[x], g.1)
+            for s in f.blocks[x].succs { stack.push(s.index()) }
+        }
+    }
+    out
+}
+
+/// Everything that one of the two may write.
+fn reached_unioned(a: Reached, b: Reached) -> Reached {
+    let out = Reached { parts: a.parts.clone(), everything: a.everything || b.everything }
+    for p in b.parts { out.parts.push(p) }
     out
 }
 
@@ -254,6 +283,12 @@ fn others_write(r: Reached, offset: i64, bytes: i64) -> bool {
     if r.everything { return true }
     for part in r.parts { if part.0 < offset + bytes && offset < part.1 { return true } }
     false
+}
+
+/// Whether others can have written any of the bytes before the block runs.
+fn others_write_at(r: ReachedAt, block: u64, offset: i64, bytes: i64) -> bool {
+    if block >= r.by_block.len() { return true }
+    others_write(r.by_block[block], offset, bytes)
 }
 
 /// The widest value there is, in bytes, and how many stores near a variable are looked at.
@@ -362,7 +397,8 @@ priv fn variable_of(f: core.Func, address: core.OpId) -> Option<Variable> {
 fn way_to(f: core.Func, known: Indexes, v: core.OpId, bytes: i64) -> Way {
     let way = Way { store: .None, tests: [] }
     let Some(variable) = variable_of(f, f.ops[v.index()].args[0]) else { return way }
-    let b = f.ops[v.index()].block.index()
+    let home = f.ops[v.index()].block.index()
+    let b = home
     let n: u64 = 0
     while n < f.blocks[b].ops.len() && f.blocks[b].ops[n] != v { n += 1 }
     if n >= f.blocks[b].ops.len() { return way }
@@ -380,7 +416,7 @@ fn way_to(f: core.Func, known: Indexes, v: core.OpId, bytes: i64) -> Way {
         let id = f.blocks[b].ops[n]
         for one in passed { if one.0 == id { way.tests.push(one.1) } }
         let o = f.ops[id.index()]
-        if o.kind is .Call { .. } && (variable.global || others_write(known.reached, variable.at, bytes)) { return way }
+        if o.kind is .Call { .. } && (variable.global || others_write_at(known.reached, home, variable.at, bytes)) { return way }
         if !(o.kind is .Store { .. }) { continue }
         let Some(to) = variable_of(f, o.args[0]) else { continue }
         let wide = (width(f, o.args[1]).to_i64() + 7) / 8
@@ -507,7 +543,7 @@ fn slot_span(f: core.Func, mut known: Indexes, v: core.OpId, depth: u32) -> Span
     }
     for t in way.tests { out = tested(out, t) }
     // Then what is stored here is not all that the variable can hold.
-    if others_write(known.reached, offset, bytes) { known.unfollowed = true }
+    if others_write_at(known.reached, f.ops[v.index()].block.index(), offset, bytes) { known.unfollowed = true }
     out
 }
 
