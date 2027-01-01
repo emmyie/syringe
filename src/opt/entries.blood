@@ -1,0 +1,239 @@
+/// What to do with a register read that nothing in the function set. The caller left whatever it had there,
+/// and no C says that, so while such a read is left the function is refused. When the bits it carries reach
+/// only what the function returns, they are put 0 here and the answer says so: a caller of a narrower
+/// function reads only the low bits of what comes back, and a compiler leaves bits unwritten only where the
+/// source does not look at them, so the put bits are seen nowhere. Where they reach anything else — memory,
+/// a call, a branch — the function is left exactly as it was and refused later, as before.
+namespace opt
+
+/// How many rounds the reach is computed in before giving up on the function.
+const ENTRY_ROUNDS: u32 = 64
+
+/// Far more operations than a function with such a read needs settled.
+const ENTRY_OPS: u64 = 100_000
+
+/// The bits of a value that may come from a register nothing set: two words, bit 0 the lowest. An operation
+/// wider than 128 bits is taken as all reached, which only ever refuses more than the truth.
+@derive(Copy, Eq)
+struct EntryReach {
+    lo: u64
+    hi: u64
+}
+
+priv fn entry_none() -> EntryReach { EntryReach { lo: 0, hi: 0 } }
+
+/// Every bit of a value this wide.
+priv fn entry_full(width: u16) -> EntryReach {
+    if width >= 128 { EntryReach { lo: u64.MAX, hi: u64.MAX } }
+    else if width >= 64 { EntryReach { lo: u64.MAX, hi: core.low_mask(width - 64) } }
+    else { EntryReach { lo: core.low_mask(width), hi: 0 } }
+}
+
+priv fn entry_any(r: EntryReach) -> bool { r.lo != 0 || r.hi != 0 }
+
+priv fn entry_either(a: EntryReach, b: EntryReach) -> EntryReach { EntryReach { lo: a.lo | b.lo, hi: a.hi | b.hi } }
+
+priv fn entry_both(a: EntryReach, b: EntryReach) -> EntryReach { EntryReach { lo: a.lo & b.lo, hi: a.hi & b.hi } }
+
+/// Bit i of the reach.
+priv fn entry_bit(r: EntryReach, i: u64) -> bool {
+    if i >= 128 { false }
+    else if i >= 64 { (r.hi >> (i - 64)) & 1 == 1 }
+    else { (r.lo >> i) & 1 == 1 }
+}
+
+priv fn entry_shl(r: EntryReach, k: u64) -> EntryReach {
+    if k == 0 { return r }
+    if k >= 128 { return entry_none() }
+    if k >= 64 { return EntryReach { lo: 0, hi: r.lo << (k - 64) } }
+    EntryReach { lo: r.lo << k, hi: (r.hi << k) | (r.lo >> (64 - k)) }
+}
+
+priv fn entry_shr(r: EntryReach, k: u64) -> EntryReach {
+    if k == 0 { return r }
+    if k >= 128 { return entry_none() }
+    if k >= 64 { return EntryReach { lo: r.hi >> (k - 64), hi: 0 } }
+    EntryReach { lo: (r.lo >> k) | (r.hi << (64 - k)), hi: r.hi >> k }
+}
+
+/// One word: bit i set when any bit 0 to i is set.
+priv fn entry_prefix_word(x: u64) -> u64 {
+    let y = x
+    y |= y << 1
+    y |= y << 2
+    y |= y << 4
+    y |= y << 8
+    y |= y << 16
+    y |= y << 32
+    y
+}
+
+/// What a carry or a borrow can reach: bit i depends on the bits 0 to i of the operands.
+priv fn entry_prefix(r: EntryReach) -> EntryReach {
+    let lo = entry_prefix_word(r.lo)
+    let hi = entry_prefix_word(r.hi)
+    if r.lo != 0 { hi = u64.MAX }
+    EntryReach { lo, hi }
+}
+
+priv fn entry_masked(r: EntryReach, width: u16) -> EntryReach { entry_both(r, entry_full(width)) }
+
+/// The first instruction an operation came from.
+priv fn entry_address_of(f: core.Func, id: core.OpId) -> core.Addr {
+    let from: [core.Addr] = f.sources[f.ops[id.index()].source.index()]
+    if from.len() > 0 { from[0] } else { f.entry }
+}
+
+priv fn entry_warn(mut f: core.Func, id: core.OpId, move text: str) {
+    let at = entry_address_of(f, id)
+    if !f.warnings.any({ w => w.at == at && w.text == text }) { f.warnings.push(core.Warning { at, text: move text }) }
+}
+
+/// The reach of one operation's result, from the reaches of its operands. Anything not understood is taken
+/// as all reached, which only ever refuses more than the truth. Memory reads are taken as clean: no reached
+/// bit is ever stored, or the function is left alone below, so nothing reached can come back out of memory.
+priv fn entry_output_reach(f: core.Func, id: core.OpId, reach: Vec<EntryReach>) -> EntryReach {
+    let op = f.ops[id.index()]
+    let wide = op.bits > 128
+    let any = false
+    for a in op.args {
+        if f.ops[a.index()].bits > 128 { wide = true }
+        if entry_any(reach[a.index()]) { any = true }
+    }
+    // Wide values are only followed coarsely: all reached when any operand is.
+    if wide { return if any { entry_full(op.bits) } else { entry_none() } }
+    let a0 = if op.args.len() > 0 { reach[op.args[0].index()] } else { entry_none() }
+    let a1 = if op.args.len() > 1 { reach[op.args[1].index()] } else { entry_none() }
+    let a2 = if op.args.len() > 2 { reach[op.args[2].index()] } else { entry_none() }
+    match op.kind {
+        .Const { .. } | .Wide { .. } | .Global { .. } | .Frame { .. } | .Param { .. } | .Undefined | .After { .. } => entry_none()
+        .Entry { .. } => entry_full(op.bits)
+        .Extract { from } => entry_masked(entry_shr(a0, from.to_u64()), op.bits)
+        .ZeroExtend => entry_masked(a0, op.bits)
+        .SignExtend => {
+            let w = f.ops[op.args[0].index()].bits
+            let r = entry_masked(a0, op.bits)
+            if w > 0 && w < op.bits && entry_bit(a0, w.to_u64() - 1) {
+                // The top bit is copied into every bit above the operand's width.
+                entry_either(r, entry_shl(entry_shr(entry_full(op.bits), w.to_u64()), w.to_u64()))
+            } else { r }
+        }
+        .Concat => {
+            let low = f.ops[op.args[1].index()].bits
+            entry_masked(entry_either(entry_shl(a0, low.to_u64()), a1), op.bits)
+        }
+        .Unary { op: u } => match u {
+            .Not => a0
+            .Negate => entry_masked(entry_prefix(a0), op.bits)
+            _ => if entry_any(a0) { entry_full(op.bits) } else { entry_none() }
+        }
+        .Binary { op: b } => match b {
+            .And | .Or | .Xor => entry_masked(entry_either(a0, a1), op.bits)
+            .Add | .Subtract | .Multiply => entry_masked(entry_prefix(entry_either(a0, a1)), op.bits)
+            .DivideUnsigned | .DivideSigned | .RemainderUnsigned | .RemainderSigned =>
+                if entry_any(entry_either(a0, a1)) { entry_full(op.bits) } else { entry_none() }
+            .ShiftLeft | .ShiftRight | .ShiftRightSigned | .RotateLeft | .RotateRight => entry_shift_reach(f, op, b, a0, a1)
+        }
+        .DivideWide { .. } => if entry_any(entry_either(a0, a1)) { entry_full(op.bits) } else { entry_none() }
+        .Compare { .. } => if entry_any(entry_either(a0, a1)) { EntryReach { lo: 1, hi: 0 } } else { entry_none() }
+        .Select => {
+            let r = entry_either(a1, a2)
+            if entry_any(a0) { entry_full(op.bits) } else { entry_masked(r, op.bits) }
+        }
+        .Phi => {
+            let r = entry_none()
+            for a in op.args { r = entry_either(r, reach[a.index()]) }
+            entry_masked(r, op.bits)
+        }
+        // Memory reads: clean, see above. Operations with effects make no value of interest here.
+        _ => entry_none()
+    }
+}
+
+/// The reach of a shift or a rotate, whose amount may be a constant or not.
+priv fn entry_shift_reach(f: core.Func, op: core.Op, b: core.Binary, a0: EntryReach, a1: EntryReach) -> EntryReach {
+    let w = op.bits.to_u64()
+    if f.ops[op.args[1].index()].kind is .Const { value: k } {
+        if b == .RotateLeft || b == .RotateRight {
+            if w == 0 { return entry_none() }
+            let k = k % w
+            let r = if b == .RotateLeft { entry_either(entry_shl(a0, k), entry_shr(a0, w - k)) }
+                else { entry_either(entry_shr(a0, k), entry_shl(a0, w - k)) }
+            return entry_masked(r, op.bits)
+        }
+        if k >= w {
+            // Everything is shifted out: 0, or copies of the top bit.
+            if b == .ShiftRightSigned && w > 0 && entry_bit(a0, w - 1) { return entry_full(op.bits) }
+            return entry_none()
+        }
+        if b == .ShiftLeft { return entry_masked(entry_shl(a0, k), op.bits) }
+        if b == .ShiftRight { return entry_masked(entry_shr(a0, k), op.bits) }
+        // Signed right: the top bit comes down into the bits above w - k.
+        let r = entry_shr(a0, k)
+        if w > 0 && entry_bit(a0, w - 1) {
+            entry_either(r, entry_shl(entry_shr(entry_full(op.bits), w - k), w - k))
+        } else { entry_masked(r, op.bits) }
+    } else {
+        // The amount is not known: any bit may land anywhere.
+        if entry_any(entry_either(a0, a1)) { entry_full(op.bits) } else { entry_none() }
+    }
+}
+
+/// Put 0 where a register nothing set is read, when its bits reach only what the function returns, and say
+/// so in the warnings. Says whether anything was put. Where the bits reach memory, a call, a branch or
+/// anything else that does something, or the follow cannot be computed, the function is left untouched.
+pub fn settle_entries(im: core.Image, mut f: core.Func) -> bool {
+    if f.ops.len() > ENTRY_OPS { return false }
+    let entries: Vec<core.OpId> = []
+    let names: Vec<str> = []
+    for b in f.blocks {
+        for id in b.ops {
+            if f.ops[id.index()].kind is .Entry { loc } {
+                // A Const holds at most 64 bits; wider reads are left for the refusal as before.
+                if f.ops[id.index()].bits > 64 { return false }
+                entries.push(id)
+                names.push(im.arch.register_name(loc) ?? "a register")
+            }
+        }
+    }
+    if entries.len() == 0 { return false }
+    let reach: Vec<EntryReach> = Vec.filled(f.ops.len(), entry_none())
+    for id in entries { reach[id.index()] = entry_full(f.ops[id.index()].bits) }
+    let rounds = 0u32
+    loop {
+        let changed = false
+        for b in f.blocks {
+            for id in b.ops {
+                let next = entry_output_reach(f, id, reach)
+                if next != reach[id.index()] {
+                    reach[id.index()] = next
+                    changed = true
+                }
+            }
+        }
+        rounds += 1
+        if !changed { break }
+        if rounds >= ENTRY_ROUNDS { return false }
+    }
+    // Every operation that does something must be reached nowhere, except the return, which is the point.
+    for b in f.blocks {
+        for id in b.ops {
+            let op = f.ops[id.index()]
+            match op.kind {
+                .Store { .. } => if entry_any(reach[op.args[0].index()]) || entry_any(reach[op.args[1].index()]) { return false }
+                .FillMemory | .CopyMemory { .. } | .CompareMemory { .. } | .Atomic { .. } | .CompareExchange { .. } | .Call { .. } | .Intrinsic { .. } => {
+                    for a in op.args { if entry_any(reach[a.index()]) { return false } }
+                }
+                .Branch | .Switch { .. } | .JumpTo => if entry_any(reach[op.args[0].index()]) { return false }
+                .Get { .. } | .Put { .. } => return false
+                _ => {}
+            }
+        }
+    }
+    for i in 0..entries.len() {
+        let id = entries[i]
+        f.ops[id.index()].kind = .Const { value: 0 }
+        entry_warn(mut f, id, "reads ${names[i]}, which nothing has set")
+    }
+    true
+}
