@@ -31,7 +31,9 @@ enum Solution {
     /// words: where in the data the table's entries were read.
     /// guessed: where it was taken to end, where nothing but what follows it says so.
     /// never: where entries lead that are left out, since that is behind the function's end.
-    Table { table: Table, source: Source_, words: Vec<u64>, guessed: Option<Guess>, never: Option<u64> }
+    /// unplaced: the ways agreed on the entries but not on one source; the source most ways make was taken.
+    Table { table: Table, source: Source_, words: Vec<u64>, guessed: Option<Guess>, never: Option<u64>,
+        unplaced: bool }
     Direct { to: u64 }
     Import { index: u32 }
     /// It cannot be carried out: it goes where nothing is, or no value gets this far.
@@ -66,6 +68,10 @@ struct Shown {
     guessed: Option<Guess> = .None
     /// Where the entries lead that were left out for leading behind the function's end.
     never: Vec<u64> = []
+    /// Which of the choices is the index itself: the one whose values the entries were read with.
+    x_at: u64 = 0
+    /// Whether this way was walked with the open leeway: an index that nothing bounds was read all the same.
+    open_rung: bool = false
 }
 
 enum End {
@@ -1175,6 +1181,7 @@ fn Solver.shown(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, mut m:
         if mentions && g.f.blocks[k.otherwise.to_u64()].start is .Some(a) { other = .Some(a.offset) }
     }
     let choices: Vec<Choice> = []
+    let x_at = above.len()
     let levels = [(a.0, without(a.1.clone(), out)) for a in above]
     let below = peeled(m.values, x, values)
     for k in 0..below.len() { levels.push((below[k].0, below[k].1.clone())) }
@@ -1187,7 +1194,8 @@ fn Solver.shown(s: Solver, p: Program, im: core.Image, g: Graph, c: Code, mut m:
     if !(choices.any { k => k.made is .Some(_) || !k.held.is_empty() || !k.early.is_empty() }) {
         return .Err("the table index is nowhere to be found at the jump")
     }
-    .Ok(.Table { shown: Shown { choices, targets, other, checked, words, guessed, never } })
+    .Ok(.Table { shown: Shown { choices, targets, other, checked, words, guessed, never, x_at,
+        open_rung: m.open } })
 }
 
 /// Whether the target is a pointer that the code takes as it is, rather than one it computes. The answer says whether
@@ -1339,7 +1347,8 @@ priv fn made_by(t: Shown, op: u32) -> Option<u64> {
 /// hand: the value the program had before it worked the index out. Several ways need one register that has it on all
 /// of them, or one operation before the jump that made it on all of them: an operation that every way has run
 /// through is before the jump whatever way was taken.
-priv fn agree(tables: Vec<Shown>) -> Option<(Source_, Vec<u64>)> {
+priv fn agree(tables: Vec<Shown>, mut unplaced: bool) -> Option<(Source_, Vec<u64>)> {
+    unplaced = false
     let k = tables[0].choices.len()
     while k > 0 {
         k -= 1
@@ -1367,13 +1376,50 @@ priv fn agree(tables: Vec<Shown>) -> Option<(Source_, Vec<u64>)> {
             if in_register(tables, loc, true) is .Some(found) { return .Some(move found) }
         }
     }
-    .None
+    // The ways read the same entries but no one source is made on all of them: on some way the index was
+    // made by an operation off the common chain, or was already there when the way began. If every way read
+    // the same value to the same place, the table is one table; the source most ways make names the index,
+    // and the answer warns of it where it is built. Only where the index was read unbounded: earlier rungs
+    // must keep their refusal so that a later rung can still show one source.
+    let ks: Vec<u64> = []
+    for t in 0..tables.len() {
+        if !tables[t].open_rung || tables[t].words.is_empty() || tables[t].x_at >= tables[t].choices.len() { return .None }
+        let k = tables[t].x_at
+        if tables[t].choices[k].values.len() != tables[t].targets.len() { return .None }
+        ks.push(k)
+    }
+    let entries: Vec<(u64, u64)> = []
+    for t in 0..tables.len() {
+        let k = ks[t]
+        for i in 0..tables[t].targets.len() {
+            entries.push((tables[t].choices[k].values[i], tables[t].targets[i]))
+        }
+        if entries.len() > 4 * MOST_VALUES { return .None }
+    }
+    entries.sort_unstable_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering =>
+        match a.0.cmp(b.0) { .Equal => a.1.cmp(b.1), x => x }
+    }
+    entries.dedup_by { a, b => a.0 == b.0 && a.1 == b.1 }
+    for i in 1..std.num.max(entries.len(), 1) {
+        if i < entries.len() && entries[i].0 == entries[i - 1].0 { return .None }
+    }
+    let ops: Vec<u64> = []
+    for t in 0..tables.len() {
+        for k in 0..tables[t].choices.len() {
+            if tables[t].choices[k].made is .Some(op) { ops.push(op.to_u64()) }
+        }
+    }
+    if ops.is_empty() { return .None }
+    let op = most_common(move ops).to_u32()
+    unplaced = true
+    .Some((Source_.Made { op }, move ks))
 }
 
 /// One table out of what each way showed.
 /// The first shown of them were seen as tables; the rest have one entry each.
 priv fn merge(tables: Vec<Shown>, shown: u64) -> Solution {
-    let Some(agreed_on) = agree(tables) else {
+    let unplaced: bool = false
+    let Some(agreed_on) = agree(tables, mut unplaced) else {
         return .Unknown { why: "the table index is not in one place on every way to the jump" }
     }
     let entries: Vec<(u64, u64)> = []
@@ -1422,7 +1468,8 @@ priv fn merge(tables: Vec<Shown>, shown: u64) -> Solution {
     for t in 0..tables.len() {
         for k in 0..tables[t].words.len() { words.push(tables[t].words[k]) }
     }
-    .Table { table: Table { values, targets, other: default }, source: agreed_on.0, words, guessed, never }
+    .Table { table: Table { values, targets, other: default }, source: agreed_on.0, words, guessed, never,
+        unplaced }
 }
 
 /// The number that occurs most often, the smallest of those.
