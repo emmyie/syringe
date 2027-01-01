@@ -152,6 +152,11 @@ struct Side {
 struct Total {
     read: Side
     write: Side
+    /// What is done during the call itself, without what callers may do with values derived from the address after
+    /// the return. Fed by accesses and by what callees do during their calls; an address that is stored where the
+    /// walk does not follow it, or handed to something unknown, collapses these too.
+    during_read: Side
+    during_write: Side
     used: bool = false
     why: Why = .Told
     out: Option<Out> = .None
@@ -166,9 +171,41 @@ fn Total.add(mut t: Total, read: bool, write: bool, touch: core.Touch, why: Why)
     if touch.extent == .Unknown && t.why == .Told { t.why = why }
 }
 
-fn Total.let_out(mut t: Total, by: Out) {
+/// The same touch said of the call itself.
+fn Total.add_during(mut t: Total, read: bool, write: bool, touch: core.Touch) {
+    if read { t.during_read.touch = t.during_read.touch.union(touch) }
+    if write { t.during_write.touch = t.during_write.touch.union(touch) }
+}
+
+/// Feed a touch to the regular sides, or to the during sides when during.
+fn Total.feed(mut t: Total, during: bool, read: bool, write: bool, touch: core.Touch, why: Why) {
+    if during { t.add_during(read, write, touch) } else { t.add(read, write, touch, why) }
+}
+
+fn Total.feed_textable(mut t: Total, during: bool, read: bool, write: bool) {
+    if during {
+        if read { t.during_read.textable = false }
+        if write { t.during_write.textable = false }
+    } else {
+        if read { t.read.textable = false }
+        if write { t.write.textable = false }
+    }
+}
+
+fn Total.feed_front(mut t: Total, during: bool, write: bool, block: u32, move front: Lin) {
+    if during {
+        if write { t.during_write.fronts.push((block, front)) } else { t.during_read.fronts.push((block, front)) }
+    } else {
+        if write { t.write.fronts.push((block, front)) } else { t.read.fronts.push((block, front)) }
+    }
+}
+
+fn Total.let_out(mut t: Total, by: Out, during: bool) {
     if t.why == .Told { t.out = Option.Some(by) }
     t.lose(true, true, .GetsOut)
+    // What comes back is used by callers after the return, not during the call; anything else may be written
+    // through while the call still runs, in ways the walk does not follow.
+    if during { t.lose_during(true, true) }
     t.got_out = true
 }
 
@@ -176,6 +213,23 @@ fn Total.lose(mut t: Total, read: bool, write: bool, why: Why) {
     t.add(read, write, core.Touch.unknown(), why)
     if read { t.read.textable = false }
     if write { t.write.textable = false }
+}
+
+/// An uncertainty inside the call: it holds for the call itself as much as for the answer as a whole.
+fn Total.lose_all(mut t: Total, read: bool, write: bool, why: Why) {
+    t.lose(read, write, why)
+    t.lose_during(read, write)
+}
+
+fn Total.lose_during(mut t: Total, read: bool, write: bool) {
+    if read {
+        t.during_read.touch = t.during_read.touch.union(core.Touch.unknown())
+        t.during_read.textable = false
+    }
+    if write {
+        t.during_write.touch = t.during_write.touch.union(core.Touch.unknown())
+        t.during_write.textable = false
+    }
 }
 
 
@@ -201,21 +255,20 @@ fn in_front(lo: Lower) -> bool { !lo.bounded || lo.low < 0 }
 /// An access of width bytes, count times, at an address that is made of the parameter.
 fn accessed(mut total: Total, im: core.Image, values: Values, s: Sums, view: View, signature: core.Signature,
     flow: Option<Flow>, mut proof: Proof, block: u32, address: u32, width: u32, count: u32, backwards: u32, read: bool,
-    write: bool) {
+    write: bool, during: bool) {
     let g = values.g
     let t = view.of(address)
     let span: Upper = if count == NONE {
         .Num { value: width.to_i64() }
     } else {
         if g.number(count) == .Some(0) { return }
-        if g.number(backwards) != .Some(0) { total.lose(read, write, .Unbounded); return }
+        if g.number(backwards) != .Some(0) { total.lose_all(read, write, .Unbounded); return }
         view.count_of(g, s, count).times(width.to_i64())
     }
     let extent = extent_of(signature, t.hi.plus(span))
     let before = in_front(t.lo)
     if count != NONE {
-        if read { total.read.textable = false }
-        if write { total.write.textable = false }
+        total.feed_textable(during, read, write)
     }
     if flow is .Some(flow) {
         let offset = flow.sum(address).plus(Lin.of(proof.p), -1)
@@ -229,20 +282,20 @@ fn accessed(mut total: Total, im: core.Image, values: Values, s: Sums, view: Vie
         }
         if before && proof.not_negative(g, view, values.ways, flow, block, offset) { before = false }
         // A byte that is read stands behind those in front of it; one that is written must not have been 0 itself.
-        if read && count == NONE { total.read.fronts.push((block, offset.shifted(width.to_i64() - 1))) }
-        if write && count == NONE { total.write.fronts.push((block, offset.shifted(width.to_i64()))) }
+        if read && count == NONE { total.feed_front(during, false, block, offset.shifted(width.to_i64() - 1)) }
+        if write && count == NONE { total.feed_front(during, true, block, offset.shifted(width.to_i64())) }
     }
-    total.add(read, write, core.Touch { extent, before }, .Unbounded)
+    total.feed(during, read, write, core.Touch { extent, before }, .Unbounded)
 }
 
 /// What a callee does through the address it is handed, seen from the parameter.
 fn handed(mut total: Total, values: Values, s: Sums, view: View, signature: core.Signature, flow: Option<Flow>,
-    mut proof: Proof, block: u32, value: u32, d: Demand, write: bool) {
+    mut proof: Proof, block: u32, value: u32, d: Demand, write: bool, during: bool) {
     if d.kind == .Nothing && !d.before { return }
     let g = values.g
     let t = view.of(value)
     if !t.is_address() {
-        total.lose(!write, write, .Lost)
+        total.lose_all(!write, write, .Lost)
         return
     }
     total.used = true
@@ -260,7 +313,7 @@ fn handed(mut total: Total, values: Values, s: Sums, view: View, signature: core
         .Unknown => .Unknown,
     }
     let textable = d.kind == .Text || d.kind == .Bytes || d.kind == .Nothing
-    if !textable { if write { total.write.textable = false } else { total.read.textable = false } }
+    if !textable { total.feed_textable(during, !write, write) }
     if flow is .Some(flow) {
         let offset = flow.sum(value).plus(Lin.of(proof.p), -1)
         if extent == .Unknown && d.kind == .Bytes {
@@ -285,12 +338,11 @@ fn handed(mut total: Total, values: Values, s: Sums, view: View, signature: core
             _ => .None,
         }
         if front is .Some(front) {
-            if write { total.write.fronts.push((block, front.duplicate())) }
-            else { total.read.fronts.push((block, front.duplicate())) }
+            total.feed_front(during, write, block, front.duplicate())
         }
     }
     let why: Why = if d.kind == .Text { .TextFurtherOn } else if d.kind == .Unknown { .Callee } else { .Unbounded }
-    total.add(!write, write, core.Touch { extent, before }, why)
+    total.feed(during, !write, write, core.Touch { extent, before }, why)
 }
 
 /// Whether every byte that is written is shown not to be the first zero from the address on.
@@ -432,7 +484,7 @@ fn based(s: Sums, g: Graph, address: u32) -> bool {
 
 fn answer(im: core.Image, values: Values, needed: [u32], s: Sums, view: View, signature: core.Signature, param: u32,
     flow: Option<Flow>) -> Finding {
-    let total = Total { read: Side {}, write: Side {} }
+    let total = Total { read: Side {}, write: Side {}, during_read: Side {}, during_write: Side {} }
     let proof = Proof.new(NONE)
     for n in needed {
         if values.g.node(n) == (Node.Param { index: param }) { proof = Proof.new(n) }
@@ -444,48 +496,61 @@ fn answer(im: core.Image, values: Values, needed: [u32], s: Sums, view: View, si
         match values.events[i] {
             .Access { address, width, count, backwards, read, write } => {
                 let t = view.of(address)
-                if assembled(s, view, address) { total.lose(read, write, .Lost) }
+                if assembled(s, view, address) { total.lose_all(read, write, .Lost) }
                 if !t.reached || !t.touches() { continue }
                 if based(s, values.g, address) { total.used = true }
-                if !t.is_address() { total.lose(read, write, .Lost); continue }
+                if !t.is_address() { total.lose_all(read, write, .Lost); continue }
                 accessed(mut total, im, values, s, view, signature, flow, mut proof, block, address, width, count,
-                    backwards, read, write)
+                    backwards, read, write, false)
+                accessed(mut total, im, values, s, view, signature, flow, mut proof, block, address, width, count,
+                    backwards, read, write, true)
             },
-            .Escape { value, by } => {
+            .Escape { value, by, during } => {
                 let t = view.of(value)
-                if t.reached && (t.depends() || t.piece) { total.let_out(by) }
+                if t.reached && (t.depends() || t.piece) { total.let_out(by, during) }
             },
             .GivenBack { value } => {
                 let t = view.of(value)
                 if !t.involved() { continue }
                 if itself(values.g, view, value) { total.given_back = true }
-                else { total.let_out(.Returned) }
+                else { total.let_out(.Returned, false) }
             },
-            .Handed { value, read, write } => {
+            .Handed { value, read, write, during_read, during_write } => {
                 let t = view.of(value)
                 if !t.reached || !t.touches() && !assembled(s, view, value) { continue }
-                handed(mut total, values, s, view, signature, flow, mut proof, block, value, read, false)
-                handed(mut total, values, s, view, signature, flow, mut proof, block, value, write, true)
+                handed(mut total, values, s, view, signature, flow, mut proof, block, value, read, false, false)
+                handed(mut total, values, s, view, signature, flow, mut proof, block, value, write, true, false)
+                handed(mut total, values, s, view, signature, flow, mut proof, block, value, during_read, false, true)
+                handed(mut total, values, s, view, signature, flow, mut proof, block, value, during_write, true, true)
             },
             .Number { .. } => {},
         }
     }
     let read = settled(total.read, im, values, flow, mut proof)
     let write = settled(total.write, im, values, flow, mut proof)
+    let during_read = settled(total.during_read, im, values, flow, mut proof)
+    let during_write = settled(total.during_write, im, values, flow, mut proof)
     // A text is one only as long as nothing is written over the zero that ends it.
     if read.extent == .Text && write.extent != .Nothing && !spares_zero(total.write, im, values, flow, mut proof) {
         read = core.Touch { extent: .Unknown, before: read.before }
         total.why = .Unbounded
     }
+    if during_read.extent == .Text && during_write.extent != .Nothing
+        && !spares_zero(total.during_write, im, values, flow, mut proof) {
+        during_read = core.Touch { extent: .Unknown, before: during_read.before }
+    }
     if read.extent != .Unknown && write.extent != .Unknown && total.why != .Told { total.why = .Told }
     let place = signature.params[param.to_u64()].place
     let counts = used_as_number(values, needed, s, view)
     let apart = core.Apart { read, write, counts }
-    // Whoever does not follow the result must be told nothing of an address that may be in it.
-    let reach = if !total.given_back { core.Reach { place, read, write, counts } }
-        else if !total.got_out && !apart.says_nothing() { core.Reach.given_back(place, apart) }
-        else {
-            core.Reach { counts: counts.union(.Unknown), ..core.Reach.unknown(place) }
-        }
+    // Whoever does not follow the result must be told nothing of an address that may be in it; what was done during
+    // the call is told either way.
+    let reach = if !total.given_back {
+        core.Reach { place, read, write, during_read, during_write, counts }
+    } else if !total.got_out && !apart.says_nothing() {
+        core.Reach.given_back(place, apart, during_read, during_write)
+    } else {
+        core.Reach { counts: counts.union(.Unknown), during_read, during_write, ..core.Reach.unknown(place) }
+    }
     Finding { reach, used: total.used, why: total.why, out: total.out }
 }

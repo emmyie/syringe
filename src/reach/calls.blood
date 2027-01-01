@@ -34,14 +34,27 @@ fn Walk.counted(mut w: Walk, value: u32, bits: u16, sign_extended: bool) -> u32 
     if sign_extended { w.g.sign_extend(low, 64) } else { w.g.zero_extend(low, 64) }
 }
 
-/// One address that is handed to the callee, which does this through it.
+/// One address that is handed to the callee, which does this through it. The during demands say what it does during
+/// the call itself; they are the read and write demands themselves where nothing separates the two.
 fn Walk.hand(mut w: Walk, value: u32, read: Demand, write: Demand, may_get_out: bool) {
-    if may_get_out && read.kind == .Unknown && read.before && write.kind == .Unknown && write.before {
-        w.escape(value, .Callee)
+    w.hand_during(value, read, write, read, write, may_get_out)
+}
+
+/// Like hand, with the during-call demands said apart from what callers may do after the return.
+fn Walk.hand_during(mut w: Walk, value: u32, read: Demand, write: Demand, during_read: Demand, during_write: Demand,
+    may_get_out: bool) {
+    // A callee whose answer is fully unknown and that may use the address as a number gets the value outright; what
+    // it does during the call is untracked only when its during answer is unknown too.
+    let out_regular = may_get_out && read.kind == .Unknown && read.before && write.kind == .Unknown && write.before
+    let out_during = may_get_out && during_read.kind == .Unknown && during_read.before
+        && during_write.kind == .Unknown && during_write.before
+    if out_regular && out_during {
+        w.escape(value, .Callee, true)
         return
     }
-    if read.is_nothing() && write.is_nothing() { return }
-    w.note(.Handed { value, read, write })
+    if read.is_nothing() && write.is_nothing() && during_read.is_nothing() && during_write.is_nothing() { return }
+    w.note(.Handed { value, read, write, during_read, during_write })
+    if out_regular { w.escape(value, .Callee, false) }
     if w.g.node(value) is .Stale { .. } { return }
     let Some(low) = w.g.frame_base(value) else { return }
     // Memory of the frame that the callee reaches: what lies there gets out.
@@ -151,9 +164,12 @@ fn Walk.own_call(mut w: Walk, mut st: State, im: core.Image, job: Job, mut h: Ha
         }
         let read = w.demanded(st, job, h, said.read)
         let write = w.demanded(st, job, h, said.write)
+        // What the callee does during the call itself, without what its callers may do after the return.
+        let during_read = w.demanded(st, job, h, r.during_read)
+        let during_write = w.demanded(st, job, h, r.during_write)
         if said.counts != .No && w.g.may_carry(value) { w.note(.Number { value, how: said.counts }) }
         // An address of which the callee says that it is no number does not get out there.
-        w.hand(value, read, write, said.counts != .No)
+        w.hand_during(value, read, write, during_read, during_write, said.counts != .No)
     }
     if s.variadic || s.more || h.operands.len() > s.params.len() { w.escape_more(st, im, job, h) }
     if back.is_empty() { return .None }

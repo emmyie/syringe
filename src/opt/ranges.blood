@@ -219,7 +219,7 @@ struct ReachedAt {
     by_block: Vec<Reached>
 }
 
-fn reached_by_others(f: core.Func) -> ReachedAt {
+fn reached_by_others(f: core.Func, told: core.Known) -> ReachedAt {
     // What each operation gives away, by the block it stands in.
     let gives: Vec<(u64, Reached)> = []
     for b in 0..f.blocks.len() {
@@ -232,6 +232,26 @@ fn reached_by_others(f: core.Func) -> ReachedAt {
             for k in 0..o.args.len() {
                 let .Frame { offset } = kind(f, o.args[k]) else { continue }
                 if k == 0 && o.kind is .Load { .. } | .Store { .. } { continue }
+                // A call argument may be narrowed by what the called function does through the
+                // parameter during the call: when that is told and bounded, only those bytes are
+                // given away, not the whole slot around the address.
+                if o.kind is .Call { .. } {
+                    if reach_of(told, f, id, k) is .Some(r) {
+                        // Not when the address may come back as the result: what the caller does with it
+                        // after the return is its own code, but the regular claim is Unknown then, and the
+                        // narrowing must not go beyond what is told of the call itself.
+                        if r.apart_from_result is .None && !r.during_write.before {
+                            if r.during_write.extent is .Nothing { continue }
+                            if r.during_write.extent is .Bytes { count } {
+                                let end = offset + count.to_i64()
+                                if end > offset && end - offset <= MOST_BYTES {
+                                    one.parts.push((offset, end))
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
                 let Some(n) = slot_around(f.slots, offset) else {
                     one.everything = true
                     continue

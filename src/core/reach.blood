@@ -58,6 +58,11 @@ pub struct Reach {
     place: Place
     read: Touch
     write: Touch
+    /// What is done through the address during the call itself, read and write, without what callers may do with
+    /// values derived from it once it has come back. An upper bound like read and write; Unknown where the address
+    /// or one made of it is stored where the walk does not follow it, or handed to something unknown.
+    during_read: Touch
+    during_write: Touch
     /// Whether the address itself is used as a number.
     counts: Counts = .Unknown
     /// Set for a function that may give the address back as its result, unchanged: what it does apart from that. The
@@ -77,7 +82,12 @@ pub fn Touch.unknown() -> Touch { Touch { extent: .Unknown, before: true } }
 
 pub fn Touch.is_nothing(a: Touch) -> bool { a.extent == .Nothing && !a.before }
 
-pub fn Reach.unknown(place: Place) -> Reach { Reach { place, read: Touch.unknown(), write: Touch.unknown() } }
+pub fn Reach.unknown(place: Place) -> Reach {
+    Reach {
+        place, read: Touch.unknown(), write: Touch.unknown(),
+        during_read: Touch.unknown(), during_write: Touch.unknown(),
+    }
+}
 
 pub fn Reach.is_unknown(r: Reach) -> bool {
     r.read == Touch.unknown() && r.write == Touch.unknown() && r.counts == .Unknown && r.apart_from_result is .None
@@ -87,9 +97,9 @@ pub fn Apart.says_nothing(a: Apart) -> bool {
     a.read == Touch.unknown() && a.write == Touch.unknown() && a.counts == .Unknown
 }
 
-/// The entry for an address that may come back, with what is done apart from that.
-pub fn Reach.given_back(place: Place, apart: Apart) -> Reach {
-    Reach { apart_from_result: .Some(apart), ..Reach.unknown(place) }
+/// The entry for an address that may come back, with what is done apart from that and what is done during the call.
+pub fn Reach.given_back(place: Place, apart: Apart, during_read: Touch, during_write: Touch) -> Reach {
+    Reach { apart_from_result: .Some(apart), during_read, during_write, ..Reach.unknown(place) }
 }
 
 /// Of two ways or two answers: one that does is enough, and one that nobody can tell outweighs one that does not.
@@ -273,8 +283,13 @@ pub fn parse_reach(text: view str, arch: Arch) -> Option<Vec<Reach>> {
             if word != "yes" && word != "no" { return .None }
             counts = if word == "yes" { Counts.Yes } else { Counts.No }
         }
-        out.push(if back { Reach.given_back(place, Apart { read, write, counts }) }
-            else { Reach { place, read, write, counts } })
+        out.push(if back { Reach.given_back(place, Apart { read, write, counts }, Touch.unknown(), Touch.unknown()) }
+            else {
+                Reach {
+                    place, read, write, counts,
+                    during_read: Touch.unknown(), during_write: Touch.unknown(),
+                }
+            })
     }
     .Some(out)
 }
