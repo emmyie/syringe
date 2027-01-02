@@ -88,6 +88,18 @@ int main(int n, char **v) { return user(n) + (table[0](n) != 0); }
 """
 
 
+# A weak definition may be replaced, so local callers are not all the callers its result has to serve.
+WEAK_LOOKED = r"""
+#define N __attribute__((noinline))
+long kept[2];
+#pragma weak weak_quiet
+N long weak_quiet(long v) { kept[0] = v; return v * 3; }
+N long strong_quiet(long v) { kept[1] = v; return v * 5; }
+N void user(long n) { weak_quiet(n); strong_quiet(n); }
+int main(int n, char **v) { user(n); return 0; }
+"""
+
+
 # Nobody looks at the results of these, as far as main tells. HIDDEN is code that nothing leads to.
 HIDING = r"""
 #define N __attribute__((noinline))
@@ -305,6 +317,18 @@ class Cli(unittest.TestCase):
         for name, result in expected.items():
             self.assertRegex(together[name][0], f"(?m)^{result} {name}\\(.*{{$")
         self.assertIn("extern void quiet(", together["user"][0])
+        self.same_alone(program, named, together, self.run_it("decompile", program))
+
+    def test_weak_result_nobody_looks_at(self):
+        """A weak definition keeps its result; a strong one with the same local callers may still drop it."""
+        program = os.path.join(self.folder, "weak-looked")
+        pathlib.Path(self.folder, "weak-looked.c").write_text(WEAK_LOOKED)
+        subprocess.run(["gcc", "-O1", "-no-pie", "-o", program, "weak-looked.c"], cwd=self.folder, check=True)
+        rows = [line.split("\t") for line in self.run_it("functions", program).stdout.splitlines()]
+        named = {row[3]: row[0] for row in rows if row[3] in ("weak_quiet", "strong_quiet", "user")}
+        together = dict(zip(named, self.answers(program, list(named.values()))))
+        self.assertRegex(together["weak_quiet"][0], r"(?m)^uint64_t weak_quiet\(.*{$")
+        self.assertRegex(together["strong_quiet"][0], r"(?m)^void strong_quiet\(.*{$")
         self.same_alone(program, named, together, self.run_it("decompile", program))
 
     def test_callers_that_are_not_found(self):

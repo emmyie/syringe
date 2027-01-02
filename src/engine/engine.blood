@@ -174,11 +174,17 @@ pub fn Program.decompile(p: Program, at: core.Addr, known: core.Known) -> core.O
 
 /// The functions for the user, in address order. One without a name in the file gets one made from its address.
 pub fn Program.rows(p: Program) -> Vec<proto.FunctionRow> {
-    let exported = Set.new<core.Addr>()
-    for s in p.im.symbols { if s.exported { let _ = exported.insert(s.at) } }
+    let outside = Set.new<core.Addr>()
+    let replaceable = Set.new<core.Addr>()
+    for s in p.im.symbols {
+        if s.exported { let _ = outside.insert(s.at) }
+        if s.weak { let _ = replaceable.insert(s.at) }
+    }
     [proto.FunctionRow {
         at: f.at, name: if f.name.is_empty() { p.names.function(f.at) } else { f.name.clone() }, size: f.size, from: .Inferred,
-        import: f.from.stub, reached: if exported.contains(f.at) { proto.Reached.Outside } else if is_taken(p.places, f.at) { proto.Reached.Pointers } else if p.all_calls_seen(f.at) { proto.Reached.Calls } else { proto.Reached.Unclear },
+        // A weak definition may be replaced, so local callers do not show all uses of its first result. Exported and
+        // address-taken functions keep their earlier classification, which also covers second results.
+        import: f.from.stub, reached: if outside.contains(f.at) { proto.Reached.Outside } else if is_taken(p.places, f.at) { proto.Reached.Pointers } else if p.all_calls_seen(f.at) && !replaceable.contains(f.at) { proto.Reached.Calls } else { proto.Reached.Unclear },
     } for f in p.found]
 }
 
