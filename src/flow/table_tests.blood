@@ -228,6 +228,34 @@ priv fn cases(mut a: Asm, count: u64) {
 
 priv fn table_of(a: Asm, count: u64) -> Vec<u8> { words([a.address(i) for i in 0..count]) }
 
+test "a checked table uses its own default, not the out-of-range way" {
+    provide { Toy } {
+        let a = Asm.new()
+        a.jump(JA, [0u8], .Some(3), 1000)
+        a.with_number(LDX, [1u8, 0u8], TABLE)
+        a.op(JMPR, [1u8])
+        cases(mut a, 3)
+        // Values 1, 2 and 3 share the in-table default. The out-of-range way at label 1000 is already
+        // taken by the bound check and is not a way out of the indirect jump.
+        let entries: Vec<u64> = [a.address(0), a.address(2), a.address(2), a.address(2)]
+        let code = a.finish()
+        let im = toy_image(code, words(entries))
+        let f = build(im, core.Addr.at(CODE), core.Known.none())?
+        std.test.assert_eq("one switch", f.switches.len(), 1u64)
+        std.test.assert_eq("only the non-default entry remains", f.switches[0], [0u64])
+        let found = false
+        for b in 0..f.blocks.len() {
+            let last = f.blocks[b].ops[f.blocks[b].ops.len() - 1]
+            if !(f.ops[last.index()].kind is .Switch { .. }) { continue }
+            found = true
+            let default = f.blocks[b].succs[f.blocks[b].succs.len() - 1]
+            std.test.assert_eq("the in-table default", f.blocks[default.index()].start, .Some(core.Addr.at(a.address(2))))
+        }
+        std.test.assert_eq("a switch block", found, true)
+        goes(f, im, "checked default", [0u64, 1, 2, 3, 4, 100], [100u64, 102, 102, 102, 7, 7])
+    }
+}
+
 /// A segment that the program can write to, with these words.
 priv fn with_changing(mut im: core.Image, at: u64, values: Vec<u64>) {
     let bytes = words(values)
@@ -372,6 +400,80 @@ test "a table entry that leads to a piece which only gives up" {
             std.test.assert_eq("taken in: $gives_up", f.ranges.any { r => r.holds(behind) }, gives_up)
             std.test.assert_eq("warnings: $gives_up", f.warnings.len(), if gives_up { 0u64 } else { 1 })
         }
+    }
+}
+
+test "a checked table with an entry left out keeps the out-of-range default" {
+    // The state after Solver.shown has removed value 3, whose target 300 lies behind the function. The
+    // surviving entries all go to 100 and the checked out-of-range way goes to 200. Folding them into a
+    // Direct answer would trip the never guard instead of preserving the table that HEAD builds.
+    let choice = Choice { values: [0u64, 1, 2], made: .Some(0), held: [], early: [] }
+    let shown = Shown { choices: [choice], targets: [100u64, 100, 100], other: .Some(200), checked: true,
+        words: [], never: [300] }
+    match merge([shown], 1) {
+        .Table { table, never, .. } => {
+            std.test.assert_eq("the surviving entries", table.values, [0u64, 1, 2])
+            std.test.assert_eq("the out-of-range default", table.other, .Some(200))
+            std.test.assert_eq("the removed target", never, .Some(300))
+        }
+        _ => std.test.assert_eq("the table is not collapsed or refused", false, true)
+    }
+}
+
+test "a checked table with one target keeps its old Table behavior" {
+    // Every surviving entry goes to 100 and the out-of-range way goes to 200. The new in-table default must
+    // not widen the existing Direct collapse: HEAD keeps this Table, so this change must too.
+    let choice = Choice { values: [0u64, 1, 2], made: .Some(0), held: [], early: [] }
+    let shown = Shown { choices: [choice], targets: [100u64, 100, 100], other: .Some(200), checked: true,
+        words: [] }
+    match merge([shown], 1) {
+        .Table { table, .. } => {
+            std.test.assert_eq("the explicit entries stay", table.values, [0u64, 1, 2])
+            std.test.assert_eq("the old default stays", table.other, .Some(200))
+        }
+        _ => std.test.assert_eq("the old Table is preserved", false, true)
+    }
+}
+
+test "a checked table already defaulting to its only target stays Direct" {
+    // HEAD folds every entry into the out-of-range default and returns Direct. The new arm is disabled by
+    // the any-clause, so this pre-existing Direct outcome must remain byte-for-byte the same solution kind.
+    let choice = Choice { values: [0u64, 1, 2], made: .Some(0), held: [], early: [] }
+    let shown = Shown { choices: [choice], targets: [200u64, 200, 200], other: .Some(200), checked: true,
+        words: [] }
+    match merge([shown], 1) {
+        .Direct { to } => std.test.assert_eq("the old Direct target", to, 200u64),
+        _ => std.test.assert_eq("the old Direct solution is preserved", false, true)
+    }
+}
+
+test "a checked table with distinct targets keeps every case" {
+    // most_common breaks a tie by lowest address. That is not an in-table default and must not fold case 0.
+    let choice = Choice { values: [0u64, 1, 2], made: .Some(0), held: [], early: [] }
+    let shown = Shown { choices: [choice], targets: [100u64, 200, 300], other: .Some(400), checked: true,
+        words: [] }
+    match merge([shown], 1) {
+        .Table { table, .. } => {
+            std.test.assert_eq("every distinct case stays", table.values, [0u64, 1, 2])
+            std.test.assert_eq("the old default stays", table.other, .Some(400))
+        }
+        _ => std.test.assert_eq("the distinct-case Table is preserved", false, true)
+    }
+}
+
+test "repeated targets are counted after ways are deduplicated" {
+    // Both ways contribute (0, 100), but that is one entry after dedup, not a repeated default. All three
+    // surviving targets are distinct, so every case and the old default must stay.
+    let first = Choice { values: [0u64, 1], made: .Some(0), held: [], early: [] }
+    let second = Choice { values: [0u64, 2], made: .Some(0), held: [], early: [] }
+    let a = Shown { choices: [first], targets: [100u64, 200], other: .Some(400), checked: true, words: [] }
+    let b = Shown { choices: [second], targets: [100u64, 300], other: .Some(400), checked: true, words: [] }
+    match merge([a, b], 2) {
+        .Table { table, .. } => {
+            std.test.assert_eq("dedup leaves distinct cases", table.values, [0u64, 1, 2])
+            std.test.assert_eq("no repeated default was invented", table.other, .Some(400))
+        }
+        _ => std.test.assert_eq("the deduplicated Table is preserved", false, true)
     }
 }
 
